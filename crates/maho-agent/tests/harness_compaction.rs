@@ -1479,7 +1479,7 @@ mod summaries {
         use maho_agent::harness::context::with_session_cwd;
 
         const SESSION_CWD: &str = "/workspace/project";
-        let session_context = with_session_cwd(Some(SESSION_CWD.into()), &BACKGROUND_CONTEXT);
+        let session_context = with_session_cwd(Some(SESSION_CWD), &BACKGROUND_CONTEXT);
         let (_, model, _) = faux_models(false, 8192);
 
         let (request, seen) = scripted(vec![reply("summary")]);
