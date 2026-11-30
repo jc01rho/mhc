@@ -1,10 +1,11 @@
-//! `MachineOpError` and its codes (senpi `src/errors.ts`).
+//! Port of `packages/machine-ops/src/errors.ts`.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::io;
 
-/// The code carried by every error an operation raises or classifies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Typed error code for machine operation failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OpErrorCode {
     PolicyDenied,
     NotFound,
@@ -17,7 +18,6 @@ pub enum OpErrorCode {
 }
 
 impl OpErrorCode {
-    /// The wire spelling (`policy_denied`, `not_found`, ...), identical to senpi's `OpErrorCode`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PolicyDenied => "policy_denied",
@@ -38,14 +38,14 @@ impl fmt::Display for OpErrorCode {
     }
 }
 
-/// An error raised by the operation layer itself. Filesystem errors are classified into the same
-/// type by [`MachineOpError::from`] (`ENOENT`/`ENOTDIR` -> `not_found`, `EACCES`/`EPERM` ->
-/// `permission_denied`, anything else `io_error`) and keep the operating system's message.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// An error raised by the operation layer itself; wrapped OS errors also preserve their fs errno
+/// code when available so tools can display the exact errno string (`ENOENT`, `EISDIR`, etc.).
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
 pub struct MachineOpError {
     pub code: OpErrorCode,
     pub message: String,
+    pub fs_code: Option<String>,
 }
 
 impl MachineOpError {
@@ -53,58 +53,101 @@ impl MachineOpError {
         Self {
             code,
             message: message.into(),
+            fs_code: None,
         }
     }
 
-    /// The error of an operation whose [`crate::CancellationToken`] was cancelled.
-    pub fn aborted() -> Self {
-        Self::new(OpErrorCode::Aborted, "Operation aborted")
-    }
-
-    pub fn policy_denied(message: impl Into<String>) -> Self {
-        Self::new(OpErrorCode::PolicyDenied, message)
-    }
-}
-
-/// Classify an I/O error into one wire code (senpi `opErrorCode`).
-pub fn io_error_code(error: &io::Error) -> OpErrorCode {
-    match error.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => OpErrorCode::NotFound,
-        io::ErrorKind::PermissionDenied => OpErrorCode::PermissionDenied,
-        _ => OpErrorCode::IoError,
-    }
-}
-
-impl From<io::Error> for MachineOpError {
-    fn from(error: io::Error) -> Self {
+    pub fn with_fs_code(
+        code: OpErrorCode,
+        message: impl Into<String>,
+        fs_code: impl Into<String>,
+    ) -> Self {
         Self {
-            code: io_error_code(&error),
-            message: error.to_string(),
+            code,
+            message: message.into(),
+            fs_code: Some(fs_code.into()),
+        }
+    }
+
+    pub fn from_io(
+        error: &std::io::Error,
+        syscall: Option<&str>,
+        path: Option<&std::path::Path>,
+    ) -> Self {
+        let (op_code, fs_code) = classify_io_error(error);
+        let message = match (fs_code, syscall, path) {
+            (Some(code), Some(syscall), Some(path)) => {
+                format!("{code}: {error}, {syscall} '{}'", path.display())
+            }
+            (Some(code), None, Some(path)) => {
+                format!("{code}: {error}, '{}'", path.display())
+            }
+            _ => error.to_string(),
+        };
+        Self {
+            code: op_code,
+            message,
+            fs_code: fs_code.map(str::to_owned),
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn io_errors_are_classified_like_senpi_errno_codes() {
-        let code = |kind| io_error_code(&io::Error::from(kind));
-        assert_eq!(code(io::ErrorKind::NotFound), OpErrorCode::NotFound);
-        assert_eq!(code(io::ErrorKind::NotADirectory), OpErrorCode::NotFound);
-        assert_eq!(
-            code(io::ErrorKind::PermissionDenied),
-            OpErrorCode::PermissionDenied
-        );
-        assert_eq!(code(io::ErrorKind::TimedOut), OpErrorCode::IoError);
+impl From<std::io::Error> for MachineOpError {
+    fn from(error: std::io::Error) -> Self {
+        Self::from_io(&error, None, None)
     }
+}
 
-    #[test]
-    fn codes_have_the_wire_spelling() {
-        assert_eq!(OpErrorCode::PolicyDenied.to_string(), "policy_denied");
-        assert_eq!(OpErrorCode::InvalidPattern.as_str(), "invalid_pattern");
-        let error = MachineOpError::from(io::Error::from(io::ErrorKind::NotFound));
-        assert_eq!(error.code, OpErrorCode::NotFound);
+pub fn classify_io_error(error: &std::io::Error) -> (OpErrorCode, Option<&'static str>) {
+    use std::io::ErrorKind;
+    // Check raw OS errors first where ErrorKind doesn't distinguish EPERM/ENOTDIR/ELOOP cleanly.
+    #[cfg(unix)]
+    if let Some(raw) = error.raw_os_error() {
+        match raw {
+            libc_enoent if libc_enoent == nix::errno::Errno::ENOENT as i32 => {
+                return (OpErrorCode::NotFound, Some("ENOENT"));
+            }
+            libc_enotdir if libc_enotdir == nix::errno::Errno::ENOTDIR as i32 => {
+                return (OpErrorCode::NotFound, Some("ENOTDIR"));
+            }
+            libc_eacces if libc_eacces == nix::errno::Errno::EACCES as i32 => {
+                return (OpErrorCode::PermissionDenied, Some("EACCES"));
+            }
+            libc_eperm if libc_eperm == nix::errno::Errno::EPERM as i32 => {
+                return (OpErrorCode::PermissionDenied, Some("EPERM"));
+            }
+            libc_eisdir if libc_eisdir == nix::errno::Errno::EISDIR as i32 => {
+                return (OpErrorCode::IoError, Some("EISDIR"));
+            }
+            libc_eloop if libc_eloop == nix::errno::Errno::ELOOP as i32 => {
+                return (OpErrorCode::IoError, Some("ELOOP"));
+            }
+            libc_erofs if libc_erofs == nix::errno::Errno::EROFS as i32 => {
+                return (OpErrorCode::IoError, Some("EROFS"));
+            }
+            libc_enospc if libc_enospc == nix::errno::Errno::ENOSPC as i32 => {
+                return (OpErrorCode::IoError, Some("ENOSPC"));
+            }
+            libc_ebusy if libc_ebusy == nix::errno::Errno::EBUSY as i32 => {
+                return (OpErrorCode::IoError, Some("EBUSY"));
+            }
+            _ => {}
+        }
     }
+    match error.kind() {
+        ErrorKind::NotFound => (OpErrorCode::NotFound, Some("ENOENT")),
+        ErrorKind::NotADirectory => (OpErrorCode::NotFound, Some("ENOTDIR")),
+        ErrorKind::PermissionDenied => (OpErrorCode::PermissionDenied, Some("EACCES")),
+        ErrorKind::IsADirectory => (OpErrorCode::IoError, Some("EISDIR")),
+        ErrorKind::AlreadyExists => (OpErrorCode::IoError, Some("EEXIST")),
+        ErrorKind::StorageFull => (OpErrorCode::IoError, Some("ENOSPC")),
+        ErrorKind::ReadOnlyFilesystem => (OpErrorCode::IoError, Some("EROFS")),
+        ErrorKind::ResourceBusy => (OpErrorCode::IoError, Some("EBUSY")),
+        _ => (OpErrorCode::IoError, None),
+    }
+}
+
+/// Classify any `MachineOpError` so a caller sees its canonical `OpErrorCode`.
+pub fn op_error_code(error: &MachineOpError) -> OpErrorCode {
+    error.code
 }

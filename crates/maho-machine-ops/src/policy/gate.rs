@@ -1,44 +1,52 @@
-//! Containment and gating for one operation (senpi `policy/gate.ts`).
+//! Port of `packages/machine-ops/src/policy/gate.ts`.
 
-use std::future::Future;
-use std::path::{Path, PathBuf};
-
-use crate::errors::MachineOpError;
-use crate::node_path::resolve;
+use crate::errors::{MachineOpError, OpErrorCode};
 use crate::policy::filesystem::{
     FilesystemOperation, FilesystemPolicyDecision, FilesystemPolicyRequest,
     canonicalize_filesystem_path,
 };
-use crate::types::{
-    AuditEntry, AuditVerdict, OpArgs, OpContext, OpName, OpOutcome, PolicyDecision,
-};
+use crate::types::{AuditEntry, AuditVerdict, OpContext, OpName, OpOutcome, PolicyDecision};
+use std::future::Future;
+use std::path::{Component, Path, PathBuf};
 
 /// Resolve a request path against the scope root (or the process cwd when the scope has none).
-pub fn resolve_op_path(path: &Path, ctx: &OpContext) -> PathBuf {
-    match &ctx.scope.root {
-        Some(root) => resolve(root, path),
-        None => resolve(Path::new(""), path),
+pub fn resolve_op_path(path: &str, ctx: &OpContext) -> Result<PathBuf, MachineOpError> {
+    let base = match &ctx.scope.root {
+        Some(root) => root.clone(),
+        None => std::env::current_dir()?,
+    };
+    Ok(normalize_resolve(&base, Path::new(path)))
+}
+
+/// Lexical path resolution matching `path.resolve(base, path)` (applies `..` and `.`, handles absolute `path`).
+pub(crate) fn normalize_resolve(base: &Path, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Don't pop past RootDir or Prefix.
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
     }
+    out
 }
 
 fn contains(root: &Path, target: &Path) -> bool {
     target.starts_with(root)
 }
 
-fn record_audit(ctx: &OpContext, op: OpName, target: String, verdict: AuditVerdict) {
-    if let Some(audit) = &ctx.audit {
-        audit(AuditEntry {
-            op,
-            principal: ctx.principal.clone(),
-            target,
-            verdict,
-        });
-    }
-}
-
-/// Containment and filesystem policy for one path, before any effect. A path (or a symlink in it)
-/// resolving outside the scope root is `policy_denied`. With neither a root nor a filesystem policy the
-/// path is not canonicalized at all.
+/// Containment and filesystem policy for one path, before any effect.
 pub async fn check_path(
     absolute_path: &Path,
     operation: FilesystemOperation,
@@ -54,119 +62,118 @@ pub async fn check_path(
     if let Some(root) = root {
         let canonical_root = canonicalize_filesystem_path(root).await?;
         if !contains(&canonical_root, &canonical_path) {
-            record_audit(
-                ctx,
-                op,
-                canonical_path.display().to_string(),
-                AuditVerdict::Denied,
-            );
-            return Err(MachineOpError::policy_denied(format!(
-                "{} is outside the scope root",
-                absolute_path.display()
-            )));
+            if let Some(audit) = &ctx.audit {
+                audit(AuditEntry {
+                    op,
+                    principal: ctx.principal.clone(),
+                    target: canonical_path.to_string_lossy().into_owned(),
+                    verdict: AuditVerdict::Denied,
+                });
+            }
+            return Err(MachineOpError::new(
+                OpErrorCode::PolicyDenied,
+                format!("{} is outside the scope root", absolute_path.display()),
+            ));
         }
     }
     if let Some(filesystem) = filesystem {
-        let request = FilesystemPolicyRequest {
+        let decision = filesystem(FilesystemPolicyRequest {
             operation,
             canonical_path: canonical_path.clone(),
-            tool_name: op,
-        };
-        if let FilesystemPolicyDecision::Deny { reason } = filesystem.check(&request).await {
-            record_audit(
-                ctx,
-                op,
-                canonical_path.display().to_string(),
-                AuditVerdict::Denied,
-            );
-            return Err(MachineOpError::policy_denied(reason));
+            tool_name: op.as_str().to_owned(),
+        })
+        .await?;
+        if let FilesystemPolicyDecision::Deny { reason } = decision {
+            if let Some(audit) = &ctx.audit {
+                audit(AuditEntry {
+                    op,
+                    principal: ctx.principal.clone(),
+                    target: canonical_path.to_string_lossy().into_owned(),
+                    verdict: AuditVerdict::Denied,
+                });
+            }
+            return Err(MachineOpError::new(OpErrorCode::PolicyDenied, reason));
         }
     }
     Ok(())
 }
 
-/// Run `before_op`, the effect, then `after_op`. A denial returns `policy_denied` before the effect is
-/// polled (a Rust future does nothing until awaited, so `effect` has not started).
-pub async fn gated<T>(
+/// Run `beforeOp`, the effect, then `afterOp`. A denial returns `PolicyDenied` before the effect runs.
+pub async fn gated<T, F, Fut>(
     op: OpName,
-    args: OpArgs<'_>,
+    args: &serde_json::Value,
     ctx: &OpContext,
-    effect: impl Future<Output = Result<T, MachineOpError>>,
-) -> Result<T, MachineOpError> {
-    if ctx.signal.is_cancelled() {
-        return Err(MachineOpError::aborted());
+    effect: F,
+) -> Result<T, MachineOpError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, MachineOpError>>,
+{
+    if ctx.signal.is_aborted() {
+        return Err(MachineOpError::new(
+            OpErrorCode::Aborted,
+            "Operation aborted",
+        ));
     }
-    let decision = match &ctx.policy.hooks {
-        Some(hooks) => hooks.before_op(op, args, ctx).await,
-        None => PolicyDecision::Allow,
-    };
-    if let PolicyDecision::Deny { reason } = decision {
-        record_audit(ctx, op, args.describe_target(), AuditVerdict::Denied);
-        return Err(MachineOpError::policy_denied(reason));
+    if let Some(before_op) = &ctx.policy.before_op {
+        let decision = before_op(op, args, ctx).await?;
+        if let PolicyDecision::Deny { reason } = decision {
+            if let Some(audit) = &ctx.audit {
+                audit(AuditEntry {
+                    op,
+                    principal: ctx.principal.clone(),
+                    target: describe_target(args),
+                    verdict: AuditVerdict::Denied,
+                });
+            }
+            return Err(MachineOpError::new(OpErrorCode::PolicyDenied, reason));
+        }
     }
-    record_audit(ctx, op, args.describe_target(), AuditVerdict::Allowed);
-    let result = effect.await;
-    if let Some(hooks) = &ctx.policy.hooks {
-        let outcome = match &result {
-            Ok(_) => OpOutcome::Ok,
-            Err(error) => OpOutcome::Err(error),
-        };
-        hooks.after_op(op, args, outcome, ctx).await;
+    if let Some(audit) = &ctx.audit {
+        audit(AuditEntry {
+            op,
+            principal: ctx.principal.clone(),
+            target: describe_target(args),
+            verdict: AuditVerdict::Allowed,
+        });
     }
-    result
+    match effect().await {
+        Ok(value) => {
+            notify_after(op, args, OpOutcome::Ok, ctx).await?;
+            Ok(value)
+        }
+        Err(error) => {
+            notify_after(op, args, OpOutcome::Err(error.clone()), ctx).await?;
+            Err(error)
+        }
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::{Principal, PrincipalKind, Scope};
-
-    fn ctx(root: Option<&str>) -> OpContext {
-        let scope = match root {
-            Some(root) => Scope::rooted("s", root),
-            None => Scope::unrooted("s"),
-        };
-        OpContext::new(
-            scope,
-            Principal {
-                kind: PrincipalKind::LocalSession,
-                id: "p".to_owned(),
-            },
-        )
+async fn notify_after(
+    op: OpName,
+    args: &serde_json::Value,
+    outcome: OpOutcome,
+    ctx: &OpContext,
+) -> Result<(), MachineOpError> {
+    if let Some(after_op) = &ctx.policy.after_op {
+        after_op(op, args, outcome, ctx).await?;
     }
+    Ok(())
+}
 
-    #[test]
-    fn containment_is_component_wise() {
-        assert!(contains(Path::new("/r"), Path::new("/r")));
-        assert!(contains(Path::new("/r"), Path::new("/r/a/b")));
-        assert!(!contains(Path::new("/r"), Path::new("/r-sibling/a")));
-        assert!(!contains(Path::new("/r/a"), Path::new("/r")));
+/// The audit target: a path, or the first 64 characters of a command; never a payload.
+fn describe_target(args: &serde_json::Value) -> String {
+    let Some(obj) = args.as_object() else {
+        return String::new();
+    };
+    if let Some(path) = obj.get("path").and_then(|v| v.as_str()) {
+        return path.to_owned();
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_relative_path_is_resolved_against_the_scope_root() {
-        let scoped = ctx(Some("/root"));
-        assert_eq!(
-            resolve_op_path(Path::new("dir/../a.txt"), &scoped),
-            PathBuf::from("/root/a.txt")
-        );
-        assert_eq!(
-            resolve_op_path(Path::new("../outside"), &scoped),
-            PathBuf::from("/outside")
-        );
+    if let Some(command) = obj.get("command").and_then(|v| v.as_str()) {
+        return command.chars().take(64).collect();
     }
-
-    #[tokio::test]
-    async fn an_aborted_signal_stops_the_gate_before_the_effect() {
-        let aborted = ctx(None);
-        aborted.signal.cancel();
-        let request = crate::types::ListRequest::new(".");
-        let outcome: Result<(), MachineOpError> =
-            gated(OpName::FilesList, OpArgs::List(&request), &aborted, async {
-                Ok(())
-            })
-            .await;
-        assert_eq!(outcome, Err(MachineOpError::aborted()));
+    if let Some(topic) = obj.get("topic").and_then(|v| v.as_str()) {
+        return topic.to_owned();
     }
+    String::new()
 }

@@ -218,10 +218,10 @@ pub fn get_session_cwd(context: &Context) -> Option<String> {
 }
 
 /// Derive a context whose provider requests carry the session working directory.
-pub fn with_session_cwd(cwd: Option<String>, context: &Context) -> Context {
+pub fn with_session_cwd(cwd: Option<&str>, context: &Context) -> Context {
     match cwd {
+        Some(cwd) => with_context_value(&SESSION_CWD_CONTEXT_KEY, cwd.to_owned(), context),
         None => context.clone(),
-        Some(cwd) => with_context_value(&SESSION_CWD_CONTEXT_KEY, cwd, context),
     }
 }
 

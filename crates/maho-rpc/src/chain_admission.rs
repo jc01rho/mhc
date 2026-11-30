@@ -7,7 +7,7 @@
 //! so a thread call that session sends next carries one more. This port checks and refuses at the boundary; the `input`
 //! event and the prompt options carry no count yet, so an admitted count is verified but not forwarded.
 use crate::rpc_types::{ResponseRecordType, RpcResponse, RpcResponseResult};
-use maho_agent::chain_count::{CHAIN_COUNT_LIMIT, admit_chain_call, decode_chain_count};
+use maho_agent::{CHAIN_COUNT_LIMIT, admit_chain_call, decode_chain_count};
 use serde_json::{Value, json};
 
 /// The refusal reason of a thread call whose `chainCount` is not a positive safe integer (1 is a chain's first hop).

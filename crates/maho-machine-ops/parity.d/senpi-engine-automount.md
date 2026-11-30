@@ -7,7 +7,7 @@ Ports senpi PR `#7158` (`44cb2dc5b`, fixes `#7157`: commits `012c41356`, `468733
 | files/mount-table.ts | src/files/mount_table.rs | 0 | 0 | done |
 | files/automount-realpath.ts | src/files/automount_realpath.rs | 0 | 0 | done |
 | files/automount-trigger.ts | src/files/automount_trigger.rs | 0 | 0 | done |
-| files/mutation-queue.ts | src/files/path_lock.rs | 0 | 0 | partial: per-canonical-path slot and automount trigger text key |
+| files/mutation-queue.ts | src/files/mutation_queue.rs | 0 | 0 | done: the automount trigger text key, on the full queue of todo 9830 |
 | policy/filesystem.ts | src/policy/filesystem.rs | 0 | 0 | done |
 | rpc/machine-op/real-path.ts | src/real_path.rs | 0 | 0 | done |
 | test/automount-trigger.test.ts | tests/automount_trigger.rs | 13 | 13 | done |

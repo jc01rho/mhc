@@ -10,13 +10,13 @@ use std::future::Future;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use crate::errors::MachineOpError;
+use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::automount_realpath::AutomountRealpath;
-use crate::files::automount_trigger::{automount_trigger_path, realpath_under_automount};
-use crate::files::bounded_realpath::{
-    RESOLUTION_DEADLINE, canonicalize_path, with_resolution_deadline,
+use crate::files::automount_trigger::{
+    automount_trigger_path, realpath_under_automount, record_in_process_call,
 };
-use crate::node_path::resolve;
+use crate::files::bounded_realpath::with_resolution_deadline;
+use crate::node_path::{resolve, strip_verbatim_prefix};
 
 enum Lookup<T> {
     Found(T),
@@ -25,11 +25,22 @@ enum Lookup<T> {
 }
 
 async fn bounded<T>(operation: impl Future<Output = io::Result<T>>) -> Lookup<T> {
-    match with_resolution_deadline(operation, RESOLUTION_DEADLINE).await {
-        Ok(Ok(value)) => Lookup::Found(value),
-        Ok(Err(_)) => Lookup::Missing,
-        Err(_) => Lookup::Timeout,
+    match with_resolution_deadline(operation).await {
+        Some(Ok(value)) => Lookup::Found(value),
+        Some(Err(_)) => Lookup::Missing,
+        None => Lookup::Timeout,
     }
+}
+
+/// The kernel's canonical path, in the plain form on Windows (no `\\?\` prefix).
+async fn canonicalize_path(path: &Path) -> io::Result<PathBuf> {
+    record_in_process_call(path);
+    let canonical = tokio::fs::canonicalize(path).await?;
+    Ok(if cfg!(windows) {
+        strip_verbatim_prefix(&canonical)
+    } else {
+        canonical
+    })
 }
 
 fn is_drive_relative(segment: &OsStr) -> bool {
@@ -122,11 +133,14 @@ pub async fn spawn_path_in(
     let real_root = real_path_under(root, Path::new(".")).await;
     match (real_root, real) {
         (Some(real_root), Some(real)) if real.starts_with(&real_root) => Ok(real),
-        _ => Err(MachineOpError::policy_denied(format!(
-            "{} does not resolve inside {}",
-            raw.display(),
-            root.display()
-        ))),
+        _ => Err(MachineOpError::new(
+            OpErrorCode::PolicyDenied,
+            format!(
+                "{} does not resolve inside {}",
+                raw.display(),
+                root.display()
+            ),
+        )),
     }
 }
 

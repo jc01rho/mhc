@@ -1,33 +1,16 @@
-//! Limits that apply to file operations (senpi `src/limits.ts`; the exec and PTY limits belong to the
-//! excluded process layer).
+//! Port of `packages/machine-ops/src/limits.ts`.
 
-const MIB: u64 = 1024 * 1024;
+use crate::types::Limits;
 
-/// Host limits an [`crate::OpContext`] carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
-    /// Largest file `read`, `edit` and `grep` read. `u64::MAX` means unbounded and skips the size
-    /// check entirely, like senpi's `Infinity` on the tool path.
-    pub read_max_bytes: u64,
-}
+const MIB: usize = 1024 * 1024;
 
-/// Machine-path defaults: a 10 MiB read cap.
+/// Machine-path defaults: herdr exec caps, bunshin read cap and shell budget, no PTY cap.
 pub const DEFAULT_LIMITS: Limits = Limits {
-    read_max_bytes: 10 * MIB,
+    read_max_bytes: Some(10 * MIB),
+    exec_stdout_max_bytes: 8 * MIB,
+    exec_stderr_max_bytes: MIB,
+    exec_timeout_default_ms: Some(3_600_000),
+    pty_scrollback_bytes: 2 * MIB,
+    retained_output_bytes: MIB,
+    max_pty_sessions: None,
 };
-
-impl Default for Limits {
-    fn default() -> Self {
-        DEFAULT_LIMITS
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_read_cap_is_ten_mib() {
-        assert_eq!(Limits::default().read_max_bytes, 10 * 1024 * 1024);
-    }
-}

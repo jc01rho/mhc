@@ -13,7 +13,8 @@ use crate::files::mount_table::{
     MountView, depth_within, read_mount_table, resolved_segments_of, unmounted_automount_path,
 };
 use crate::node_path::{normalize, resolve};
-use crate::types::BoxFuture;
+
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const MOUNT_VIEW_MAX_AGE: Duration = Duration::from_millis(60_000);
 

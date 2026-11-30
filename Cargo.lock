@@ -3414,8 +3414,10 @@ dependencies = [
 name = "maho-agent"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "futures",
  "ignore",
+ "libc",
  "maho-ai",
  "maho-chord",
  "maho-test-support",
@@ -3434,6 +3436,7 @@ dependencies = [
  "tree-sitter-javascript",
  "tree-sitter-typescript",
  "unicode-normalization",
+ "uuid",
  "winsafe",
 ]
 
@@ -5238,11 +5241,18 @@ dependencies = [
 name = "maho-machine-ops"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "maho-pty",
+ "nix 0.28.0",
  "regex",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "unicode-normalization",
+ "vt100",
 ]
 
 [[package]]

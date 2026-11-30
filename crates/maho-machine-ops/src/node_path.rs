@@ -1,5 +1,5 @@
-//! The few `node:path` semantics senpi's code relies on (lexical `resolve`, glob-pattern absoluteness).
-//! A path is normalized lexically, never through the filesystem: symlinks are the canonicalizer's job.
+//! The few `node:path` semantics the automount and real-path ports rely on (lexical `resolve`, verbatim
+//! prefixes). A path is normalized lexically, never through the filesystem: symlinks are the canonicalizer's job.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -42,13 +42,6 @@ pub fn resolve(base: &Path, path: &Path) -> PathBuf {
         Ok(cwd) => normalize(&cwd.join(joined)),
         Err(_) => normalize(&joined),
     }
-}
-
-/// `path.isAbsolute` for a glob pattern: a leading `/` is absolute everywhere, a leading `\` on Windows.
-pub fn is_absolute_pattern(pattern: &str) -> bool {
-    pattern.starts_with('/')
-        || (cfg!(windows) && pattern.starts_with('\\'))
-        || Path::new(pattern).is_absolute()
 }
 
 /// Turn a Windows verbatim path (`\\?\C:\x`, `\\?\UNC\srv\share`) back into its plain form, so a path the
@@ -101,13 +94,6 @@ mod tests {
     fn a_relative_resolve_is_anchored_at_the_process_cwd() {
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(resolve(Path::new(""), Path::new("x")), cwd.join("x"));
-    }
-
-    #[test]
-    fn a_pattern_with_a_leading_slash_is_absolute() {
-        assert!(is_absolute_pattern("/a/*.ts"));
-        assert!(!is_absolute_pattern("a/*.ts"));
-        assert!(!is_absolute_pattern("../a"));
     }
 
     #[test]

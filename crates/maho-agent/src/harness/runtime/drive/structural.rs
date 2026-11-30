@@ -1490,7 +1490,7 @@ async fn perform_structural_attempt(
             .is_some_and(is_retryable_assistant_error)
     };
     let summary_context = crate::harness::context::with_session_cwd(
-        lane.session.metadata().cwd.clone(),
+        lane.session.metadata().cwd.as_deref(),
         &drive.context,
     );
     if summary_kind(&effect.pending.scope.task) == "compaction" {

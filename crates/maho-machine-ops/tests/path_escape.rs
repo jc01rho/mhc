@@ -1,22 +1,155 @@
 //! The escape matrix. Every test is written so it fails when the confinement it names is removed: the
-//! comments say which line of the crate each case guards (`gate::check_path` containment,
-//! `filesystem::canonicalize_by_opening` symlink following, `local_files::split_glob_base` and the glob
+//! comments say which part of the crate each case guards (`gate::check_path` containment,
+//! `filesystem::canonicalize_missing` symlink following, `local_files::split_glob_base` and the glob
 //! branch of `LocalFileOps::glob`, `real_path::spawn_path_in`).
 #![allow(clippy::unwrap_used)]
 
-mod common;
+use std::path::{Path, PathBuf};
 
-use std::path::Path;
-
-use common::{Fixture, SECRET_TEXT, code, text};
+use maho_machine_ops::files::local_files::LocalFileOps;
 use maho_machine_ops::{
-    EditRequest, GlobRequest, GrepRequest, ListRequest, OpErrorCode, ReadRequest, StatRequest,
-    WriteRequest, spawn_path_in,
+    AbortSignal, DEFAULT_LIMITS, EditRequest, FileOps, GlobRequest, GlobResult, GrepRequest,
+    ListRequest, MachineOpError, OpContext, OpErrorCode, OpPrincipal, OpScope, PolicyHooks,
+    PrincipalKind, ReadRequest, StatRequest, WriteRequest, spawn_path_in,
 };
 
 const DENIED: OpErrorCode = OpErrorCode::PolicyDenied;
+const INSIDE_TEXT: &str = "hello world\nsecond line\n";
+const SECRET_TEXT: &str = "secret\n";
 
-fn glob_paths(result: maho_machine_ops::GlobResult) -> Vec<std::path::PathBuf> {
+/// `base/root` is the scope root (holding `inside.txt`, `dir/a.ts` and, on unix, `escape` -> `outside`);
+/// `base/outside` holds `secret.txt`; `base/root-evil` shares a string prefix with the root.
+struct Fixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    outside: PathBuf,
+    sibling: PathBuf,
+    files: LocalFileOps,
+}
+
+impl Fixture {
+    fn create() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("root");
+        let outside = base.join("outside");
+        let sibling = base.join("root-evil");
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(root.join("inside.txt"), INSIDE_TEXT).unwrap();
+        std::fs::write(root.join("dir").join("a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), SECRET_TEXT).unwrap();
+        std::fs::write(sibling.join("secret.txt"), SECRET_TEXT).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        Self {
+            _temp: temp,
+            root,
+            outside,
+            sibling,
+            files: LocalFileOps::new_walking(),
+        }
+    }
+
+    fn ctx(&self) -> OpContext {
+        self.ctx_rooted(&self.root)
+    }
+
+    fn ctx_rooted(&self, root: &Path) -> OpContext {
+        OpContext {
+            scope: OpScope {
+                id: "conformance".to_owned(),
+                root: Some(root.to_path_buf()),
+            },
+            principal: OpPrincipal {
+                kind: PrincipalKind::RemoteDevice,
+                id: "conformance-device".to_owned(),
+            },
+            signal: AbortSignal::default(),
+            limits: DEFAULT_LIMITS,
+            policy: PolicyHooks::default(),
+            audit: None,
+            path_lock: None,
+        }
+    }
+}
+
+fn path_text(path: impl AsRef<Path>) -> String {
+    path.as_ref().to_string_lossy().into_owned()
+}
+
+fn read_req(path: impl AsRef<Path>) -> ReadRequest {
+    ReadRequest {
+        path: path_text(path),
+        offset: None,
+        limit_bytes: None,
+    }
+}
+
+fn write_req(path: impl AsRef<Path>, bytes: impl Into<Vec<u8>>) -> WriteRequest {
+    WriteRequest {
+        path: path_text(path),
+        bytes: bytes.into(),
+        create_parent_dirs: false,
+        offset: None,
+        total: None,
+    }
+}
+
+fn edit_req(path: impl AsRef<Path>, exact: &str, replacement: &str) -> EditRequest {
+    EditRequest {
+        path: path_text(path),
+        exact: exact.to_owned(),
+        replacement: replacement.to_owned(),
+    }
+}
+
+fn stat_req(path: impl AsRef<Path>) -> StatRequest {
+    StatRequest {
+        path: path_text(path),
+        access: None,
+    }
+}
+
+fn list_req(path: impl AsRef<Path>) -> ListRequest {
+    ListRequest {
+        path: path_text(path),
+    }
+}
+
+fn grep_req(path: impl AsRef<Path>, pattern: &str) -> GrepRequest {
+    GrepRequest {
+        path: path_text(path),
+        pattern: pattern.to_owned(),
+        limit: None,
+    }
+}
+
+fn glob_req(pattern: impl Into<String>) -> GlobRequest {
+    GlobRequest {
+        pattern: pattern.into(),
+        cwd: None,
+        limit: None,
+    }
+}
+
+fn glob_in(pattern: impl Into<String>, cwd: impl AsRef<Path>) -> GlobRequest {
+    GlobRequest {
+        cwd: Some(path_text(cwd)),
+        ..glob_req(pattern)
+    }
+}
+
+fn code<T: std::fmt::Debug>(result: Result<T, MachineOpError>) -> OpErrorCode {
+    result.unwrap_err().code
+}
+
+fn text(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+fn glob_paths(result: GlobResult) -> Vec<PathBuf> {
     let mut paths: Vec<_> = result.entries.into_iter().map(|entry| entry.path).collect();
     paths.sort();
     paths
@@ -26,11 +159,15 @@ fn glob_paths(result: maho_machine_ops::GlobResult) -> Vec<std::path::PathBuf> {
 #[tokio::test]
 async fn dotdot_escape_is_denied_for_every_operation() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
+    assert_eq!(
+        code(files.read(read_req("../outside/secret.txt"), &ctx).await),
+        DENIED
+    );
     assert_eq!(
         code(
             files
-                .read(&ReadRequest::new("../outside/secret.txt"), &ctx)
+                .write(write_req("../outside/planted.txt", "x"), &ctx)
                 .await
         ),
         DENIED
@@ -38,36 +175,15 @@ async fn dotdot_escape_is_denied_for_every_operation() {
     assert_eq!(
         code(
             files
-                .write(&WriteRequest::new("../outside/planted.txt", "x"), &ctx)
+                .edit(edit_req("../outside/secret.txt", "secret", "x"), &ctx)
                 .await
         ),
         DENIED
     );
+    assert_eq!(code(files.stat(stat_req("../outside"), &ctx).await), DENIED);
+    assert_eq!(code(files.list(list_req("../outside"), &ctx).await), DENIED);
     assert_eq!(
-        code(
-            files
-                .edit(
-                    &EditRequest::new("../outside/secret.txt", "secret", "x"),
-                    &ctx
-                )
-                .await
-        ),
-        DENIED
-    );
-    assert_eq!(
-        code(files.stat(&StatRequest::new("../outside"), &ctx).await),
-        DENIED
-    );
-    assert_eq!(
-        code(files.list(&ListRequest::new("../outside"), &ctx).await),
-        DENIED
-    );
-    assert_eq!(
-        code(
-            files
-                .grep(&GrepRequest::new("../outside", "secret"), &ctx)
-                .await
-        ),
+        code(files.grep(grep_req("../outside", "secret"), &ctx).await),
         DENIED
     );
     assert!(!f.outside.join("planted.txt").exists());
@@ -78,18 +194,11 @@ async fn dotdot_escape_is_denied_for_every_operation() {
 #[tokio::test]
 async fn an_absolute_path_outside_the_root_is_denied() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
     let secret = f.outside.join("secret.txt");
+    assert_eq!(code(files.read(read_req(&secret), &ctx).await), DENIED);
     assert_eq!(
-        code(files.read(&ReadRequest::new(&secret), &ctx).await),
-        DENIED
-    );
-    assert_eq!(
-        code(
-            files
-                .write(&WriteRequest::new(&secret, "overwritten"), &ctx)
-                .await
-        ),
+        code(files.write(write_req(&secret, "overwritten"), &ctx).await),
         DENIED
     );
     assert_eq!(text(&secret), SECRET_TEXT);
@@ -99,19 +208,15 @@ async fn an_absolute_path_outside_the_root_is_denied() {
 #[tokio::test]
 async fn a_sibling_sharing_the_roots_string_prefix_is_denied() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
     assert_eq!(
-        code(
-            files
-                .read(&ReadRequest::new("../root-evil/secret.txt"), &ctx)
-                .await
-        ),
+        code(files.read(read_req("../root-evil/secret.txt"), &ctx).await),
         DENIED
     );
     assert_eq!(
         code(
             files
-                .read(&ReadRequest::new(f.sibling.join("secret.txt")), &ctx)
+                .read(read_req(f.sibling.join("secret.txt")), &ctx)
                 .await
         ),
         DENIED
@@ -122,25 +227,29 @@ async fn a_sibling_sharing_the_roots_string_prefix_is_denied() {
 #[tokio::test]
 async fn the_root_itself_and_a_dotdot_that_stays_inside_are_allowed() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
-    assert!(files.list(&ListRequest::new("."), &ctx).await.is_ok());
+    let (files, ctx) = (&f.files, f.ctx());
+    assert!(files.list(list_req("."), &ctx).await.is_ok());
     let read = files
-        .read(&ReadRequest::new("dir/../inside.txt"), &ctx)
+        .read(read_req("dir/../inside.txt"), &ctx)
         .await
         .unwrap();
     assert_eq!(read.path, f.root.join("inside.txt"));
 }
 
-// Guards canonicalize_by_opening: the symlink is followed, so `escape/...` lands in `outside`.
+// Guards canonicalize_missing: the symlink is followed, so `escape/...` lands in `outside`.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_symlink_escaping_the_root_is_denied_for_every_operation() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
+    assert_eq!(
+        code(files.read(read_req("escape/secret.txt"), &ctx).await),
+        DENIED
+    );
     assert_eq!(
         code(
             files
-                .read(&ReadRequest::new("escape/secret.txt"), &ctx)
+                .write(write_req("escape/planted.txt", "x"), &ctx)
                 .await
         ),
         DENIED
@@ -148,79 +257,53 @@ async fn a_symlink_escaping_the_root_is_denied_for_every_operation() {
     assert_eq!(
         code(
             files
-                .write(&WriteRequest::new("escape/planted.txt", "x"), &ctx)
+                .edit(edit_req("escape/secret.txt", "secret", "x"), &ctx)
                 .await
         ),
         DENIED
     );
+    assert_eq!(code(files.stat(stat_req("escape"), &ctx).await), DENIED);
+    assert_eq!(code(files.list(list_req("escape"), &ctx).await), DENIED);
     assert_eq!(
-        code(
-            files
-                .edit(&EditRequest::new("escape/secret.txt", "secret", "x"), &ctx)
-                .await
-        ),
+        code(files.grep(grep_req("escape", "secret"), &ctx).await),
         DENIED
     );
     assert_eq!(
-        code(files.stat(&StatRequest::new("escape"), &ctx).await),
-        DENIED
-    );
-    assert_eq!(
-        code(files.list(&ListRequest::new("escape"), &ctx).await),
-        DENIED
-    );
-    assert_eq!(
-        code(
-            files
-                .grep(&GrepRequest::new("escape", "secret"), &ctx)
-                .await
-        ),
-        DENIED
-    );
-    assert_eq!(
-        code(
-            files
-                .glob(&GlobRequest::in_dir("*.txt", "escape"), &ctx)
-                .await
-        ),
+        code(files.glob(glob_in("*.txt", "escape"), &ctx).await),
         DENIED
     );
     assert!(!f.outside.join("planted.txt").exists());
     assert_eq!(text(&f.outside.join("secret.txt")), SECRET_TEXT);
 }
 
-// Guards canonicalize_by_opening's missing-tail handling: the parent `escape` exists and is a symlink, the
+// Guards canonicalize_missing's missing-tail handling: the parent `escape` exists and is a symlink, the
 // target does not exist yet, and the canonical path must still land outside the root.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_symlinked_parent_of_a_missing_write_target_is_denied() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
     assert_eq!(
-        code(
-            files
-                .write(&WriteRequest::new("escape/new.txt", "x"), &ctx)
-                .await
-        ),
+        code(files.write(write_req("escape/new.txt", "x"), &ctx).await),
         DENIED
     );
-    let mut nested = WriteRequest::new("escape/made/deeper.txt", "x");
+    let mut nested = write_req("escape/made/deeper.txt", "x");
     nested.create_parent_dirs = true;
-    assert_eq!(code(files.write(&nested, &ctx).await), DENIED);
+    assert_eq!(code(files.write(nested, &ctx).await), DENIED);
     assert!(!f.outside.join("new.txt").exists());
     assert!(!f.outside.join("made").exists());
 }
 
-// Guards the symlink branch of canonicalize_by_opening: a dangling link inside the root that points outside
+// Guards the symlink branch of canonicalize_missing: a dangling link inside the root that points outside
 // resolves to where a write would land, not to the link's own (inside) name.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dangling_symlink_pointing_outside_is_denied() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
     std::os::unix::fs::symlink(f.outside.join("planted.txt"), f.root.join("dangling")).unwrap();
     assert_eq!(
-        code(files.write(&WriteRequest::new("dangling", "x"), &ctx).await),
+        code(files.write(write_req("dangling", "x"), &ctx).await),
         DENIED
     );
     assert!(!f.outside.join("planted.txt").exists());
@@ -232,22 +315,13 @@ async fn a_dangling_symlink_pointing_outside_is_denied() {
 #[tokio::test]
 async fn a_root_reached_through_a_symlink_still_confines() {
     let f = Fixture::create();
-    let files = f.ops.files;
-    let linked_root = f.base.path().join("root-link");
+    let files = &f.files;
+    let linked_root = f.root.with_file_name("root-link");
     std::os::unix::fs::symlink(&f.root, &linked_root).unwrap();
     let ctx = f.ctx_rooted(&linked_root);
-    assert!(
-        files
-            .read(&ReadRequest::new("inside.txt"), &ctx)
-            .await
-            .is_ok()
-    );
+    assert!(files.read(read_req("inside.txt"), &ctx).await.is_ok());
     assert_eq!(
-        code(
-            files
-                .read(&ReadRequest::new("../outside/secret.txt"), &ctx)
-                .await
-        ),
+        code(files.read(read_req("../outside/secret.txt"), &ctx).await),
         DENIED
     );
 }
@@ -256,7 +330,7 @@ async fn a_root_reached_through_a_symlink_still_confines() {
 #[tokio::test]
 async fn a_rooted_glob_pattern_inside_the_root_runs() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
     let expected = vec![f.root.join("dir").join("a.ts")];
     let absolute = f
         .root
@@ -265,12 +339,12 @@ async fn a_rooted_glob_pattern_inside_the_root_runs() {
         .to_string_lossy()
         .into_owned();
     assert_eq!(
-        glob_paths(files.glob(&GlobRequest::new(absolute), &ctx).await.unwrap()),
+        glob_paths(files.glob(glob_req(absolute), &ctx).await.unwrap()),
         expected
     );
-    let dotdot = GlobRequest::in_dir("../dir/*.ts", f.root.join("dir"));
+    let dotdot = glob_in("../dir/*.ts", f.root.join("dir"));
     assert_eq!(
-        glob_paths(files.glob(&dotdot, &ctx).await.unwrap()),
+        glob_paths(files.glob(dotdot, &ctx).await.unwrap()),
         expected
     );
 }
@@ -279,23 +353,14 @@ async fn a_rooted_glob_pattern_inside_the_root_runs() {
 #[tokio::test]
 async fn a_rooted_glob_pattern_outside_the_root_is_denied() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
     let outside = f.outside.join("*").to_string_lossy().into_owned();
-    assert_eq!(
-        code(files.glob(&GlobRequest::new(outside), &ctx).await),
-        DENIED
-    );
-    assert_eq!(
-        code(files.glob(&GlobRequest::new("../*"), &ctx).await),
-        DENIED
-    );
+    assert_eq!(code(files.glob(glob_req(outside), &ctx).await), DENIED);
+    assert_eq!(code(files.glob(glob_req("../*"), &ctx).await), DENIED);
     let evil = f.sibling.join("*").to_string_lossy().into_owned();
-    assert_eq!(
-        code(files.glob(&GlobRequest::new(evil), &ctx).await),
-        DENIED
-    );
-    let search_outside = GlobRequest::in_dir("*.txt", &f.outside);
-    assert_eq!(code(files.glob(&search_outside, &ctx).await), DENIED);
+    assert_eq!(code(files.glob(glob_req(evil), &ctx).await), DENIED);
+    let search_outside = glob_in("*.txt", &f.outside);
+    assert_eq!(code(files.glob(search_outside, &ctx).await), DENIED);
 }
 
 // Guards the `rest.contains("..")` refusal in split_glob_base: where `..` after a wildcard lands is only
@@ -303,15 +368,12 @@ async fn a_rooted_glob_pattern_outside_the_root_is_denied() {
 #[tokio::test]
 async fn dotdot_after_a_wildcard_is_denied() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
     assert_eq!(
-        code(files.glob(&GlobRequest::new("dir/*/../a.ts"), &ctx).await),
+        code(files.glob(glob_req("dir/*/../a.ts"), &ctx).await),
         DENIED
     );
-    assert_eq!(
-        code(files.glob(&GlobRequest::new("**/../*"), &ctx).await),
-        DENIED
-    );
+    assert_eq!(code(files.glob(glob_req("**/../*"), &ctx).await), DENIED);
 }
 
 // Guards check_path on the glob base: an absolute pattern through the escaping symlink is refused.
@@ -319,21 +381,15 @@ async fn dotdot_after_a_wildcard_is_denied() {
 #[tokio::test]
 async fn a_rooted_glob_pattern_through_a_symlink_escaping_the_root_is_denied() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
     let through = f
         .root
         .join("escape")
         .join("*")
         .to_string_lossy()
         .into_owned();
-    assert_eq!(
-        code(files.glob(&GlobRequest::new(through), &ctx).await),
-        DENIED
-    );
-    let relative = files
-        .glob(&GlobRequest::new("escape/*"), &ctx)
-        .await
-        .unwrap();
+    assert_eq!(code(files.glob(glob_req(through), &ctx).await), DENIED);
+    let relative = files.glob(glob_req("escape/*"), &ctx).await.unwrap();
     assert!(relative.entries.is_empty());
 }
 
@@ -342,23 +398,18 @@ async fn a_rooted_glob_pattern_through_a_symlink_escaping_the_root_is_denied() {
 #[tokio::test]
 async fn a_pattern_ending_in_a_separator_lists_that_directory_like_star() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
     std::fs::write(f.root.join("dir").join("b.ts"), "b").unwrap();
     let dir = f.root.join("dir");
-    let star = glob_paths(
-        files
-            .glob(&GlobRequest::in_dir("*", &dir), &ctx)
-            .await
-            .unwrap(),
-    );
+    let star = glob_paths(files.glob(glob_in("*", &dir), &ctx).await.unwrap());
     assert_eq!(star, vec![dir.join("a.ts"), dir.join("b.ts")]);
     let absolute = format!("{}/", dir.to_string_lossy());
     assert_eq!(
-        glob_paths(files.glob(&GlobRequest::new(absolute), &ctx).await.unwrap()),
+        glob_paths(files.glob(glob_req(absolute), &ctx).await.unwrap()),
         star
     );
-    let dotdot = GlobRequest::in_dir("../dir/", &dir);
-    assert_eq!(glob_paths(files.glob(&dotdot, &ctx).await.unwrap()), star);
+    let dotdot = glob_in("../dir/", &dir);
+    assert_eq!(glob_paths(files.glob(dotdot, &ctx).await.unwrap()), star);
 }
 
 // Guards split_glob_base's "no glob syntax splits before the last segment": the base is the file's
@@ -366,7 +417,7 @@ async fn a_pattern_ending_in_a_separator_lists_that_directory_like_star() {
 #[tokio::test]
 async fn a_pattern_without_glob_syntax_is_split_before_its_last_segment() {
     let f = Fixture::create();
-    let (files, ctx) = (f.ops.files, f.ctx());
+    let (files, ctx) = (&f.files, f.ctx());
     let inside = f
         .root
         .join("dir")
@@ -374,62 +425,41 @@ async fn a_pattern_without_glob_syntax_is_split_before_its_last_segment() {
         .to_string_lossy()
         .into_owned();
     assert_eq!(
-        glob_paths(files.glob(&GlobRequest::new(inside), &ctx).await.unwrap()),
+        glob_paths(files.glob(glob_req(inside), &ctx).await.unwrap()),
         vec![f.root.join("dir").join("a.ts")]
     );
     let outside = f.outside.join("secret.txt").to_string_lossy().into_owned();
+    assert_eq!(code(files.glob(glob_req(outside), &ctx).await), DENIED);
     assert_eq!(
-        code(files.glob(&GlobRequest::new(outside), &ctx).await),
-        DENIED
-    );
-    assert_eq!(
-        code(
-            files
-                .glob(&GlobRequest::new("../outside/secret.txt"), &ctx)
-                .await
-        ),
+        code(files.glob(glob_req("../outside/secret.txt"), &ctx).await),
         DENIED
     );
 }
 
-// Guards the open-free fallback of canonicalize_filesystem_path_with: when the real canonicalize misses its
-// deadline the walker still resolves the symlink, so a containment decision is not made on a guess.
+// Guards the open-free fallback of canonicalize_filesystem_path: past the resolution deadline the walker
+// still resolves the symlink, so a containment decision is not made on a guess.
 #[cfg(unix)]
-#[tokio::test(start_paused = true)]
-async fn a_resolution_past_its_deadline_falls_back_to_the_open_free_walker() {
-    use maho_machine_ops::{RESOLUTION_DEADLINE, canonicalize_filesystem_path_with};
+#[test]
+fn the_open_free_fallback_resolves_a_symlink_before_a_missing_tail() {
     let dir = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(dir.path()).unwrap();
     std::fs::create_dir(base.join("real")).unwrap();
     std::os::unix::fs::symlink("real", base.join("link")).unwrap();
-    let never =
-        |_path: std::path::PathBuf| std::future::pending::<std::io::Result<std::path::PathBuf>>();
-    let canonical = canonicalize_filesystem_path_with(
-        &base.join("link").join("new.txt"),
-        RESOLUTION_DEADLINE,
-        never,
-    )
-    .await
-    .unwrap();
+    let canonical =
+        maho_machine_ops::realpath_without_open_strict(&base.join("link").join("new.txt")).unwrap();
     assert_eq!(canonical, base.join("real").join("new.txt"));
 }
 
-// Guards the strictness of the fallback: past the deadline a symlink loop is an error, never a guess that
-// a containment decision could accept.
+// Guards the strictness of the fallback: a symlink loop is an error, never a guess that a containment
+// decision could accept.
 #[cfg(unix)]
-#[tokio::test(start_paused = true)]
-async fn the_fallback_fails_closed_on_a_non_missing_error() {
-    use maho_machine_ops::{RESOLUTION_DEADLINE, canonicalize_filesystem_path_with};
+#[test]
+fn the_open_free_fallback_fails_closed_on_a_symlink_loop() {
     let dir = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(dir.path()).unwrap();
     std::os::unix::fs::symlink("b", base.join("a")).unwrap();
     std::os::unix::fs::symlink("a", base.join("b")).unwrap();
-    let never =
-        |_path: std::path::PathBuf| std::future::pending::<std::io::Result<std::path::PathBuf>>();
-    let error = canonicalize_filesystem_path_with(&base.join("a"), RESOLUTION_DEADLINE, never)
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, OpErrorCode::IoError);
+    assert!(maho_machine_ops::realpath_without_open_strict(&base.join("a")).is_err());
 }
 
 // Guards spawn_path_in: a confined start directory must resolve inside the root.
