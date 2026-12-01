@@ -33,7 +33,7 @@ actual built `omo-git-bash` sibling. It is the only staging that delivers the gi
 
 ```bash
 node assets/omo-latest/stage-omowright-runtime.mjs \
-  --source <omowright checkout @ d3b1a5d3c49b28fb670fec2d8b5b8e18bfd6756c> \
+  --source <omowright checkout @ 4335cea0c58a2c5c9e452539b1d0622f796421c6> \
   --target assets/omo-latest/runtime/browser/omowright
 bun tools/package-native.mjs --binary "$BIN" --output "$E/install" \
   --skill-source latest --git-bash-binary "$BIN_DIR/omo-git-bash" \
@@ -79,7 +79,7 @@ git-bash flag — there are no aliases. The staged manifest declares the sibling
 
 Upstream ships `skills/browser/runtime/omowright/{index.js,page-bundle.js,LICENSE,manifest.json}` — the
 `browser` skill's engine, bundled from the root `omowright` devDependency
-(`github:code-yeongyu/omowright#d3b1a5d3c49b28fb670fec2d8b5b8e18bfd6756c`, the v0.3.4 tag) at build/prepack time by
+(`github:code-yeongyu/omowright#4335cea0c58a2c5c9e452539b1d0622f796421c6`, the v0.3.13 tag) at build/prepack time by
 `packages/shared-skills/stage-omowright-runtime.mjs`. The directory is gitignored and shipped through
 the skill's `.npmignore`; without it, `skills/browser/scripts/omowright.mjs` throws *"omowright is
 not staged in this skill"*.

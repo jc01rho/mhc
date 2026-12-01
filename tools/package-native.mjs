@@ -1679,7 +1679,7 @@ async function selfTest() {
 		const runtimeOverlaySkills = join(runtimeOverlayRoot, SKILLS_DIR);
 		await mkdir(join(runtimeOverlaySkills, BROWSER_SKILL_NAME), { recursive: true });
 		await writeFile(join(runtimeOverlaySkills, BROWSER_SKILL_NAME, "SKILL.md"), `# ${BROWSER_SKILL_NAME}\nlatest\n`);
-		const omowrightCommit = "d3b1a5d3c49b28fb670fec2d8b5b8e18bfd6756c";
+		const omowrightCommit = "4335cea0c58a2c5c9e452539b1d0622f796421c6";
 		const runtimeOverlayCommit = "e".repeat(40);
 		const writeRuntimeOverlay = async (extra = {}) => {
 			await writeFile(
