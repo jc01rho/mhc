@@ -38,6 +38,8 @@ impl FilesystemPolicyRegistration for maho_ext_api::ExtensionApi {
             self,
             maho_ext_api::FilesystemPolicy {
                 denied_roots,
+                prunes_below: None,
+                excludes_entry: None,
                 check: std::sync::Arc::new(move |request| {
                     let policy = policy.clone();
                     Box::pin(async move {

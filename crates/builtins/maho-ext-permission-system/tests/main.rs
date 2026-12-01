@@ -65,3 +65,5 @@ mod service_source;
 mod settings;
 #[path = "storage.rs"]
 mod storage;
+#[path = "walk_entry_policy.rs"]
+mod walk_entry_policy;

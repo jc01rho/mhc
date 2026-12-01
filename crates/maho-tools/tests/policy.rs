@@ -1,6 +1,9 @@
-use maho_tools::{definition::*, filesystem_policy::*, write::*};
+use maho_tools::{definition::*, filesystem_policy::*, grep::*, ls::*, write::*};
 use serde_json::json;
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[tokio::test]
 async fn write_denial_preserves_reason_and_has_no_side_effects() {
@@ -53,10 +56,14 @@ async fn first_denial_short_circuits_later_policies() {
             })
         }),
         denied_roots: None,
+        prunes_below: None,
+        excludes_entry: None,
     };
     let later = FilesystemPolicy {
         check: Arc::new(|_| panic!("later policy ran after denial")),
         denied_roots: None,
+        prunes_below: None,
+        excludes_entry: None,
     };
     let checker = compose_filesystem_policies(vec![deny, later]).unwrap();
     assert_eq!(
@@ -86,4 +93,109 @@ async fn canonicalizes_missing_descendants_through_symlink() {
             .unwrap(),
         root.join("real/new/file")
     );
+}
+
+/// A policy that leaves out every walked entry named `vault` (senpi#7687), and prunes below `prunes`.
+fn vault_policy(prunes: bool) -> FilesystemPolicy {
+    let prunes_below: WalkPruneCheck = Arc::new(move |_root: &Path, _tool: &str| prunes);
+    let excludes_entry: WalkEntryCheck =
+        Arc::new(|entry: &Path, _tool: &str| entry.file_name().is_some_and(|name| name == "vault"));
+    FilesystemPolicy {
+        check: Arc::new(|_| Box::pin(async { Ok(FilesystemPolicyDecision::Allow) })),
+        denied_roots: None,
+        prunes_below: Some(prunes_below),
+        excludes_entry: Some(excludes_entry),
+    }
+}
+fn walk_source(policy: FilesystemPolicy) -> FilesystemWalkPolicy {
+    Arc::new(move |roots: Vec<PathBuf>, tool: String| {
+        let policies = vec![policy.clone()];
+        Box::pin(async move { Ok(compose_walk_entry_filter(&policies, &roots, &tool)) })
+    })
+}
+fn vault_tree() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().expect("tree");
+    std::fs::create_dir_all(temp.path().join("vault/inner")).expect("vault");
+    std::fs::write(temp.path().join("vault/inner/secret.txt"), "needle\n").expect("secret");
+    std::fs::write(temp.path().join("plain.txt"), "needle\n").expect("plain");
+    temp
+}
+fn call(params: serde_json::Value) -> ToolCall<'static> {
+    ToolCall {
+        id: "walk-policy",
+        params,
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    }
+}
+
+#[test]
+fn an_excluded_directory_prunes_everything_below_it() {
+    let roots = vec![PathBuf::from("/root")];
+    let walk = compose_walk_entry_filter(&[vault_policy(true)], &roots, "find").expect("filter");
+    assert!(walk.excludes_below(
+        Path::new("/root"),
+        Path::new("/root/vault/inner/secret.txt")
+    ));
+    assert!(walk.excludes_below(Path::new("/root"), Path::new("/root/vault")));
+    assert!(!walk.excludes_below(Path::new("/root"), Path::new("/root/plain.txt")));
+    // The root was judged by the direct check, so a walk rooted inside the directory is not pruned.
+    assert!(!walk.excludes_below(Path::new("/root/vault"), Path::new("/root/vault/inner")));
+}
+
+#[test]
+fn a_policy_that_does_not_prune_below_the_root_leaves_the_walk_unfiltered() {
+    let roots = vec![PathBuf::from("/root")];
+    assert!(compose_walk_entry_filter(&[vault_policy(false)], &roots, "grep").is_none());
+    assert!(compose_walk_entry_filter(&[], &roots, "grep").is_none());
+}
+
+#[tokio::test]
+async fn ls_leaves_out_walked_entries_a_policy_excludes() {
+    let temp = vault_tree();
+    let tool = create_ls_tool_definition(
+        temp.path().into(),
+        LsToolOptions {
+            walk_policy: Some(walk_source(vault_policy(true))),
+            ..Default::default()
+        },
+    );
+    let result = (tool.execute)(call(json!({}))).await.expect("ls");
+    let listed: Vec<String> = result
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            ToolContent::Text { text, .. } => Some(text.lines().map(str::to_owned)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(listed, vec!["plain.txt".to_owned()]);
+}
+
+#[tokio::test]
+async fn grep_rooted_above_an_excluded_directory_returns_nothing_from_it() {
+    let temp = vault_tree();
+    let tool = create_grep_tool_definition(
+        temp.path().into(),
+        GrepToolOptions {
+            walk_policy: Some(walk_source(vault_policy(true))),
+            ..Default::default()
+        },
+    );
+    for mode in ["content", "files", "count"] {
+        let result = (tool.execute)(call(json!({"pattern": "needle", "mode": mode})))
+            .await
+            .expect("grep");
+        let details = result.details.expect("details");
+        let files: Vec<&str> = details["fileMatches"]
+            .as_array()
+            .expect("file matches")
+            .iter()
+            .filter_map(|file| file["path"].as_str())
+            .collect();
+        assert_eq!(files, vec!["plain.txt"], "{mode}");
+        assert!(!details.to_string().contains("secret.txt"), "{mode}");
+    }
 }

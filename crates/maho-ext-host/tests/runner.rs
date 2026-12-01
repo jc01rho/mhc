@@ -5360,6 +5360,8 @@ async fn retained_api_commands_reach_existing_runner_and_replace_context_handler
     api.register_filesystem_policy(FilesystemPolicy {
         check: Arc::new(|_| Box::pin(async { Ok(FilesystemPolicyDecision::Allow) })),
         denied_roots: Some(vec!["/late-root".into()]),
+        prunes_below: None,
+        excludes_entry: None,
     });
     assert_eq!(
         runner.get_filesystem_policy_denied_roots(),

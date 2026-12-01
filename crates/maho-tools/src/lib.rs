@@ -41,4 +41,5 @@ pub use definition::{
 };
 pub use filesystem_policy::{
     FilesystemPolicy, FilesystemPolicyChecker, FilesystemPolicyDecision, FilesystemPolicyRequest,
+    WalkEntryCheck, WalkPruneCheck,
 };

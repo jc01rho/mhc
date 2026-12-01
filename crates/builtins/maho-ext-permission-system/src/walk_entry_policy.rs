@@ -1,0 +1,183 @@
+//! Port of `permission-system/walk-entry-policy.ts` (senpi#7687).
+//!
+//! Deny rules reach every entry a search or listing walks, not only the root it was called with: a
+//! grep, find, glob or ls rooted above a denied path leaves out each denied file and directory, so it
+//! is not listed and no line of it is returned. An entry is judged by the same decision a direct call
+//! on it gets, under every spelling that decision would see: as walked, as resolved through symlinks,
+//! relative to the working directory, and by its canonical identity (the volume's case folding), so
+//! a rule written for another spelling of the same directory still holds. Until the service is
+//! attached nothing can be cleared, so every entry is left out.
+//!
+//! DIVERGENCE: the native grep engine is vendored unchanged, so grep applies the judgement to the
+//! files and rows the engine returns (an excluded directory still takes everything below it) instead
+//! of inside the engine's own walk; find filters fd's output the same way. The excluded files are
+//! read by the engine but nothing from them reaches the result.
+//! DIVERGENCE: senpi's identity recovers the on-disk case of every component; here a case-folding
+//! volume is compared case-folded on both sides, which names the same entries without a directory
+//! listing per component per walked entry.
+
+use crate::{external_pattern::lstat_identity, service::PermissionService, types::Action};
+use maho_ext_api::{FilesystemPolicy, FilesystemPolicyDecision, WalkEntryCheck, WalkPruneCheck};
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+
+/// TS `WalkEntryPolicySource`: runs `judge` against the attached service and the session's working
+/// directory, or answers `None` while no service is attached.
+pub type WalkEntrySource = Arc<
+    dyn Fn(&mut dyn FnMut(&PermissionService, Option<&Path>) -> bool) -> Option<bool> + Send + Sync,
+>;
+
+/// The entry's canonical identity: its resolved path, and whether its volume folds case (so a rule
+/// spelled in another case than the entry on disk names the same entry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalIdentity {
+    pub path: String,
+    pub folds_case: bool,
+}
+
+/// TS `createWalkEntryPolicy`: `prunes_below` answers whether any rule could deny the walk's
+/// permissions, `excludes_entry` whether the entry's decision is a deny; both fail closed (`true`)
+/// while no service is attached.
+pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
+    let prune_source = Arc::clone(&source);
+    let prunes_below: WalkPruneCheck = Arc::new(move |_root: &Path, tool: &str| {
+        prune_source(
+            &mut |service: &PermissionService, _cwd: Option<&Path>| -> bool {
+                service.has_deny_rule(walk_permissions(tool))
+            },
+        )
+        .unwrap_or(true)
+    });
+    let excludes_entry: WalkEntryCheck = Arc::new(move |walked: &Path, tool: &str| {
+        source(
+            &mut |service: &PermissionService, cwd: Option<&Path>| -> bool {
+                excludes(service, walked, cwd, tool)
+            },
+        )
+        .unwrap_or(true)
+    });
+    FilesystemPolicy {
+        check: Arc::new(|_| Box::pin(async { Ok(FilesystemPolicyDecision::Allow) })),
+        denied_roots: None,
+        prunes_below: Some(prunes_below),
+        excludes_entry: Some(excludes_entry),
+    }
+}
+
+/// Whether `walked` is left out: its decision under any of the walk's permissions is a deny.
+pub fn excludes(
+    service: &PermissionService,
+    walked: &Path,
+    cwd: Option<&Path>,
+    tool: &str,
+) -> bool {
+    // A missing or unreadable entry is judged as walked.
+    let resolved = std::fs::canonicalize(walked).ok();
+    let spellings = walk_entry_spellings(walked, resolved.as_deref(), cwd);
+    let canonical = resolved.as_deref().map(canonical_identity);
+    walk_permissions(tool).iter().any(|permission| {
+        service.decide_walked(permission, &spellings, canonical.as_ref()) == Action::Deny
+    })
+}
+
+/// The permissions a walked entry is judged under: grep reads what it walks, the listing tools only
+/// name it.
+pub fn walk_permissions(tool: &str) -> &'static [&'static str] {
+    if tool == "grep" {
+        &["grep", "read"]
+    } else {
+        &["list"]
+    }
+}
+
+/// The entry as walked, as `resolved` through symlinks (the walked spelling when it could not be
+/// resolved), and each of those relative to `cwd` (`.` for the working directory itself), in that
+/// order without repeats.
+pub fn walk_entry_spellings(
+    walked: &Path,
+    resolved: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<String> {
+    let resolved = resolved.unwrap_or(walked);
+    let mut spellings: Vec<String> = Vec::new();
+    let mut add = |spelling: String| {
+        if !spellings.contains(&spelling) {
+            spellings.push(spelling);
+        }
+    };
+    add(walked.to_string_lossy().into_owned());
+    add(resolved.to_string_lossy().into_owned());
+    if let Some(cwd) = cwd {
+        for path in [walked, resolved] {
+            add(relative(cwd, path));
+        }
+    }
+    spellings
+}
+
+/// Node `path.relative(from, to) || "."` for absolute paths.
+fn relative(from: &Path, to: &Path) -> String {
+    let from: Vec<Component<'_>> = from.components().collect();
+    let to: Vec<Component<'_>> = to.components().collect();
+    let shared = from
+        .iter()
+        .zip(&to)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut result = PathBuf::new();
+    for _ in shared..from.len() {
+        result.push("..");
+    }
+    for part in &to[shared..] {
+        result.push(part.as_os_str());
+    }
+    let text = result.to_string_lossy().into_owned();
+    if text.is_empty() {
+        ".".to_owned()
+    } else {
+        text
+    }
+}
+
+/// The canonical identity of an entry resolved through symlinks to `resolved`. Rather than recover
+/// the on-disk case of every component (a directory listing per component per entry), a case-folding
+/// volume is compared case-folded on both sides: any case of a rule names the same entry.
+pub fn canonical_identity(resolved: &Path) -> CanonicalIdentity {
+    CanonicalIdentity {
+        path: resolved.to_string_lossy().into_owned(),
+        folds_case: volume_folds_case(resolved),
+    }
+}
+
+/// Whether the volume holding `path` opens a name under another case: the deepest component whose
+/// case can change is looked up under the swapped case and compared by filesystem identity.
+fn volume_folds_case(path: &Path) -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    for ancestor in path.ancestors() {
+        let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name()) else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        let lower = name.to_lowercase();
+        let swapped = if lower == name {
+            name.to_uppercase()
+        } else {
+            lower
+        };
+        if swapped == name {
+            continue;
+        }
+        let (Ok(identity), Ok(other)) = (
+            lstat_identity(&ancestor.to_string_lossy()),
+            lstat_identity(&parent.join(&swapped).to_string_lossy()),
+        ) else {
+            return false;
+        };
+        return identity == other;
+    }
+    false
+}

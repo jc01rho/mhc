@@ -99,6 +99,8 @@ pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
 pub struct LsToolOptions {
     pub operations: Option<Arc<dyn LsOperations>>,
     pub filesystem_policy: Option<FilesystemPolicyChecker>,
+    /// The registered policies' walk-entry judgement (senpi#7687): entries it excludes are not listed.
+    pub walk_policy: Option<FilesystemWalkPolicy>,
 }
 #[derive(Deserialize)]
 pub struct LsToolInput {
@@ -107,15 +109,19 @@ pub struct LsToolInput {
     pub limit: Option<usize>,
 }
 pub fn create_ls_tool_definition(cwd: PathBuf, options: LsToolOptions) -> ToolDefinition {
-    let server_pinned = options.operations.is_some() || options.filesystem_policy.is_some();
+    let server_pinned = options.operations.is_some()
+        || options.filesystem_policy.is_some()
+        || options.walk_policy.is_some();
     let ops = options
         .operations
         .unwrap_or_else(|| Arc::new(LocalLsOperations));
     let policy = options.filesystem_policy;
+    let walk_policy = options.walk_policy;
     let execute: ToolExecutor = Arc::new(move |call| {
         let cwd = cwd.clone();
         let ops = Arc::clone(&ops);
         let policy = policy.clone();
+        let walk_policy = walk_policy.clone();
         Box::pin(async move {
             call.signal.check()?;
             let input: LsToolInput = serde_json::from_value(call.params)?;
@@ -148,10 +154,19 @@ pub fn create_ls_tool_definition(cwd: PathBuf, options: LsToolOptions) -> ToolDe
                         path.display()
                     )));
                 }
-                let entries = ops
+                let mut entries = ops
                     .readdir_typed(&path)
                     .await
                     .map_err(|e| ToolError::Message(format!("Cannot read directory: {e}")))?;
+                if let Some(walk) = resolve_walk_entry_filter(
+                    walk_policy.as_ref(),
+                    std::slice::from_ref(&path),
+                    "ls",
+                )
+                .await?
+                {
+                    entries.retain(|(entry, _)| !walk.excludes(&path.join(entry)));
+                }
                 // Keyed once per entry: (collation elements, lowercase) orders exactly like `locale_compare`.
                 let mut keyed: Vec<(_, String, Option<bool>)> = entries
                     .into_iter()
