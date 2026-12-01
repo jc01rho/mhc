@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -732,6 +733,37 @@ pub(crate) fn load_entries_from_file_prepared(
         return Vec::new();
     }
     entries
+}
+
+/// Visits the entries of `session_file` in file order, header included, reading the file a page at a time
+/// (senpi#3968), so a whole-history read of a trimmed mirror never holds every parsed entry of a long session.
+/// `visit` returns `Break` to stop reading.
+fn visit_persisted_entries(session_file: &str, visit: &mut dyn FnMut(Value) -> ControlFlow<()>) {
+    crate::session_entry_file::visit_session_entry_pages(
+        session_file,
+        crate::session_entry_file::SESSION_ENTRY_PAGE_BYTES,
+        &mut |page| {
+            for entry in page {
+                if visit(entry).is_break() {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    );
+}
+
+/// The first entry of `session_file` that `matches` accepts; the read stops at its page.
+fn find_persisted_entry(session_file: &str, matches: impl Fn(&Value) -> bool) -> Option<Value> {
+    let mut found = None;
+    visit_persisted_entries(session_file, &mut |entry| {
+        if matches(&entry) {
+            found = Some(entry);
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    found
 }
 
 fn read_session_header(file_path: &str) -> Option<Value> {
@@ -2839,13 +2871,13 @@ impl SessionManager {
             }),
         );
         // The resident store is a bounded cache; the JSONL stays authoritative for an evicted blob.
-        if missing.get() && self.session_file.is_some() {
+        if missing.get()
+            && let Some(session_file) = &self.session_file
+        {
             let id = entry.get("id");
-            if let Some(persisted) = self
-                .load_full_history_entries()
-                .into_iter()
-                .find(|candidate| id.is_some() && candidate.get("id") == id)
-            {
+            if let Some(persisted) = find_persisted_entry(session_file, |candidate| {
+                id.is_some() && candidate.get("id") == id
+            }) {
                 return persisted;
             }
         }
@@ -2951,12 +2983,15 @@ impl SessionManager {
     /// form, where strings of 32 KiB and more are tokens: it must read only short identifying fields
     /// (`type`, `customType`, `id`, `message.role`).
     pub fn for_each_entry(&self, keep: &dyn Fn(&Value) -> bool, visit: &mut dyn FnMut(Value)) {
-        if self.mirror_trimmed && self.session_file.is_some() {
-            for entry in self.load_full_history_entries() {
+        if self.mirror_trimmed
+            && let Some(session_file) = &self.session_file
+        {
+            visit_persisted_entries(session_file, &mut |entry| {
                 if entry_type(&entry) != "session" && keep(&entry) {
                     visit(self.resident_store.materialize(&entry));
                 }
-            }
+                ControlFlow::Continue(())
+            });
             return;
         }
         for entry in &self.file_entries {
@@ -2992,12 +3027,15 @@ impl SessionManager {
     /// resident entries keep their spilled-string tokens. For readers that never look at large
     /// string content (types, roles, usage), so a footer refresh does not rehydrate the history.
     pub fn visit_history_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
-        if self.mirror_trimmed && self.session_file.is_some() {
-            for entry in self.load_full_history_entries() {
+        if self.mirror_trimmed
+            && let Some(session_file) = &self.session_file
+        {
+            visit_persisted_entries(session_file, &mut |entry| {
                 if entry_type(&entry) != "session" {
                     visit(&entry);
                 }
-            }
+                ControlFlow::Continue(())
+            });
             return;
         }
         for entry in &self.file_entries {
@@ -3020,12 +3058,13 @@ impl SessionManager {
         {
             return Some(self.materialize_entry(entry));
         }
-        if self.mirror_trimmed && self.session_file.is_some() {
-            return self
-                .load_full_history_entries()
-                .into_iter()
-                .find(|candidate| candidate.get("id").and_then(Value::as_str) == Some(id))
-                .map(|persisted| self.resident_store.materialize(&persisted));
+        if self.mirror_trimmed
+            && let Some(session_file) = &self.session_file
+        {
+            return find_persisted_entry(session_file, |candidate| {
+                candidate.get("id").and_then(Value::as_str) == Some(id)
+            })
+            .map(|persisted| self.resident_store.materialize(&persisted));
         }
         None
     }
@@ -5680,6 +5719,53 @@ mod tests {
             .expect("reload trimmed history");
         assert_eq!(manager.leaf_id(), Some(first_id.as_str()));
         assert_eq!(manager.file_entries.len(), 7);
+    }
+
+    #[test]
+    fn a_trimmed_mirror_reads_its_whole_history_from_the_file_in_pages() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        for turn in 0..20 {
+            manager.append_message(
+                json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
+            );
+            manager.append_message(
+                json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+            );
+        }
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 99 }));
+        manager.append_compaction(
+            "digest",
+            kept["id"].as_str().expect("kept id"),
+            10,
+            None,
+            None,
+            None,
+        );
+        assert!(manager.mirror_trimmed);
+        fn history_ids(entries: &[Value]) -> Vec<String> {
+            entries
+                .iter()
+                .map(|entry| entry["id"].as_str().expect("id").to_owned())
+                .collect()
+        }
+        let whole = manager.entries();
+        assert_eq!(whole.len(), 42);
+        let mut visited = Vec::new();
+        manager.for_each_entry(&|_| true, &mut |entry| visited.push(entry));
+        assert_eq!(visited, whole);
+        let mut unmaterialized = Vec::new();
+        manager.visit_history_unmaterialized(&mut |entry| unmaterialized.push(entry.clone()));
+        assert_eq!(history_ids(&unmaterialized), history_ids(&whole));
+        assert_eq!(
+            manager
+                .entry(&history_ids(&whole)[2])
+                .expect("trimmed entry")["message"]["content"],
+            "turn 1"
+        );
+        assert!(manager.entry("not-an-entry").is_none());
     }
 
     #[test]
