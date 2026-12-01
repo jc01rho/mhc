@@ -1,11 +1,12 @@
 use crate::monitor_notify_format::{
-    WAKE_BUDGET_PAUSE_NOTICE, build_wake_message, event_body, rendered_length,
+    build_wake_message, event_body, paced_wake_notice, rendered_length,
 };
 pub use crate::monitor_overflow::MonitorSpillResult;
 use crate::monitor_overflow::{EventKind, MonitorSpill, OverflowBook};
 use crate::monitor_registry::MonitorEvent;
 use crate::monitor_wake_fit::fit_wake;
 use crate::monitor_wake_pacing::WakePacer;
+use crate::monitor_wake_streak::WakeStreak;
 use crate::monitor_wake_undo::{RemovedSlice, WakeUndo, WakeUndoTarget};
 use std::collections::BTreeSet;
 pub const MONITOR_NOTIFICATION_CUSTOM_TYPE: &str = "senpi-monitor:notification";
@@ -59,16 +60,15 @@ enum NotifierAction {
     },
 }
 /// Hands one wake to the host. `Err` is a synchronous refusal (admission failed); `Ok` carries the
-/// receipt to wait on, if any, and the ids whose wake-budget pause the commit hook applies.
+/// receipt to wait on, if any.
 pub type MonitorSend = std::sync::Arc<dyn Fn(MonitorInjection) -> MonitorSendResult + Send + Sync>;
-/// Applied by the loop once a wake is committed (delivered, unconfirmed, or admitted without a
-/// receipt), with that wake's pause ids; never for a wake that was refused or failed.
-pub type MonitorCommit = std::sync::Arc<dyn Fn(&[String]) + Send + Sync>;
+/// Run by the loop once a wake is committed (delivered, unconfirmed, or admitted without a
+/// receipt); never for a wake that was refused or failed.
+pub type MonitorCommit = std::sync::Arc<dyn Fn() + Send + Sync>;
 /// What the host said when it was handed a wake.
 pub struct MonitorAdmission {
     /// Settles once the message is appended or dropped; `None` commits the wake immediately.
     pub receipt: Option<maho_ext_api::MessageDeliveryReceipt>,
-    pub pause_ids: Vec<String>,
 }
 impl MonitorNotifier {
     /// `send` returns what the host said about the injection; a refusal is rolled back into the
@@ -151,24 +151,18 @@ fn deliver(
     }
     let (injection, checkpoint, undo) = queue.flush_with_checkpoint(now, settings)?;
     let wake = queue.allocate_wake();
-    let offered_pause_ids = injection.pause_ids.clone();
     let monitor_ids = wake_monitor_ids(&injection.details);
     match (**send)(injection) {
-        Ok(MonitorAdmission {
-            receipt: None,
-            pause_ids,
-        }) => {
+        Ok(MonitorAdmission { receipt: None }) => {
             queue.retry_attempts = 0;
-            apply_commit(commit, &pause_ids);
+            apply_commit(commit);
         }
         Ok(MonitorAdmission {
             receipt: Some(receipt),
-            pause_ids,
         }) => {
             queue.hold_commit(PendingCommit {
                 wake,
                 undo,
-                pause_ids,
                 monitor_ids,
             });
             let settled = settled.clone();
@@ -194,25 +188,16 @@ fn deliver(
             // whole-snapshot rollback is exact here.
             queue.rollback(checkpoint);
             if queue.attempt_failed() {
-                give_up(queue, &monitor_ids, &offered_pause_ids, &error, report);
+                give_up(queue, &monitor_ids, &error, report);
             } else {
                 queue.defer_retry(now + settings.rate_limit_ms);
                 report(&format!(
                     "monitor wake not delivered, requeued for the next pass: {error}"
                 ));
-                report_pause_not_applied(&offered_pause_ids, report);
             }
         }
     }
     Some(wake)
-}
-fn report_pause_not_applied(pause_ids: &[String], report: &dyn Fn(&str)) {
-    if !pause_ids.is_empty() {
-        report(&format!(
-            "monitor wake budget pause not applied to {}: the wake was not delivered",
-            pause_ids.join(", ")
-        ));
-    }
 }
 /// The last allowed attempt failed (the caller already put the take back): the wake is NOT
 /// requeued. Every pending line of its monitors - inline and overflow, including lines queued
@@ -220,22 +205,13 @@ fn report_pause_not_applied(pause_ids: &[String], report: &dyn Fn(&str)) {
 fn give_up(
     queue: &mut MonitorDeliveryQueue,
     monitor_ids: &[String],
-    pause_ids: &[String],
     reason: &str,
     report: &dyn Fn(&str),
 ) {
     queue.retry_attempts = 0;
     queue.drop_lines(monitor_ids);
-    let pause = if pause_ids.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "; wake budget pause not applied to {}",
-            pause_ids.join(", ")
-        )
-    };
     report(&format!(
-        "monitor wake for {} dropped after {MONITOR_DELIVERY_ATTEMPTS} delivery attempts: {reason}{pause}",
+        "monitor wake for {} dropped after {MONITOR_DELIVERY_ATTEMPTS} delivery attempts: {reason}",
         monitor_ids.join(", ")
     ));
 }
@@ -263,12 +239,12 @@ fn settle(
     match outcome {
         crate::notify::DeliveryOutcome::Delivered => {
             queue.retry_attempts = 0;
-            apply_commit(commit, &pending.pause_ids);
+            apply_commit(commit);
         }
         // The message may still land: retrying would inject the same wake twice.
         crate::notify::DeliveryOutcome::Indeterminate => {
             queue.retry_attempts = 0;
-            apply_commit(commit, &pending.pause_ids);
+            apply_commit(commit);
             report(&format!(
                 "monitor wake for {} unconfirmed after {}s: kept as delivered and not retried, since it may still land",
                 pending.monitor_ids.join(", "),
@@ -278,29 +254,22 @@ fn settle(
         crate::notify::DeliveryOutcome::Failed(reason) => {
             queue.undo_wake(pending.undo);
             if queue.attempt_failed() {
-                give_up(
-                    queue,
-                    &pending.monitor_ids,
-                    &pending.pause_ids,
-                    &reason,
-                    report,
-                );
+                give_up(queue, &pending.monitor_ids, &reason, report);
             } else {
                 queue.defer_retry(now + settings.rate_limit_ms);
                 report(&format!(
                     "monitor wake for {} failed after admission: {reason}",
                     pending.monitor_ids.join(", ")
                 ));
-                report_pause_not_applied(&pending.pause_ids, report);
             }
         }
     }
     true
 }
-/// Runs the commit hook for a committed wake (also with no pause ids: the call marks the commit).
-fn apply_commit(commit: Option<&MonitorCommit>, pause_ids: &[String]) {
+/// Runs the commit hook for a committed wake.
+fn apply_commit(commit: Option<&MonitorCommit>) {
     if let Some(commit) = commit {
-        commit(pause_ids);
+        commit();
     }
 }
 fn wake_monitor_ids(details: &serde_json::Value) -> Vec<String> {
@@ -361,7 +330,18 @@ fn spawn_notifier_loop(
                             Some(deadline.map_or(due, |old: tokio::time::Instant| old.min(due)));
                     }
                 }
-                Some(NotifierAction::Activity) => queue.note_activity(),
+                Some(NotifierAction::Activity) => {
+                    // Activity ends a paced streak: lines it held go at the base pace.
+                    queue.note_activity();
+                    if !queue.awaiting_receipt() {
+                        let now = epoch.elapsed().as_secs_f64() * 1000.0;
+                        if let Some(due) = queue.next_delay(now, &settings).map(after) {
+                            deadline = Some(
+                                deadline.map_or(due, |old: tokio::time::Instant| old.min(due)),
+                            );
+                        }
+                    }
+                }
                 Some(NotifierAction::Resume(ids)) => queue.resume(&ids),
                 Some(NotifierAction::Settled { wake, outcome }) => {
                     let now = epoch.elapsed().as_secs_f64() * 1000.0;
@@ -397,8 +377,8 @@ pub struct MonitorDeliveryQueue {
     rate_of: Option<WakesPerHour>,
     last_injection: std::collections::BTreeMap<String, f64>,
     last_batch: std::collections::BTreeMap<String, String>,
-    consecutive_wakes: usize,
-    last_wake: Option<f64>,
+    /// Session-wide pace of line-only wakes: past the wake budget each next one waits longer.
+    streak: WakeStreak,
     /// Set after a refused delivery so the requeued wake is retried on the rate-limit cadence
     /// instead of spinning against a host that keeps refusing it.
     retry_not_before: Option<f64>,
@@ -429,7 +409,6 @@ struct PendingCommit {
     wake: u64,
     /// What the wake took, recorded at take time, so a `Failed` settle can put back exactly that.
     undo: WakeUndo,
-    pause_ids: Vec<String>,
     monitor_ids: Vec<String>,
 }
 /// The queue exactly as it stood before a wake was taken out of it. Taking a wake dequeues its
@@ -443,8 +422,7 @@ pub struct MonitorCheckpoint {
     pacer: WakePacer,
     last_injection: std::collections::BTreeMap<String, f64>,
     last_batch: std::collections::BTreeMap<String, String>,
-    consecutive_wakes: usize,
-    last_wake: Option<f64>,
+    streak: WakeStreak,
 }
 /// What the host reports for one wake it was handed: `Err` is a synchronous refusal.
 pub type MonitorSendResult = Result<MonitorAdmission, String>;
@@ -456,7 +434,6 @@ impl Default for MonitorDeliveryQueue {
 pub struct MonitorInjection {
     pub content: String,
     pub details: serde_json::Value,
-    pub pause_ids: Vec<String>,
 }
 /// Per-monitor attribution of one wake: what it carried inline plus what overflowed.
 pub fn monitor_details(
@@ -483,8 +460,7 @@ impl MonitorDeliveryQueue {
             rate_of,
             last_injection: Default::default(),
             last_batch: Default::default(),
-            consecutive_wakes: 0,
-            last_wake: None,
+            streak: WakeStreak::default(),
             retry_not_before: None,
             next_wake_id: 0,
             pending_commit: None,
@@ -523,8 +499,7 @@ impl MonitorDeliveryQueue {
             pacer: &mut self.pacer,
             last_injection: &mut self.last_injection,
             last_batch: &mut self.last_batch,
-            consecutive_wakes: &mut self.consecutive_wakes,
-            last_wake: &mut self.last_wake,
+            streak: &mut self.streak,
             activity: self.activity,
         });
     }
@@ -599,17 +574,21 @@ impl MonitorDeliveryQueue {
         } else {
             self.events.push(event);
         }
-        // A paced monitor out of tokens is not flushed before its next token: no wasted wake-ups.
+        // A paced monitor out of tokens, or a line during a paced streak, is not flushed before it
+        // may go: no wasted wake-ups.
+        let line_wake_at = self.streak.next_line_wake_at(now, settings).unwrap_or(now);
         if summary {
             settings.coalesce_window_ms
         } else {
             settings
                 .coalesce_window_ms
                 .max(self.ready_at(&id, now) - now)
+                .max(line_wake_at - now)
         }
     }
+    /// Any explicit user or tool activity ends a paced streak; held lines go at the base pace.
     pub fn note_activity(&mut self) {
-        self.consecutive_wakes = 0;
+        self.streak.reset();
         self.activity = self.activity.wrapping_add(1);
     }
     pub fn resume(&mut self, ids: &[String]) {
@@ -641,6 +620,7 @@ impl MonitorDeliveryQueue {
     ) -> Option<f64> {
         let ids = self.pending_ids();
         let summary_ids = self.summary_ids();
+        let line_wake_at = self.streak.next_line_wake_at(now, settings).unwrap_or(now);
         let earliest = ids
             .iter()
             .map(|id| {
@@ -652,9 +632,10 @@ impl MonitorDeliveryQueue {
                 let ready = self.ready_at(id, now);
                 // An id with no stamp still waits rate_limit_ms on purpose: these are ids fit_wake
                 // left out of a wake for character budget, and waking them 1 ms later would send
-                // back-to-back wakes and burn the wake budget.
+                // back-to-back wakes and run up the wake streak.
                 (self.last_injection.get(id).copied().unwrap_or(now) + settings.rate_limit_ms)
                     .max(ready)
+                    .max(line_wake_at)
                     - now
             })
             .min_by(f64::total_cmp);
@@ -704,8 +685,7 @@ impl MonitorDeliveryQueue {
             pacer: self.pacer.clone(),
             last_injection: self.last_injection.clone(),
             last_batch: self.last_batch.clone(),
-            consecutive_wakes: self.consecutive_wakes,
-            last_wake: self.last_wake,
+            streak: self.streak,
         }
     }
 
@@ -721,8 +701,7 @@ impl MonitorDeliveryQueue {
         self.pacer = checkpoint.pacer;
         self.last_injection = checkpoint.last_injection;
         self.last_batch = checkpoint.last_batch;
-        self.consecutive_wakes = checkpoint.consecutive_wakes;
-        self.last_wake = checkpoint.last_wake;
+        self.streak = checkpoint.streak;
     }
 
     /// Holds the next attempt until `at` (ms): a requeued wake must not retry in a tight loop.
@@ -756,8 +735,7 @@ impl MonitorDeliveryQueue {
             return None;
         }
         // Pre-wake state for the undo: the streak, and each monitor's first queue position.
-        let consecutive_before = self.consecutive_wakes;
-        let last_wake_before = self.last_wake;
+        let streak_before = self.streak;
         let mut ordinals = std::collections::BTreeMap::<String, usize>::new();
         for (index, event) in self.events.iter().enumerate() {
             ordinals
@@ -766,10 +744,14 @@ impl MonitorDeliveryQueue {
         }
         let ordinal = |id: &str| ordinals.get(id).copied().unwrap_or(0);
         let summary_ids = self.summary_ids();
+        let line_wake_at = self.streak.next_line_wake_at(now, settings);
         let mut ready = vec![];
         for id in pending {
             if summary_ids.contains(&id) {
                 ready.push(id);
+                continue;
+            }
+            if line_wake_at.is_some_and(|at| now < at) {
                 continue;
             }
             if self
@@ -847,17 +829,14 @@ impl MonitorDeliveryQueue {
             .iter()
             .flat_map(|(_, share)| share.events.iter().cloned())
             .collect::<Vec<_>>();
-        if self
-            .last_wake
-            .is_some_and(|last| now - last > settings.rate_limit_ms * 2.0)
-        {
-            self.consecutive_wakes = 0;
-        }
-        // A runaway-guard pause summary is a pause, not a completion: exempting it keeps the
-        // session-global wake streak (the notifier's own pause state) from being cleared.
+        // A runaway-guard pause summary is a pause, not a completion: it does not end the streak.
         let completion=selected.iter().any(|event|matches!(event,MonitorEvent::Summary {summary,..} if !summary.starts_with(crate::shared::RUNAWAY_PAUSE_SUMMARY_PREFIX)));
-        let reaches_budget =
-            !completion && self.consecutive_wakes + 1 >= settings.wake_budget as usize;
+        let paced_gap = if completion {
+            None
+        } else {
+            self.streak.paced_gap_after_next_wake(settings)
+        };
+        let pace_notice = paced_gap.map(paced_wake_notice).unwrap_or_default();
         let notices = wake
             .iter()
             .map(|(id, share)| {
@@ -871,16 +850,12 @@ impl MonitorDeliveryQueue {
         let content = build_wake_message(
             &selected,
             &notices,
-            if reaches_budget {
-                WAKE_BUDGET_PAUSE_NOTICE
-            } else {
-                ""
-            },
+            &pace_notice,
             settings.max_chars_per_injection as usize,
         );
         let details =
             serde_json::json!({"monitors":monitor_details(&selected,&injected,&self.overflow)});
-        self.last_wake = Some(now);
+        self.streak.record(now, completion);
         let mut taken = vec![];
         let mut deleted_overflow = vec![];
         let mut retained_overflow = vec![];
@@ -935,15 +910,6 @@ impl MonitorDeliveryQueue {
                 }
             });
         }
-        self.consecutive_wakes = if completion {
-            0
-        } else {
-            self.consecutive_wakes + 1
-        };
-        // Only the monitors in this wake are paused; every other monitor keeps its held lines.
-        if reaches_budget {
-            self.consecutive_wakes = 0;
-        }
         let undo = WakeUndo {
             taken,
             suppressed: suppressed_slices,
@@ -953,18 +919,10 @@ impl MonitorDeliveryQueue {
             stamped_at: now,
             last_injection: last_injection_before,
             last_batch: last_batch_before,
-            consecutive_wakes: consecutive_before,
-            last_wake: last_wake_before,
+            streak: streak_before,
             activity: self.activity,
         };
-        Some((
-            MonitorInjection {
-                content,
-                details,
-                pause_ids: if reaches_budget { injected } else { vec![] },
-            },
-            undo,
-        ))
+        Some((MonitorInjection { content, details }, undo))
     }
 }
 #[cfg(test)]
@@ -1023,12 +981,8 @@ mod tests {
         sender: &tokio::sync::mpsc::UnboundedSender<MonitorInjection>,
         injection: MonitorInjection,
     ) -> MonitorSendResult {
-        let pause_ids = injection.pause_ids.clone();
         sender.send(injection).map_err(|error| error.to_string())?;
-        Ok(MonitorAdmission {
-            receipt: None,
-            pause_ids,
-        })
+        Ok(MonitorAdmission { receipt: None })
     }
     fn line_on(id: &str, text: &str) -> MonitorEvent {
         MonitorEvent::Line {
@@ -1040,7 +994,7 @@ mod tests {
     }
     type Injections = tokio::sync::mpsc::UnboundedReceiver<MonitorInjection>;
     type Receipts = tokio::sync::mpsc::UnboundedReceiver<maho_ext_api::MessageDeliveryReceipt>;
-    type Commits = tokio::sync::mpsc::UnboundedReceiver<Vec<String>>;
+    type Commits = tokio::sync::mpsc::UnboundedReceiver<()>;
     /// A send that forwards each injection and admits it with a fresh pending receipt the test
     /// settles, plus a commit hook that forwards each commit.
     fn receipt_harness() -> (MonitorSend, MonitorCommit, Injections, Receipts, Commits) {
@@ -1049,7 +1003,6 @@ mod tests {
         let (committed, commits) = tokio::sync::mpsc::unbounded_channel();
         let send: MonitorSend =
             std::sync::Arc::new(move |injection: MonitorInjection| -> MonitorSendResult {
-                let pause_ids = injection.pause_ids.clone();
                 injected
                     .send(injection)
                     .map_err(|error| error.to_string())?;
@@ -1059,11 +1012,10 @@ mod tests {
                     .map_err(|error| error.to_string())?;
                 Ok(MonitorAdmission {
                     receipt: Some(receipt),
-                    pause_ids,
                 })
             });
-        let commit: MonitorCommit = std::sync::Arc::new(move |ids: &[String]| {
-            committed.send(ids.to_vec()).expect("commit receiver");
+        let commit: MonitorCommit = std::sync::Arc::new(move || {
+            committed.send(()).expect("commit receiver");
         });
         (send, commit, injections, receipts, commits)
     }
@@ -1083,14 +1035,14 @@ mod tests {
             None,
             None,
             std::sync::Arc::new(move |injection: MonitorInjection| admit(&injected, injection)),
-            Some(std::sync::Arc::new(move |ids: &[String]| {
-                committed.send(ids.to_vec()).expect("commit receiver");
+            Some(std::sync::Arc::new(move || {
+                committed.send(()).expect("commit receiver");
             })),
         );
         notifier.notify_event(line("landed")).unwrap();
         let injection = next(&mut injections, "injection").await;
         assert!(injection.content.contains("landed"));
-        assert_eq!(next(&mut commits, "commit").await, Vec::<String>::new());
+        next(&mut commits, "commit").await;
     }
     /// Each `Settled` kind is accepted and the loop goes on taking wakes; only Delivered and
     /// Indeterminate commit. A wake is never taken while a receipt is outstanding.
@@ -1115,7 +1067,7 @@ mod tests {
         // Queued while wake 0 is outstanding: held, not taken, until wake 0 settles.
         notifier.notify_event(line_on("m1", "one")).unwrap();
         next(&mut receipts, "receipt 0").await.resolve_delivered();
-        assert_eq!(next(&mut commits, "commit 0").await, Vec::<String>::new());
+        next(&mut commits, "commit 0").await;
         assert!(
             next(&mut injections, "wake 1")
                 .await
@@ -1138,7 +1090,7 @@ mod tests {
         );
         // Never settled: the waiter reports Indeterminate at its deadline, which commits.
         let _unsettled = next(&mut receipts, "receipt 2").await;
-        assert_eq!(next(&mut commits, "commit 2").await, Vec::<String>::new());
+        next(&mut commits, "commit 2").await;
         notifier.notify_event(line_on("m3", "three")).unwrap();
         assert!(
             next(&mut injections, "wake 3")
@@ -1161,7 +1113,7 @@ mod tests {
                 .unwrap();
         }
         next(&mut receipts, "receipt 3").await.resolve_delivered();
-        assert_eq!(next(&mut commits, "commit 3").await, Vec::<String>::new());
+        next(&mut commits, "commit 3").await;
         assert!(commits.try_recv().is_err(), "stale settles commit nothing");
     }
     /// The receipt waiter holds only a weak sender: dropping the notifier's sender ends the loop
@@ -1245,9 +1197,9 @@ mod tests {
         );
     }
 
-    /// The wake budget pauses only the monitors a wake reached; a refused wake must not pause them.
+    /// A refused wake must not extend the wake streak: the rollback restores it whole.
     #[test]
-    fn a_refused_wake_does_not_spend_the_wake_budget_pause() {
+    fn a_refused_wake_does_not_extend_the_wake_streak() {
         let mut settings = crate::settings::TERMINAL_SETTINGS_DEFAULTS.monitor;
         settings.wake_budget = 1.0;
         let mut queue = MonitorDeliveryQueue::default();
@@ -1256,11 +1208,18 @@ mod tests {
             .flush_with_checkpoint(0.0, &settings)
             .expect("wake is ready");
         queue.rollback(checkpoint);
-        assert_eq!(queue.consecutive_wakes, 0);
+        assert_eq!(queue.streak, WakeStreak::default());
         let retried = queue
             .flush(0.0, &settings)
             .expect("the rolled-back wake is delivered again");
-        assert_eq!(retried.pause_ids, ["b1"]);
+        assert!(
+            retried
+                .content
+                .contains(&paced_wake_notice(settings.rate_limit_ms * 2.0)),
+            "the retry is still the first wake of the streak: {}",
+            retried.content
+        );
+        assert_eq!(queue.streak.count(), 1);
     }
 
     /// Production-path regression: the refusal arrives as a SETTLE failure on an admitted wake, not
@@ -1406,8 +1365,9 @@ mod tests {
             &report,
         ));
         assert_eq!(
-            queue.consecutive_wakes, 0,
-            "the refused wake left the budget untouched"
+            queue.streak.count(),
+            0,
+            "the refused wake left the streak untouched"
         );
         queue.defer_retry(0.0);
         let retry_wake = deliver(
@@ -1420,12 +1380,7 @@ mod tests {
             &report,
         )
         .expect("retry wake");
-        let retry = next(&mut injections, "retry wake").await;
-        assert_eq!(
-            retry.pause_ids,
-            Vec::<String>::new(),
-            "wake 1 of the budget does not pause"
-        );
+        next(&mut injections, "retry wake").await;
         assert!(settle(
             &mut queue,
             retry_wake,
@@ -1435,8 +1390,8 @@ mod tests {
             Some(&commit),
             &report,
         ));
-        assert_eq!(next(&mut commits, "commit 1").await, Vec::<String>::new());
-        assert_eq!(queue.consecutive_wakes, 1);
+        next(&mut commits, "commit 1").await;
+        assert_eq!(queue.streak.count(), 1);
         let third_at = settings.rate_limit_ms * 2.0;
         queue.notify(line_on("b1", "two"), third_at, &settings);
         let second = deliver(
@@ -1460,16 +1415,17 @@ mod tests {
             &report,
         ));
         assert_eq!(
-            queue.consecutive_wakes, 2,
+            queue.streak.count(),
+            2,
             "the refusal cost no slot: this is wake 2, not wake 3"
         );
-        assert_eq!(next(&mut commits, "commit 2").await, Vec::<String>::new());
+        next(&mut commits, "commit 2").await;
     }
 
-    /// Production-path regression: a Delivered settle runs the commit hook exactly once with the
-    /// wake's own pause ids - not zero times (a lost pause) and not twice (a double charge).
+    /// Production-path regression: a Delivered settle runs the commit hook exactly once - not zero
+    /// times and not twice.
     #[tokio::test(start_paused = true)]
-    async fn a_delivered_settle_commits_exactly_once_with_its_pause_ids() {
+    async fn a_delivered_settle_commits_exactly_once() {
         let mut settings = crate::settings::TERMINAL_SETTINGS_DEFAULTS.monitor;
         settings.wake_budget = 1.0;
         let (send, commit, mut injections, _receipts, mut commits) = receipt_harness();
@@ -1487,8 +1443,7 @@ mod tests {
             &report,
         )
         .expect("wake");
-        let injection = next(&mut injections, "wake").await;
-        assert_eq!(injection.pause_ids, ["b1"]);
+        next(&mut injections, "wake").await;
         assert!(settle(
             &mut queue,
             wake,
@@ -1498,7 +1453,7 @@ mod tests {
             Some(&commit),
             &report,
         ));
-        assert_eq!(next(&mut commits, "commit").await, vec!["b1".to_owned()]);
+        next(&mut commits, "commit").await;
         assert!(
             commits.try_recv().is_err(),
             "the hook runs once per settled wake"
@@ -1541,29 +1496,84 @@ mod tests {
         queue.notify(line("one"), 100.0, &settings);
         assert!(queue.flush(100.0, &settings).is_none());
         assert!(queue.flush(5000.0, &settings).is_none());
-        assert_eq!(queue.consecutive_wakes, 1);
+        assert_eq!(queue.streak.count(), 1);
         assert!(queue.pending_ids().is_empty());
         queue.notify(line("two"), 5001.0, &settings);
         assert!(queue.flush(5001.0, &settings).is_some());
-        assert_eq!(queue.consecutive_wakes, 2);
+        assert_eq!(queue.streak.count(), 2);
     }
+    /// A completion is never held by a paced streak, names no paced gap, and ends the streak.
     #[test]
-    fn completion_bypasses_rate_limit_and_wake_budget_mutes_only_updates() {
+    fn completion_bypasses_the_pace_and_ends_the_wake_streak() {
         let mut settings = crate::settings::TERMINAL_SETTINGS_DEFAULTS.monitor;
         settings.wake_budget = 1.0;
         let mut queue = MonitorDeliveryQueue::default();
         queue.notify(line("one"), 0.0, &settings);
-        assert_eq!(queue.flush(0.0, &settings).unwrap().pause_ids, ["b1"]);
-        queue.notify(
-            MonitorEvent::Summary {
-                id: "b1".to_owned(),
-                description: "watch".to_owned(),
-                summary: "watcher completed".to_owned(),
-            },
-            1.0,
-            &settings,
+        let first = queue.flush(0.0, &settings).unwrap();
+        assert!(
+            first
+                .content
+                .contains(&paced_wake_notice(settings.rate_limit_ms * 2.0))
         );
-        assert!(queue.flush(1.0, &settings).unwrap().pause_ids.is_empty());
+        let summary = MonitorEvent::Summary {
+            id: "b1".to_owned(),
+            description: "watch".to_owned(),
+            summary: "watcher completed".to_owned(),
+        };
+        queue.notify(summary.clone(), 1.0, &settings);
+        let completion = queue.flush(1.0, &settings).unwrap();
+        assert_eq!(
+            completion.content,
+            build_wake_message(
+                &[summary],
+                &[],
+                "",
+                settings.max_chars_per_injection as usize
+            )
+        );
+        assert_eq!(queue.streak.count(), 0);
+    }
+    /// senpi#7685: past the wake budget a line-only streak is paced with doubling gaps, every line
+    /// still arrives (nothing is paused), and activity restores the base pace.
+    #[test]
+    fn a_busy_line_streak_is_paced_never_paused() {
+        let mut settings = crate::settings::TERMINAL_SETTINGS_DEFAULTS.monitor;
+        settings.wake_budget = 2.0;
+        let base = settings.rate_limit_ms;
+        let max_chars = settings.max_chars_per_injection as usize;
+        let mut queue = MonitorDeliveryQueue::default();
+        // Under budget: the base rate and no notice.
+        queue.notify(line("l0"), 0.0, &settings);
+        assert_eq!(
+            queue.flush(0.0, &settings).unwrap().content,
+            build_wake_message(&[line("l0")], &[], "", max_chars)
+        );
+        // The wake reaching the budget still goes at the base rate and names the doubled gap.
+        queue.notify(line("l1"), base, &settings);
+        let at_budget = queue.flush(base, &settings).unwrap();
+        assert!(at_budget.content.contains("l1"));
+        assert!(at_budget.content.contains(&paced_wake_notice(base * 2.0)));
+        // Over budget: the next line waits twice the base rate, and the loop is told so.
+        let held_at = base * 2.0;
+        assert_eq!(queue.notify(line("l2"), held_at, &settings), base);
+        assert!(queue.flush(held_at, &settings).is_none(), "held, not sent");
+        assert_eq!(queue.next_delay(held_at, &settings), Some(base));
+        let paced = queue
+            .flush(base * 3.0, &settings)
+            .expect("paced, not paused");
+        assert!(paced.content.contains("l2"));
+        assert!(paced.content.contains(&paced_wake_notice(base * 4.0)));
+        assert_eq!(queue.streak.count(), 3);
+        // The next gap doubled again: a line is held for four base gaps.
+        queue.notify(line("l3"), base * 4.0, &settings);
+        assert_eq!(queue.next_delay(base * 4.0, &settings), Some(base * 3.0));
+        // A tool call or user input ends the streak: the held line goes at the base pace.
+        queue.note_activity();
+        assert_eq!(queue.next_delay(base * 4.0, &settings), Some(1.0));
+        assert_eq!(
+            queue.flush(base * 4.0, &settings).unwrap().content,
+            build_wake_message(&[line("l3")], &[], "", max_chars)
+        );
     }
     #[test]
     fn runaway_pause_summary_is_not_a_completion_and_keeps_the_wake_streak() {
@@ -1572,7 +1582,7 @@ mod tests {
         let mut queue = MonitorDeliveryQueue::default();
         queue.notify(line("one"), 0.0, &settings);
         assert!(queue.flush(0.0, &settings).is_some());
-        assert_eq!(queue.consecutive_wakes, 1);
+        assert_eq!(queue.streak.count(), 1);
         queue.notify(
             MonitorEvent::Summary {
                 id: "b1".to_owned(),
@@ -1583,7 +1593,7 @@ mod tests {
             &settings,
         );
         assert!(queue.flush(1.0, &settings).is_some());
-        assert_eq!(queue.consecutive_wakes, 2);
+        assert_eq!(queue.streak.count(), 2);
     }
     #[test]
     fn paced_monitor_out_of_tokens_is_deferred_not_dropped() {
@@ -1673,10 +1683,9 @@ mod tests {
 
     /// A send that admits every wake with a pending receipt; the tests settle the wake directly.
     fn pending_send() -> MonitorSend {
-        std::sync::Arc::new(|injection: MonitorInjection| -> MonitorSendResult {
+        std::sync::Arc::new(|_: MonitorInjection| -> MonitorSendResult {
             Ok(MonitorAdmission {
                 receipt: Some(maho_ext_api::MessageDeliveryReceipt::pending()),
-                pause_ids: injection.pause_ids,
             })
         })
     }
@@ -1696,7 +1705,7 @@ mod tests {
     ) {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
-        let commit: MonitorCommit = std::sync::Arc::new(move |_: &[String]| {
+        let commit: MonitorCommit = std::sync::Arc::new(move || {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
         (commit, calls)

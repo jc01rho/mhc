@@ -1,11 +1,11 @@
 //! Filling one monitor wake within `max_chars`, measured from the real wrapper (reminder tags, the
-//! pause notice, each monitor's actual overflow notice), never an assumed reserve. Monitors with a
+//! pacing notice, each monitor's actual overflow notice), never an assumed reserve. Monitors with a
 //! summary go first, then queue order; a monitor that does not fit whole waits for the next wake.
 //! Only when the first monitor alone is too big does it send a prefix of its lines; the rest stay
 //! queued. The line cap already holds per monitor at enqueue, so a wake is never clipped.
 use crate::monitor_notify_format::{
-    SYSTEM_REMINDER_CLOSE, SYSTEM_REMINDER_OPEN, WAKE_BUDGET_PAUSE_NOTICE, monitor_share_chars,
-    utf16_len,
+    PACED_WAKE_MAX_GAP_MS, SYSTEM_REMINDER_CLOSE, SYSTEM_REMINDER_OPEN, monitor_share_chars,
+    paced_wake_notice, utf16_len,
 };
 use crate::monitor_overflow::OverflowBook;
 use crate::monitor_registry::MonitorEvent;
@@ -51,7 +51,7 @@ pub fn fit_wake(
     let budget = max_chars as i64
         - (utf16_len(SYSTEM_REMINDER_OPEN)
             + utf16_len(SYSTEM_REMINDER_CLOSE)
-            + utf16_len(WAKE_BUDGET_PAUSE_NOTICE)
+            + utf16_len(&paced_wake_notice(PACED_WAKE_MAX_GAP_MS))
             + 1) as i64;
     let mut wake: Vec<(String, WakeShare)> = vec![];
     let mut chars = 0i64;
@@ -106,11 +106,11 @@ mod tests {
     fn ids(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
     }
-    // The pause-notice reserve plus wrapper: a wake needs at least this much before any line fits.
+    // The pacing-notice reserve plus wrapper: a wake needs at least this much before any line fits.
     fn reserve() -> usize {
         utf16_len(SYSTEM_REMINDER_OPEN)
             + utf16_len(SYSTEM_REMINDER_CLOSE)
-            + utf16_len(WAKE_BUDGET_PAUSE_NOTICE)
+            + utf16_len(&paced_wake_notice(PACED_WAKE_MAX_GAP_MS))
             + 1
     }
 

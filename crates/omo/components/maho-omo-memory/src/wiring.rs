@@ -635,8 +635,8 @@ impl MemoryWiring {
         if !denied {
             self.maintenance.schedule(input.identity.clone());
         }
-        crate::policy_guard::register_memory_filesystem_policy(Some(api), Some(&input.identity))
-            .map_err(|error| error.to_string())?;
+        // The filesystem policy is not registered here: the host composes it before session_start,
+        // so it is registered once at load (`MemoryComponent::register`) and reads this binding per call.
         if denied {
             return self.reflection_live.bind(
                 input.session_id,
@@ -1385,7 +1385,7 @@ mod tests {
         assert!(calls[0].3.as_ref().unwrap().is_aborted());
     }
     #[tokio::test]
-    async fn bind_reconciles_before_journal_and_facts_then_registers_policy() {
+    async fn bind_reconciles_before_journal_and_facts_without_registering_a_policy() {
         let root = tempfile::tempdir().unwrap();
         let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
         let identity = crate::context::MemoryIdentityContext::new(
@@ -1435,7 +1435,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(api.registered.filesystem_policies.len(), 1);
+        assert!(api.registered.filesystem_policies.is_empty());
         assert!(wiring.runtime.resolve_context("session").is_some());
         assert!(paths.transcripts.join("session").exists());
         assert!(!paths.repo.exists());

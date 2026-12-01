@@ -1,5 +1,8 @@
 use crate::context::MemoryIdentityContext;
+use crate::transient_identity::TRANSIENT_DIRNAME;
+use memory_core::identity::layout::AGENTS_DIRNAME;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, Clone, Copy)]
 pub enum FilesystemOperation {
@@ -21,23 +24,41 @@ pub enum FilesystemPolicyDecision {
     Allow,
     Deny { reason: String },
 }
+/// Reads the identity this component's session is bound to at the moment of the call; `None`
+/// before the session binds, after it shut down, and for a resume-conflict session (never binds).
+pub type BoundContextResolver = Arc<dyn Fn() -> Option<MemoryIdentityContext> + Send + Sync>;
 pub struct FilesystemPolicy {
-    pub denied_roots: Vec<PathBuf>,
+    bound: BoundContextResolver,
+    /// Both memory areas under the memory root (`agents/` and `transient-runs/`), denied while unbound.
+    unbound_areas: Vec<PathBuf>,
+    /// Roots of the last bound identity seen, computed on its first call: a rebind recomputes.
+    layout: Mutex<Option<CachedLayout>>,
+}
+struct CachedLayout {
+    root: PathBuf,
+    durable_root: PathBuf,
+    layout: Arc<IdentityLayout>,
+}
+struct IdentityLayout {
     own_roots: Vec<PathBuf>,
     agents_roots: Vec<PathBuf>,
-    context: Option<MemoryIdentityContext>,
 }
 pub trait FilesystemPolicyRegistration {
-    fn register_filesystem_policy(&mut self, policy: FilesystemPolicy);
+    fn register_filesystem_policy(&mut self, policy: FilesystemPolicy) -> std::io::Result<()>;
 }
 impl FilesystemPolicyRegistration for maho_ext_api::ExtensionApi {
-    fn register_filesystem_policy(&mut self, policy: FilesystemPolicy) {
-        let denied_roots = Some(policy.denied_roots.clone());
+    fn register_filesystem_policy(&mut self, policy: FilesystemPolicy) -> std::io::Result<()> {
+        // `denied_roots` is host metadata only (no engine path reads it) and the host type holds a
+        // value, not a getter: it is the snapshot at registration, which at load is the unbound
+        // memory areas. `check` is what enforces, and it reads the bound identity on every call.
+        let denied_roots = Some(policy.denied_roots()?);
         let policy = std::sync::Arc::new(policy);
         maho_ext_api::ExtensionApi::register_filesystem_policy(
             self,
             maho_ext_api::FilesystemPolicy {
                 denied_roots,
+                prunes_below: None,
+                excludes_entry: None,
                 check: std::sync::Arc::new(move |request| {
                     let policy = policy.clone();
                     Box::pin(async move {
@@ -67,34 +88,65 @@ impl FilesystemPolicyRegistration for maho_ext_api::ExtensionApi {
                 }),
             },
         );
+        Ok(())
     }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum MemoryPolicyRegistration {
     Registered,
-    Unbound,
     Unsupported,
 }
+/// Registers the hard cross-identity filesystem policy when the host exposes the filesystem policy
+/// API (pin omo#15257 `registerMemoryFilesystemPolicy`).
+///
+/// Registration happens once, when the extension loads: the host composes the policies its file
+/// tools enforce when the runtime is built, before session_start, so a policy registered at bind
+/// time is not part of that composition. The policy reads the bound identity of this component's
+/// own session through `bound` on every call. With no bound identity (before the session binds,
+/// after it shut down, or a resume-conflict session, which never binds) it fails closed on memory
+/// only: both memory areas under `memory_root` are denied, since there is no own root to carve
+/// out, and everything outside them stays allowed.
 pub fn register_memory_filesystem_policy(
     api: Option<&mut dyn FilesystemPolicyRegistration>,
-    context: Option<&MemoryIdentityContext>,
+    bound: BoundContextResolver,
+    memory_root: &Path,
 ) -> std::io::Result<MemoryPolicyRegistration> {
-    let Some(context) = context else {
-        return Ok(MemoryPolicyRegistration::Unbound);
-    };
     let Some(api) = api else {
         return Ok(MemoryPolicyRegistration::Unsupported);
     };
-    api.register_filesystem_policy(build_memory_filesystem_policy(context)?);
+    api.register_filesystem_policy(build_memory_filesystem_policy(bound, memory_root)?)?;
     Ok(MemoryPolicyRegistration::Registered)
 }
 pub fn build_memory_filesystem_policy(
-    context: &MemoryIdentityContext,
+    bound: BoundContextResolver,
+    memory_root: &Path,
 ) -> std::io::Result<FilesystemPolicy> {
+    let memory_root = resolve_path(memory_root)?;
+    Ok(FilesystemPolicy {
+        bound,
+        unbound_areas: stable_roots(&[
+            memory_root.join(AGENTS_DIRNAME),
+            memory_root.join(TRANSIENT_DIRNAME),
+        ]),
+        layout: Mutex::new(None),
+    })
+}
+fn identity_layout(context: &MemoryIdentityContext) -> std::io::Result<IdentityLayout> {
     let own = resolve_path(&context.identity_paths.root)?;
     let agents = own.parent().unwrap_or(Path::new("/")).to_path_buf();
+    // A one-shot run binds a transient root; its durable root is still its own (a write-denied
+    // session must not write either).
+    let durable = resolve_path(&context.durable_root)?;
+    Ok(IdentityLayout {
+        own_roots: stable_roots(&[own, durable]),
+        agents_roots: stable_roots(&[agents]),
+    })
+}
+fn foreign_identity_roots(context: &MemoryIdentityContext) -> std::io::Result<Vec<PathBuf>> {
+    let own = resolve_path(&context.identity_paths.root)?;
+    let agents = own.parent().unwrap_or(Path::new("/"));
     let mut foreign = Vec::new();
-    match std::fs::read_dir(&agents) {
+    match std::fs::read_dir(agents) {
         Ok(entries) => {
             for entry in entries {
                 let entry = entry?;
@@ -106,37 +158,67 @@ pub fn build_memory_filesystem_policy(
         Err(error) if missing(&error) => {}
         Err(error) => return Err(error),
     }
-    // A one-shot run binds a transient root; its durable root is still its own (a write-denied
-    // session must not write either).
-    let durable = resolve_path(&context.durable_root)?;
-    Ok(FilesystemPolicy {
-        denied_roots: stable_roots(&foreign),
-        own_roots: stable_roots(&[own, durable]),
-        agents_roots: stable_roots(&[agents]),
-        context: Some(context.clone()),
-    })
+    Ok(stable_roots(&foreign))
+}
+fn cross_identity_denial(operation: FilesystemOperation, path: &Path) -> FilesystemPolicyDecision {
+    FilesystemPolicyDecision::Deny {
+        reason: format!(
+            "cross-identity memory access denied: {} {}",
+            operation.name(),
+            path.display()
+        ),
+    }
 }
 impl FilesystemPolicy {
+    /// The unbound memory areas while unbound, else the bound identity's sibling identities, read
+    /// from the filesystem at call time.
+    pub fn denied_roots(&self) -> std::io::Result<Vec<PathBuf>> {
+        match (self.bound)() {
+            None => Ok(self.unbound_areas.clone()),
+            Some(context) => foreign_identity_roots(&context),
+        }
+    }
+    fn layout_of(&self, context: &MemoryIdentityContext) -> std::io::Result<Arc<IdentityLayout>> {
+        let mut cached = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = cached.as_ref()
+            && known.root == context.identity_paths.root
+            && known.durable_root == context.durable_root
+        {
+            return Ok(known.layout.clone());
+        }
+        let layout = Arc::new(identity_layout(context)?);
+        *cached = Some(CachedLayout {
+            root: context.identity_paths.root.clone(),
+            durable_root: context.durable_root.clone(),
+            layout: layout.clone(),
+        });
+        Ok(layout)
+    }
     pub fn check(
         &self,
         operation: FilesystemOperation,
         path: &Path,
     ) -> std::io::Result<FilesystemPolicyDecision> {
         let target = resolve_path(path)?;
+        let Some(context) = (self.bound)() else {
+            // Fail closed on memory only: no own root to carve out, nothing outside is touched.
+            return Ok(
+                if self.unbound_areas.iter().any(|area| within(area, &target)) {
+                    cross_identity_denial(operation, path)
+                } else {
+                    FilesystemPolicyDecision::Allow
+                },
+            );
+        };
         if matches!(operation, FilesystemOperation::Read)
-            && let Some(ctx) = &self.context
-            && crate::project_memory_grants::is_granted_project_memory_read(ctx, &target)
+            && crate::project_memory_grants::is_granted_project_memory_read(&context, &target)
         {
             return Ok(FilesystemPolicyDecision::Allow);
         }
-        if self.own_roots.iter().any(|root| within(root, &target)) {
+        let layout = self.layout_of(&context)?;
+        if layout.own_roots.iter().any(|root| within(root, &target)) {
             // A memory-write-denied session reads its own identity root but never writes it.
-            if self
-                .context
-                .as_ref()
-                .is_some_and(|context| context.memory_write_denied)
-                && matches!(operation, FilesystemOperation::Write)
-            {
+            if context.memory_write_denied && matches!(operation, FilesystemOperation::Write) {
                 return Ok(FilesystemPolicyDecision::Deny {
                     reason: crate::write_policy::memory_write_denied_message(&format!(
                         "write {}",
@@ -146,14 +228,8 @@ impl FilesystemPolicy {
             }
             return Ok(FilesystemPolicyDecision::Allow);
         }
-        if self.agents_roots.iter().any(|root| within(root, &target)) {
-            return Ok(FilesystemPolicyDecision::Deny {
-                reason: format!(
-                    "cross-identity memory access denied: {} {}",
-                    operation.name(),
-                    path.display()
-                ),
-            });
+        if layout.agents_roots.iter().any(|root| within(root, &target)) {
+            return Ok(cross_identity_denial(operation, path));
         }
         Ok(FilesystemPolicyDecision::Allow)
     }
@@ -226,78 +302,223 @@ pub(crate) fn within(root: &Path, target: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maho_tools::filesystem_policy::FilesystemOperation as HostOperation;
     use memory_core::identity::layout::build_identity_paths;
-    #[tokio::test]
-    async fn native_api_registers_live_policy_and_denied_roots() {
-        let root = tempfile::tempdir().unwrap();
-        let identity = context(root.path());
-        let foreign = identity
-            .identity_paths
-            .root
-            .parent()
-            .unwrap()
-            .join("foreign");
-        std::fs::create_dir_all(&foreign).unwrap();
-        let registered =
-            maho_ext_api::LoadedExtension::new("memory", root.path().into(), Default::default());
-        let mut api = maho_ext_api::ExtensionApi::new(
-            registered,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        );
-        assert_eq!(
-            register_memory_filesystem_policy(Some(&mut api), Some(&identity)).unwrap(),
-            MemoryPolicyRegistration::Registered
-        );
-        let policies = &api.registered.filesystem_policies;
-        assert_eq!(policies.len(), 1);
-        assert!(
-            policies[0]
-                .denied_roots
-                .as_ref()
-                .unwrap()
-                .contains(&foreign)
-        );
-        for operation in [
-            maho_tools::filesystem_policy::FilesystemOperation::Read,
-            maho_tools::filesystem_policy::FilesystemOperation::Write,
-            maho_tools::filesystem_policy::FilesystemOperation::Enumerate,
-        ] {
-            let decision = (policies[0].check)(maho_ext_api::FilesystemPolicyRequest {
-                operation,
-                canonical_path: foreign.join("new.md"),
-                tool_name: "read".into(),
-            })
-            .await
-            .unwrap();
-            assert!(matches!(
-                decision,
-                maho_ext_api::FilesystemPolicyDecision::Deny { .. }
-            ));
-        }
-        assert_eq!(
-            (policies[0].check)(maho_ext_api::FilesystemPolicyRequest {
-                operation: maho_tools::filesystem_policy::FilesystemOperation::Read,
-                canonical_path: identity.identity_paths.repo.join("new.md"),
-                tool_name: "read".into()
-            })
-            .await
-            .unwrap(),
-            maho_ext_api::FilesystemPolicyDecision::Allow
-        );
-    }
     fn context(root: &Path) -> MemoryIdentityContext {
-        let paths = build_identity_paths(root, "own");
+        context_for(root, "own")
+    }
+    fn context_for(root: &Path, identity: &str) -> MemoryIdentityContext {
+        let paths = build_identity_paths(root, identity);
         MemoryIdentityContext::new(
-            "own".into(),
+            identity.into(),
             paths,
             crate::binding::MemorySessionBinding {
-                identity: "own".into(),
+                identity: identity.into(),
                 repo_path_hash: "hash".into(),
                 bound_at: 1.0,
             },
         )
+    }
+    /// A resolver over a slot the test rebinds, standing in for the component's session map.
+    fn slot_resolver(slot: &Arc<Mutex<Option<MemoryIdentityContext>>>) -> BoundContextResolver {
+        let slot = slot.clone();
+        Arc::new(move || slot.lock().unwrap().clone())
+    }
+    /// A policy whose session is bound to `context` for its whole life; the memory root is `root`.
+    fn bound_policy(root: &Path, context: &MemoryIdentityContext) -> FilesystemPolicy {
+        let context = context.clone();
+        build_memory_filesystem_policy(Arc::new(move || Some(context.clone())), root).unwrap()
+    }
+    fn native_api(root: &Path) -> maho_ext_api::ExtensionApi {
+        maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("memory", root.into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+    }
+    async fn host_check(
+        policy: &maho_ext_api::FilesystemPolicy,
+        operation: HostOperation,
+        path: PathBuf,
+    ) -> maho_ext_api::FilesystemPolicyDecision {
+        (policy.check)(maho_ext_api::FilesystemPolicyRequest {
+            operation,
+            canonical_path: path,
+            tool_name: "read".into(),
+        })
+        .await
+        .unwrap()
+    }
+    #[tokio::test]
+    async fn policy_registered_before_bind_denies_memory_then_carves_out_the_bound_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = context(root.path());
+        let agents = root.path().join(AGENTS_DIRNAME);
+        let transient = root.path().join(TRANSIENT_DIRNAME);
+        let foreign = agents.join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        let slot = Arc::new(Mutex::new(None));
+        let mut api = native_api(root.path());
+        // Load time: no session has bound yet.
+        assert_eq!(
+            register_memory_filesystem_policy(Some(&mut api), slot_resolver(&slot), root.path())
+                .unwrap(),
+            MemoryPolicyRegistration::Registered
+        );
+        let policies = api.registered.filesystem_policies.clone();
+        assert_eq!(policies.len(), 1);
+        let metadata = policies[0].denied_roots.clone().unwrap();
+        assert!(metadata.contains(&agents));
+        assert!(metadata.contains(&transient));
+        let own_file = identity.identity_paths.repo.join("system/persona.md");
+        let foreign_file = foreign.join("repo/system/persona.md");
+        let transient_file = transient.join("run-1/agents/own/repo/notes.md");
+        for operation in [
+            HostOperation::Read,
+            HostOperation::Write,
+            HostOperation::Enumerate,
+        ] {
+            for path in [&own_file, &foreign_file, &transient_file, &agents] {
+                assert!(matches!(
+                    host_check(&policies[0], operation, path.clone()).await,
+                    maho_ext_api::FilesystemPolicyDecision::Deny { .. }
+                ));
+            }
+            for path in [root.path().join("outside.md"), root.path().to_path_buf()] {
+                assert_eq!(
+                    host_check(&policies[0], operation, path).await,
+                    maho_ext_api::FilesystemPolicyDecision::Allow
+                );
+            }
+        }
+        // The session binds after registration: the same policy now judges by that identity.
+        *slot.lock().unwrap() = Some(identity.clone());
+        assert_eq!(api.registered.filesystem_policies.len(), 1);
+        assert_eq!(
+            host_check(&policies[0], HostOperation::Read, own_file.clone()).await,
+            maho_ext_api::FilesystemPolicyDecision::Allow
+        );
+        assert_eq!(
+            host_check(
+                &policies[0],
+                HostOperation::Write,
+                identity.identity_paths.worktrees.join("run/new.md")
+            )
+            .await,
+            maho_ext_api::FilesystemPolicyDecision::Allow
+        );
+        for operation in [
+            HostOperation::Read,
+            HostOperation::Write,
+            HostOperation::Enumerate,
+        ] {
+            assert_eq!(
+                host_check(&policies[0], operation, foreign_file.clone()).await,
+                maho_ext_api::FilesystemPolicyDecision::Deny {
+                    reason: format!(
+                        "cross-identity memory access denied: {} {}",
+                        FilesystemOperation::from_host(operation).name(),
+                        foreign_file.display()
+                    )
+                }
+            );
+        }
+        // The session shut down: memory is denied again until the next bind.
+        *slot.lock().unwrap() = None;
+        assert!(matches!(
+            host_check(&policies[0], HostOperation::Read, own_file).await,
+            maho_ext_api::FilesystemPolicyDecision::Deny { .. }
+        ));
+    }
+    impl FilesystemOperation {
+        fn from_host(operation: HostOperation) -> Self {
+            match operation {
+                HostOperation::Read => Self::Read,
+                HostOperation::Enumerate => Self::Enumerate,
+                HostOperation::Write => Self::Write,
+            }
+        }
+    }
+    #[test]
+    fn unbound_policy_denies_both_memory_areas_and_allows_everything_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let own = context(root.path());
+        let policy = build_memory_filesystem_policy(Arc::new(|| None), root.path()).unwrap();
+        let agents = root.path().join(AGENTS_DIRNAME);
+        let transient_file = root
+            .path()
+            .join(TRANSIENT_DIRNAME)
+            .join("run-1/agents/own/repo/notes.md");
+        for (operation, path) in [
+            (
+                FilesystemOperation::Read,
+                agents.join("foreign/repo/persona.md"),
+            ),
+            (
+                FilesystemOperation::Write,
+                agents.join("foreign/repo/persona.md"),
+            ),
+            (
+                FilesystemOperation::Read,
+                own.identity_paths.repo.join("persona.md"),
+            ),
+            (FilesystemOperation::Enumerate, agents.clone()),
+            (FilesystemOperation::Read, transient_file),
+        ] {
+            assert_eq!(
+                policy.check(operation, &path).unwrap(),
+                cross_identity_denial(operation, &path)
+            );
+        }
+        assert_eq!(
+            policy
+                .check(FilesystemOperation::Read, &root.path().join("outside.md"))
+                .unwrap(),
+            FilesystemPolicyDecision::Allow
+        );
+        assert_eq!(
+            policy
+                .check(FilesystemOperation::Enumerate, root.path())
+                .unwrap(),
+            FilesystemPolicyDecision::Allow
+        );
+        assert!(policy.denied_roots().unwrap().contains(&agents));
+    }
+    #[test]
+    fn rebinding_to_another_identity_moves_the_carve_out() {
+        let root = tempfile::tempdir().unwrap();
+        let first = context_for(root.path(), "first");
+        let second = context_for(root.path(), "second");
+        let slot = Arc::new(Mutex::new(Some(first.clone())));
+        let policy = build_memory_filesystem_policy(slot_resolver(&slot), root.path()).unwrap();
+        let first_file = first.identity_paths.repo.join("persona.md");
+        let second_file = second.identity_paths.repo.join("persona.md");
+        assert_eq!(
+            policy
+                .check(FilesystemOperation::Read, &first_file)
+                .unwrap(),
+            FilesystemPolicyDecision::Allow
+        );
+        assert!(matches!(
+            policy
+                .check(FilesystemOperation::Read, &second_file)
+                .unwrap(),
+            FilesystemPolicyDecision::Deny { .. }
+        ));
+        *slot.lock().unwrap() = Some(second);
+        assert!(matches!(
+            policy
+                .check(FilesystemOperation::Read, &first_file)
+                .unwrap(),
+            FilesystemPolicyDecision::Deny { .. }
+        ));
+        assert_eq!(
+            policy
+                .check(FilesystemOperation::Read, &second_file)
+                .unwrap(),
+            FilesystemPolicyDecision::Allow
+        );
     }
     #[test]
     fn foreign_read_write_have_stable_reasons() {
@@ -309,7 +530,7 @@ mod tests {
             .parent()
             .unwrap()
             .join("foreign/repo/persona.md");
-        let policy = build_memory_filesystem_policy(&context).unwrap();
+        let policy = bound_policy(root.path(), &context);
         for operation in [FilesystemOperation::Read, FilesystemOperation::Write] {
             assert_eq!(
                 policy.check(operation, &foreign).unwrap(),
@@ -327,7 +548,7 @@ mod tests {
     fn enumeration_of_agents_and_foreign_root_denied() {
         let root = tempfile::tempdir().unwrap();
         let context = context(root.path());
-        let policy = build_memory_filesystem_policy(&context).unwrap();
+        let policy = bound_policy(root.path(), &context);
         let agents = context.identity_paths.root.parent().unwrap();
         for path in [agents.to_path_buf(), agents.join("foreign")] {
             assert!(matches!(
@@ -340,7 +561,7 @@ mod tests {
     fn own_repo_and_worktree_operations_allowed() {
         let root = tempfile::tempdir().unwrap();
         let context = context(root.path());
-        let policy = build_memory_filesystem_policy(&context).unwrap();
+        let policy = bound_policy(root.path(), &context);
         for (operation, path) in [
             (
                 FilesystemOperation::Read,
@@ -350,7 +571,10 @@ mod tests {
                 FilesystemOperation::Write,
                 context.identity_paths.worktrees.join("run/new.md"),
             ),
-            (FilesystemOperation::Enumerate, context.identity_paths.root),
+            (
+                FilesystemOperation::Enumerate,
+                context.identity_paths.root.clone(),
+            ),
         ] {
             assert_eq!(
                 policy.check(operation, &path).unwrap(),
@@ -362,7 +586,7 @@ mod tests {
     fn outside_agents_path_allowed() {
         let root = tempfile::tempdir().unwrap();
         let context = context(root.path());
-        let policy = build_memory_filesystem_policy(&context).unwrap();
+        let policy = bound_policy(root.path(), &context);
         assert_eq!(
             policy
                 .check(FilesystemOperation::Read, &root.path().join("outside.md"))
@@ -374,7 +598,7 @@ mod tests {
     fn write_denied_session_reads_but_never_writes_its_own_root() {
         let root = tempfile::tempdir().unwrap();
         let context = context(root.path()).with_memory_write_denied(true);
-        let policy = build_memory_filesystem_policy(&context).unwrap();
+        let policy = bound_policy(root.path(), &context);
         for path in [
             context.identity_paths.repo.join("system/persona.md"),
             context.identity_paths.worktrees.join("run/new.md"),
@@ -400,7 +624,7 @@ mod tests {
     fn sibling_created_after_registration_is_denied() {
         let root = tempfile::tempdir().unwrap();
         let context = context(root.path());
-        let policy = build_memory_filesystem_policy(&context).unwrap();
+        let policy = bound_policy(root.path(), &context);
         let sibling = context
             .identity_paths
             .root
@@ -420,29 +644,15 @@ mod tests {
         ));
     }
     #[test]
-    fn unbound_native_api_registers_no_policy() {
-        let root = tempfile::tempdir().unwrap();
-        let mut api = maho_ext_api::ExtensionApi::new(
-            maho_ext_api::LoadedExtension::new("memory", root.path().into(), Default::default()),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        );
-        assert_eq!(
-            register_memory_filesystem_policy(Some(&mut api), None).unwrap(),
-            MemoryPolicyRegistration::Unbound
-        );
-        assert!(api.registered.filesystem_policies.is_empty());
-    }
-    #[test]
     fn foreign_and_new_sibling_denied_own_and_outside_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let context = context(dir.path());
         let agents = context.identity_paths.root.parent().unwrap();
         std::fs::create_dir_all(agents.join("foreign")).unwrap();
-        let policy = build_memory_filesystem_policy(&context).unwrap();
-        assert!(policy.denied_roots.contains(&agents.join("foreign")));
-        assert!(!policy.denied_roots.contains(&context.identity_paths.root));
+        let policy = bound_policy(dir.path(), &context);
+        let denied_roots = policy.denied_roots().unwrap();
+        assert!(denied_roots.contains(&agents.join("foreign")));
+        assert!(!denied_roots.contains(&context.identity_paths.root));
         for operation in [
             FilesystemOperation::Read,
             FilesystemOperation::Write,
@@ -471,14 +681,20 @@ mod tests {
         }
     }
     #[test]
-    fn registration_unbound_and_unsupported() {
-        assert_eq!(
-            register_memory_filesystem_policy(None, None).unwrap(),
-            MemoryPolicyRegistration::Unbound
-        );
+    fn registration_without_the_policy_api_is_unsupported_bound_or_not() {
         let dir = tempfile::tempdir().unwrap();
+        let bound = context(dir.path());
         assert_eq!(
-            register_memory_filesystem_policy(None, Some(&context(dir.path()))).unwrap(),
+            register_memory_filesystem_policy(None, Arc::new(|| None), dir.path()).unwrap(),
+            MemoryPolicyRegistration::Unsupported
+        );
+        assert_eq!(
+            register_memory_filesystem_policy(
+                None,
+                Arc::new(move || Some(bound.clone())),
+                dir.path()
+            )
+            .unwrap(),
             MemoryPolicyRegistration::Unsupported
         );
     }
@@ -491,7 +707,7 @@ mod tests {
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         let context = context(&alias);
-        let policy = build_memory_filesystem_policy(&context).unwrap();
+        let policy = bound_policy(&alias, &context);
         let own = context.identity_paths.root.strip_prefix(&alias).unwrap();
         assert_eq!(
             policy
@@ -512,5 +728,54 @@ mod tests {
                 .unwrap(),
             FilesystemPolicyDecision::Deny { .. }
         ));
+    }
+    /// omo#15341: the host canonicalises request paths with `std::fs::canonicalize`, which on Windows
+    /// is the native GetFinalPathNameByHandleW resolution and expands 8.3 short names (a runner's
+    /// TEMP is `C:\Users\RUNNER~1\...`). The roots come from the same call, so a memory root given in
+    /// its lexical (possibly short, possibly symlinked) form still contains the canonical target.
+    #[test]
+    fn unbound_areas_contain_targets_under_the_canonical_memory_root() {
+        let root = tempfile::tempdir().unwrap();
+        let policy = build_memory_filesystem_policy(Arc::new(|| None), root.path()).unwrap();
+        let canonical = std::fs::canonicalize(root.path()).unwrap();
+        for area in [AGENTS_DIRNAME, TRANSIENT_DIRNAME] {
+            let target = canonical.join(area).join("own").join("repo").join("new.md");
+            assert!(matches!(
+                policy.check(FilesystemOperation::Read, &target).unwrap(),
+                FilesystemPolicyDecision::Deny { .. }
+            ));
+        }
+        assert_eq!(
+            policy
+                .check(FilesystemOperation::Read, &canonical.join("outside.md"))
+                .unwrap(),
+            FilesystemPolicyDecision::Allow
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unbound_areas_under_a_symlinked_memory_root_match_canonical_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let policy = build_memory_filesystem_policy(Arc::new(|| None), &alias).unwrap();
+        for path in [
+            real.join(AGENTS_DIRNAME).join("own/repo/new.md"),
+            real.join(TRANSIENT_DIRNAME)
+                .join("run/agents/own/repo/new.md"),
+        ] {
+            assert!(matches!(
+                policy.check(FilesystemOperation::Read, &path).unwrap(),
+                FilesystemPolicyDecision::Deny { .. }
+            ));
+        }
+        assert_eq!(
+            policy
+                .check(FilesystemOperation::Read, &real.join("outside.md"))
+                .unwrap(),
+            FilesystemPolicyDecision::Allow
+        );
     }
 }

@@ -5,6 +5,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use serde_json::Value;
@@ -53,6 +54,62 @@ fn read_raw_entries_prepared(file: File, prepare: &mut dyn FnMut(&mut Value)) ->
         }
     }
     entries
+}
+
+/// Line bytes of one page of `visit_session_entry_pages` when a whole-history read walks a session file.
+pub(crate) const SESSION_ENTRY_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads a session file in pages instead of whole (senpi#3968, senpi#7775): each page holds the entries of whole lines
+/// totalling at most `page_bytes` bytes (a longer line is a page of its own), handed to `visit` in file order, header
+/// included, so a read of a long session never holds every parsed entry at once. `visit` returns `Break` to stop
+/// reading. Accepts what `load_entries_from_file` accepts: a file whose first parsed line is not a session header
+/// yields no page, and a line that does not parse (a torn final line) is skipped. Returns whether the file is a session.
+pub(crate) fn visit_session_entry_pages(
+    file_path: &str,
+    page_bytes: usize,
+    visit: &mut dyn FnMut(Vec<Value>) -> ControlFlow<()>,
+) -> bool {
+    let resolved = normalize_path(file_path, &PathInputOptions::default());
+    let Ok(file) = File::open(&resolved) else {
+        return false;
+    };
+    let mut reader = BufReader::with_capacity(SESSION_READ_BUFFER_SIZE, file);
+    let mut page: Vec<Value> = Vec::new();
+    let mut page_len = 0usize;
+    let mut is_session = false;
+    let mut buffer: Vec<u8> = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buffer);
+                let Some(entry) = crate::session_manager::parse_session_entry_line(
+                    line.trim_end_matches(['\n', '\r']),
+                ) else {
+                    continue;
+                };
+                if !is_session {
+                    if !is_header(&entry) {
+                        return false;
+                    }
+                    is_session = true;
+                }
+                if !page.is_empty() && page_len + buffer.len() > page_bytes {
+                    page_len = 0;
+                    if visit(std::mem::take(&mut page)).is_break() {
+                        return true;
+                    }
+                }
+                page_len += buffer.len();
+                page.push(entry);
+            }
+        }
+    }
+    if !page.is_empty() {
+        let _ = visit(page);
+    }
+    is_session
 }
 
 fn read_raw_entries_from_file(file_path: &str) -> Vec<Value> {
@@ -331,6 +388,125 @@ mod tests {
                 .expect("repair"),
             None
         );
+    }
+
+    fn long_session(dir: &Path) -> (std::path::PathBuf, Vec<usize>) {
+        let mut content = String::from("{\"type\":\"session\",\"id\":\"s\"}\n");
+        let mut line_bytes = vec![content.len()];
+        for index in 0..40 {
+            let line = serde_json::json!({
+                "type": "message",
+                "id": format!("e{index}"),
+                "parentId": null,
+                "body": "x".repeat(index * 7 % 50),
+            })
+            .to_string()
+                + "\n";
+            line_bytes.push(line.len());
+            content.push_str(&line);
+        }
+        (write(dir, "long.jsonl", &content), line_bytes)
+    }
+
+    fn ids(entries: &[Value]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_long_session_is_read_in_bounded_pages_without_losing_or_repeating_an_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, line_bytes) = long_session(dir.path());
+        let path = path.to_string_lossy().into_owned();
+        let whole = crate::session_manager::load_entries_from_file(&path);
+        let longest = line_bytes.iter().copied().max().unwrap_or_default();
+        for page_bytes in [1, 100, longest, longest + 1, 1000, usize::MAX] {
+            let mut pages: Vec<Vec<Value>> = Vec::new();
+            let is_session = visit_session_entry_pages(&path, page_bytes, &mut |page| {
+                pages.push(page);
+                ControlFlow::Continue(())
+            });
+            assert!(is_session);
+            let mut line = 0;
+            for page in &pages {
+                assert!(!page.is_empty());
+                let bytes: usize = line_bytes[line..line + page.len()].iter().sum();
+                assert!(
+                    page.len() == 1 || bytes <= page_bytes,
+                    "a page of {} lines holds {bytes} bytes over {page_bytes}",
+                    page.len()
+                );
+                line += page.len();
+            }
+            assert_eq!(pages.concat(), whole, "pages of {page_bytes} bytes");
+            assert_eq!(ids(&whole).len(), 41);
+        }
+        let mut single = 0;
+        visit_session_entry_pages(&path, longest, &mut |_| {
+            single += 1;
+            ControlFlow::Continue(())
+        });
+        assert!(single > 1, "a long session spans several pages");
+    }
+
+    #[test]
+    fn a_paged_read_stops_at_the_page_its_visitor_breaks_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, _) = long_session(dir.path());
+        let mut seen: Vec<Value> = Vec::new();
+        visit_session_entry_pages(&path.to_string_lossy(), 1, &mut |page| {
+            seen.extend(page);
+            if seen.len() == 3 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert_eq!(ids(&seen), vec!["s", "e0", "e1"]);
+    }
+
+    #[test]
+    fn a_paged_read_skips_a_torn_final_line_and_refuses_a_headerless_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let torn = write(
+            dir.path(),
+            "torn.jsonl",
+            "{\"type\":\"session\",\"id\":\"s\"}\n{\"type\":\"message\",\"id\":\"a\"}\n{\"type\":\"mess",
+        );
+        let mut seen: Vec<Value> = Vec::new();
+        assert!(visit_session_entry_pages(
+            &torn.to_string_lossy(),
+            1,
+            &mut |page| {
+                seen.extend(page);
+                ControlFlow::Continue(())
+            }
+        ));
+        assert_eq!(ids(&seen), vec!["s", "a"]);
+
+        let headerless = write(
+            dir.path(),
+            "headerless.jsonl",
+            "{\"type\":\"message\",\"id\":\"a\"}\n{\"type\":\"session\",\"id\":\"s\"}\n",
+        );
+        let mut pages = 0;
+        let mut count = |_: Vec<Value>| -> ControlFlow<()> {
+            pages += 1;
+            ControlFlow::Continue(())
+        };
+        assert!(!visit_session_entry_pages(
+            &headerless.to_string_lossy(),
+            usize::MAX,
+            &mut count
+        ));
+        assert!(!visit_session_entry_pages(
+            &dir.path().join("missing.jsonl").to_string_lossy(),
+            usize::MAX,
+            &mut count
+        ));
+        assert_eq!(pages, 0);
     }
 
     #[tokio::test]

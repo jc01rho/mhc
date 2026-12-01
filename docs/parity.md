@@ -45,12 +45,12 @@ are what the delivery work established, and each one is enforced at the cited li
    the same way: `DeliveryOutcome::Delivered` inserts the id into `notified`, while `Indeterminate`
    is kept as delivered and never resent, because a duplicate announcement is worse than none
    (`crates/builtins/maho-ext-terminal/src/notify.rs:200-235`).
-2. **A failed settle rolls back and retries; a spent wake budget is not refunded.** `rollback`
+2. **A failed settle rolls back and retries; it never extends the wake streak.** `rollback`
    re-queues the lines and gives back the pacing token and rate-limit stamp
    (`crates/builtins/maho-ext-terminal/src/monitor_notify.rs:718`), so the next pass retries the same
-   wake. The wake-budget pause is applied by the commit hook, which only runs for a committed wake
-   (`crates/builtins/maho-ext-terminal/src/monitor_notify.rs:301`), so a refused or dropped wake
-   never costs a monitored session its budget.
+   wake. Both `rollback` and the failed-settle undo also restore the session-wide wake streak
+   (`crates/builtins/maho-ext-terminal/src/monitor_wake_streak.rs`), so a refused or dropped wake
+   never slows a monitored session's later wakes. A busy watch is paced, never muted (senpi#7685).
 3. **Producers must handle a refused enqueue.** A coordinator that refuses an enqueue returns it to
    the caller, and each producer owns the refusal: `dag_wake` keeps the injection buffered and
    replays it on the next session start (`crates/omo/components/maho-omo-task/src/dag_wake.rs:267`),

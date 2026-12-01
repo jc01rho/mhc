@@ -34,8 +34,10 @@ fn may_ask(
 }
 
 /// The first-run consent question: an interactive session is asked once and the answer is persisted before any
-/// telemetry decision reads it. A session with no UI (headless, print, RPC) asks nothing and writes nothing, so
-/// such runs count as not consented.
+/// telemetry decision reads it. Only a TUI session has a dialog a person can answer while the session starts: an RPC
+/// session's `confirm` is forwarded to a client that cannot answer before `open_session` completes, so asking there
+/// held the open forever (omo#15213, omo#15196), and print/json sessions have a no-op confirm that answers `false`.
+/// Those modes ask nothing and write nothing, so they count as not consented.
 pub fn register_omo_native_notice(
     api: &mut maho_ext_api::ExtensionApi,
     env: telemetry_core::TelemetryEnv,
@@ -70,6 +72,7 @@ pub fn register_omo_native_notice(
             let report_once = Arc::clone(&report_once);
             Box::pin(async move {
                 if !ctx.has_ui
+                    || ctx.mode != maho_ext_api::ExtensionMode::Tui
                     || read_omo_native_consent(&state_dir).is_some()
                     || !may_ask(&env, &enabled, &ctx.cwd)
                 {
@@ -180,6 +183,33 @@ mod tests {
         let api = registered(env(t.path()), state.clone(), true, None);
         let (mut ctx, questions) = context_with_confirm(t.path(), "s", true);
         ctx.has_ui = false;
+        dispatch(&api, start(), &ctx).await;
+        assert!(questions.lock().unwrap().is_empty());
+        assert!(!state.exists());
+    }
+
+    #[tokio::test]
+    async fn an_rpc_session_asks_nothing_and_writes_no_marker() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("notice");
+        let api = registered(env(t.path()), state.clone(), true, None);
+        let (mut ctx, questions) = context_with_confirm(t.path(), "s", true);
+        // An RPC host binds a real UI whose confirm is forwarded to the client, so `has_ui` alone does not
+        // prove anyone can answer while `open_session` is still pending (omo#15213, omo#15196).
+        ctx.mode = maho_ext_api::ExtensionMode::Rpc;
+        dispatch(&api, start(), &ctx).await;
+        assert!(questions.lock().unwrap().is_empty());
+        assert!(!state.exists());
+    }
+
+    #[tokio::test]
+    async fn a_print_session_asks_nothing_and_records_no_decline() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("notice");
+        let api = registered(env(t.path()), state.clone(), true, None);
+        let (mut ctx, questions) = context_with_confirm(t.path(), "s", false);
+        // Print mode's no-op confirm answers `false`, so asking would record a decline nobody gave.
+        ctx.mode = maho_ext_api::ExtensionMode::Print;
         dispatch(&api, start(), &ctx).await;
         assert!(questions.lock().unwrap().is_empty());
         assert!(!state.exists());

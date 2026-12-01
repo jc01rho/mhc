@@ -78,7 +78,7 @@ mhc adaptations listed above are kept.
 
 Docs follow `code-yeongyu/lazycodex` @ `ebf7c57` (2026-11-26, "sync Codex marketplace v5.1.84"; MIT), which
 carries omo `a160f55ea5`, `9ae70c3e1a`, `9bdd640262` and `3dda9ef757`. The engine runtime moved with them:
-`manifest.json` `browserRuntime` pins omowright v0.3.4 (`d3b1a5d3c4`), the release omo v5.1.84 resolves.
+`manifest.json` `browserRuntime` pins omowright v0.3.13 (`4335cea0c5`), the release omo v5.1.90 resolves.
 Manifest sources keep their clean-room label; the bytes below are what changed.
 
 | File | Notes |
