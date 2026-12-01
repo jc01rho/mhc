@@ -117,10 +117,7 @@ fn exceeds_check_limit(content: &str) -> bool {
 }
 
 fn extension_of(path: &str) -> String {
-    let name = path
-        .rsplit(|separator| separator == '/' || separator == '\\')
-        .next()
-        .unwrap_or(path);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     match name.rfind('.') {
         Some(dot) if dot > 0 => name[dot + 1..].to_lowercase(),
         _ => String::new(),
