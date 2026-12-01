@@ -1297,7 +1297,6 @@ impl Extension for TerminalExtension {
                     });
                     let spill_monitors = monitors.clone();
                     let spill_ctx = ctx.clone();
-                    let commit_monitors = monitors.clone();
                     let warned = Mutex::new(std::collections::BTreeSet::<String>::new());
                     let spill: crate::monitor_overflow::MonitorSpill =
                         Box::new(move |id, lines| {
@@ -1316,8 +1315,6 @@ impl Extension for TerminalExtension {
                                 // than dropping it; the unavailable gate disposes the queue.
                                 return Err("terminal notifications are disabled".to_owned());
                             };
-                            let force_wake = !injection.pause_ids.is_empty();
-                            let pause_ids = injection.pause_ids;
                             let receipt = sender
                                 .send_message_with_receipt(
                                     CustomMessage {
@@ -1333,7 +1330,6 @@ impl Extension for TerminalExtension {
                                         deliver_as: Some(
                                             if delivery_mode
                                                 == crate::notify::NotificationDelivery::Steer
-                                                || force_wake
                                             {
                                                 DeliverAs::Steer
                                             } else {
@@ -1343,22 +1339,12 @@ impl Extension for TerminalExtension {
                                     },
                                 )
                                 .map_err(|error| error.to_string())?;
-                            // The pause is spent by the commit hook, not here: a wake the host
-                            // refused or dropped must not cost a monitored session its budget.
                             Ok(crate::monitor_notify::MonitorAdmission {
                                 receipt: Some(receipt),
-                                pause_ids,
                             })
                         }),
-                        Some(Arc::new(move |pause_ids: &[String]| {
-                            if pause_ids.is_empty() {
-                                return;
-                            }
-                            commit_monitors
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .pause(pause_ids);
-                        })),
+                        // A busy watch is paced, never muted (senpi#7685): no commit-time pause.
+                        None,
                     );
                     *notifier
                         .lock()
