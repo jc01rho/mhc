@@ -21,7 +21,7 @@ pub use maho_tools::filesystem_policy::FilesystemOperation;
 pub use maho_tools::tool_definition_wrapper::wrap_tool_definition;
 pub use maho_tools::{
     FilesystemPolicy, FilesystemPolicyChecker, FilesystemPolicyDecision, FilesystemPolicyRequest,
-    KernelPrelude, ToolContext, ToolDefinition,
+    KernelPrelude, ToolContext, ToolDefinition, WalkEntryCheck, WalkPruneCheck,
 };
 pub use maho_tools::{
     bash::BashToolInput, edit::EditToolInput, find::FindToolInput, grep::index::GrepToolInput,

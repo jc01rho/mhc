@@ -28,6 +28,8 @@ async fn sdk_file_tools_consult_registered_extension_filesystem_policy() {
                         })
                     }),
                     denied_roots: None,
+                    prunes_below: None,
+                    excludes_entry: None,
                 });
                 Ok(())
             })

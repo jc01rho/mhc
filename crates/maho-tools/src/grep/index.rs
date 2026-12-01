@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
@@ -49,6 +49,9 @@ pub struct GrepToolInput {
 #[derive(Clone, Default)]
 pub struct GrepToolOptions {
     pub filesystem_policy: Option<FilesystemPolicyChecker>,
+    /// The registered policies' walk-entry judgement (senpi#7687): files and directories below the
+    /// searched roots that it excludes are left out of every result.
+    pub walk_policy: Option<FilesystemWalkPolicy>,
 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,15 +108,51 @@ fn scan_value(scan: &GrepEngineResult) -> Value {
         "warnings":scan.warnings.iter().map(|w| json!({"path":w.path,"code":w.code,"message":w.message})).collect::<Vec<_>>(),
         "timedOut":scan.timed_out,"elapsedMs":scan.elapsed_ms,"effectivePattern":scan.effective_pattern,"patternKind":scan.pattern_kind,"regexEngine":scan.regex_engine})
 }
+/// Leave out every file, row and warning a walk-entry policy excludes (senpi#7687), and the counts they
+/// made up. Engine paths are display paths relative to `cwd`.
+fn retain_walked(
+    result: &mut GrepEngineResult,
+    walk: &WalkEntryFilter,
+    roots: &[PathBuf],
+    cwd: &Path,
+) {
+    let excluded =
+        |display: &str| walk.excludes_below_any(roots, &lexical_walk_path(&cwd.join(display)));
+    let mut removed_counted = 0u32;
+    let files_before = result.file_counts.len();
+    result.file_counts.retain(|file| {
+        let keep = !excluded(&file.path);
+        if !keep {
+            removed_counted = removed_counted.saturating_add(file.count.unwrap_or(0));
+        }
+        keep
+    });
+    let removed_files = files_before - result.file_counts.len();
+    let rows_before = result.matches.iter().filter(|row| !row.is_context).count();
+    result.matches.retain(|row| !excluded(&row.path));
+    let removed_rows = rows_before - result.matches.iter().filter(|row| !row.is_context).count();
+    result
+        .warnings
+        .retain(|warning| warning.path.as_deref().is_none_or(|path| !excluded(path)));
+    result.counts.files = result
+        .counts
+        .files
+        .saturating_sub(u32::try_from(removed_files).unwrap_or(u32::MAX));
+    if let Some(matches) = result.counts.matches.as_mut() {
+        let removed = removed_counted.max(u32::try_from(removed_rows).unwrap_or(u32::MAX));
+        *matches = matches.saturating_sub(removed);
+    }
+}
 /// `Number.isInteger`.
 fn is_integer(value: f64) -> bool {
     value.is_finite() && value.fract() == 0.0
 }
 pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> ToolDefinition {
-    let server_pinned = options.filesystem_policy.is_some();
+    let server_pinned = options.filesystem_policy.is_some() || options.walk_policy.is_some();
     let execute: ToolExecutor = Arc::new(move |call| {
         let cwd = cwd.clone();
         let policy = options.filesystem_policy.clone();
+        let walk_policy = options.walk_policy.clone();
         Box::pin(async move {
             let started = Instant::now();
             let input: GrepToolInput = serde_json::from_value(call.params)?;
@@ -203,6 +242,13 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
                 )));
             }
             single_file &= paths.len() == 1;
+            // Deny rules reach every entry the search walks, not only the roots it was called with.
+            let roots: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            let walk = if single_file {
+                None
+            } else {
+                resolve_walk_entry_filter(walk_policy.as_ref(), &roots, "grep").await?
+            };
             let skip = if single_file { 0 } else { requested_skip };
             let page_size = limit.min(20);
             let cap = if single_file { 200 } else { 20 };
@@ -243,10 +289,16 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
             if !single_file {
                 let mut first = request.clone();
                 first.mode = Some(GrepMode::Files);
-                first.max_count = Some(skip.saturating_add(page_size).saturating_add(1));
-                let result = search_pattern(first, &call.signal)
+                // Excluded files would take page slots, so a filtered walk lists every match first.
+                first.max_count = walk
+                    .is_none()
+                    .then_some(skip.saturating_add(page_size).saturating_add(1));
+                let mut result = search_pattern(first, &call.signal)
                     .await
                     .map_err(|e| ToolError::Message(e.to_string()))?;
+                if let Some(walk) = &walk {
+                    retain_walked(&mut result, walk, &roots, &cwd);
+                }
                 selected = result
                     .file_counts
                     .iter()
@@ -286,9 +338,13 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
                 second.timeout_ms = Some(input.timeout_ms.unwrap_or(30000).saturating_sub(
                     u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
                 ));
-                search_pattern(second, &call.signal)
+                let mut result = search_pattern(second, &call.signal)
                     .await
-                    .map_err(|e| ToolError::Message(e.to_string()))?
+                    .map_err(|e| ToolError::Message(e.to_string()))?;
+                if let Some(walk) = &walk {
+                    retain_walked(&mut result, walk, &roots, &cwd);
+                }
+                result
             };
             let mut matches = Vec::new();
             let mut file_matches = Vec::new();

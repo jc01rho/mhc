@@ -152,6 +152,21 @@ pub fn built_in_tools_options(
 ) -> maho_tools::index::ToolsOptions {
     use std::sync::Arc;
     let bash_session = session.clone();
+    // senpi#7687: the same registered policies judge every entry grep, find, glob and ls walk.
+    let walk_session = session.clone();
+    let walk_policy: maho_tools::filesystem_policy::FilesystemWalkPolicy =
+        Arc::new(move |roots, tool| {
+            let session = walk_session();
+            Box::pin(async move {
+                let policies = match session {
+                    Some(session) => session.filesystem_policies().await,
+                    None => Vec::new(),
+                };
+                Ok(maho_tools::filesystem_policy::compose_walk_entry_filter(
+                    &policies, &roots, &tool,
+                ))
+            })
+        });
     let filesystem_policy: maho_tools::FilesystemPolicyChecker = Arc::new(move |request| {
         let session = session();
         Box::pin(async move {
@@ -206,17 +221,21 @@ pub fn built_in_tools_options(
         },
         grep: maho_tools::grep::index::GrepToolOptions {
             filesystem_policy: Some(filesystem_policy.clone()),
+            walk_policy: Some(walk_policy.clone()),
         },
         find: maho_tools::find::FindToolOptions {
             filesystem_policy: Some(filesystem_policy.clone()),
+            walk_policy: Some(walk_policy.clone()),
             ..Default::default()
         },
         glob: maho_tools::find::FindToolOptions {
             filesystem_policy: Some(filesystem_policy.clone()),
+            walk_policy: Some(walk_policy.clone()),
             ..Default::default()
         },
         ls: maho_tools::ls::LsToolOptions {
             filesystem_policy: Some(filesystem_policy),
+            walk_policy: Some(walk_policy),
             ..Default::default()
         },
     }
