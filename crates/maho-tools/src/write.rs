@@ -1,6 +1,7 @@
 use crate::{
     definition::*,
     filesystem_policy::{FilesystemOperation, FilesystemPolicyChecker, check_filesystem_policy},
+    syntax_check::{SyntaxChecker, parse_break_warning, with_parse_break_warning},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -52,6 +53,21 @@ pub fn create_write_details(
         WriteBaseline::Unavailable => None,
     }
 }
+/// The parse-break warning for a write over `baseline`; none when the content before the write is unknown.
+pub async fn write_parse_break_warning(
+    checker: &SyntaxChecker,
+    path: &str,
+    baseline: &WriteBaseline,
+    content: &str,
+) -> Option<String> {
+    match baseline {
+        WriteBaseline::Missing => parse_break_warning(checker, path, None, content).await,
+        WriteBaseline::Present { content: before } => {
+            parse_break_warning(checker, path, Some(before.as_str()), content).await
+        }
+        WriteBaseline::Unavailable => None,
+    }
+}
 pub trait WriteOperations: Send + Sync {
     fn write_file<'a>(&'a self, path: &'a Path, content: &'a str) -> ToolFuture<'a, ()>;
     fn mkdir<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()>;
@@ -77,6 +93,8 @@ impl WriteOperations for LocalWriteOperations {
 pub struct WriteToolOptions {
     pub operations: Option<Arc<dyn WriteOperations>>,
     pub filesystem_policy: Option<FilesystemPolicyChecker>,
+    /// Parse check behind the parse-break warning (senpi#7234). Default: [`SyntaxChecker::local`].
+    pub syntax_checker: Option<SyntaxChecker>,
 }
 #[derive(Deserialize)]
 pub struct WriteToolInput {
@@ -90,10 +108,12 @@ pub fn create_write_tool_definition(cwd: PathBuf, options: WriteToolOptions) -> 
         .operations
         .unwrap_or_else(|| Arc::new(LocalWriteOperations));
     let policy = options.filesystem_policy;
+    let checker = options.syntax_checker.unwrap_or_else(SyntaxChecker::local);
     let execute: ToolExecutor = Arc::new(move |call| {
         let cwd = cwd.clone();
         let ops = Arc::clone(&ops);
         let policy = policy.clone();
+        let checker = checker.clone();
         Box::pin(async move {
             let input: WriteToolInput = serde_json::from_value(call.params)?;
             let path = crate::path_utils::resolve_to_cwd(
@@ -117,10 +137,12 @@ pub fn create_write_tool_definition(cwd: PathBuf, options: WriteToolOptions) -> 
             call.signal.check()?;
             ops.write_file(&path, &input.content).await?;
             call.signal.check()?;
+            let warning =
+                write_parse_break_warning(&checker, &input.path, &baseline, &input.content).await;
             Ok(ToolResult {
-                content: vec![ToolContent::text(format!(
-                    "Successfully wrote to {}",
-                    input.path
+                content: vec![ToolContent::text(with_parse_break_warning(
+                    format!("Successfully wrote to {}", input.path),
+                    warning,
                 ))],
                 details: create_write_details(&input.path, &input.content, baseline)
                     .map(serde_json::to_value)

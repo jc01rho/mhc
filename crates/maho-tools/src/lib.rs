@@ -30,6 +30,7 @@ pub mod read_classifiers;
 pub mod secret_output_redactor;
 pub mod session_spawn_attestation;
 pub mod shell;
+pub mod syntax_check;
 pub mod tail_window;
 pub mod tool_definition_wrapper;
 pub mod truncate;
