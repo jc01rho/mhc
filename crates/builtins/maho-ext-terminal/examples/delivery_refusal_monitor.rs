@@ -25,7 +25,7 @@ fn sender(refusals: usize) -> (QaSend, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let accepted = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&attempts);
     let ok = Arc::clone(&accepted);
-    let send: QaSend = Arc::new(move |injection: MonitorInjection| -> MonitorSendResult {
+    let send: QaSend = Arc::new(move |_: MonitorInjection| -> MonitorSendResult {
         let n = seen.fetch_add(1, Ordering::SeqCst);
         if n < refusals {
             return Err("injected refusal".to_owned());
@@ -33,7 +33,6 @@ fn sender(refusals: usize) -> (QaSend, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         ok.fetch_add(1, Ordering::SeqCst);
         Ok(MonitorAdmission {
             receipt: Some(MessageDeliveryReceipt::delivered()),
-            pause_ids: injection.pause_ids,
         })
     });
     (send, attempts, accepted)

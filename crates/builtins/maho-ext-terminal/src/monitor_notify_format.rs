@@ -5,7 +5,16 @@ use crate::monitor_registry::MonitorEvent;
 
 pub const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
 pub const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
-pub const WAKE_BUDGET_PAUSE_NOTICE: &str = "Monitor paused after repeated updates. Completion still wakes this session; peek bash_output or re-arm only for intermediate events.";
+/// The longest gap a paced wake can name: the slowest persistent-watch pace, one wake an hour.
+pub const PACED_WAKE_MAX_GAP_MS: f64 = 3_600_000.0;
+
+/// What a paced wake tells the model it will hear next.
+pub fn paced_wake_notice(next_gap_ms: f64) -> String {
+    format!(
+        "Monitor updates are paced while you only watch: the next one comes no sooner than {}s from now and carries every line matched meanwhile (lines over the batch cap go to the overflow file or stay in bash_output). An exit summary still arrives at once, your next tool call or message restores the normal pace, and kill_bash stops a watch you no longer need.",
+        (next_gap_ms / 1000.0).ceil() as u64
+    )
+}
 
 pub fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
@@ -109,13 +118,13 @@ fn format_events(events: &[MonitorEvent]) -> String {
 pub fn build_wake_message(
     events: &[MonitorEvent],
     notices: &[String],
-    pause_notice: &str,
+    pace_notice: &str,
     max_chars: usize,
 ) -> String {
     let suffix = notices
         .iter()
         .map(String::as_str)
-        .chain([pause_notice])
+        .chain([pace_notice])
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
@@ -182,11 +191,20 @@ mod tests {
         );
     }
 
+    /// `fit_wake` reserves the notice of the longest gap; no paced gap renders a longer one.
     #[test]
-    fn notices_and_pause_notice_survive_last_resort_clip() {
+    fn the_max_gap_notice_bounds_every_paced_notice() {
+        let reserve = utf16_len(&paced_wake_notice(PACED_WAKE_MAX_GAP_MS));
+        for gap in [1.0, 10_000.0, 300_000.0, PACED_WAKE_MAX_GAP_MS] {
+            assert!(utf16_len(&paced_wake_notice(gap)) <= reserve);
+        }
+    }
+
+    #[test]
+    fn notices_and_pace_notice_survive_last_resort_clip() {
         let events = vec![line("b1", "one", &"x".repeat(500))];
-        let text = build_wake_message(&events, &["[3 more]".to_owned()], "paused", 150);
+        let text = build_wake_message(&events, &["[3 more]".to_owned()], "paced", 150);
         assert_eq!(utf16_len(&text), 150);
-        assert!(text.ends_with("...\n[3 more]\npaused</system-reminder>"));
+        assert!(text.ends_with("...\n[3 more]\npaced</system-reminder>"));
     }
 }
