@@ -2,6 +2,7 @@ use crate::{
     definition::*,
     edit_diff::*,
     filesystem_policy::{FilesystemOperation, FilesystemPolicyChecker, check_filesystem_policy},
+    syntax_check::{SyntaxChecker, parse_break_warning, with_parse_break_warning},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,6 +39,8 @@ impl EditOperations for LocalEditOperations {
 pub struct EditToolOptions {
     pub operations: Option<Arc<dyn EditOperations>>,
     pub filesystem_policy: Option<FilesystemPolicyChecker>,
+    /// Parse check behind the parse-break warning (senpi#7234). Default: [`SyntaxChecker::local`].
+    pub syntax_checker: Option<SyntaxChecker>,
 }
 #[derive(Deserialize)]
 pub struct EditToolInput {
@@ -84,10 +87,12 @@ pub fn create_edit_tool_definition(cwd: PathBuf, options: EditToolOptions) -> To
         .operations
         .unwrap_or_else(|| Arc::new(LocalEditOperations));
     let policy = options.filesystem_policy;
+    let checker = options.syntax_checker.unwrap_or_else(SyntaxChecker::local);
     let execute: ToolExecutor = Arc::new(move |call| {
         let cwd = cwd.clone();
         let ops = Arc::clone(&ops);
         let policy = policy.clone();
+        let checker = checker.clone();
         Box::pin(async move {
             let input: EditToolInput = serde_json::from_value(call.params)?;
             if input.edits.is_empty() {
@@ -158,11 +163,21 @@ pub fn create_edit_tool_definition(cwd: PathBuf, options: EditToolOptions) -> To
                 &rows,
                 4,
             );
+            let warning = parse_break_warning(
+                &checker,
+                &input.path,
+                Some(applied.base_content.as_str()),
+                &applied.new_content,
+            )
+            .await;
             Ok(ToolResult {
-                content: vec![ToolContent::text(format!(
-                    "Successfully replaced {} block(s) in {}.",
-                    input.edits.len(),
-                    input.path
+                content: vec![ToolContent::text(with_parse_break_warning(
+                    format!(
+                        "Successfully replaced {} block(s) in {}.",
+                        input.edits.len(),
+                        input.path
+                    ),
+                    warning,
                 ))],
                 details: Some(
                     json!({"diff":diff.diff,"patch":patch,"firstChangedLine":diff.first_changed_line}),
