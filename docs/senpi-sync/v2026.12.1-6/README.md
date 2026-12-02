@@ -5,6 +5,21 @@ Range: `47333c26cdba` (v2026.11.23, the engine omo v5.1.84 ships) to `95fd841bbe
 This round has not ported anything yet. It records the range as open scope with real counts, so the
 next round starts from measurement instead of a guess.
 
+Every entry now carries a verdict. `port` names the mhc module the behaviour belongs in, `ported`
+names where the behaviour already lives, and `n/a` gives the reason the mechanism has no home in a
+native Rust port. Two rows stay `unmeasured` and say why: both describe a performance or contention
+refactor whose before and after cannot be compared from this tree.
+
+| verdict | entries |
+|---|---:|
+| `ported` | 43 |
+| `port` | 204 |
+| `n/a` | 19 |
+| `unmeasured` | 2 |
+| **total** | **268** |
+
+The 204 `port` rows are the porting agenda for this range, each naming its target module.
+
 ## The range
 
 `git log --no-merges v2026.11.23..v2026.12.1-6` is 2195 commits; the tree diff is 2974 files,
