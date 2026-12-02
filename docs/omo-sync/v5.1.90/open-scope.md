@@ -3,10 +3,10 @@
 Measured inventory of the range `8dbccd12842f` (v5.1.84) .. `51654f5f7f` (v5.1.90), taken from the
 upstream `CHANGELOG.md` sections for v5.1.85, v5.1.86, v5.1.87, v5.1.88, v5.1.89 and v5.1.90.
 
-The first pass (PR #137) ported four defects. Every entry below is still open until a round records a
-verdict, so `verdict` stays `unmeasured` rather than guessing. A verdict moves to `port` (with the
-mhc location), `ported` (behaviour already present, naming where) or `n/a` (with the reason) when a
-round checks it.
+The first pass (PR #137) ported four defects. The verdict round is now complete: all 173 entries
+carry a verdict, so none is left `unmeasured`. `port` names the mhc module the behaviour belongs in,
+`ported` names where the behaviour already lives, and `n/a` gives the reason the mechanism has no
+home in a native Rust port.
 
 ## Counts
 
@@ -21,6 +21,18 @@ round checks it.
 | **total** | **173** |
 
 By category: Fixed 103, Changed 42, Added 27, Security 1.
+
+## Verdicts
+
+| verdict | entries |
+|---|---:|
+| `ported` | 58 |
+| `port` | 70 |
+| `n/a` | 45 |
+| **total** | **173** |
+
+The 70 `port` rows are the porting agenda for this range. Each names the mhc module its behaviour
+belongs in, so a row can be picked up on its own; nothing in the range is still unmeasured.
 
 ## Entries
 
@@ -137,7 +149,7 @@ By category: Fixed 103, Changed 42, Added 27, Security 1.
 | 109 | 5.1.85 | Fixed | In a large workflow run, children that finish while later nodes are still being admitted are folded right away, and their dependents start, where finished chil… | port: crates/omo/senpi-task/src/dag/scheduler.rs admit_frontier starts the whole runnable batch (its own comment: every start of the pass settles before any result is folded) and run_frontier folds settlements only afterwards in settle_one, so a child finishing mid-admission waits for the pass instead of folding right away |
 | 110 | 5.1.85 | Fixed | A workflow node whose child finishes and then resumes on its own is followed again: the node returns to running and folds the resumed turn's outcome, where the… | port: crates/omo/senpi-task/src/dag/scheduler.rs spawn_wait_for ends at the child's first settlement (settle_one drops the attachment and folds the outcome) and nothing returns a completed node to Running when that child resumes on its own |
 | 111 | 5.1.85 | Fixed | A subagent whose turn ends on a provider usage limit no longer stays shown as running: the turn settles in bounded time, the next model of its chain is tried, … | ported: crates/omo/senpi-task/src/manager/manager.rs hops to the next model of the chain at runtime (credential_failure.rs runtime_fallback_candidates plus chain_after_hop, and the #10806 credential-refusal walk), with manager/model_refusals.rs reason_of_failure mapping usage_limit_scope to UsageLimit and manager/runtime_fallback_event.rs persisting the fallback |
-| 112 | 5.1.85 | Fixed | A child task whose turn ends while its own background work is still running (a detached eval cell, a background command, a monitor, its own children) is no lon… | unmeasured: the ledger entry is truncated before the behaviour clause; senpi-task tracks eval handles that point at tasks (eval_handles/task_refs.rs) but no module tracks a task's own background work (grep background_work and monitor registry over crates/omo/senpi-task/src finds only the reserved tool names in kernel_tools/names.rs), so the direction of the fix cannot be settled |
+| 112 | 5.1.85 | Fixed | A child task whose turn ends while its own background work is still running (a detached eval cell, a background command, a monitor, its own children) is no lon… | port: the rule has no home: grep of crates/omo/senpi-task/src for background_work, waiting_for_background and idle_edge finds 0 files, async_work_pending appears nowhere in crates/, and the supervisor records a settled child without any progress-note gate, so holding the turn until the child's own background work wakes it (and ending it as async_work_pending otherwise, PR #10487) is absent; target crates/omo/senpi-task/src/supervisor/ |
 | 113 | 5.1.85 | Fixed | A background child no longer stays shown as running forever after a follow-up it refused: the finished run is restored when a warm revival prompt is refused, w… | port: crates/omo/senpi-task/src/steering/engine.rs send_resolved: build_revived() stores the run as Running with run_epoch+1 and then calls handle.follow_up(...)? - a refused warm revival prompt propagates as an error and nothing restores the finished record; only the workpool rebind path (manager/manager.rs ~1015) restores |
 | 114 | 5.1.85 | Fixed | After a session reopens, a workflow node whose child could not be revived at once - no free child slot yet, or its task host not answering yet - no longer fail… | ported: crates/omo/senpi-task/src/dag/recovery.rs reconcile_nodes defers a child a slot cannot admit back to Pending instead of failing the node and counts a child still queued for a slot as queued_here (not orphaned); maho-omo-task/src/host_prewarm.rs ensures the recorded host sockets at session_start before that reconcile |
 | 115 | 5.1.85 | Fixed | Thread lists and reads show a session's reported hold and distinct waiting delivery count instead of plain idle. A host that misses the listing deadline leaves… | ported: maho-omo-gateway/src/thread/thread_state.rs thread_state() folds held/opening/activity so a held session never reads plain idle, contracts_results.rs ThreadBacklog carries held/held_by_session/waiting_in_gateway, and ThreadListOk.listing=incomplete + unanswered_endpoints + row error_note cover a host that misses the deadline |
@@ -157,7 +169,7 @@ By category: Fixed 103, Changed 42, Added 27, Security 1.
 | 129 | 5.1.85 | Fixed | `auth.status` in the `github` skill reports `injected` for a token provider passed to `createClient({ token })` instead of claiming the gh login. ([#15060](htt… | n/a: auth.status and createClient({ token }) live in the upstream github skill code; mhc ships no github skill, so the injected-status fix has no counterpart |
 | 130 | 5.1.85 | Fixed | `thread_list` reports a host's engine version only from its `engineVersion` field: a null, non-string or over-128-character value leaves the row without `engin… | ported: maho-omo-gateway/src/thread/thread_state.rs holder_version() accepts only a non-empty string of at most 128 UTF-16 units and is fed from info["engineVersion"] alone (thread/live_surface.rs:815), so null, non-string or over-long leaves the row without engine_version |
 | 131 | 5.1.85 | Fixed | Computer use v3: the review follow-ups of rows 16-19. A refused stop-marker commit leaves no temp file behind; an artifact extension cannot leave the artifact … | port: half present half missing: crates/omo-computer-safety/src/marker/mod.rs commit() removes the temp file when the marker write is refused, but crates/omo-computer-session/src/audit/gc/mod.rs record() sanitizes only digest (marker::component) and passes ext straight into artifact_name + dir.join, so an extension with a separator escapes the artifact dir |
-| 132 | 5.1.85 | Fixed | Every example in the `browser` skill parses and accounts for the names it uses: each name is declared in its document's examples, is a platform global, or is l… | unmeasured: mhc ships the browser skill only as vendored doc text (assets/omo-latest/skills/browser/SKILL.md) and tools/check-skill-refs.mjs validates skill, agent and path references, not example-name accounting; with no upstream tree in this worktree the corrected example text cannot be diffed |
+| 132 | 5.1.85 | Fixed | Every example in the `browser` skill parses and accounts for the names it uses: each name is declared in its document's examples, is a platform global, or is l… | port: assets/omo-latest/skills/browser/references/commands.md still carries the pre-fix text: 0 // given: markers against 2 in upstream packages/shared-skills/skills/browser/references/commands.md at 51654f5f7f, and its Humans example uses an undeclared flag where upstream declares it; refresh the vendored skill copy |
 | 133 | 5.1.85 | Fixed | Memory sync says why the service refused it (#12123). Settings -> Memory -> Sync across devices showed "The service refused this sync request." for every refus… | ported: crates/omo/components/maho-omo-remote/src/sync_status.rs carries Section::Failed(reason) and EngineSyncRead::Unreadable(reason) into both json ({"ok":false,"reason":...}) and the printed line, and maho-omo-memory/src/sync_status_surface.rs reports the transition notice |
 | 134 | 5.1.85 | Fixed | `omo sync enable` on Linux and Windows can now create a recovery phrase for the first device whenever the service accepts phrase keys for the account. The hidd… | port: no sync enable verb: crates/maho-cli/src/cli/help.txt lists only mhc sync status, while the engine half turn_device_sync_on exists in crates/omo/memory-core/src/sync/account/enable.rs and no CLI reaches it |
 | 135 | 5.1.85 | Fixed | `omo sync recover` now turns memory sync on for the recovered device. Before this fix, a recovered fresh device reported sync as on, but the service refused ev… | port: no `sync recover` verb: crates/maho-cli/src/cli/help.txt lists only `mhc sync status`; the recovery engine half exists in crates/omo/memory-core/src/sync/recovery/ but no CLI turns memory sync on for the recovered device afterwards |
