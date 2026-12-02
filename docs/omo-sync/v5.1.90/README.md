@@ -49,3 +49,10 @@ Each row is a candidate ledger for the next round; none of it is claimed as port
 | `packages/omo-native` | 243 | The native host/session client. Overlaps the `maho-omo-remote` surface another track owns. |
 | `packages/memory-core` | 130 | Only the filesystem-policy defect was closed this round. |
 | `packages/omo-codex` | 27 | Codex compatibility surface; mhc has no Codex port. |
+
+## Open scope
+
+Every changelog entry of the range that is still unjudged, one row each, lives in
+[open-scope.md](open-scope.md). That file is the measurement this round deferred; a later round moves
+each row to `port`, `ported` or `n/a` and only then moves the `PINS.md` `oh-my-openagent` row to
+`51654f5f7f`.
