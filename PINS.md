@@ -16,7 +16,11 @@ These revisions are the behavior of record. Ports, parity ledgers and golden fix
 
 The senpi row is release `v2026.11.23` (`47333c26cd`), the engine omo v5.1.84 ships; its sync ledgers are `docs/senpi-sync/v2026.11.23/*.md`. The golden fixtures (`tools/golden/pin.mjs` `SENPI_PIN` and the CI checkout) stay at `v2026.11.21-2` (`f01af13491`) until they are regenerated.
 
+Upstream `v2026.12.1-6` (`95fd841bbee2`) is measured but not pinned: `docs/senpi-sync/v2026.12.1-6/README.md` carries a verdict for all 268 entries (43 `ported`, 204 `port`, 19 `n/a`, 2 `unmeasured`). The row moves only when the `port` rows are ported, because this row means "latest upstream whose behaviour has been ported", not "latest upstream released".
+
 The oh-my-openagent row is release `v5.1.84` (`8dbccd1284`). Its sync ledgers are `docs/omo-sync/v5.1.83/*.md` and `docs/omo-sync/v5.1.84/*.md`; every v5.1.83 row is ported, n/a or excluded, and each v5.1.84 row names its verdict, with the remaining gaps listed per track in `thread-core.md`, `thread-gateway.md`, `thread-remote.md` and `omo-sdk.md`. Excluded on purpose: omo #14367 (v5.1.80, `agent_with_model`, refusing a call-site `model` for builtin agents such as `explore`, `librarian`, `plan-*` and the reviewers). The OmOMeow fleet passes a model to builtin agents, so this refusal is never ported; see `docs/omo-sync/v5.1.83/senpi-task-core.md`.
+
+Upstream `v5.1.90` (`51654f5f7f`) is measured but not pinned, for the same reason: `docs/omo-sync/v5.1.90/open-scope.md` carries a verdict for all 173 entries of `v5.1.85`..`v5.1.90` (58 `ported`, 70 `port`, 45 `n/a`). The 70 `port` rows name the module each behaviour belongs in and are the porting agenda for the next round.
 
 ## Pin roles
 
