@@ -9,7 +9,7 @@ license = "MIT"
 maho-ai = { path = "../../maho-ai" }
 maho-ext-api = { path = "../../maho-ext-api" }
 maho-ext-host = { path = "../../maho-ext-host" }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-tls", "json"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "sync"] }
