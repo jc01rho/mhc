@@ -55,8 +55,9 @@ struct Shared {
     snapshot: Option<CatalogSnapshot>,
     /// Bumped by `clear`, so a fetch already in flight cannot write the file just deleted.
     generation: u64,
-    /// Serializes the file delete in `clear` against the rename in `publish_staged`.
-    file_lock: Mutex<()>,
+    /// Serializes the file delete in `clear` against the rename in `publish_staged`. Shared, so a
+    /// guard held across the file operation does not pin the state lock.
+    file_lock: Arc<Mutex<()>>,
     /// `fetched_at_ms` of the newest list this process published, so a late write cannot overwrite a
     /// newer one.
     last_written_at: i64,
@@ -316,15 +317,14 @@ impl CatalogCache {
         shared.generation = shared.generation.wrapping_add(1);
         let snapshot = shared.snapshot.clone();
         // The delete and a staged rename serialize on the file lock, in this order everywhere.
-        let _file = shared
-            .file_lock
+        let file = shared.file_lock.clone();
+        let _file = file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(shared);
         if let Some(snapshot) = snapshot {
             snapshot.remove();
         }
-        drop(_file);
     }
 
     /// Fetch the merged catalog, reusing a recent result.
@@ -449,13 +449,11 @@ impl CatalogCache {
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _file = shared
-            .file_lock
+        let file = shared.file_lock.clone();
+        let _file = file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if shared.generation != generation || now_ms < shared.last_written_at {
-            drop(_file);
-            drop(shared);
             let _ = std::fs::remove_file(temp);
             return;
         }
