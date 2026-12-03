@@ -307,7 +307,7 @@ impl ProviderRuntime {
 
     /// Keep the merged catalog beside the model store, so a restart reuses it instead of repeating
     /// the four-endpoint fan-out. The cache keeps its shared state; only the fallback is attached.
-    pub fn with_catalog_snapshot(mut self, path: impl Into<PathBuf>) -> Self {
+    pub fn with_catalog_snapshot(self, path: impl Into<PathBuf>) -> Self {
         self.catalog
             .set_snapshot(path, crate::catalog::snapshot_ttl_from_env());
         self

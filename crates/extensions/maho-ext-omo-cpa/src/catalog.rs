@@ -50,6 +50,8 @@ struct CacheEntry {
 #[derive(Default)]
 struct Shared {
     cached: Option<(String, CacheEntry)>,
+    /// Where the last good list is kept across processes.
+    snapshot: Option<CatalogSnapshot>,
     /// Bumped by `clear`, so a fetch already in flight cannot write the file just deleted.
     generation: u64,
 }
@@ -131,8 +133,22 @@ impl CatalogSnapshot {
     /// A round where an endpoint failed is never written: one list timing out would otherwise be
     /// presented as the catalog for the whole snapshot window.
     fn write(&self, root: &str, api_key: &str, now_ms: i64, result: &CatalogFetchOk) {
+        if let Some(temp) = self.stage(root, api_key, now_ms, result) {
+            self.commit(&temp);
+        }
+    }
+
+    /// Serialize the list into a private temp file; nothing is visible to another process until
+    /// `commit` moves it into place.
+    fn stage(
+        &self,
+        root: &str,
+        api_key: &str,
+        now_ms: i64,
+        result: &CatalogFetchOk,
+    ) -> Option<PathBuf> {
         if !result.failures.is_empty() {
-            return;
+            return None;
         }
         let salt = uuid::Uuid::new_v4().simple().to_string();
         let file = SnapshotFile {
@@ -144,21 +160,23 @@ impl CatalogSnapshot {
             models: result.models.clone(),
             issues: result.issues.clone(),
         };
-        let Ok(text) = serde_json::to_string(&file) else {
-            return;
-        };
+        let text = serde_json::to_string(&file).ok()?;
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         // Several `mhc` processes share this file: write a private temp file and rename it into
         // place, so a concurrent reader sees either the previous list or the whole new one.
         let temp = temp_path(&self.path);
-        if std::fs::write(&temp, text).is_err() {
+        if write_private(&temp, &text).is_err() {
             let _ = std::fs::remove_file(&temp);
-            return;
+            return None;
         }
-        if std::fs::rename(&temp, &self.path).is_err() {
-            let _ = std::fs::remove_file(&temp);
+        Some(temp)
+    }
+
+    fn commit(&self, temp: &Path) {
+        if std::fs::rename(temp, &self.path).is_err() {
+            let _ = std::fs::remove_file(temp);
         }
     }
 
@@ -176,21 +194,26 @@ impl CatalogSnapshot {
             .ok()
             .flatten()
     }
+}
 
-    /// `write` off the async worker; a failed join only costs one more fan-out.
-    async fn write_async(
-        &self,
-        root: String,
-        api_key: String,
-        now_ms: i64,
-        result: CatalogFetchOk,
-    ) {
-        let snapshot = self.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            snapshot.write(&root, &api_key, now_ms, &result);
-        })
-        .await;
-    }
+/// The snapshot holds a credential digest and a list of what this account may use, so it is written
+/// owner-only even where the credential file itself is wider.
+#[cfg(unix)]
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(text.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(path, text)
 }
 
 /// A temp name no other writer can pick: the pid separates processes and the counter separates
@@ -227,7 +250,6 @@ pub struct CatalogCache {
     shared: Arc<Mutex<Shared>>,
     /// Serializes network fetches so concurrent callers join one fan-out.
     inflight: Arc<tokio::sync::Mutex<()>>,
-    snapshot: Option<CatalogSnapshot>,
 }
 
 impl CatalogCache {
@@ -237,18 +259,21 @@ impl CatalogCache {
 
     /// Reuse `path` across processes, ignoring a list older than `ttl_ms`.
     pub fn with_snapshot(path: impl Into<PathBuf>, ttl_ms: i64) -> Self {
-        Self {
-            snapshot: Some(CatalogSnapshot::new(path, ttl_ms)),
-            ..Self::default()
-        }
+        let cache = Self::new();
+        cache.set_snapshot(path, ttl_ms);
+        cache
     }
 
-    /// Attach the on-disk fallback to this cache in place.
+    /// Attach the on-disk fallback to this cache.
     ///
-    /// The shared state keeps its `Arc`s, so a handle cloned before the path was known still sees the
-    /// snapshot, and `clear` on it still deletes the file.
-    pub fn set_snapshot(&mut self, path: impl Into<PathBuf>, ttl_ms: i64) {
-        self.snapshot = Some(CatalogSnapshot::new(path, ttl_ms));
+    /// The path lives in the shared state, so a handle cloned before it was attached reads, writes and
+    /// deletes the same snapshot.
+    pub fn set_snapshot(&self, path: impl Into<PathBuf>, ttl_ms: i64) {
+        let snapshot = CatalogSnapshot::new(path, ttl_ms);
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot = Some(snapshot);
     }
 
     /// Age of the cached catalog in ms, or `None` when nothing is cached.
@@ -272,8 +297,9 @@ impl CatalogCache {
         shared.cached = None;
         // A fetch already in flight must not write the file this call deletes.
         shared.generation = shared.generation.wrapping_add(1);
+        let snapshot = shared.snapshot.clone();
         drop(shared);
-        if let Some(snapshot) = &self.snapshot {
+        if let Some(snapshot) = snapshot {
             snapshot.remove();
         }
     }
@@ -356,15 +382,48 @@ impl CatalogCache {
         // The write serializes the whole list, so it happens off the fan-out lock and off the async
         // worker: a second caller must not wait behind the disk for an answer memory already holds.
         drop(guard);
-        if self.generation() == generation
-            && let Some(snapshot) = &self.snapshot
-            && let Some(listed_now) = listed_now
-        {
-            snapshot
-                .write_async(root.to_owned(), api_key.to_owned(), now_ms, listed_now)
+        if let Some(listed_now) = listed_now {
+            self.store_snapshot(root, api_key, now_ms, listed_now, generation)
                 .await;
         }
         CatalogFetchResult::Ok(result)
+    }
+
+    /// Stage the list, then publish it only if no refresh cleared the cache meanwhile.
+    async fn store_snapshot(
+        &self,
+        root: &str,
+        api_key: &str,
+        now_ms: i64,
+        result: CatalogFetchOk,
+        generation: u64,
+    ) {
+        let Some(snapshot) = self.snapshot() else {
+            return;
+        };
+        let cache = self.clone();
+        let root = root.to_owned();
+        let api_key = api_key.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            let Some(temp) = snapshot.stage(&root, &api_key, now_ms, &result) else {
+                return;
+            };
+            // Re-checked right before the rename: a clear that landed while this list was staged wins.
+            if cache.generation() != generation {
+                let _ = std::fs::remove_file(&temp);
+                return;
+            }
+            snapshot.commit(&temp);
+        })
+        .await;
+    }
+
+    fn snapshot(&self) -> Option<CatalogSnapshot> {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot
+            .clone()
     }
 
     fn generation(&self) -> u64 {
@@ -399,10 +458,7 @@ impl CatalogCache {
     }
 
     async fn snapshot_hit(&self, root: &str, api_key: &str, now_ms: i64) -> Option<SnapshotHit> {
-        self.snapshot
-            .as_ref()?
-            .read_async(root, api_key, now_ms)
-            .await
+        self.snapshot()?.read_async(root, api_key, now_ms).await
     }
 
     fn remember(
@@ -845,6 +901,44 @@ mod tests {
         assert!(
             server.hits.load(Ordering::SeqCst) > after_first,
             "a lapsed entry must refresh from the server, not from its own snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_handle_cloned_before_the_snapshot_was_attached_still_deletes_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cpa-catalog.json");
+        let cache = CatalogCache::new();
+        let early = cache.clone();
+        cache.set_snapshot(&path, DEFAULT_SNAPSHOT_TTL_MS);
+        cache
+            .store_snapshot("http://a", "k", 5, found(), cache.generation())
+            .await;
+        assert!(path.exists());
+
+        early.clear();
+
+        assert!(
+            !path.exists(),
+            "a clear on the earlier handle must delete the file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_staged_before_a_clear_never_lands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cpa-catalog.json");
+        let cache = CatalogCache::with_snapshot(&path, DEFAULT_SNAPSHOT_TTL_MS);
+        let stale = cache.generation();
+        cache.clear();
+
+        cache
+            .store_snapshot("http://a", "k", 5, found(), stale)
+            .await;
+
+        assert!(
+            !path.exists(),
+            "a clear during the fetch must win over the staged list"
         );
     }
 
