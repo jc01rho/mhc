@@ -306,9 +306,10 @@ impl ProviderRuntime {
     }
 
     /// Keep the merged catalog beside the model store, so a restart reuses it instead of repeating
-    /// the four-endpoint fan-out.
+    /// the four-endpoint fan-out. The cache keeps its shared state; only the fallback is attached.
     pub fn with_catalog_snapshot(mut self, path: impl Into<PathBuf>) -> Self {
-        self.catalog = CatalogCache::with_snapshot(path, crate::catalog::snapshot_ttl_from_env());
+        self.catalog
+            .set_snapshot(path, crate::catalog::snapshot_ttl_from_env());
         self
     }
 }
@@ -707,7 +708,10 @@ pub fn default_models_store_path() -> PathBuf {
 /// It lives under the agent cache directory: `is_regenerable_entry` already allows `cache`, so the
 /// legacy `pi` directory copy does not read this file as user state.
 pub fn catalog_snapshot_path(models_store_path: &Path) -> PathBuf {
-    let agent_dir = models_store_path.parent().unwrap_or_else(|| Path::new("."));
+    let agent_dir = models_store_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map_or_else(crate::management_key::agent_dir, Path::to_path_buf);
     agent_dir.join("cache").join("cpa-catalog.json")
 }
 

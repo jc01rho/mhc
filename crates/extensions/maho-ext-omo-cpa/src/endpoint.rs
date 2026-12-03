@@ -12,7 +12,9 @@ pub const MAX_SANE_OUTPUT_TOKENS: u64 = 250_000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 
 /// The three wire formats plus the Codex list variant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum CatalogListEndpoint {
     Openai,
     Anthropic,
@@ -38,20 +40,20 @@ impl CatalogListEndpoint {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CatalogIssueKind {
     DiscardedMetadata,
     MetadataDisagreement,
     MaxTokensClamped,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CatalogLimitField {
     ContextLength,
     MaxTokens,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CatalogIssue {
     pub kind: CatalogIssueKind,
     pub endpoint: CatalogListEndpoint,

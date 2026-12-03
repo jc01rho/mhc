@@ -9,9 +9,10 @@
 //!
 //! Only a successful fetch is cached; a failure stays retryable.
 
-use crate::endpoint::{CatalogFetchOk, CatalogFetchResult, fetch_catalog};
+use crate::endpoint::{CatalogFetchOk, CatalogFetchResult, CatalogIssue, fetch_catalog};
 use crate::tier_types::CatalogModel;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +41,8 @@ struct CacheEntry {
     result: CatalogFetchOk,
     /// When the server answered; a snapshot hit keeps the age of the file it came from.
     fetched_at: i64,
+    /// When this process learned the entry; the in-process TTL counts from here.
+    remembered_at: i64,
     /// When this process stops trusting the entry.
     fresh_until: i64,
 }
@@ -47,6 +50,8 @@ struct CacheEntry {
 #[derive(Default)]
 struct Shared {
     cached: Option<(String, CacheEntry)>,
+    /// Bumped by `clear`, so a fetch already in flight cannot write the file just deleted.
+    generation: u64,
 }
 
 /// The merged catalog as it was last fetched, kept beside the model store.
@@ -61,11 +66,17 @@ struct SnapshotFile {
     version: u32,
     /// Inference root the list came from.
     root: String,
-    /// Non-reversible digest of the credential; the credential itself is never written.
+    /// Random per file, so the digest in this file only matches answers built with this salt.
+    #[serde(default)]
+    salt: String,
+    /// Digest of the credential; the credential itself is never written.
     key_fingerprint: String,
     fetched_at_ms: i64,
     /// What the server listed, before this connection carried any known id forward.
     models: Vec<CatalogModel>,
+    /// Parse warnings the original fetch reported, so a restart still shows them.
+    #[serde(default)]
+    issues: Vec<CatalogIssue>,
 }
 
 /// What a snapshot offered, with the age it carries so the in-process cache reports it honestly.
@@ -93,7 +104,8 @@ impl CatalogSnapshot {
         let file: SnapshotFile = serde_json::from_str(&text).ok()?;
         if file.version != SNAPSHOT_VERSION
             || file.root != root
-            || file.key_fingerprint != key_fingerprint(api_key)
+            || file.salt.is_empty()
+            || file.key_fingerprint != key_fingerprint(&file.salt, api_key)
         {
             return None;
         }
@@ -105,7 +117,7 @@ impl CatalogSnapshot {
         Some(SnapshotHit {
             result: CatalogFetchOk {
                 models: file.models,
-                issues: Vec::new(),
+                issues: file.issues,
                 failures: BTreeMap::new(),
                 retained_ids: Vec::new(),
             },
@@ -122,12 +134,15 @@ impl CatalogSnapshot {
         if !result.failures.is_empty() {
             return;
         }
+        let salt = uuid::Uuid::new_v4().simple().to_string();
         let file = SnapshotFile {
             version: SNAPSHOT_VERSION,
             root: root.to_owned(),
-            key_fingerprint: key_fingerprint(api_key),
+            key_fingerprint: key_fingerprint(&salt, api_key),
+            salt,
             fetched_at_ms: now_ms,
             models: result.models.clone(),
+            issues: result.issues.clone(),
         };
         let Ok(text) = serde_json::to_string(&file) else {
             return;
@@ -150,6 +165,32 @@ impl CatalogSnapshot {
     fn remove(&self) {
         let _ = std::fs::remove_file(&self.path);
     }
+
+    /// `read` off the async worker: parsing the list is blocking work.
+    async fn read_async(&self, root: &str, api_key: &str, now_ms: i64) -> Option<SnapshotHit> {
+        let snapshot = self.clone();
+        let root = root.to_owned();
+        let api_key = api_key.to_owned();
+        tokio::task::spawn_blocking(move || snapshot.read(&root, &api_key, now_ms))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// `write` off the async worker; a failed join only costs one more fan-out.
+    async fn write_async(
+        &self,
+        root: String,
+        api_key: String,
+        now_ms: i64,
+        result: CatalogFetchOk,
+    ) {
+        let snapshot = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            snapshot.write(&root, &api_key, now_ms, &result);
+        })
+        .await;
+    }
 }
 
 /// A temp name no other writer can pick: the pid separates processes and the counter separates
@@ -168,16 +209,16 @@ fn temp_path(path: &Path) -> PathBuf {
 /// Digest of the credential, used only to tell accounts apart.
 ///
 /// The list a credential may see is part of the cache key, but the credential is not: a cache file
-/// must never carry a usable secret, and a digest is enough to answer "same credential?". FNV-1a is
-/// not a cryptographic hash and this file is not a secrecy boundary (the credential itself lives in
-/// the same directory); it only has to be stable across processes.
-fn key_fingerprint(api_key: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in api_key.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+/// must never carry a usable secret, and a digest is enough to answer "same credential?". The salt is
+/// random per file, so a snapshot cannot be compared against a table precomputed for another one. A
+/// short, user-chosen key is still guessable offline from its own file, so the cache directory stays
+/// private; the digest only has to be stable across processes.
+fn key_fingerprint(salt: &str, api_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(api_key.as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 /// Process-wide catalog cache keyed by `root\0apiKey`, with an optional on-disk fallback.
@@ -202,6 +243,14 @@ impl CatalogCache {
         }
     }
 
+    /// Attach the on-disk fallback to this cache in place.
+    ///
+    /// The shared state keeps its `Arc`s, so a handle cloned before the path was known still sees the
+    /// snapshot, and `clear` on it still deletes the file.
+    pub fn set_snapshot(&mut self, path: impl Into<PathBuf>, ttl_ms: i64) {
+        self.snapshot = Some(CatalogSnapshot::new(path, ttl_ms));
+    }
+
     /// Age of the cached catalog in ms, or `None` when nothing is cached.
     pub fn cached_age(&self, now_ms: i64) -> Option<i64> {
         let shared = self
@@ -214,13 +263,16 @@ impl CatalogCache {
             .map(|(_, entry)| now_ms - entry.fetched_at)
     }
 
-    /// Drop the cached catalog. Used by an explicit refresh.
+    /// Drop the cached catalog and the snapshot. Used by an explicit refresh.
     pub fn clear(&self) {
         let mut shared = self
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         shared.cached = None;
+        // A fetch already in flight must not write the file this call deletes.
+        shared.generation = shared.generation.wrapping_add(1);
+        drop(shared);
         if let Some(snapshot) = &self.snapshot {
             snapshot.remove();
         }
@@ -243,21 +295,34 @@ impl CatalogCache {
         ttl_ms: i64,
     ) -> CatalogFetchResult {
         let key = cache_key(root, api_key);
-        if !force && let Some(hit) = self.memory_hit(&key, now_ms) {
+        if !force && let Some(hit) = self.memory_hit(&key, now_ms, ttl_ms) {
             return CatalogFetchResult::Ok(hit);
         }
 
         let guard = self.inflight.lock().await;
+        let generation = self.generation();
         // Another caller may have completed the fetch while this one waited.
         if !force {
-            if let Some(hit) = self.memory_hit(&key, now_ms) {
+            if let Some(hit) = self.memory_hit(&key, now_ms, ttl_ms) {
                 return CatalogFetchResult::Ok(hit);
             }
-            if let Some(stored) = self.snapshot_hit(root, api_key, now_ms) {
-                // Later callers in this process must not read the file again, and the entry keeps the
-                // age of the file it came from.
+            // The snapshot answers only while this process has not loaded this key. Once it has, a
+            // lapsed entry goes back to the network, so the in-process TTL keeps its meaning and
+            // this connection's carried ids are not replaced by the pre-carry list on disk.
+            let from_snapshot = if self.snapshot_may_answer(&key) {
+                self.snapshot_hit(root, api_key, now_ms).await
+            } else {
+                None
+            };
+            if let Some(stored) = from_snapshot {
                 let fresh_until = stored.fresh_until_ms.min(now_ms.saturating_add(ttl_ms));
-                self.remember(&key, &stored.result, stored.fetched_at_ms, fresh_until);
+                self.remember(
+                    &key,
+                    &stored.result,
+                    stored.fetched_at_ms,
+                    now_ms,
+                    fresh_until,
+                );
                 return CatalogFetchResult::Ok(stored.result);
             }
         }
@@ -287,30 +352,67 @@ impl CatalogCache {
         result.retained_ids = carried.iter().map(|model| model.id.clone()).collect();
         result.models.extend(carried);
 
-        self.remember(&key, &result, now_ms, now_ms.saturating_add(ttl_ms));
-        // The write serializes the whole list, so it happens after the fan-out lock is released: a
-        // second caller must not wait behind the disk for an answer the memory cache already has.
+        self.remember(&key, &result, now_ms, now_ms, now_ms.saturating_add(ttl_ms));
+        // The write serializes the whole list, so it happens off the fan-out lock and off the async
+        // worker: a second caller must not wait behind the disk for an answer memory already holds.
         drop(guard);
-        if let (Some(snapshot), Some(listed_now)) = (&self.snapshot, listed_now) {
-            snapshot.write(root, api_key, now_ms, &listed_now);
+        if self.generation() == generation
+            && let Some(snapshot) = &self.snapshot
+            && let Some(listed_now) = listed_now
+        {
+            snapshot
+                .write_async(root.to_owned(), api_key.to_owned(), now_ms, listed_now)
+                .await;
         }
         CatalogFetchResult::Ok(result)
     }
 
-    fn memory_hit(&self, key: &str, now_ms: i64) -> Option<CatalogFetchOk> {
+    fn generation(&self) -> u64 {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
+    /// Whether the snapshot may answer: this process has not loaded this key, or the single memory
+    /// slot has moved to another server.
+    fn snapshot_may_answer(&self, key: &str) -> bool {
+        let shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        shared
+            .cached
+            .as_ref()
+            .is_none_or(|(cached_key, _)| *cached_key != key)
+    }
+
+    fn memory_hit(&self, key: &str, now_ms: i64, ttl_ms: i64) -> Option<CatalogFetchOk> {
         let shared = self
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (cached_key, entry) = shared.cached.as_ref()?;
-        (*cached_key == key && now_ms < entry.fresh_until).then(|| entry.result.clone())
+        let age = now_ms.checked_sub(entry.remembered_at)?;
+        (*cached_key == key && age < ttl_ms && now_ms < entry.fresh_until)
+            .then(|| entry.result.clone())
     }
 
-    fn snapshot_hit(&self, root: &str, api_key: &str, now_ms: i64) -> Option<SnapshotHit> {
-        self.snapshot.as_ref()?.read(root, api_key, now_ms)
+    async fn snapshot_hit(&self, root: &str, api_key: &str, now_ms: i64) -> Option<SnapshotHit> {
+        self.snapshot
+            .as_ref()?
+            .read_async(root, api_key, now_ms)
+            .await
     }
 
-    fn remember(&self, key: &str, result: &CatalogFetchOk, fetched_at: i64, fresh_until: i64) {
+    fn remember(
+        &self,
+        key: &str,
+        result: &CatalogFetchOk,
+        fetched_at: i64,
+        remembered_at: i64,
+        fresh_until: i64,
+    ) {
         let mut shared = self
             .shared
             .lock()
@@ -320,6 +422,7 @@ impl CatalogCache {
             CacheEntry {
                 result: result.clone(),
                 fetched_at,
+                remembered_at,
                 fresh_until,
             },
         ));
@@ -363,7 +466,7 @@ fn ms_from_env(name: &str, fallback: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::endpoint::CatalogListEndpoint;
+    use crate::endpoint::{CatalogIssueKind, CatalogListEndpoint};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -474,6 +577,7 @@ mod tests {
                         retained_ids: Vec::new(),
                     },
                     fetched_at: 500,
+                    remembered_at: 500,
                     fresh_until: 900,
                 },
             ));
@@ -517,9 +621,44 @@ mod tests {
 
     #[test]
     fn the_fingerprint_is_stable_and_hides_the_credential() {
-        assert_eq!(key_fingerprint("secret"), key_fingerprint("secret"));
-        assert_ne!(key_fingerprint("secret"), key_fingerprint("secret2"));
-        assert!(!key_fingerprint("secret").contains("secret"));
+        assert_eq!(
+            key_fingerprint("salt", "secret"),
+            key_fingerprint("salt", "secret")
+        );
+        assert_ne!(
+            key_fingerprint("salt", "secret"),
+            key_fingerprint("salt", "secret2")
+        );
+        // The salt is per file: the same credential is not comparable across snapshots.
+        assert_ne!(
+            key_fingerprint("salt", "secret"),
+            key_fingerprint("salt2", "secret")
+        );
+        assert!(!key_fingerprint("salt", "secret").contains("secret"));
+    }
+
+    #[test]
+    fn parse_warnings_survive_the_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cpa-catalog.json");
+        let snapshot = CatalogSnapshot::new(&path, DEFAULT_SNAPSHOT_TTL_MS);
+        let mut listed = found();
+        listed.issues.push(CatalogIssue {
+            kind: CatalogIssueKind::DiscardedMetadata,
+            endpoint: CatalogListEndpoint::Codex,
+            model_id: "m".to_owned(),
+            field: None,
+            values: None,
+            chosen: None,
+            from: None,
+            to: None,
+            reason: "unknown field".to_owned(),
+        });
+
+        snapshot.write("http://a", "k", 5, &listed);
+
+        let read = snapshot.read("http://a", "k", 6).expect("fresh snapshot");
+        assert_eq!(read.result.issues, listed.issues);
     }
 
     #[tokio::test]
@@ -650,6 +789,7 @@ mod tests {
                 CacheEntry {
                     result: found(),
                     fetched_at: 0,
+                    remembered_at: 0,
                     fresh_until: 1,
                 },
             ));
@@ -681,6 +821,30 @@ mod tests {
             next.result.models.iter().all(|model| model.id != "m"),
             "the next process must not inherit the carried id: {:?}",
             next.result.models
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_memory_entry_goes_to_the_network_instead_of_its_own_snapshot() {
+        let server = fake_cpa();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cpa-catalog.json");
+        let cache = CatalogCache::with_snapshot(&path, DEFAULT_SNAPSHOT_TTL_MS);
+        let client = reqwest::Client::new();
+
+        let first = cache
+            .get(&client, &server.root, "k", false, 1_000, 1_000)
+            .await;
+        assert!(matches!(first, CatalogFetchResult::Ok(_)));
+        let after_first = server.hits.load(Ordering::SeqCst);
+
+        let second = cache
+            .get(&client, &server.root, "k", false, 2_500, 1_000)
+            .await;
+        assert!(matches!(second, CatalogFetchResult::Ok(_)));
+        assert!(
+            server.hits.load(Ordering::SeqCst) > after_first,
+            "a lapsed entry must refresh from the server, not from its own snapshot"
         );
     }
 
