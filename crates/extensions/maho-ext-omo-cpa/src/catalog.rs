@@ -14,6 +14,7 @@ use crate::tier_types::CatalogModel;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A model list does not churn minute to minute.
@@ -37,7 +38,10 @@ const SNAPSHOT_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 #[derive(Clone)]
 struct CacheEntry {
     result: CatalogFetchOk,
+    /// When the server answered; a snapshot hit keeps the age of the file it came from.
     fetched_at: i64,
+    /// When this process stops trusting the entry.
+    fresh_until: i64,
 }
 
 #[derive(Default)]
@@ -60,9 +64,16 @@ struct SnapshotFile {
     /// Non-reversible digest of the credential; the credential itself is never written.
     key_fingerprint: String,
     fetched_at_ms: i64,
-    #[serde(default)]
-    retained_ids: Vec<String>,
+    /// What the server listed, before this connection carried any known id forward.
     models: Vec<CatalogModel>,
+}
+
+/// What a snapshot offered, with the age it carries so the in-process cache reports it honestly.
+struct SnapshotHit {
+    result: CatalogFetchOk,
+    fetched_at_ms: i64,
+    /// The file stops being trustworthy here; the in-process TTL may cut it shorter.
+    fresh_until_ms: i64,
 }
 
 impl CatalogSnapshot {
@@ -74,7 +85,7 @@ impl CatalogSnapshot {
     }
 
     /// The stored list, when it belongs to this root and credential and is still inside the window.
-    fn read(&self, root: &str, api_key: &str, now_ms: i64) -> Option<CatalogFetchOk> {
+    fn read(&self, root: &str, api_key: &str, now_ms: i64) -> Option<SnapshotHit> {
         if std::fs::metadata(&self.path).ok()?.len() > SNAPSHOT_LIMIT_BYTES {
             return None;
         }
@@ -91,22 +102,31 @@ impl CatalogSnapshot {
         if age < 0 || age >= self.ttl_ms || file.models.is_empty() {
             return None;
         }
-        Some(CatalogFetchOk {
-            models: file.models,
-            issues: Vec::new(),
-            failures: BTreeMap::new(),
-            retained_ids: file.retained_ids,
+        Some(SnapshotHit {
+            result: CatalogFetchOk {
+                models: file.models,
+                issues: Vec::new(),
+                failures: BTreeMap::new(),
+                retained_ids: Vec::new(),
+            },
+            fetched_at_ms: file.fetched_at_ms,
+            fresh_until_ms: file.fetched_at_ms.saturating_add(self.ttl_ms),
         })
     }
 
     /// Best effort: a failed write costs one more fan-out, never a broken session.
+    ///
+    /// A round where an endpoint failed is never written: one list timing out would otherwise be
+    /// presented as the catalog for the whole snapshot window.
     fn write(&self, root: &str, api_key: &str, now_ms: i64, result: &CatalogFetchOk) {
+        if !result.failures.is_empty() {
+            return;
+        }
         let file = SnapshotFile {
             version: SNAPSHOT_VERSION,
             root: root.to_owned(),
             key_fingerprint: key_fingerprint(api_key),
             fetched_at_ms: now_ms,
-            retained_ids: result.retained_ids.clone(),
             models: result.models.clone(),
         };
         let Ok(text) = serde_json::to_string(&file) else {
@@ -132,19 +152,25 @@ impl CatalogSnapshot {
     }
 }
 
+/// A temp name no other writer can pick: the pid separates processes and the counter separates
+/// `CatalogCache` instances inside one process.
 fn temp_path(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut name = path
         .file_name()
         .map(|name| name.to_os_string())
         .unwrap_or_default();
-    name.push(format!(".{}.tmp", std::process::id()));
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}.{sequence}.tmp", std::process::id()));
     path.with_file_name(name)
 }
 
-/// Stable digest of the credential, used only to tell accounts apart.
+/// Digest of the credential, used only to tell accounts apart.
 ///
 /// The list a credential may see is part of the cache key, but the credential is not: a cache file
-/// must never carry a usable secret. FNV-1a keeps the digest reproducible without a hashing crate.
+/// must never carry a usable secret, and a digest is enough to answer "same credential?". FNV-1a is
+/// not a cryptographic hash and this file is not a secrecy boundary (the credential itself lives in
+/// the same directory); it only has to be stable across processes.
 fn key_fingerprint(api_key: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in api_key.as_bytes() {
@@ -205,7 +231,8 @@ impl CatalogCache {
     /// In-process results come first, then the snapshot the previous process left behind. A failure
     /// stays uncached so the next caller can retry immediately. A list omission is not evidence that
     /// inference stopped working, so known ids survive for this connection; fresh records still
-    /// replace their previous metadata.
+    /// replace their previous metadata. The snapshot keeps the list the server returned, before that
+    /// carry, so an id the server dropped does not travel to the next process.
     pub async fn get(
         &self,
         client: &reqwest::Client,
@@ -216,26 +243,34 @@ impl CatalogCache {
         ttl_ms: i64,
     ) -> CatalogFetchResult {
         let key = cache_key(root, api_key);
-        if !force && let Some(hit) = self.memory_hit(&key, now_ms, ttl_ms) {
+        if !force && let Some(hit) = self.memory_hit(&key, now_ms) {
             return CatalogFetchResult::Ok(hit);
         }
 
-        let _guard = self.inflight.lock().await;
+        let guard = self.inflight.lock().await;
         // Another caller may have completed the fetch while this one waited.
         if !force {
-            if let Some(hit) = self.memory_hit(&key, now_ms, ttl_ms) {
+            if let Some(hit) = self.memory_hit(&key, now_ms) {
                 return CatalogFetchResult::Ok(hit);
             }
-            if let Some(hit) = self.snapshot_hit(root, api_key, now_ms) {
-                // Later callers in this process must not read the file again.
-                self.remember(&key, &hit, now_ms);
-                return CatalogFetchResult::Ok(hit);
+            if let Some(stored) = self.snapshot_hit(root, api_key, now_ms) {
+                // Later callers in this process must not read the file again, and the entry keeps the
+                // age of the file it came from.
+                let fresh_until = stored.fresh_until_ms.min(now_ms.saturating_add(ttl_ms));
+                self.remember(&key, &stored.result, stored.fetched_at_ms, fresh_until);
+                return CatalogFetchResult::Ok(stored.result);
             }
         }
 
         let fetched = fetch_catalog(client, root, api_key, CATALOG_TIMEOUT_MS).await;
         let CatalogFetchResult::Ok(mut result) = fetched else {
             return fetched;
+        };
+
+        let listed_now = if result.failures.is_empty() {
+            Some(result.clone())
+        } else {
+            None
         };
 
         let listed: BTreeSet<&str> = result
@@ -252,27 +287,30 @@ impl CatalogCache {
         result.retained_ids = carried.iter().map(|model| model.id.clone()).collect();
         result.models.extend(carried);
 
-        self.remember(&key, &result, now_ms);
-        if let Some(snapshot) = &self.snapshot {
-            snapshot.write(root, api_key, now_ms, &result);
+        self.remember(&key, &result, now_ms, now_ms.saturating_add(ttl_ms));
+        // The write serializes the whole list, so it happens after the fan-out lock is released: a
+        // second caller must not wait behind the disk for an answer the memory cache already has.
+        drop(guard);
+        if let (Some(snapshot), Some(listed_now)) = (&self.snapshot, listed_now) {
+            snapshot.write(root, api_key, now_ms, &listed_now);
         }
         CatalogFetchResult::Ok(result)
     }
 
-    fn memory_hit(&self, key: &str, now_ms: i64, ttl_ms: i64) -> Option<CatalogFetchOk> {
+    fn memory_hit(&self, key: &str, now_ms: i64) -> Option<CatalogFetchOk> {
         let shared = self
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (cached_key, entry) = shared.cached.as_ref()?;
-        (*cached_key == key && now_ms - entry.fetched_at < ttl_ms).then(|| entry.result.clone())
+        (*cached_key == key && now_ms < entry.fresh_until).then(|| entry.result.clone())
     }
 
-    fn snapshot_hit(&self, root: &str, api_key: &str, now_ms: i64) -> Option<CatalogFetchOk> {
+    fn snapshot_hit(&self, root: &str, api_key: &str, now_ms: i64) -> Option<SnapshotHit> {
         self.snapshot.as_ref()?.read(root, api_key, now_ms)
     }
 
-    fn remember(&self, key: &str, result: &CatalogFetchOk, now_ms: i64) {
+    fn remember(&self, key: &str, result: &CatalogFetchOk, fetched_at: i64, fresh_until: i64) {
         let mut shared = self
             .shared
             .lock()
@@ -281,7 +319,8 @@ impl CatalogCache {
             key.to_owned(),
             CacheEntry {
                 result: result.clone(),
-                fetched_at: now_ms,
+                fetched_at,
+                fresh_until,
             },
         ));
     }
@@ -324,9 +363,56 @@ fn ms_from_env(name: &str, fallback: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::endpoint::CatalogListEndpoint;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Nothing listens on port 1, so any test that returns `Ok` here proved it skipped the network.
     const UNREACHABLE_ROOT: &str = "http://127.0.0.1:1";
+
+    /// A four-endpoint CPA stand-in that counts the list requests it serves.
+    struct FakeCpa {
+        root: String,
+        hits: Arc<AtomicUsize>,
+    }
+
+    fn fake_cpa() -> FakeCpa {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let root = format!("http://{}", listener.local_addr().expect("local address"));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let body = if request.contains("/v1beta/models") {
+                    r#"{"models":[{"name":"models/gemini-x"}]}"#
+                } else if request.contains("client_version=cpa") {
+                    r#"{"models":[{"slug":"gpt-x","max_tokens":4096}]}"#
+                } else {
+                    r#"{"data":[{"id":"gpt-x"},{"id":"gemini-x"}]}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        FakeCpa { root, hits }
+    }
 
     fn found() -> CatalogFetchOk {
         CatalogFetchOk {
@@ -388,6 +474,7 @@ mod tests {
                         retained_ids: Vec::new(),
                     },
                     fetched_at: 500,
+                    fresh_until: 900,
                 },
             ));
         }
@@ -402,7 +489,7 @@ mod tests {
         snapshot.write("http://a", "k", 5, &found());
 
         let read = snapshot.read("http://a", "k", 6).expect("fresh snapshot");
-        assert_eq!(read.models.len(), 1);
+        assert_eq!(read.result.models.len(), 1);
 
         let names: Vec<String> = std::fs::read_dir(dir.path())
             .expect("read_dir")
@@ -457,8 +544,9 @@ mod tests {
         };
         assert_eq!(ok.models.len(), 1);
 
-        // The snapshot is read once per process, then the memory cache answers.
-        assert_eq!(cache.cached_age(2_000), Some(0));
+        // The snapshot is read once per process, then the memory cache answers. The entry keeps the
+        // age of the file it came from, not the moment this process read it.
+        assert_eq!(cache.cached_age(2_000), Some(1_000));
     }
 
     #[tokio::test]
@@ -521,6 +609,81 @@ mod tests {
         assert!(matches!(result, CatalogFetchResult::Err { .. }));
     }
 
+    #[test]
+    fn clear_removes_the_snapshot_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cpa-catalog-cache.json");
+        seeded(&path, "http://a", "k", 5);
+        assert!(path.exists());
+
+        CatalogCache::with_snapshot(&path, DEFAULT_SNAPSHOT_TTL_MS).clear();
+
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_partial_round_is_never_written_as_the_catalog() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cpa-catalog-cache.json");
+        let snapshot = CatalogSnapshot::new(&path, DEFAULT_SNAPSHOT_TTL_MS);
+        let mut clipped = found();
+        clipped
+            .failures
+            .insert(CatalogListEndpoint::Codex, "timeout".to_owned());
+
+        snapshot.write("http://a", "k", 5, &clipped);
+
+        assert!(!path.exists(), "a clipped list must not reach the disk");
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_holds_the_listed_catalog_without_the_carried_ids() {
+        let server = fake_cpa();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cpa-catalog.json");
+        let cache = CatalogCache::with_snapshot(&path, DEFAULT_SNAPSHOT_TTL_MS);
+        // This connection already knows an id the server no longer lists.
+        {
+            let mut shared = cache.shared.lock().expect("lock");
+            shared.cached = Some((
+                cache_key(&server.root, "k"),
+                CacheEntry {
+                    result: found(),
+                    fetched_at: 0,
+                    fresh_until: 1,
+                },
+            ));
+        }
+
+        let result = cache
+            .get(
+                &reqwest::Client::new(),
+                &server.root,
+                "k",
+                true,
+                2_000,
+                DEFAULT_TTL_MS,
+            )
+            .await;
+        let CatalogFetchResult::Ok(ok) = result else {
+            panic!("the stand-in answers");
+        };
+        assert_eq!(
+            ok.retained_ids,
+            vec!["m".to_owned()],
+            "this connection keeps it"
+        );
+
+        let next = CatalogSnapshot::new(&path, DEFAULT_SNAPSHOT_TTL_MS)
+            .read(&server.root, "k", 3_000)
+            .expect("the fetch wrote a snapshot");
+        assert!(
+            next.result.models.iter().all(|model| model.id != "m"),
+            "the next process must not inherit the carried id: {:?}",
+            next.result.models
+        );
+    }
+
     #[tokio::test]
     async fn force_ignores_a_fresh_snapshot() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -539,5 +702,42 @@ mod tests {
             )
             .await;
         assert!(matches!(result, CatalogFetchResult::Err { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_restarted_process_reuses_the_snapshot_instead_of_refetching() {
+        let server = fake_cpa();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cpa-catalog.json");
+        let client = reqwest::Client::new();
+
+        let first = CatalogCache::with_snapshot(&path, DEFAULT_SNAPSHOT_TTL_MS)
+            .get(&client, &server.root, "k", false, 1_000, DEFAULT_TTL_MS)
+            .await;
+        assert!(matches!(first, CatalogFetchResult::Ok(_)));
+        let after_first = server.hits.load(Ordering::SeqCst);
+        assert!(after_first > 0, "the first process must ask the server");
+
+        let restarted = CatalogCache::with_snapshot(&path, DEFAULT_SNAPSHOT_TTL_MS)
+            .get(&client, &server.root, "k", false, 2_000, DEFAULT_TTL_MS)
+            .await;
+        let CatalogFetchResult::Ok(ok) = restarted else {
+            panic!("the snapshot must answer the restarted process");
+        };
+        assert!(!ok.models.is_empty());
+        assert_eq!(
+            server.hits.load(Ordering::SeqCst),
+            after_first,
+            "a restarted process must not ask the server again"
+        );
+
+        let expired = CatalogCache::with_snapshot(&path, 500)
+            .get(&client, &server.root, "k", false, 5_000, DEFAULT_TTL_MS)
+            .await;
+        assert!(matches!(expired, CatalogFetchResult::Ok(_)));
+        assert!(
+            server.hits.load(Ordering::SeqCst) > after_first,
+            "an expired snapshot must fall through to the server"
+        );
     }
 }
