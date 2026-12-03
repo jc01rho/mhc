@@ -18,7 +18,7 @@ use crate::health::HealthTracker;
 use crate::management_key;
 use crate::provider::{
     LAST_RESORT_PROVIDER_NAME, PROVIDER_NAME, ProviderRegistrationData, ProviderRuntime,
-    STABLE_LAST_RESORT_IDS, TieredProviderData, build_provider_registration,
+    STABLE_LAST_RESORT_IDS, TieredProviderData, build_provider_registration, catalog_snapshot_path,
     default_models_store_path, load_provider_data, now_ms, prune_unrestorable_store_entries,
     register_cpa_provider,
 };
@@ -775,6 +775,7 @@ impl Extension for OmoCpaExtension {
 /// Wire everything `extension.ts` registers onto one API.
 pub fn register_omo_cpa(api: &mut ExtensionApi, options: OmoCpaOptions, runtime: ProviderRuntime) {
     let state: SharedState = Arc::new(Mutex::new(State::new()));
+    let runtime = runtime.with_catalog_snapshot(catalog_snapshot_path(&options.models_store_path));
     let _ = prune_unrestorable_store_entries(
         Some(&options.models_store_path),
         &[PROVIDER_NAME, LAST_RESORT_PROVIDER_NAME],
