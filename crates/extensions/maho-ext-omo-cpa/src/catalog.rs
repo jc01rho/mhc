@@ -30,7 +30,8 @@ pub const DEFAULT_SNAPSHOT_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 
 pub const CATALOG_TIMEOUT_MS: u64 = 15_000;
 
-/// Bumped when the snapshot layout changes; an older file is ignored instead of migrated.
+/// Bumped when the snapshot layout changes; an older file is ignored instead of migrated. The build
+/// that wrote the file is checked separately, so a layout change only needs this bump.
 const SNAPSHOT_VERSION: u32 = 1;
 
 /// A larger file is damage, not a model list.
@@ -54,6 +55,11 @@ struct Shared {
     snapshot: Option<CatalogSnapshot>,
     /// Bumped by `clear`, so a fetch already in flight cannot write the file just deleted.
     generation: u64,
+    /// Serializes the file delete in `clear` against the rename in `publish_staged`.
+    file_lock: Mutex<()>,
+    /// `fetched_at_ms` of the newest list this process published, so a late write cannot overwrite a
+    /// newer one.
+    last_written_at: i64,
 }
 
 /// The merged catalog as it was last fetched, kept beside the model store.
@@ -66,6 +72,8 @@ struct CatalogSnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SnapshotFile {
     version: u32,
+    /// The build that wrote the file; a list merged by another binary is not reused.
+    writer: String,
     /// Inference root the list came from.
     root: String,
     /// Random per file, so the digest in this file only matches answers built with this salt.
@@ -105,6 +113,7 @@ impl CatalogSnapshot {
         let text = std::fs::read_to_string(&self.path).ok()?;
         let file: SnapshotFile = serde_json::from_str(&text).ok()?;
         if file.version != SNAPSHOT_VERSION
+            || file.writer != writer_version()
             || file.root != root
             || file.salt.is_empty()
             || file.key_fingerprint != key_fingerprint(&file.salt, api_key)
@@ -132,6 +141,7 @@ impl CatalogSnapshot {
     ///
     /// A round where an endpoint failed is never written: one list timing out would otherwise be
     /// presented as the catalog for the whole snapshot window.
+    #[cfg(test)]
     fn write(&self, root: &str, api_key: &str, now_ms: i64, result: &CatalogFetchOk) {
         if let Some(temp) = self.stage(root, api_key, now_ms, result) {
             self.commit(&temp);
@@ -153,6 +163,7 @@ impl CatalogSnapshot {
         let salt = uuid::Uuid::new_v4().simple().to_string();
         let file = SnapshotFile {
             version: SNAPSHOT_VERSION,
+            writer: writer_version().to_owned(),
             root: root.to_owned(),
             key_fingerprint: key_fingerprint(&salt, api_key),
             salt,
@@ -229,6 +240,12 @@ fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// The build that wrote a snapshot; a list merged by another binary is not reused, because merge and
+/// parse rules may have changed between builds.
+fn writer_version() -> &'static str {
+    option_env!("MHC_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 /// Digest of the credential, used only to tell accounts apart.
 ///
 /// The list a credential may see is part of the cache key, but the credential is not: a cache file
@@ -298,10 +315,16 @@ impl CatalogCache {
         // A fetch already in flight must not write the file this call deletes.
         shared.generation = shared.generation.wrapping_add(1);
         let snapshot = shared.snapshot.clone();
+        // The delete and a staged rename serialize on the file lock, in this order everywhere.
+        let _file = shared
+            .file_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(shared);
         if let Some(snapshot) = snapshot {
             snapshot.remove();
         }
+        drop(_file);
     }
 
     /// Fetch the merged catalog, reusing a recent result.
@@ -408,14 +431,36 @@ impl CatalogCache {
             let Some(temp) = snapshot.stage(&root, &api_key, now_ms, &result) else {
                 return;
             };
-            // Re-checked right before the rename: a clear that landed while this list was staged wins.
-            if cache.generation() != generation {
-                let _ = std::fs::remove_file(&temp);
-                return;
-            }
-            snapshot.commit(&temp);
+            cache.publish_staged(&snapshot, &temp, now_ms, generation);
         })
         .await;
+    }
+
+    /// Publish a staged list under the file lock, so a `clear` cannot interleave, and skip a list
+    /// older than the one this process already published.
+    fn publish_staged(
+        &self,
+        snapshot: &CatalogSnapshot,
+        temp: &Path,
+        now_ms: i64,
+        generation: u64,
+    ) {
+        let mut shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file = shared
+            .file_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shared.generation != generation || now_ms < shared.last_written_at {
+            drop(_file);
+            drop(shared);
+            let _ = std::fs::remove_file(temp);
+            return;
+        }
+        snapshot.commit(temp);
+        shared.last_written_at = now_ms;
     }
 
     fn snapshot(&self) -> Option<CatalogSnapshot> {
@@ -691,6 +736,22 @@ mod tests {
             key_fingerprint("salt2", "secret")
         );
         assert!(!key_fingerprint("salt", "secret").contains("secret"));
+    }
+
+    #[test]
+    fn a_snapshot_from_another_build_is_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cpa-catalog.json");
+        let snapshot = CatalogSnapshot::new(&path, DEFAULT_SNAPSHOT_TTL_MS);
+        snapshot.write("http://a", "k", 5, &found());
+
+        // A file written by a different binary must not be reused, even inside the window.
+        let text = std::fs::read_to_string(&path).expect("read");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        value["writer"] = "some-other-build".into();
+        std::fs::write(&path, serde_json::to_string(&value).expect("json")).expect("write");
+
+        assert!(snapshot.read("http://a", "k", 6).is_none());
     }
 
     #[test]
