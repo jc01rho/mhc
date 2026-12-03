@@ -755,6 +755,40 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_without_the_writer_field_is_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cpa-catalog.json");
+        let snapshot = CatalogSnapshot::new(&path, DEFAULT_SNAPSHOT_TTL_MS);
+        snapshot.write("http://a", "k", 5, &found());
+
+        // A file left by a binary that predates the field is the upgrade case itself: it must not
+        // be read just because the rest of the layout still parses.
+        let text = std::fs::read_to_string(&path).expect("read");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        value.as_object_mut().expect("object").remove("writer");
+        std::fs::write(&path, serde_json::to_string(&value).expect("json")).expect("write");
+
+        assert!(snapshot.read("http://a", "k", 6).is_none());
+    }
+
+    #[test]
+    fn a_staged_snapshot_records_this_build_as_its_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cpa-catalog.json");
+        let snapshot = CatalogSnapshot::new(&path, DEFAULT_SNAPSHOT_TTL_MS);
+        let temp = snapshot
+            .stage("http://a", "k", 5, &found())
+            .expect("staged");
+
+        // The production path is stage + commit, so the writer check must hold for what it writes.
+        let text = std::fs::read_to_string(&temp).expect("read");
+        let file: SnapshotFile = serde_json::from_str(&text).expect("json");
+        assert_eq!(file.writer, writer_version());
+        snapshot.commit(&temp);
+        assert!(snapshot.read("http://a", "k", 6).is_some());
+    }
+
+    #[test]
     fn parse_warnings_survive_the_snapshot() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("cpa-catalog.json");
