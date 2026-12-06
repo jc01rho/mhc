@@ -29,16 +29,27 @@ fn forbidden() -> &'static Regex {
     &RE
 }
 
-/// `os.hostname()`: the kernel host name. Linux reads it from `/proc`; elsewhere the
-/// `hostname` command answers, and only a successful run counts.
+/// `os.hostname()`: the kernel host name. Linux reads it from `/proc`, Windows from
+/// `COMPUTERNAME`, and other Unix hosts run the absolute `/bin/hostname` (never a bare name
+/// a `PATH` or working-directory search could resolve); only a successful run counts.
 fn hostname() -> String {
     let kernel = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty());
+    let windows = || {
+        cfg!(windows)
+            .then(|| std::env::var("COMPUTERNAME").ok())
+            .flatten()
+            .filter(|name| !name.is_empty())
+    };
     kernel
+        .or_else(windows)
         .or_else(|| {
-            run_bounded(&mut Command::new("hostname"), Duration::from_secs(2))
+            if cfg!(windows) {
+                return None;
+            }
+            run_bounded(&mut Command::new("/bin/hostname"), Duration::from_secs(2))
                 .filter(|(status, _)| status.success())
                 .map(|(_, out)| out.trim().to_owned())
                 .filter(|name| !name.is_empty())

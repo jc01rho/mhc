@@ -6,11 +6,16 @@ use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How often a child that already closed its stdout is checked for exit before the bound.
+const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The exit status and stdout of `command`, or `None` when it could not start or ran past
-/// `timeout`.
+/// `timeout`. The bound covers the whole run: a child that closes stdout and keeps running is
+/// killed at the same deadline.
 pub fn run_bounded(command: &mut Command, timeout: Duration) -> Option<(ExitStatus, String)> {
+    let deadline = Instant::now() + timeout;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -24,12 +29,16 @@ pub fn run_bounded(command: &mut Command, timeout: Duration) -> Option<(ExitStat
         let read = stdout.read_to_string(&mut text).map(|_| text);
         let _ = tx.send(read);
     });
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(text)) => child.wait().ok().map(|status| (status, text)),
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            None
+    if let Ok(Ok(text)) = rx.recv_timeout(timeout) {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some((status, text)),
+                Ok(None) if Instant::now() < deadline => thread::sleep(EXIT_CHECK_INTERVAL),
+                _ => break,
+            }
         }
     }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }

@@ -554,12 +554,12 @@ impl ApiRefusal {
         let delay = self
             .retry_after
             .as_deref()
+            .map(str::trim)
             .and_then(|raw| {
                 if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
                     let seconds = raw.parse::<u64>().unwrap_or(u64::MAX);
                     Some(i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX))
                 } else {
-                    let raw = raw.trim();
                     chrono::DateTime::parse_from_rfc2822(raw)
                         .or_else(|_| chrono::DateTime::parse_from_rfc3339(raw))
                         .ok()

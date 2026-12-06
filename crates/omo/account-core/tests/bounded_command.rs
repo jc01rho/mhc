@@ -39,3 +39,12 @@ fn a_command_past_its_bound_is_killed_and_one_that_cannot_start_is_none() {
         .is_none()
     );
 }
+
+#[test]
+fn a_command_that_closes_stdout_and_keeps_running_is_killed_at_the_same_bound() {
+    let killed = run_bounded(
+        Command::new("sh").args(["-c", "exec 1>&-; exec sleep 30"]),
+        Duration::from_millis(300),
+    );
+    assert!(killed.is_none());
+}

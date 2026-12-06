@@ -251,6 +251,44 @@ fn account_home_is_chosen_once_per_process() {
     assert_eq!(account_core::account_home::account_home(), "/env/home");
 }
 
+struct CountingAccount {
+    homedir_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl AccountFacts for CountingAccount {
+    fn record_home(&self) -> Option<String> {
+        None
+    }
+    fn homedir(&self) -> String {
+        let call = self
+            .homedir_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        format!("/env/home-{call}")
+    }
+    fn prepare_lock_directory(&self, _directory: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn warn(&self, _message: &str) {}
+}
+
+#[test]
+fn account_home_chooses_once_and_reuses_the_choice() {
+    let facts = Arc::new(CountingAccount {
+        homedir_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let _previous = account_core::account_home::use_account_facts(facts.clone());
+    let first = account_core::account_home::account_home();
+    let second = account_core::account_home::account_home();
+    assert_eq!(first, "/env/home-0");
+    assert_eq!(second, first);
+    assert_eq!(
+        facts
+            .homedir_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
 #[test]
 fn system_platform_facts_uses_node_platform_names() {
     let os = SystemPlatformFacts.os();
