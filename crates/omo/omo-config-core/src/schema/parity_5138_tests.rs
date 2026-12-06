@@ -251,10 +251,10 @@ fn team_subagent_allows_empty_prompt_without_relaxing_category_prompt() {
 }
 
 #[test]
-fn telemetry_support_routes_enabled_setting_to_native_harness() {
+fn telemetry_support_routes_enabled_setting_to_supported_harnesses() {
     let supported = TELEMETRY_HARNESS_SUPPORT
         .iter()
         .find(|(path, _)| *path == "telemetry.enabled")
         .map(|(_, harnesses)| *harnesses);
-    assert_eq!(supported, Some(["native"].as_slice()));
+    assert_eq!(supported, Some(["native", "opencode", "codex"].as_slice()));
 }
