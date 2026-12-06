@@ -6,6 +6,7 @@
 //! error/platform types; the remaining modules are open scope in
 //! `docs/omo-sync/v5.1.99/open-scope.md`.
 
+pub mod account_home;
 pub mod accounts_gate;
 pub mod calls;
 pub mod credential_owner;
