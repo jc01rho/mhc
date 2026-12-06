@@ -64,7 +64,8 @@ pub struct LookAtSettings {
     pub models: Option<Vec<String>>,
 }
 
-pub const ASK_USER_DEFAULT_TIMEOUT_MINUTES: i64 = 30;
+// owner, 2026-12-07: "30분씩 기다리지말고 10분으로" - the ask-user question wait default is 10 minutes now.
+pub const ASK_USER_DEFAULT_TIMEOUT_MINUTES: i64 = 10;
 pub const ASK_USER_MIN_TIMEOUT_MINUTES: i64 = 1;
 pub const ASK_USER_MAX_TIMEOUT_MINUTES: i64 = 120;
 
@@ -136,7 +137,7 @@ mod tests {
 
     #[test]
     fn ask_user_timeout_bounds_match_senpi() {
-        assert_eq!(ASK_USER_DEFAULT_TIMEOUT_MINUTES, 30);
+        assert_eq!(ASK_USER_DEFAULT_TIMEOUT_MINUTES, 10);
         assert_eq!(ASK_USER_MIN_TIMEOUT_MINUTES, 1);
         assert_eq!(ASK_USER_MAX_TIMEOUT_MINUTES, 120);
     }

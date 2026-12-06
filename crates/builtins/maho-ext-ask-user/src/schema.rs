@@ -1,7 +1,8 @@
 pub use crate::params::{claude_params, codex_params};
 use maho_ext_api::{Question, QuestionOption, QuestionRequest};
 use serde_json::Value;
-pub const DEFAULT_ASK_USER_TIMEOUT_MS: u64 = 1_800_000;
+// owner, 2026-12-07: "30분씩 기다리지말고 10분으로" - 30 minutes was too long to hold a turn for an answer.
+pub const DEFAULT_ASK_USER_TIMEOUT_MS: u64 = 600_000;
 pub const WAIT_FLAG_STEER_TEXT: &str = "This call omitted wait_for_answer (or waitForAnswer). Set true to pause here until the user answers, false to keep working and receive the answer later as a user message.";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AskUserVariant {

@@ -22,7 +22,7 @@ Two tool names carry the same feature for different model families:
   carries a snake_case `id`). A free-form "Other" answer is always offered by the client, so
   callers do not list one.
 - Wait flag `true`: the tool call blocks until the user answers or the ask-user timeout
-  (`askUser.timeoutMinutes` in senpi settings, default 30, clamped 1-120) runs out. `false`:
+  (`askUser.timeoutMinutes` in senpi settings, default 10, clamped 1-120) runs out. `false`:
   the call returns at once and the answer arrives later as a user message (deferred answer).
 - `required` (optional boolean, default false): the answer decides whether an action is taken.
   When a required question gets no answer (timeout, dismissal), the tool result tells the model
