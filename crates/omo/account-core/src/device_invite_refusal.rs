@@ -79,15 +79,14 @@ fn id(detail: &Value, key: &str) -> Option<String> {
 
 fn safe_count(detail: &Value, key: &str) -> Option<u64> {
     let value = detail.get(key)?;
+    // Unlike upstream's Number.isInteger, reject counts outside the safe integer range (#146).
+    if let Some(n) = value.as_u64() {
+        return (n <= MAX_SAFE_INTEGER as u64).then_some(n);
+    }
     value
-        .as_u64()
-        .filter(|&n| n <= MAX_SAFE_INTEGER as u64)
-        .or_else(|| {
-            value
-                .as_f64()
-                .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= MAX_SAFE_INTEGER as f64)
-                .map(|n| n as u64)
-        })
+        .as_f64()
+        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= MAX_SAFE_INTEGER as f64)
+        .map(|n| n as u64)
 }
 
 pub fn invite_refusal_detail(detail: &Value) -> InviteRefusalDetail {
