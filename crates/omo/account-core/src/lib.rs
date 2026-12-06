@@ -16,6 +16,10 @@ pub mod listed_device;
 pub mod live_device;
 pub mod machine_digest;
 pub mod protocol;
+pub mod protocol_v2;
+pub mod recovery_clock;
+pub mod refresh_attempt;
+pub mod signed_out_marker;
 pub mod terminal_text;
 
 pub use accounts_gate::{

@@ -1,0 +1,236 @@
+use account_core::credential_owner::CredentialOwner;
+use account_core::protocol::{Credentials, DeviceRef, Grant, Token};
+use account_core::protocol_v2::validate_owned_credential;
+use account_core::recovery_clock::{RecoveryClockReading, parse_linux_clock, read_recovery_clock};
+use account_core::refresh_attempt::{
+    REFRESH_SEND_BUDGET_MS, RefreshAttemptState, eligible_attempt, new_idempotency_key,
+    new_refresh_attempt,
+};
+use account_core::signed_out_marker::{
+    clear_signed_out_marker, read_signed_out_marker, signed_out_marker_path,
+    write_signed_out_marker,
+};
+
+const BOOT: &str = "0f3c2a4e-1b2d-4c5e-8f90-123456789abc";
+
+fn owner(generation: u64) -> CredentialOwner {
+    CredentialOwner {
+        account_id: "acct_1".to_string(),
+        device_id: "dev_1".to_string(),
+        family_id: "fam_1".to_string(),
+        generation,
+        owner_handle: "handle".to_string(),
+    }
+}
+
+fn reading(wall: i64, continuous: f64) -> RecoveryClockReading {
+    RecoveryClockReading {
+        wall_time_ms: wall,
+        continuous_time_ms: continuous,
+        boot_id: BOOT.to_string(),
+    }
+}
+
+fn journaled() -> serde_json::Value {
+    let attempt = new_refresh_attempt(
+        "https://accounts.example.com",
+        &owner(3),
+        "refresh-token",
+        &reading(1_000_000, 50_000.0),
+        new_idempotency_key().expect("random key"),
+    );
+    serde_json::to_value(attempt).expect("serialize")
+}
+
+#[test]
+fn a_fresh_attempt_is_eligible_inside_the_budget() {
+    let attempt = eligible_attempt(
+        &journaled(),
+        "https://accounts.example.com",
+        &owner(3),
+        "refresh-token",
+        Some(&reading(1_000_500, 50_500.0)),
+    )
+    .expect("eligible");
+    assert_eq!(attempt.state, RefreshAttemptState::Ready);
+    assert_eq!(attempt.deadline, 1_000_000 + REFRESH_SEND_BUDGET_MS);
+    assert_eq!(attempt.idempotency_key.len(), 43);
+    assert_eq!(journaled()["state"], "ready");
+    assert_eq!(journaled()["writerProtocol"], 2);
+}
+
+#[test]
+fn an_attempt_for_another_token_owner_or_boot_is_not_eligible() {
+    let origin = "https://accounts.example.com";
+    let later = reading(1_000_500, 50_500.0);
+    assert!(
+        eligible_attempt(&journaled(), origin, &owner(3), "other-token", Some(&later)).is_none()
+    );
+    assert!(
+        eligible_attempt(
+            &journaled(),
+            origin,
+            &owner(4),
+            "refresh-token",
+            Some(&later)
+        )
+        .is_none()
+    );
+    assert!(
+        eligible_attempt(
+            &journaled(),
+            "https://other.example.com",
+            &owner(3),
+            "refresh-token",
+            Some(&later)
+        )
+        .is_none()
+    );
+    let rebooted = RecoveryClockReading {
+        boot_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string(),
+        ..later.clone()
+    };
+    assert!(
+        eligible_attempt(
+            &journaled(),
+            origin,
+            &owner(3),
+            "refresh-token",
+            Some(&rebooted)
+        )
+        .is_none()
+    );
+    assert!(eligible_attempt(&journaled(), origin, &owner(3), "refresh-token", None).is_none());
+}
+
+#[test]
+fn an_exhausted_skewed_or_expired_attempt_is_not_eligible() {
+    let origin = "https://accounts.example.com";
+    let mut exhausted = journaled();
+    exhausted["state"] = serde_json::json!("exhausted");
+    assert!(
+        eligible_attempt(
+            &exhausted,
+            origin,
+            &owner(3),
+            "refresh-token",
+            Some(&reading(1_000_500, 50_500.0))
+        )
+        .is_none()
+    );
+    let skewed = reading(1_000_500, 52_000.0);
+    assert!(
+        eligible_attempt(
+            &journaled(),
+            origin,
+            &owner(3),
+            "refresh-token",
+            Some(&skewed)
+        )
+        .is_none()
+    );
+    let expired = reading(
+        1_000_000 + REFRESH_SEND_BUDGET_MS,
+        50_000.0 + REFRESH_SEND_BUDGET_MS as f64,
+    );
+    assert!(
+        eligible_attempt(
+            &journaled(),
+            origin,
+            &owner(3),
+            "refresh-token",
+            Some(&expired)
+        )
+        .is_none()
+    );
+    let mut tampered = journaled();
+    tampered["deadline"] = serde_json::json!(9_999_999);
+    assert!(
+        eligible_attempt(
+            &tampered,
+            origin,
+            &owner(3),
+            "refresh-token",
+            Some(&reading(1_000_500, 50_500.0))
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn the_linux_clock_needs_a_boot_uuid_and_a_numeric_uptime() {
+    let parsed = parse_linux_clock(&format!("{BOOT}\n"), "1234.50 9999.00\n", 7).expect("valid");
+    assert_eq!(parsed.boot_id, BOOT);
+    assert_eq!(parsed.continuous_time_ms, 1_234_500.0);
+    assert_eq!(parsed.wall_time_ms, 7);
+    assert!(parse_linux_clock("not-a-uuid", "1.0 2.0", 7).is_none());
+    assert!(parse_linux_clock(BOOT, "abc", 7).is_none());
+    assert!(parse_linux_clock(BOOT, "-5.0 1.0", 7).is_none());
+}
+
+#[test]
+fn the_recovery_clock_reads_proc_on_linux_and_reports_no_proof_elsewhere() {
+    let reading = read_recovery_clock();
+    if cfg!(target_os = "linux") {
+        let reading = reading.expect("linux exposes /proc");
+        assert!(reading.is_valid());
+        assert_eq!(reading.boot_id.len(), 36);
+    } else {
+        assert!(reading.is_none());
+    }
+}
+
+fn credentials(owner: Option<CredentialOwner>, writer_floor: Option<u8>) -> Credentials {
+    Credentials {
+        grant: Grant {
+            token: Token {
+                access_token: "at".to_string(),
+                access_token_expires_at: "2026-12-06T00:00:00+00:00".to_string(),
+                refresh_token: "rt".to_string(),
+            },
+            device: DeviceRef {
+                id: "d1".to_string(),
+                name: "box".to_string(),
+            },
+            offline_grant: None,
+            owner,
+            writer_floor,
+            fresh_authorization_proof: Some("ignored".to_string()),
+        },
+        signing_private_key: "s".to_string(),
+        sealing_private_key: "x".to_string(),
+        refresh_state: None,
+        credential_generation: None,
+        account_id: None,
+        refresh_attempt: Some(serde_json::json!({"garbage": true})),
+    }
+}
+
+#[test]
+fn an_owned_credential_needs_an_owner_and_writer_floor_two() {
+    assert!(validate_owned_credential(&credentials(Some(owner(1)), Some(2))).is_ok());
+    assert!(validate_owned_credential(&credentials(None, Some(2))).is_err());
+    assert!(validate_owned_credential(&credentials(Some(owner(1)), Some(1))).is_err());
+    assert!(validate_owned_credential(&credentials(Some(owner(1)), None)).is_err());
+}
+
+#[test]
+fn the_signed_out_marker_round_trips_and_ignores_bad_files() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let path = signed_out_marker_path(&home.path().to_string_lossy(), "default");
+    assert!(path.ends_with(".omo/account-state/default.signed-out.json"));
+    assert_eq!(read_signed_out_marker(&path), None);
+    write_signed_out_marker(&path, Some("build-box")).expect("write");
+    let marker = read_signed_out_marker(&path).expect("marker");
+    assert_eq!(marker.device.as_deref(), Some("build-box"));
+    assert!(marker.at.ends_with('Z'));
+    write_signed_out_marker(&path, None).expect("write null device");
+    assert_eq!(read_signed_out_marker(&path).expect("marker").device, None);
+    std::fs::write(&path, "{not json").expect("corrupt");
+    assert_eq!(read_signed_out_marker(&path), None);
+    std::fs::write(&path, r#"{"device": 3, "at": "x"}"#).expect("wrong shape");
+    assert_eq!(read_signed_out_marker(&path), None);
+    clear_signed_out_marker(&path).expect("clear");
+    assert!(!path.exists());
+    clear_signed_out_marker(&path).expect("clearing twice is fine");
+}
