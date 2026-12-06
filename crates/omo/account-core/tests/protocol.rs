@@ -66,7 +66,7 @@ fn credentials_validate_refresh_state() {
 fn device_code_patterns() {
     let dc = DeviceCode {
         device_code: format!("dc.{}", "A".repeat(43)),
-        user_code: "ABCD-EFGH".to_string(),
+        user_code: "BCDF-GHJK".to_string(),
         matching_code: "123 456".to_string(),
         verification_uri: "https://accounts.example.com/device".to_string(),
         expires_at: "2026-12-06T00:00:00+00:00".to_string(),
@@ -141,7 +141,6 @@ fn api_refusal_never_echoes_server_text_and_clamps_retry_delay() {
     );
     assert!(r.retryable);
     assert_eq!(r.code.as_str(), "rate_limited");
-    assert_eq!(r.retry_delay(0, 1_000), 30_000);
     assert_eq!(r.retry_delay(0, 1_000), 30_000);
     let huge = ApiRefusal::new(
         "rate_limited",

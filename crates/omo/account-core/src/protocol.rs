@@ -161,10 +161,8 @@ impl Grant {
         if let Some(o) = &self.owner {
             o.validate()?;
         }
-        if let Some(w) = self.writer_floor {
-            if w != 1 && w != 2 {
-                return Err("writerFloor must be 1 or 2".to_string());
-            }
+        if matches!(self.writer_floor, Some(w) if w != 1 && w != 2) {
+            return Err("writerFloor must be 1 or 2".to_string());
         }
         if let Some(v) = &self.fresh_authorization_proof {
             require_nonempty("freshAuthorizationProof", v)?;
@@ -209,10 +207,12 @@ impl Credentials {
         self.grant.validate()?;
         require_nonempty("signingPrivateKey", &self.signing_private_key)?;
         require_nonempty("sealingPrivateKey", &self.sealing_private_key)?;
-        if let Some(s) = &self.refresh_state {
-            if s != "uncertain" {
-                return Err("refreshState must be \"uncertain\"".to_string());
-            }
+        if self
+            .refresh_state
+            .as_deref()
+            .is_some_and(|s| s != "uncertain")
+        {
+            return Err("refreshState must be \"uncertain\"".to_string());
         }
         if let Some(v) = &self.credential_generation {
             require_nonempty("credentialGeneration", v)?;
@@ -395,18 +395,13 @@ pub struct RefusalCode(&'static str);
 
 impl RefusalCode {
     pub fn parse(code: &str) -> Self {
-        if REFUSAL_CODES.contains(&code) {
-            // SAFETY-free: the table holds only 'static strs and we just checked membership.
-            Self(
-                REFUSAL_CODES
-                    .iter()
-                    .find(|c| **c == code)
-                    .copied()
-                    .unwrap_or("unknown"),
-            )
-        } else {
-            Self("unknown")
-        }
+        Self(
+            REFUSAL_CODES
+                .iter()
+                .copied()
+                .find(|c| *c == code)
+                .unwrap_or("unknown"),
+        )
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -593,7 +588,7 @@ pub fn service_origin(value: &str) -> Result<String, SignInError> {
         url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some();
     if (url.scheme() != "https" && !loopback)
         || !url.username().is_empty()
-        || !url.password().is_empty()
+        || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
         || url.path() != "/"

@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use account_core::account_home::{
-    AccountFacts, PlatformFacts, choose_lock_home, lock_directory_in, test_lock_home,
-    user_record_home,
+    AccountFacts, PlatformFacts, SystemPlatformFacts, choose_lock_home, lock_directory_in,
+    test_lock_home, user_record_home,
 };
 
 struct FakePlatform {
@@ -155,4 +155,10 @@ fn account_home_is_chosen_once_per_process() {
     });
     let _previous = account_core::account_home::use_account_facts(facts);
     assert_eq!(account_core::account_home::account_home(), "/env/home");
+}
+
+#[test]
+fn system_platform_facts_uses_node_platform_names() {
+    let os = SystemPlatformFacts.os();
+    assert!(matches!(os, "darwin" | "linux" | "win32"));
 }

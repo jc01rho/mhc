@@ -2,10 +2,7 @@
 //! under (#14044) — no "omo CLI on" prefix, and macOS's `.local` mDNS suffix is not part of
 //! the name.
 
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
-use std::time::Duration;
+use std::process::Command;
 
 use regex::Regex;
 
@@ -39,17 +36,22 @@ fn hostname() -> String {
 /// the machine's own name, the one the desktop registers under too (omo-desktop-app#7942),
 /// so one Mac running both names one device.
 fn machine_host() -> String {
-    if cfg!(target_os = "macos") {
-        if let Some(local) = scutil_local_host_name() {
-            return local;
-        }
+    #[cfg(target_os = "macos")]
+    if let Some(local) = scutil_local_host_name() {
+        return local;
     }
     hostname()
 }
 
 /// `/usr/sbin/scutil --get LocalHostName`, bounded to 2s like the TS `execFileSync` timeout;
 /// the child is killed when the bound expires.
+#[cfg(target_os = "macos")]
 fn scutil_local_host_name() -> Option<String> {
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
     let child = Command::new("/usr/sbin/scutil")
         .args(["--get", "LocalHostName"])
         .stdin(Stdio::null())

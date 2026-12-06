@@ -21,7 +21,7 @@ pub trait PlatformFacts {
 
 /// What the default lock home is chosen from. Tests and fixtures pass their own; there is
 /// no environment override (#12978).
-pub trait AccountFacts {
+pub trait AccountFacts: Send + Sync {
     /// The home the OS user record names, independent of `$HOME`/`%USERPROFILE%`;
     /// `None` when the OS cannot say.
     fn record_home(&self) -> Option<String>;
@@ -54,7 +54,7 @@ fn passwd_home(facts: &dyn PlatformFacts) -> Option<String> {
     let passwd = facts.read_file("/etc/passwd").ok()?;
     let home = passwd
         .lines()
-        .filter_map(|line| line.split(':').collect::<Vec<_>>())
+        .map(|line| line.split(':').collect::<Vec<_>>())
         .find(|fields| fields.len() > 5 && fields[2] == uid)?
         .get(5)?
         .to_string();
@@ -66,10 +66,10 @@ fn passwd_home(facts: &dyn PlatformFacts) -> Option<String> {
 fn darwin_home(facts: &dyn PlatformFacts) -> Option<String> {
     let out = facts.run("/usr/bin/id", &["-P"]).ok()?;
     let fields: Vec<&str> = out.trim().split(':').collect();
-    if let Some(uid) = facts.uid() {
-        if fields.get(2).copied() != Some(uid.to_string()).as_deref() {
-            return None;
-        }
+    if let Some(uid) = facts.uid()
+        && fields.get(2).copied() != Some(uid.to_string()).as_deref()
+    {
+        return None;
     }
     fields.get(8).map(|s| s.to_string())
 }
@@ -162,7 +162,7 @@ pub fn choose_lock_home(facts: &dyn AccountFacts) -> String {
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| err.to_string());
             facts.warn(&format!(
-                "omo: the account home {record} cannot hold the credential lock ({reason}); using {home}. A process started with another HOME may refresh the same sign-in at the same time (#1297"
+                "omo: the account home {record} cannot hold the credential lock ({reason}); using {home}. A process started with another HOME may refresh the same sign-in at the same time (#12978)."
             ));
             home
         }
@@ -174,7 +174,11 @@ pub struct SystemPlatformFacts;
 
 impl PlatformFacts for SystemPlatformFacts {
     fn os(&self) -> &'static str {
-        std::env::consts::OS
+        match std::env::consts::OS {
+            "macos" => "darwin",
+            "windows" => "win32",
+            other => other,
+        }
     }
 
     fn uid(&self) -> Option<u32> {
@@ -274,7 +278,7 @@ pub fn set_test_secrets_marked(marked: bool) {
 /// process carries the test stand-in marker.
 pub fn test_lock_home(env: &dyn Fn(&str) -> Option<String>, marked: bool) -> Option<String> {
     let home = env(TEST_LOCK_HOME_ENV)?;
-    if !(Path::new(&home).is_absolute()) {
+    if !Path::new(&home).is_absolute() {
         return None;
     }
     if marked { Some(home) } else { None }

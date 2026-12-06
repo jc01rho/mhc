@@ -3411,6 +3411,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "maho-account-core"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
 name = "maho-agent"
 version = "0.0.0"
 dependencies = [

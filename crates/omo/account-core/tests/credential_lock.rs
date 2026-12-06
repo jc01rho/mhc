@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use account_core::credential_lock::{
     CREDENTIAL_LOCK_STALE_AFTER_MS, credential_lock_paths_in, duration, is_helper_argv0,
     same_process_holder,
@@ -6,7 +8,7 @@ use account_core::credential_lock::{
 #[test]
 fn lock_paths_are_sha256_of_the_service_origin() {
     let paths = credential_lock_paths_in("https://accounts.example.com", "/home/jc").unwrap();
-    assert_eq!(paths.directory, "/home/jc/.omo/session-locks");
+    assert_eq!(paths.directory, Path::new("/home/jc/.omo/session-locks"));
     let name = paths
         .lock
         .file_name()
