@@ -1,6 +1,39 @@
 use crate::{definition::AbortSignal, grep::engine::GrepEngineError};
 use std::{path::Path, time::Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+const MAX_LIST_BYTES: usize = 8 << 20;
+const MAX_LIST_PATHS: usize = 65_536;
+const MAX_STDERR_BYTES: usize = 64 << 10;
+
+async fn bounded_output(
+    mut pipe: impl AsyncRead + Unpin,
+    limit: usize,
+    listing: bool,
+) -> Result<Vec<u8>, GrepEngineError> {
+    let mut bytes = Vec::new();
+    let mut paths = 0;
+    let mut chunk = [0; 8192];
+    loop {
+        let count = pipe
+            .read(&mut chunk)
+            .await
+            .map_err(|error| GrepEngineError::EngineUnavailable(error.to_string()))?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        if listing {
+            paths += chunk[..count].iter().filter(|&&byte| byte == 0).count();
+        }
+        if count > limit - bytes.len() || paths > MAX_LIST_PATHS {
+            return Err(GrepEngineError::EngineUnavailable(
+                "ripgrep output resource limit exceeded".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+}
+
 pub fn check(deadline: Instant, signal: &AbortSignal) -> Result<(), GrepEngineError> {
     if signal.is_aborted() {
         return Err(GrepEngineError::Aborted);
@@ -66,10 +99,26 @@ pub async fn run(
             Ok(())
         };
         let reader = async {
-            child
-                .wait_with_output()
+            let stdout = child.stdout.take().expect("piped rg stdout");
+            let stderr = child.stderr.take().expect("piped rg stderr");
+            let listing = args.first().is_some_and(|arg| arg == "--files");
+            let (stdout, stderr) = tokio::try_join!(
+                bounded_output(
+                    stdout,
+                    if listing { MAX_LIST_BYTES } else { usize::MAX },
+                    listing
+                ),
+                bounded_output(stderr, MAX_STDERR_BYTES, false),
+            )?;
+            let status = child
+                .wait()
                 .await
-                .map_err(|e| GrepEngineError::EngineUnavailable(e.to_string()))
+                .map_err(|error| GrepEngineError::EngineUnavailable(error.to_string()))?;
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
         };
         let (_, output) = tokio::try_join!(writer, reader)?;
         let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -104,5 +153,60 @@ pub async fn run(
         result = operation => result,
         () = signal.cancelled() => Err(GrepEngineError::Aborted),
         () = tokio::time::sleep_until(deadline.into()) => Err(GrepEngineError::EngineUnavailable("TIMED_OUT".into())),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    async fn child_output(
+        count: usize,
+        zero: bool,
+        limit: usize,
+        listing: bool,
+    ) -> Result<Vec<u8>, GrepEngineError> {
+        let byte = if zero { "b'\\x00'" } else { "b'x'" };
+        let script = format!("import sys; sys.stdout.buffer.write({byte} * {count})");
+        let mut child = tokio::process::Command::new("python3")
+            .args(["-c", &script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("output producer");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            bounded_output(child.stdout.take().expect("stdout"), limit, listing),
+        )
+        .await
+        .expect("bounded output");
+        let status = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait())
+            .await
+            .expect("bounded producer")
+            .expect("producer exits");
+        if result.is_ok() {
+            assert!(status.success());
+        }
+        result
+    }
+
+    #[tokio::test]
+    async fn output_limits_allow_the_boundary_and_reject_the_next_byte_or_path() {
+        for (size, zero, limit, listing) in [
+            (MAX_LIST_BYTES, false, MAX_LIST_BYTES, true),
+            (MAX_LIST_PATHS, true, MAX_LIST_BYTES, true),
+            (MAX_STDERR_BYTES, false, MAX_STDERR_BYTES, false),
+        ] {
+            let bytes = child_output(size, zero, limit, listing)
+                .await
+                .expect("boundary is allowed");
+            assert_eq!(bytes.len(), size);
+            assert!(matches!(
+                child_output(size + 1, zero, limit, listing).await,
+                Err(GrepEngineError::EngineUnavailable(_))
+            ));
+        }
     }
 }

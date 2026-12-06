@@ -7,6 +7,38 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::mpsc;
 
+const MAX_FRAME_LINE_BYTES: usize = 64 * 1024 * 1024;
+const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(250);
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<Option<()>> {
+    line.clear();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok((!line.is_empty()).then_some(()));
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let length = newline.unwrap_or(available.len());
+        if length > MAX_FRAME_LINE_BYTES - line.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("kernel frame exceeded the {MAX_FRAME_LINE_BYTES}-byte limit"),
+            ));
+        }
+        line.extend_from_slice(&available[..length]);
+        reader.consume(length + usize::from(newline.is_some()));
+        if newline.is_some() {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(Some(()));
+        }
+    }
+}
+
 /// Win32 `CREATE_NO_WINDOW`.
 #[cfg(windows)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -113,13 +145,21 @@ impl SubprocessProcess {
         let stderr_crash_cause = crash_cause.clone();
         let stderr_token = token.clone();
         let stdout_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut reader = BufReader::new(stdout);
+            let mut line = Vec::new();
             loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => {
+                match read_bounded_line(&mut reader, &mut line).await {
+                    Ok(Some(())) => {
+                        let line = match std::str::from_utf8(&line) {
+                            Ok(line) => line,
+                            Err(error) => {
+                                let _ = sender.send(Ok(serde_json::json!({"type":"init-failed","error":{"message":error.to_string()}}))).await;
+                                return;
+                            }
+                        };
                         let message = match &token {
-                            Some(token) => super::super::js::process_worker::decode_process_frame(&line, token),
-                            None => decode_bridge_frame(&line, None).unwrap_or_else(|error| serde_json::json!({"type":"text","stream":"stderr","data":format!("{error}\n")})),
+                            Some(token) => super::super::js::process_worker::decode_process_frame(line, token),
+                            None => decode_bridge_frame(line, None).unwrap_or_else(|error| serde_json::json!({"type":"text","stream":"stderr","data":format!("{error}\n")})),
                         };
                         if sender.send(Ok(message)).await.is_err() {
                             return;
@@ -127,6 +167,9 @@ impl SubprocessProcess {
                     }
                     Ok(None) => return,
                     Err(error) => {
+                        if error.kind() == std::io::ErrorKind::InvalidData {
+                            maho_ext_api::diagnostic(&error.to_string());
+                        }
                         if sender.send(Ok(serde_json::json!({"type":"init-failed","error":{"message":error.to_string()}}))).await.is_err() { return; }
                         return;
                     }
@@ -219,7 +262,19 @@ impl SubprocessProcess {
         if self.retiring {
             return Err(ProcessError::Exited);
         }
-        match self.output.recv().await {
+        let message = {
+            let Self { child, output, .. } = self;
+            tokio::select! {
+                message = output.recv() => message,
+                status = child.wait() => {
+                    status?;
+                    tokio::time::timeout(DRAIN_AFTER_EXIT, output.recv())
+                        .await
+                        .unwrap_or_default()
+                }
+            }
+        };
+        match message {
             Some(message) => message,
             None => {
                 let status = self.child.wait().await?;

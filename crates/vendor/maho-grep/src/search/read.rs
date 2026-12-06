@@ -5,6 +5,7 @@ use crate::{GrepMatch, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
 use std::fs::File;
 use std::io::{self, Read};
+use std::path::Path;
 
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
@@ -36,6 +37,24 @@ fn read_prefix(file: &mut File, cancel: &CancelToken) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn open_candidate(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NONBLOCK: i32 = 0x0004;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+        options.open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path)
+    }
+}
+
 fn search_file(
     candidate: &Candidate,
     options: &GrepOptions,
@@ -43,7 +62,7 @@ fn search_file(
     cancel: &CancelToken,
 ) -> io::Result<FileResult> {
     cancel.check(Checkpoint::BeforeRead)?;
-    let mut file = File::open(&candidate.path)?;
+    let mut file = open_candidate(&candidate.path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::other("candidate is no longer a regular file"));
@@ -93,5 +112,56 @@ pub(super) fn search_one(
             }),
             ..FileResult::default()
         }),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn candidate_replaced_by_fifo_returns_without_a_writer() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("candidate");
+        std::fs::write(&path, "regular file").expect("candidate");
+        let candidate = Candidate {
+            path: path.clone(),
+            display: "candidate".into(),
+        };
+        std::fs::remove_file(&path).expect("replace candidate");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo")
+            .success());
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let options = GrepOptions {
+                pattern: "needle".into(),
+                ..Default::default()
+            };
+            let regex = crate::matcher::compile(&options).expect("regex");
+            let result = search_file(&candidate, &options, &regex, &CancelToken::new(None));
+            tx.send(result.err().map(|error| error.kind())).expect("result");
+        });
+        let observed = rx.recv_timeout(Duration::from_secs(5));
+        let _release = if observed.is_err() {
+            Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .expect("release FIFO"),
+            )
+        } else {
+            None
+        };
+        worker.join().expect("worker");
+        assert_eq!(
+            observed.expect("FIFO open must not block"),
+            Some(io::ErrorKind::Other)
+        );
     }
 }

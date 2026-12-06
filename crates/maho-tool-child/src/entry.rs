@@ -259,8 +259,7 @@ pub async fn run_tool_child(options: ToolChildEntryOptions) -> Result<(), Handle
                         std::mem::take(&mut *waiting)
                     };
                     for job in waiting {
-                        let (session, job) = (session.clone(), job);
-                        tokio::spawn(async move { run_job(session, job).await });
+                        spawn_job(session.clone(), job);
                     }
                 }
                 ServerToChild::HelloAck { .. } => {}
@@ -280,8 +279,7 @@ pub async fn run_tool_child(options: ToolChildEntryOptions) -> Result<(), Handle
                         lock(&session.waiting_for_containment).push(server.clone());
                         return;
                     }
-                    let (session, job) = (session.clone(), server.clone());
-                    tokio::spawn(async move { run_job(session, job).await });
+                    spawn_job(session.clone(), server.clone());
                 }
                 ServerToChild::WakeAck { wake_id } => wakes.ack(wake_id),
                 ServerToChild::UpdateAck { job_id, seq } => {
@@ -366,10 +364,62 @@ async fn read_job_args(
     Ok(outcome?)
 }
 
-async fn run_job(session: Arc<Session>, job: ServerToChild) {
+fn spawn_job(session: Arc<Session>, job: ServerToChild) {
     let ServerToChild::Job {
         job_id,
         kind,
+        args_ref,
+        ..
+    } = &job
+    else {
+        return;
+    };
+    let channel = &session.channel;
+    let reader = session.refs.as_ref().map(|refs| &refs.reader);
+    let handler = session.handlers.get(kind).cloned();
+    let controller = AbortSignal::default();
+    let duplicate = if handler.is_some() {
+        match lock(&session.running).entry(job_id.clone()) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(controller.clone());
+                false
+            }
+            std::collections::hash_map::Entry::Occupied(_) => true,
+        }
+    } else {
+        false
+    };
+    if (handler.is_none() || duplicate)
+        && let (Some(args_ref), Some(reader)) = (args_ref, reader)
+    {
+        reader.refuse(args_ref, crate::protocol::RefNackReason::Cancelled);
+    }
+    let Some(handler) = handler else {
+        let _ = channel.send(&ToolChildMessage::Child(ChildToServer::JobError {
+            job_id: job_id.clone(),
+            code: "tool_child_unknown_kind".into(),
+            message: format!("no handler for {kind}"),
+        }));
+        return;
+    };
+    if duplicate {
+        let _ = channel.send(&ToolChildMessage::Child(ChildToServer::JobRefused {
+            job_id: job_id.clone(),
+            code: "tool_child_duplicate_job".into(),
+        }));
+        return;
+    }
+    tokio::spawn(run_job(session, job, handler, controller));
+}
+
+async fn run_job(
+    session: Arc<Session>,
+    job: ServerToChild,
+    handler: ToolChildJobHandler,
+    controller: AbortSignal,
+) {
+    let ServerToChild::Job {
+        job_id,
         args,
         args_ref,
         ..
@@ -379,30 +429,6 @@ async fn run_job(session: Arc<Session>, job: ServerToChild) {
     };
     let channel = &session.channel;
     let reader = session.refs.as_ref().map(|refs| &refs.reader);
-    let handler = session.handlers.get(&kind).cloned();
-    let duplicate = lock(&session.running).contains_key(&job_id);
-    if (handler.is_none() || duplicate)
-        && let (Some(args_ref), Some(reader)) = (&args_ref, reader)
-    {
-        reader.refuse(args_ref, crate::protocol::RefNackReason::Cancelled);
-    }
-    let Some(handler) = handler else {
-        let _ = channel.send(&ToolChildMessage::Child(ChildToServer::JobError {
-            job_id,
-            code: "tool_child_unknown_kind".into(),
-            message: format!("no handler for {kind}"),
-        }));
-        return;
-    };
-    if duplicate {
-        let _ = channel.send(&ToolChildMessage::Child(ChildToServer::JobRefused {
-            job_id,
-            code: "tool_child_duplicate_job".into(),
-        }));
-        return;
-    }
-    let controller = AbortSignal::default();
-    lock(&session.running).insert(job_id.clone(), controller.clone());
     let outcome: Result<Option<Value>, HandlerError> = async {
         let host_call: HostCallFn = {
             let (host_calls, job_id, controller) = (
@@ -445,6 +471,12 @@ async fn run_job(session: Arc<Session>, job: ServerToChild) {
                 .boxed()
             })
         };
+        if controller.is_aborted() {
+            return Err(Box::new(ToolChildJobError::new(
+                "tool_child_cancelled",
+                "job cancelled",
+            )) as HandlerError);
+        }
         handler(
             args,
             ToolChildJobContext {
@@ -693,6 +725,73 @@ mod tests {
             .await
             .expect("entry ends in time")
             .expect("entry task");
+    }
+
+    #[tokio::test]
+    async fn duplicate_and_immediate_cancel_are_settled_before_handler_runs() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (child_io, host_io) = tokio::io::duplex(64 * 1024);
+        let child = crate::channel::wrap_channel_socket(child_io);
+        let host = crate::channel::wrap_channel_socket(host_io);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _unsubscribe = host.on_message(move |message| {
+            let _ = tx.send(message);
+        });
+        let sender = Arc::new(ChannelSender(child.clone()));
+        let gate = Arc::new(
+            LaunchGate::new(sender.clone(), None, &ProcessEnv::new(), None).expect("gate"),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = calls.clone();
+        let handler: ToolChildJobHandler = Arc::new(move |_args, _context| {
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(None) }.boxed()
+        });
+        let mut handlers = BTreeMap::new();
+        handlers.insert("work".into(), handler);
+        let wake: WakeFn = Arc::new(|_, _| async { Ok(()) }.boxed());
+        let session = Arc::new(Session {
+            channel: child.clone(),
+            gate,
+            host_calls: Arc::new(ChildHostCalls::new(sender, None)),
+            refs: None,
+            handlers,
+            running: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+            generation: 1,
+            wake,
+            contained: std::sync::atomic::AtomicBool::new(true),
+            waiting_for_containment: Mutex::new(Vec::new()),
+        });
+        let job = ServerToChild::Job {
+            job_id: "same".into(),
+            kind: "work".into(),
+            parent_job_id: None,
+            args: None,
+            args_ref: None,
+        };
+        spawn_job(session.clone(), job.clone());
+        spawn_job(session.clone(), job);
+        lock(&session.running)
+            .get("same")
+            .expect("registered")
+            .abort();
+        assert_eq!(
+            next(&mut rx).await,
+            ToolChildMessage::Child(ChildToServer::JobRefused {
+                job_id: "same".into(),
+                code: "tool_child_duplicate_job".into(),
+            })
+        );
+        assert!(matches!(
+            next(&mut rx).await,
+            ToolChildMessage::Child(ChildToServer::JobError { job_id, code, .. })
+                if job_id == "same" && code == "tool_child_cancelled"
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        child.close();
+        host.close();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

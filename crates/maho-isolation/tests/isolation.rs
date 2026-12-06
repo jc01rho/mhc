@@ -250,6 +250,47 @@ async fn branch_mode_commits_and_cherry_picks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn branch_mode_preserves_an_existing_conflicted_cherry_pick() {
+    let repo = repo();
+    let wt = tempfile::tempdir().expect("wt");
+    git(repo.path(), &["checkout", "-q", "-b", "incoming"]);
+    std::fs::write(repo.path().join("a.txt"), "incoming\n").expect("incoming");
+    git(repo.path(), &["commit", "-qam", "incoming"]);
+    let incoming = git(repo.path(), &["rev-parse", "HEAD"]);
+    git(repo.path(), &["checkout", "-q", "main"]);
+    std::fs::write(repo.path().join("a.txt"), "parent\n").expect("parent");
+    git(repo.path(), &["commit", "-qam", "parent"]);
+
+    let iso = backend(
+        wt.path(),
+        IsolationSettings {
+            merge: MergeMode::Branch,
+            ..IsolationSettings::default()
+        },
+    );
+    let ws = iso
+        .prepare("ActivePick", repo.path())
+        .await
+        .expect("prepare");
+    std::fs::write(ws.cwd.join("feature.txt"), "feature\n").expect("feature");
+    let pick = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["cherry-pick", &incoming])
+        .output()
+        .expect("cherry-pick");
+    assert!(!pick.status.success());
+    let before = git(repo.path(), &["rev-parse", "--verify", "CHERRY_PICK_HEAD"]);
+    iso.finish(&ws, true).await.expect("finish").expect("note");
+    assert_eq!(
+        git(repo.path(), &["rev-parse", "--verify", "CHERRY_PICK_HEAD"]),
+        before
+    );
+    assert!(git(repo.path(), &["status", "--porcelain"]).contains("UU a.txt"));
+    assert!(!repo.path().join("feature.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn plain_directory_copy_and_write_back() {
     let src = tempfile::tempdir().expect("src");
     let wt = tempfile::tempdir().expect("wt");
@@ -280,7 +321,6 @@ async fn plain_directory_copy_and_write_back() {
     // A parent edit made meanwhile blocks the write-back and keeps the copy.
     let ws = iso.prepare("Plain2", src.path()).await.expect("prepare");
     std::fs::write(ws.cwd.join("keep.txt"), "child\n").expect("write");
-    std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(src.path().join("keep.txt"), "parent edit\n").expect("write");
     let note = iso.finish(&ws, true).await.expect("finish").expect("note");
     assert!(note.contains("changed meanwhile (keep.txt)"), "{note}");

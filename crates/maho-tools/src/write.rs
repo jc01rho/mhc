@@ -125,7 +125,17 @@ pub fn create_write_tool_definition(cwd: PathBuf, options: WriteToolOptions) -> 
             check_filesystem_policy(policy.as_ref(), &path, FilesystemOperation::Write, "write")
                 .await?;
             call.signal.check()?;
-            let baseline = if local {
+            let may_read = local
+                && check_filesystem_policy(
+                    policy.as_ref(),
+                    &path,
+                    FilesystemOperation::Read,
+                    "write",
+                )
+                .await
+                .is_ok();
+            call.signal.check()?;
+            let baseline = if may_read {
                 read_local_write_baseline(&path).await
             } else {
                 WriteBaseline::Unavailable
