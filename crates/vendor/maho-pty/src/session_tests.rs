@@ -128,10 +128,25 @@ fn background_wait_retains_deadline_after_session_drop() {
         |_| {},
     )
     .unwrap();
+    let pid = session.pid().unwrap();
     let waiter = session.wait_in_background().unwrap();
     drop(session);
 
-    let exit = waiter.join().unwrap().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let observer = std::thread::spawn(move || tx.send(waiter.join()).unwrap());
+    let result = rx.recv_timeout(Duration::from_secs(20));
+    if result.is_err() {
+        let _ = std::process::Command::new("kill")
+            .arg("-KILL")
+            .arg(pid.to_string())
+            .status();
+        if rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+            observer.join().unwrap();
+        }
+        panic!("background waiter did not finish");
+    }
+    let exit = result.unwrap().unwrap().unwrap();
+    observer.join().unwrap();
     assert!(exit.timed_out);
     assert!(exit.cancelled);
 }

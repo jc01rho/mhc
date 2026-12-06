@@ -401,6 +401,64 @@ impl Drop for PtySession {
     }
 }
 
+#[cfg(all(test, unix))]
+mod timeout_lifecycle_tests {
+    use super::{PtySession, PtySessionOptions};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn completed_session_releases_timer() {
+        let mut session = PtySession::start(
+            PtySessionOptions::new("true").timeout(Duration::from_secs(60)),
+            |_| {},
+        )
+        .unwrap();
+        let exit = session.wait().unwrap();
+        assert_eq!(exit.exit_code, Some(0));
+        assert!(!exit.timed_out);
+        assert!(session.timeout.is_none());
+    }
+
+    #[test]
+    fn dropping_running_session_keeps_deadline() {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let mut output = Vec::new();
+        let mut session = PtySession::start(
+            PtySessionOptions::new("sh")
+                .arg("-c")
+                .arg("trap '' HUP; echo ready; exec sleep 30")
+                .timeout(Duration::from_secs(10)),
+            move |chunk| {
+                output.extend_from_slice(chunk);
+                if output.windows(5).any(|window| window == b"ready") {
+                    let _ = ready_tx.send(());
+                }
+            },
+        )
+        .unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        let mut child = session.child.take().unwrap();
+        let mut killer = session.killer.clone_killer();
+        let (done_tx, done_rx) = mpsc::channel();
+        let observer = std::thread::spawn(move || done_tx.send(child.wait()).unwrap());
+
+        drop(session);
+
+        let result = done_rx.recv_timeout(Duration::from_secs(20));
+        if result.is_err() {
+            killer.kill().unwrap();
+            if done_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                observer.join().unwrap();
+            }
+            panic!("abandoned child survived the deadline");
+        }
+        let status = result.unwrap().unwrap();
+        observer.join().unwrap();
+        assert_ne!(status.exit_code(), 0);
+    }
+}
+
 fn drain_output(
     input: &PtyInput,
     master: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
