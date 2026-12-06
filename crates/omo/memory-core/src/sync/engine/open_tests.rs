@@ -1,6 +1,7 @@
 use super::*;
 use crate::sync::engine::ports::*;
 
+// Upstream: packages/memory-core/src/sync/engine/ports.ts and engine-push-shape.test.ts.
 struct Never;
 impl Transport for Never {
     fn pull(&self, _: u64, _: usize) -> PortFuture<'_, PullPage> {
@@ -38,6 +39,26 @@ impl Sealer for Never {
     fn seal<'a>(&'a self, _: &'a str, _: u64, _: &'a BatchPayload) -> PortFuture<'a, SealedBatch> {
         Box::pin(async { Err(EngineError::Network) })
     }
+}
+
+#[test]
+fn sealer_defaults_count_utf8_framing_and_saturate_on_overflow() {
+    let sealer = Never;
+    assert_eq!(sealer.limit_bytes(), 8 * 1024 * 1024);
+    assert_eq!(sealer.record_bytes("a", 0), 24);
+    assert_eq!(sealer.record_bytes("\u{d55c}x", 7), 34);
+    assert_eq!(sealer.record_bytes("a", usize::MAX), usize::MAX);
+}
+
+#[test]
+fn inconsistent_server_refusal_round_trips_through_the_journal_format()
+-> Result<(), Box<dyn std::error::Error>> {
+    let code = RefusalCode::ServerInconsistent;
+    let encoded = serde_json::to_string(&code)?;
+    assert_eq!(encoded, "\"server_inconsistent\"");
+    assert_eq!(code.as_str(), "server_inconsistent");
+    assert_eq!(serde_json::from_str::<RefusalCode>(&encoded)?, code);
+    Ok(())
 }
 
 fn options(dir: &std::path::Path) -> OpenDeviceSyncOptions {

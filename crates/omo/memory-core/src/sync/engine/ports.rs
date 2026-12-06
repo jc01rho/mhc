@@ -6,6 +6,7 @@
 //! Network and crypto ports are async (boxed, non-`Send` futures: the engine is single-threaded and
 //! must run inside a `tokio::task::LocalSet`); the item store, repo, lock and clock are blocking,
 //! matching the blocking git/fs/lock layers they sit on.
+//! Upstream: packages/memory-core/src/sync/engine/ports.ts (omo v5.1.101).
 
 use std::future::Future;
 use std::path::Path;
@@ -190,6 +191,7 @@ pub enum RefusalCode {
     ObjectBinding,
     ReplayedContent,
     SequenceGap,
+    ServerInconsistent,
     Malformed,
 }
 
@@ -204,6 +206,7 @@ impl RefusalCode {
             Self::ObjectBinding => "object_binding",
             Self::ReplayedContent => "replayed_content",
             Self::SequenceGap => "sequence_gap",
+            Self::ServerInconsistent => "server_inconsistent",
             Self::Malformed => "malformed",
         }
     }
@@ -252,6 +255,16 @@ pub struct SealedBatch {
 
 /// The outgoing half of the crypto port: encrypt and sign a batch for upload.
 pub trait Sealer {
+    /// Maximum plaintext payload accepted by receivers for a single batch.
+    fn limit_bytes(&self) -> usize {
+        super::batches::MAX_BATCH_BYTES
+    }
+
+    /// Plaintext bytes used by one record, including its key and wire framing.
+    fn record_bytes(&self, key: &str, body_bytes: usize) -> usize {
+        23usize.saturating_add(key.len()).saturating_add(body_bytes)
+    }
+
     fn seal<'a>(
         &'a self,
         batch_id: &'a str,
