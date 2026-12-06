@@ -55,6 +55,8 @@ fn helper_argv0_matches_only_the_helper() {
     assert!(is_helper_argv0("omo-keychain"));
     assert!(is_helper_argv0("mhc-omo-keychain"));
     assert!(!is_helper_argv0("/usr/bin/omo-keychain"));
+    assert!(!is_helper_argv0("/usr/bin/mhc-omo-keychain"));
+    assert!(!is_helper_argv0("C:\\tmp\\x-omo-keychain"));
     assert!(is_helper_argv0("omo-keychain-test"));
     assert!(!is_helper_argv0("omo-keychainx"));
     assert!(!is_helper_argv0("omo"));

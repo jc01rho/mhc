@@ -263,7 +263,8 @@ fn account_home_chooses_once_and_reuses_the_choice() {
     let facts = Arc::new(CountingAccount {
         homedir_calls: std::sync::atomic::AtomicUsize::new(0),
     });
-    let _previous = account_core::account_home::use_account_facts(facts.clone());
+    let previous =
+        account_core::account_home::use_account_facts(Some(facts.clone() as Arc<dyn AccountFacts>));
     let first = account_core::account_home::account_home();
     let second = account_core::account_home::account_home();
     assert_eq!(first, "/env/home-0");
@@ -274,6 +275,25 @@ fn account_home_chooses_once_and_reuses_the_choice() {
             .load(std::sync::atomic::Ordering::SeqCst),
         1
     );
+    account_core::account_home::use_account_facts(previous);
+}
+
+#[test]
+fn the_user_home_is_userprofile_on_windows_home_elsewhere_and_the_os_answer_when_empty() {
+    use account_core::account_home::user_home_dir;
+    let env = |key: &str| match key {
+        "HOME" => Some("/home/jc".to_string()),
+        "USERPROFILE" => Some("C:\\Users\\jc".to_string()),
+        _ => None,
+    };
+    assert_eq!(user_home_dir(&env, "win32"), "C:\\Users\\jc");
+    assert_eq!(user_home_dir(&env, "linux"), "/home/jc");
+    assert_eq!(user_home_dir(&env, "darwin"), "/home/jc");
+    let empty = |_: &str| Some(String::new());
+    let os_answer = dirs::home_dir()
+        .map(|home| home.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    assert_eq!(user_home_dir(&empty, "linux"), os_answer);
 }
 
 #[test]

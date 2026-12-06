@@ -78,3 +78,12 @@ fn current_defaults_to_false() {
     r.current = None;
     assert!(!r.to_live().current);
 }
+
+#[test]
+fn a_listed_row_without_revoked_at_fails_the_parse_like_zod() {
+    let missing: Result<ListedDevice, _> = serde_json::from_str(r#"{"id":"d","name":"n"}"#);
+    assert!(missing.is_err());
+    let null: ListedDevice =
+        serde_json::from_str(r#"{"id":"d","name":"n","revokedAt":null}"#).expect("null revokedAt");
+    assert_eq!(null.revoked_at, None);
+}

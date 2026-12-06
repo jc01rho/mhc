@@ -3416,6 +3416,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "dirs",
  "getrandom 0.4.2",
  "regex",
  "serde",

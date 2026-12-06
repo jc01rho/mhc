@@ -39,7 +39,7 @@ pub fn read_signed_out_marker(path: &Path) -> Option<SignedOutMarker> {
 }
 
 pub fn write_signed_out_marker(path: &Path, device: Option<&str>) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         create_private_dir(parent)?;
     }
     let marker = SignedOutMarker {

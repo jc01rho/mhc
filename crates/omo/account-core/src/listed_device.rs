@@ -3,13 +3,21 @@
 //! itself (`listLiveDevices`, `isDeviceRevoked`, `revokeDevice`, `renameDevice`) needs
 //! `Session` and is open scope for a later slice.
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::live_device::LiveDevice;
 
+/// A required but nullable field: without `#[serde(default)]` a custom deserializer turns off
+/// serde's implicit `Option` default, so a missing key fails the parse as in zod.
+fn required_nullable<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+}
+
 /// One row of `GET /v1/devices` as `listedSchema` parses it. `revokedAt` is required but
-/// nullable in the TS schema; serde's implicit `Option` default also accepts a missing key
-/// (recorded divergence).
+/// nullable, as in the TS schema.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListedDevice {
@@ -25,6 +33,7 @@ pub struct ListedDevice {
     pub last_seen_at: Option<String>,
     #[serde(default)]
     pub current: Option<bool>,
+    #[serde(deserialize_with = "required_nullable")]
     pub revoked_at: Option<String>,
     #[serde(default)]
     pub machine_bound: Option<bool>,

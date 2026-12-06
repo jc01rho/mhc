@@ -93,7 +93,7 @@ fn windows_profile(facts: &dyn PlatformFacts) -> Option<String> {
     let whoami = system32_tool(facts, "whoami.exe")?;
     let reg = system32_tool(facts, "reg.exe")?;
     let out = facts.run(&whoami, &["/user", "/fo", "csv", "/nh"]).ok()?;
-    let sid = SID.find(&out)?.as_str().to_string();
+    let sid = SID.find_iter(&out).last()?.as_str().to_string();
     let key = format!("HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\{sid}");
     let out = facts
         .run(&reg, &["query", &key, "/v", "ProfileImagePath"])
@@ -217,9 +217,7 @@ impl AccountFacts for SystemAccountFacts {
     }
 
     fn homedir(&self) -> String {
-        std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_default()
+        user_home_dir(&|key| std::env::var(key).ok(), SystemPlatformFacts.os())
     }
 
     fn prepare_lock_directory(&self, directory: &Path) -> std::io::Result<()> {
@@ -309,10 +307,27 @@ pub fn account_home() -> String {
         .clone()
 }
 
-/// Test preloads and fixtures only; returns the facts it replaced.
+/// Test preloads and fixtures only; returns the facts it replaced, which a caller passes back
+/// to restore them (`None` restores the system facts).
 #[doc(hidden)]
-pub fn use_account_facts(next: Arc<dyn AccountFacts>) -> Option<Arc<dyn AccountFacts>> {
-    let previous = FACTS.lock().expect("facts mutex").replace(next);
+pub fn use_account_facts(next: Option<Arc<dyn AccountFacts>>) -> Option<Arc<dyn AccountFacts>> {
+    let previous = std::mem::replace(&mut *FACTS.lock().expect("facts mutex"), next);
     *CHOSEN.lock().expect("chosen mutex") = None;
     previous
+}
+
+/// omo `utils/home-directory.ts` `userHomeDir`: the home read from the environment on every
+/// call the way Node's `os.homedir()` does — `USERPROFILE` on Windows, `HOME` elsewhere — and
+/// the OS answer when that variable is unset or empty.
+pub fn user_home_dir(env: &dyn Fn(&str) -> Option<String>, platform: &str) -> String {
+    let key = if platform == "win32" {
+        "USERPROFILE"
+    } else {
+        "HOME"
+    };
+    env(key).filter(|home| !home.is_empty()).unwrap_or_else(|| {
+        dirs::home_dir()
+            .map(|home| home.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    })
 }

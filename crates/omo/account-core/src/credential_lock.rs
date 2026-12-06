@@ -76,9 +76,9 @@ pub fn same_process_holder(lock: &str, held_for_ms: i64, pid: u32) -> SignInErro
 
 /// The keychain helper's process command name, as upstream's `/(^|-)omo-keychain(-test)?$/`
 /// reads it: `omo-keychain` or `omo-keychain-test`, alone or after a `-`-joined prefix. The
-/// name is the bare command name `getProcessCommandName` answers, so a path never matches.
+/// name is the bare command name `getProcessCommandName` answers; a path never matches.
 pub fn is_helper_argv0(name: &str) -> bool {
     static RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(^|-)omo-keychain(-test)?$").expect("static regex"));
-    RE.is_match(name)
+    !name.contains(['/', '\\']) && RE.is_match(name)
 }
