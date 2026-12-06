@@ -1,0 +1,21 @@
+[package]
+name = "maho-account-core"
+description = "Native port of omo packages/account-core: account sign-in, device registration, and credential storage."
+version.workspace = true
+edition.workspace = true
+license = "LicenseRef-SUL-1.0"
+publish.workspace = true
+
+[lib]
+name = "account_core"
+path = "src/lib.rs"
+
+[dependencies]
+chrono = { workspace = true, features = ["default"] }
+regex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true
