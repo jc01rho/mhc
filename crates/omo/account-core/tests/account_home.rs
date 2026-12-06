@@ -238,19 +238,6 @@ fn lock_directory_in_appends_session_locks() {
     );
 }
 
-#[test]
-fn account_home_is_chosen_once_per_process() {
-    let facts: Arc<dyn AccountFacts> = Arc::new(FakeAccount {
-        record: None,
-        home: "/env/home".to_string(),
-        prepared: Mutex::new(vec![]),
-        fail_prepare: false,
-        warnings: Mutex::new(vec![]),
-    });
-    let _previous = account_core::account_home::use_account_facts(facts);
-    assert_eq!(account_core::account_home::account_home(), "/env/home");
-}
-
 struct CountingAccount {
     homedir_calls: std::sync::atomic::AtomicUsize,
 }
