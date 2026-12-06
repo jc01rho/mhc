@@ -181,6 +181,268 @@ fn people_dirs(dir: &Path) -> Vec<String> {
     names
 }
 
+#[test]
+fn connected_aliases_survive_separate_extraction_batches() {
+    let (_tmp, dir, repo) = fixture();
+    let body = "IDENTITY: Alex Example\nATTRIBUTE: Platform engineer\n";
+    let mut header = frontmatter("Person - Alex Example", Some("person"), Some(&["Alex"]));
+    header.extra = Some(std::collections::BTreeMap::from([(
+        "provenance".into(),
+        serde_json::to_string("inferred from a synthetic fixture").expect("provenance"),
+    )]));
+    let card = render_memory_file(&header, body).expect("render card");
+    write_and_commit(&repo, "people/alex/card.md", &card, "test: seed card");
+
+    for (id, person, aliases, text) in [
+        (
+            "11111111-1111-4111-8111-111111111111",
+            "Alex",
+            vec!["Supervisor"],
+            "Alex is also called Supervisor.",
+        ),
+        (
+            "22222222-2222-4222-8222-222222222222",
+            "Supervisor",
+            vec!["Lead"],
+            "Supervisor is also called Lead.",
+        ),
+    ] {
+        apply_facts_batch(
+            &repo,
+            batch(
+                id,
+                vec![person_record(person, &aliases, text, "2026-08-10")],
+            ),
+            &author(),
+            with_people(),
+        )
+        .expect("apply");
+    }
+
+    let saved =
+        parse_memory_file(&std::fs::read_to_string(dir.join("people/alex/card.md")).expect("card"))
+            .expect("parse");
+    assert_eq!(
+        saved.frontmatter.aliases,
+        Some(vec!["Alex".into(), "Supervisor".into(), "Lead".into()])
+    );
+    assert_eq!(saved.body, body);
+    assert_eq!(
+        crate::tools::claim_frontmatter::read_header(&saved.frontmatter).as_deref(),
+        Some("inferred from a synthetic fixture")
+    );
+    assert_eq!(people_dirs(&dir), vec!["alex"]);
+    assert_eq!(
+        contents(&explicit_entries(&dir, "alex")),
+        vec![
+            "Alex is also called Supervisor.",
+            "Supervisor is also called Lead."
+        ]
+    );
+}
+
+#[test]
+fn same_batch_alias_chain_updates_the_existing_identity() {
+    let (_tmp, dir, repo) = fixture();
+    commit_person_card(&repo, "alex", "Alex Example", &["Alex"]);
+    apply_facts_batch(
+        &repo,
+        batch(
+            "77777777-7777-4777-8777-777777777777",
+            vec![
+                person_record("Alex", &["Supervisor"], "Alex has an alias.", "2026-08-10"),
+                person_record("Lead", &["Supervisor"], "Supervisor is Lead.", "2026-08-10"),
+                person_record("Lead", &[], "Lead reviewed.", "2026-08-10"),
+            ],
+        ),
+        &author(),
+        with_people(),
+    )
+    .expect("apply");
+
+    let saved =
+        parse_memory_file(&std::fs::read_to_string(dir.join("people/alex/card.md")).expect("card"))
+            .expect("parse");
+    assert_eq!(
+        saved.frontmatter.aliases,
+        Some(vec!["Alex".into(), "Supervisor".into(), "Lead".into()])
+    );
+    assert_eq!(people_dirs(&dir), vec!["alex"]);
+    assert_eq!(
+        contents(&explicit_entries(&dir, "alex")),
+        vec![
+            "Alex has an alias.",
+            "Supervisor is Lead.",
+            "Lead reviewed."
+        ]
+    );
+}
+
+#[test]
+fn read_only_card_stays_unchanged_while_connected_aliases_route_in_one_batch() {
+    let (_tmp, dir, repo) = fixture();
+    let mut header = frontmatter("Person - Alex Example", Some("person"), Some(&["Alex"]));
+    header.read_only = Some("\"true\"".into());
+    let card = render_memory_file(&header, "IDENTITY: Alex Example\n").expect("render card");
+    write_and_commit(
+        &repo,
+        "people/alex/card.md",
+        &card,
+        "test: seed read-only card",
+    );
+
+    let result = apply_facts_batch(
+        &repo,
+        batch(
+            "33333333-3333-4333-8333-333333333333",
+            vec![
+                person_record("Alex", &["Supervisor"], "Alex has an alias.", "2026-08-10"),
+                person_record("Supervisor", &[], "Supervisor reviewed.", "2026-08-10"),
+            ],
+        ),
+        &author(),
+        with_people(),
+    )
+    .expect("apply");
+
+    assert_eq!(
+        result.affected_paths(),
+        ["people/alex/observations.md".to_string()]
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("people/alex/card.md")).expect("card"),
+        card
+    );
+    assert_eq!(people_dirs(&dir), vec!["alex"]);
+    assert_eq!(
+        contents(&explicit_entries(&dir, "alex")),
+        vec!["Alex has an alias.", "Supervisor reviewed."]
+    );
+}
+
+#[test]
+fn unconnected_similar_names_do_not_merge_existing_people() {
+    let (_tmp, dir, repo) = fixture();
+    commit_person_card(&repo, "alex-kim", "Alex Kim", &["AK"]);
+    let original = std::fs::read_to_string(dir.join("people/alex-kim/card.md")).expect("card");
+
+    apply_facts_batch(
+        &repo,
+        batch(
+            "44444444-4444-4444-8444-444444444444",
+            vec![
+                person_record("Alex Kim", &[], "Alex Kim reviewed.", "2026-08-10"),
+                person_record("Alex K.", &[], "Alex K. joined.", "2026-08-10"),
+            ],
+        ),
+        &author(),
+        with_people(),
+    )
+    .expect("apply");
+
+    assert_eq!(people_dirs(&dir), vec!["alex-k", "alex-kim"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("people/alex-kim/card.md")).expect("card"),
+        original
+    );
+    assert_eq!(
+        contents(&explicit_entries(&dir, "alex-k")),
+        vec!["Alex K. joined."]
+    );
+}
+
+#[test]
+fn new_person_card_contains_identity_and_same_batch_alias_chain() {
+    let (_tmp, dir, repo) = fixture();
+    apply_facts_batch(
+        &repo,
+        batch(
+            "55555555-5555-4555-8555-555555555555",
+            vec![
+                person_record("Riley", &["R"], "Riley joined.", "2026-08-10"),
+                person_record("R", &["Reviewer"], "R is a reviewer.", "2026-08-10"),
+                person_record("Reviewer", &[], "Reviewer approved.", "2026-08-10"),
+            ],
+        ),
+        &author(),
+        with_people(),
+    )
+    .expect("apply");
+
+    let saved = parse_memory_file(
+        &std::fs::read_to_string(dir.join("people/riley/card.md")).expect("card"),
+    )
+    .expect("parse");
+    let parsed = parse_people_card(&saved.body, LIMITS);
+    assert!(parsed.diagnostics.is_empty());
+    assert_eq!(
+        parsed.card.entries,
+        vec![crate::people::CardEntry {
+            prefix: "IDENTITY".into(),
+            content: "Riley".into()
+        }]
+    );
+    assert_eq!(
+        saved.frontmatter.aliases,
+        Some(vec!["R".into(), "Reviewer".into()])
+    );
+    assert_eq!(people_dirs(&dir), vec!["riley"]);
+    assert_eq!(explicit_entries(&dir, "riley").len(), 3);
+}
+
+#[test]
+fn primary_human_alias_updates_the_canonical_card_without_claiming_user_provenance() {
+    use crate::tools::claim_frontmatter::{MIXED_PROVENANCE, read_header};
+
+    let (_tmp, dir, repo) = fixture();
+    let body = "IDENTITY: Fixture Human\n";
+    let mut header = frontmatter("Person - Fixture Human", Some("person"), Some(&["Primary"]));
+    header.extra = Some(std::collections::BTreeMap::from([(
+        "provenance".into(),
+        serde_json::to_string("user replied yes; a record, not the user's approval")
+            .expect("provenance"),
+    )]));
+    let card = render_memory_file(&header, body).expect("render card");
+    write_and_commit(&repo, "system/human.md", &card, "test: seed human");
+
+    let result = apply_facts_batch(
+        &repo,
+        batch(
+            "66666666-6666-4666-8666-666666666666",
+            vec![person_record(
+                "Primary",
+                &["Owner"],
+                "Primary is also Owner.",
+                "2026-08-10",
+            )],
+        ),
+        &author(),
+        with_people(),
+    )
+    .expect("apply");
+
+    assert_eq!(
+        result.affected_paths(),
+        [
+            "people/human/observations.md".to_string(),
+            "system/human.md".to_string()
+        ]
+    );
+    let saved =
+        parse_memory_file(&std::fs::read_to_string(dir.join("system/human.md")).expect("card"))
+            .expect("parse");
+    assert_eq!(
+        saved.frontmatter.aliases,
+        Some(vec!["Primary".into(), "Owner".into()])
+    );
+    assert_eq!(saved.body, body);
+    assert_eq!(
+        read_header(&saved.frontmatter).as_deref(),
+        Some(MIXED_PROVENANCE)
+    );
+    assert!(!dir.join("people/human/card.md").exists());
+}
+
 fn monthly_notes_body(dir: &Path) -> String {
     let raw = std::fs::read_to_string(dir.join("notes/facts/2026-08.md")).expect("notes");
     parse_memory_file(&raw).expect("parse").body

@@ -292,7 +292,7 @@ pub fn plan_facts_mutation(
 
     let routing = with_live_ledgers(
         repo,
-        plan_facts_routing(&repo.dir, &batch.records, people, on_alias_tie),
+        plan_facts_routing(&repo.dir, &batch.records, people, on_alias_tie)?,
     );
     let agreement_records = batch.agreements.as_deref().unwrap_or_default();
     let ledger = if agreement_records.is_empty() {

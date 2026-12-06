@@ -1,7 +1,7 @@
-//! Person routing for facts extraction.
+//! Port of `packages/memory-core/src/facts/person-routing.ts`.
 //!
 //! Routes person-scoped records to `people/<slug>/observations.md` ledgers,
-//! minting a card skeleton when the person is new and confidently named.
+//! minting an identity card when the person is new and confidently named.
 //! Alias matching is case-insensitive, longest-alias-wins, with a
 //! lexicographic slug tie-break that is reported. Reinforcement equality is
 //! NFKC textual, never semantic. The whole path is gated by `people.enabled`.
@@ -17,7 +17,7 @@ use super::extraction::{FactsExtractionRecord, FactsPersonReference};
 use super::person_index::{FactsPeopleIndexEntry, read_facts_people_index};
 use crate::memfs::{FrontmatterError, MemoryFrontmatter, parse_memory_file, render_memory_file};
 use crate::people::{
-    ObservationEntry, ObservationGroup, PeopleCard, PeopleLimits, parse_people_card,
+    CardEntry, ObservationEntry, ObservationGroup, PeopleCard, PeopleLimits, parse_people_card,
     resolve_slug_collision, sanitize_person_slug, serialize_people_card,
 };
 
@@ -81,7 +81,7 @@ pub fn plan_facts_routing(
     records: &[FactsExtractionRecord],
     people: Option<&FactsPeopleRouting>,
     mut on_alias_tie: Option<&mut dyn FnMut(&FactsAliasTie)>,
-) -> FactsRoutingPlan {
+) -> Result<FactsRoutingPlan, FrontmatterError> {
     let mut plan = FactsRoutingPlan::default();
     let add_note = |plan: &mut FactsRoutingPlan, record: &FactsExtractionRecord| {
         let month: String = record.date().chars().take(7).collect();
@@ -111,7 +111,7 @@ pub fn plan_facts_routing(
                 }
             }
         }
-        return plan;
+        return Ok(plan);
     }
 
     let mut index = read_facts_people_index(repo_dir);
@@ -172,9 +172,46 @@ pub fn plan_facts_routing(
                 records: Vec::new(),
             }
         });
+        let entry = index
+            .iter_mut()
+            .find(|entry| entry.slug == slug)
+            .ok_or_else(|| FrontmatterError {
+                message: format!("Person target lacks index entry: {slug}"),
+            })?;
+        let previous_len = entry.names.len();
+        for name in std::iter::once(&person.name).chain(person.aliases.iter()) {
+            if !entry
+                .names
+                .iter()
+                .any(|known| fold_alias(known) == fold_alias(name))
+            {
+                entry.names.push(name.clone());
+            }
+        }
+        if entry.names.len() > previous_len {
+            let writable = if bucket.target.is_new {
+                true
+            } else {
+                let path = repo_dir.join(person_card_path(&slug));
+                let existing = read_person_card(&path)?;
+                existing
+                    .frontmatter
+                    .read_only
+                    .as_deref()
+                    .map(crate::memfs::frontmatter_scalar::decode_scalar_source)
+                    .as_deref()
+                    != Some("true")
+            };
+            if writable {
+                bucket.target.person = Some(FactsPersonReference {
+                    name: entry.display_name.clone(),
+                    aliases: entry.names.iter().skip(1).cloned().collect(),
+                });
+            }
+        }
         bucket.records.push(record.clone());
     }
-    plan
+    Ok(plan)
 }
 
 /// Generic first/second-person labels that always denote the primary human.
@@ -190,8 +227,8 @@ pub fn facts_routing_paths(plan: &FactsRoutingPlan) -> Vec<String> {
     let mut paths: Vec<String> = plan.notes.keys().cloned().collect();
     for (slug, bucket) in &plan.observations {
         paths.push(format!("people/{slug}/observations.md"));
-        if bucket.target.is_new {
-            paths.push(format!("people/{slug}/card.md"));
+        if bucket.target.person.is_some() {
+            paths.push(person_card_path(slug));
         }
     }
     paths.sort();
@@ -206,10 +243,10 @@ pub fn render_person_targets(
 ) -> Result<BTreeMap<String, String>, FrontmatterError> {
     let mut content = BTreeMap::new();
     for (slug, bucket) in &plan.observations {
-        if bucket.target.is_new {
+        if bucket.target.person.is_some() {
             content.insert(
-                format!("people/{slug}/card.md"),
-                render_card_skeleton(&bucket.target)?,
+                person_card_path(slug),
+                render_person_card(repo_dir, &bucket.target, limits)?,
             );
         }
         content.insert(
@@ -224,6 +261,62 @@ pub fn render_person_targets(
         );
     }
     Ok(content)
+}
+
+fn person_card_path(slug: &str) -> String {
+    if slug == "human" {
+        "system/human.md".to_string()
+    } else {
+        format!("people/{slug}/card.md")
+    }
+}
+
+fn read_person_card(path: &Path) -> Result<crate::memfs::ParsedMemoryFile, FrontmatterError> {
+    let raw = std::fs::read_to_string(path).map_err(|error| FrontmatterError {
+        message: format!("Cannot read person card {}: {error}", path.display()),
+    })?;
+    parse_memory_file(&raw)
+}
+
+fn render_person_card(
+    repo_dir: &Path,
+    target: &FactsPersonTarget,
+    limits: PeopleLimits,
+) -> Result<String, FrontmatterError> {
+    let person = target.person.as_ref().ok_or_else(|| FrontmatterError {
+        message: format!("Person target lacks identity: {}", target.slug),
+    })?;
+    if target.is_new {
+        let body = serialize_people_card(
+            &PeopleCard {
+                entries: vec![CardEntry {
+                    prefix: "IDENTITY".to_string(),
+                    content: person.name.clone(),
+                }],
+                observations: None,
+            },
+            limits,
+        );
+        return render_memory_file(
+            &MemoryFrontmatter {
+                description: format!("Person - {}", person.name),
+                read_only: None,
+                kind: Some("person".to_string()),
+                aliases: Some(person.aliases.clone()),
+                extra: None,
+            },
+            &format!("{body}\n"),
+        );
+    }
+
+    let path = repo_dir.join(person_card_path(&target.slug));
+    let raw = std::fs::read_to_string(&path).map_err(|error| FrontmatterError {
+        message: format!("Cannot read person card {}: {error}", path.display()),
+    })?;
+    let mut parsed = parse_memory_file(&raw)?;
+    parsed.frontmatter.aliases = Some(person.aliases.clone());
+    let rendered = render_memory_file(&parsed.frontmatter, &parsed.body)?;
+    Ok(super::display::stamp_receipt(Some(&raw), rendered))
 }
 
 /// NFKC-fold, lowercase, collapse whitespace, and strip a trailing comment and punctuation.
