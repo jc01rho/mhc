@@ -2,6 +2,7 @@ use std::path::Path;
 
 use super::*;
 
+// Upstream: packages/memory-core/src/sync/engine/landing.test.ts.
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn ready(landing: &Landing) -> Option<(&str, Option<&str>)> {
@@ -118,5 +119,60 @@ fn a_fifo_leaf_is_refused_before_it_is_read() -> TestResult {
         .recv_timeout(std::time::Duration::from_secs(10))
         .map_err(|_| "prepare_landing blocked on a FIFO leaf")??;
     assert_eq!(refused(&landing), Some("non-regular-file"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn working_read_refuses_a_fifo_without_waiting_for_a_writer() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let fifo = root.path().join("pipe.md");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()?
+            .success()
+    );
+    let root_path = root.path().to_path_buf();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || sender.send(read_working(&root_path, "pipe.md")));
+    let outcome = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| "read_working blocked on a FIFO")?;
+    reader
+        .join()
+        .map_err(|_| "read_working thread panicked")?
+        .map_err(|_| "read_working result was not received")?;
+    let error = outcome.err().ok_or("FIFO was read")?;
+    assert_eq!(fs_refusal(&error), Some("non-regular-file"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn working_read_refuses_a_symlink_without_following_it() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    std::fs::write(outside.path().join("secret.md"), "outside")?;
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.md"),
+        root.path().join("leaf.md"),
+    )?;
+    let error = read_working(root.path(), "leaf.md")
+        .err()
+        .ok_or("symlink was followed")?;
+    assert_eq!(fs_refusal(&error), Some("eloop"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn working_read_classifies_a_socket_as_a_non_regular_file() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let _socket = std::os::unix::net::UnixListener::bind(root.path().join("socket.md"))?;
+    let error = read_working(root.path(), "socket.md")
+        .err()
+        .ok_or("socket was read")?;
+    assert_eq!(fs_refusal(&error), Some("non-regular-file"));
     Ok(())
 }

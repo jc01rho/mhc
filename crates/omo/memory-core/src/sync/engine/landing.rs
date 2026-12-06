@@ -7,16 +7,29 @@
 //! with the file-system reason, never thrown, because a throw inside the render would leave the
 //! durable cycle record failing on every resume. A FIFO leaf is refused before it is read: reading
 //! one blocks until a writer opens it, which hangs the cycle (#12158).
+//! Upstream: packages/memory-core/src/sync/engine/landing.ts (omo v5.1.101).
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use super::error::EngineResult;
 use crate::fs::resilient;
+use crate::fs::retry::retry_on_eintr;
 use crate::sync::item::case_fold;
 
 /// The longest path git for Windows stages without `core.longpaths`: MAX_PATH, in wide characters.
 const MINGW_MAX_PATH: usize = 260;
+
+#[derive(Debug)]
+struct NonRegularLeaf;
+
+impl std::fmt::Display for NonRegularLeaf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not a regular file")
+    }
+}
+
+impl std::error::Error for NonRegularLeaf {}
 
 /// Why this device's git cannot stage the repository-relative `path`, or `None` when it can. git
 /// resolves each pathspec against the repository root and opens the resolved path, so the length
@@ -37,6 +50,12 @@ pub fn commit_path_problem(root: &Path, path: &str, windows: bool) -> Option<&'s
 
 /// The refusal code when `error` says a path cannot be used on this device, else `None`.
 pub fn fs_refusal(error: &std::io::Error) -> Option<&'static str> {
+    if error
+        .get_ref()
+        .is_some_and(|source| source.is::<NonRegularLeaf>())
+    {
+        return Some("non-regular-file");
+    }
     #[cfg(unix)]
     {
         let named = match error.raw_os_error() {
@@ -79,11 +98,43 @@ fn under_a_file(_error: &std::io::Error) -> bool {
 
 /// The working text at `root/path`, `None` when no file is there.
 pub fn read_working(root: &Path, path: &str) -> std::io::Result<Option<String>> {
-    match resilient::read_to_string(&root.join(path)) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
+    let target = root.join(path);
+    let mut file = match retry_on_eintr(|| options.open(&target)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            #[cfg(unix)]
+            if matches!(
+                error.raw_os_error(),
+                Some(code) if code == libc::ENXIO || code == libc::EOPNOTSUPP || code == libc::ENOTSUP
+            ) {
+                return Err(std::io::Error::other(NonRegularLeaf));
+            }
+            return Err(error);
+        }
+    };
+    if !retry_on_eintr(|| file.metadata())?.is_file() {
+        return Err(std::io::Error::other(NonRegularLeaf));
+    }
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let count = retry_on_eintr(|| file.read(&mut chunk))?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))
 }
 
 /// Where a received key lands, or why it cannot land on this device.

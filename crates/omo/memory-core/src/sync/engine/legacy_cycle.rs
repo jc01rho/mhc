@@ -8,14 +8,16 @@
 //! only check that the doc still renders to the recorded text, not that it is still at the version
 //! the render came from. Only keys the store already knows are adopted, so a damaged or
 //! hand-edited record cannot create an item (#10620).
+//! Upstream: packages/memory-core/src/sync/engine/legacy-cycle.ts (omo v5.1.101).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
 use super::engine_deps::EngineDeps;
-use super::error::EngineResult;
+use super::error::{EngineError, EngineResult};
 use super::journal::{CycleRecord, CycleStage};
+use super::landing::fs_refusal;
 
 struct LegacyRender {
     text: Option<String>,
@@ -71,8 +73,20 @@ pub fn adopt_legacy_renders(
         if deps.store.render(&key, render.text.as_deref())? != render.text {
             continue;
         }
-        if !render.landed && read_working(&key)? != render.text {
-            continue;
+        if !render.landed {
+            let working = match read_working(&key) {
+                Ok(working) => working,
+                Err(EngineError::Io(error)) => {
+                    if fs_refusal(&error).is_some() {
+                        continue;
+                    }
+                    return Err(error.into());
+                }
+                Err(error) => return Err(error),
+            };
+            if working != render.text {
+                continue;
+            }
         }
         deps.store.mark_materialized(&key, render.text.as_deref())?;
     }

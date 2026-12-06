@@ -16,17 +16,18 @@
 //!
 //! A person's edit made after a crash is therefore captured against exactly the text it was made
 //! on: the landed render (inv. 5), or the old baseline when the render never landed.
+//! Upstream: packages/memory-core/src/sync/engine/apply.ts and local-capture.ts (omo v5.1.101).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::atomic::{TEMP_MARK, remove_atomic, write_atomic};
 use super::engine_deps::EngineDeps;
-use super::error::EngineResult;
+use super::error::{EngineError, EngineResult};
 use super::journal::{
     CycleRecord, CycleStage, RenderRecord, SyncJournal, WireItem, from_base64, to_base64,
 };
-use super::landing::{Landing, prepare_landing, through_symlink};
+use super::landing::{Landing, fs_refusal, prepare_landing, read_working, through_symlink};
 use super::legacy_cycle::adopt_legacy_renders;
 use crate::fs::resilient;
 use crate::journal::sync_journal_directory;
@@ -68,14 +69,6 @@ fn working_keys(root: &Path) -> EngineResult<Vec<String>> {
     let mut keys = Vec::new();
     walk(root, root, &mut keys)?;
     Ok(keys)
-}
-
-fn read_working(root: &Path, key: &str) -> EngineResult<Option<String>> {
-    match resilient::read_to_string(&root.join(key)) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
 }
 
 /// Whether capture may read `key`'s working file: no symlink on its path and no non-regular leaf.
@@ -124,7 +117,14 @@ fn adopt_landed_renders(
     }
     let recorded: BTreeSet<String> = latest.keys().cloned().collect();
     let root = deps.repo.root().to_path_buf();
-    adopt_legacy_renders(deps, cycle, &recorded, &|key| read_working(&root, key))
+    adopt_legacy_renders(deps, cycle, &recorded, &|key| {
+        if through_symlink(&root, key)? {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "symlink").into(),
+            );
+        }
+        read_working(&root, key).map_err(Into::into)
+    })
 }
 
 pub fn capture(
@@ -142,14 +142,40 @@ pub fn capture(
     let mut captured: Vec<WireItem> = Vec::new();
     let mut texts: BTreeMap<String, Option<String>> = BTreeMap::new();
     for key in keys {
-        if !capturable(root, &key)? {
+        let can_capture = match capturable(root, &key) {
+            Ok(can_capture) => can_capture,
+            Err(EngineError::Io(error)) => match fs_refusal(&error) {
+                Some(rule) => {
+                    deps.log_line(&format!(
+                        "sync.item.rejected side=capture len={} rule={rule}",
+                        key.len()
+                    ));
+                    continue;
+                }
+                None => return Err(error.into()),
+            },
+            Err(error) => return Err(error),
+        };
+        if !can_capture {
             deps.log_line(&format!(
                 "sync.item.rejected side=capture len={} rule=non-regular-file",
                 key.len()
             ));
             continue;
         }
-        let text = read_working(root, &key)?;
+        let text = match read_working(root, &key) {
+            Ok(text) => text,
+            Err(error) => match fs_refusal(&error) {
+                Some(rule) => {
+                    deps.log_line(&format!(
+                        "sync.item.rejected side=capture len={} rule={rule}",
+                        key.len()
+                    ));
+                    continue;
+                }
+                None => return Err(error.into()),
+            },
+        };
         let Some(ops) = deps.store.capture(&key, text.as_deref())? else {
             continue;
         };
