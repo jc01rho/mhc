@@ -1,8 +1,16 @@
-//! omo `packages/account-core/src/protocol.ts` (partial): the sign-in error type and the
-//! platform enum. The zod schemas and service-refusal types are open scope for the next
-//! slice of the v5.1.99 track.
+//! omo `packages/account-core/src/protocol.ts`: wire schemas (token/grant/credential/device
+//! code/limit), the refusal codes and guidance, `ApiRefusal`/`ServiceRefusal`, and
+//! `serviceOrigin`/`jsonRequest`.
 
 use std::fmt;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::accounts_gate::{Hint, default_sign_in_route, sign_in_hint};
+use crate::credential_owner::CredentialOwner;
+use crate::terminal_text::terminal_text;
 
 /// `platformSchema`: the platforms OmO sign-in supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,3 +59,561 @@ impl fmt::Display for SignInError {
 }
 
 impl std::error::Error for SignInError {}
+
+/// `RequestFailure`: a request that never got a typed answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestFailure {
+    pub not_sent: bool,
+    pub response_status: Option<u16>,
+}
+
+impl fmt::Display for RequestFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Unable to complete the service request. Check the connection and retry.")
+    }
+}
+
+impl std::error::Error for RequestFailure {}
+
+fn nonempty(value: &str) -> bool {
+    !value.is_empty()
+}
+
+/// `z.string().datetime({ offset: true })`: an RFC 3339 timestamp with offset.
+fn valid_timestamp(value: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(value).is_ok()
+}
+
+fn require_nonempty(field: &str, value: &str) -> Result<(), String> {
+    if nonempty(value) {
+        Ok(())
+    } else {
+        Err(format!("{field} must be nonempty"))
+    }
+}
+
+fn require_timestamp(field: &str, value: &str) -> Result<(), String> {
+    if valid_timestamp(value) {
+        Ok(())
+    } else {
+        Err(format!("{field} must be an RFC 3339 timestamp with offset"))
+    }
+}
+
+/// `tokenSchema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Token {
+    pub access_token: String,
+    pub access_token_expires_at: String,
+    pub refresh_token: String,
+}
+
+impl Token {
+    pub fn validate(&self) -> Result<(), String> {
+        require_nonempty("accessToken", &self.access_token)?;
+        require_timestamp("accessTokenExpiresAt", &self.access_token_expires_at)?;
+        require_nonempty("refreshToken", &self.refresh_token)?;
+        Ok(())
+    }
+}
+
+/// The `device` object inside a grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRef {
+    pub id: String,
+    pub name: String,
+}
+
+impl DeviceRef {
+    pub fn validate(&self) -> Result<(), String> {
+        require_nonempty("device.id", &self.id)?;
+        require_nonempty("device.name", &self.name)?;
+        Ok(())
+    }
+}
+
+/// `grantSchema`: a token plus the device it was minted for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Grant {
+    #[serde(flatten)]
+    pub token: Token,
+    pub device: DeviceRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_grant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<CredentialOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_floor: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_authorization_proof: Option<String>,
+}
+
+impl Grant {
+    pub fn validate(&self) -> Result<(), String> {
+        self.token.validate()?;
+        self.device.validate()?;
+        if let Some(v) = &self.offline_grant {
+            require_nonempty("offlineGrant", v)?;
+        }
+        if let Some(o) = &self.owner {
+            o.validate()?;
+        }
+        if let Some(w) = self.writer_floor {
+            if w != 1 && w != 2 {
+                return Err("writerFloor must be 1 or 2".to_string());
+            }
+        }
+        if let Some(v) = &self.fresh_authorization_proof {
+            require_nonempty("freshAuthorizationProof", v)?;
+        }
+        Ok(())
+    }
+}
+
+/// `deviceTokenGrantSchema` (#14032): also names the earlier device a replace sign-in signed
+/// out. Never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceTokenGrant {
+    #[serde(flatten)]
+    pub grant: Grant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_device_id: Option<String>,
+}
+
+/// `credentialSchema`: a grant plus the device's private keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Credentials {
+    #[serde(flatten)]
+    pub grant: Grant,
+    pub signing_private_key: String,
+    pub sealing_private_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Preserve even a malformed journal so the owning transaction fails closed without
+    /// re-keying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_attempt: Option<serde_json::Value>,
+}
+
+impl Credentials {
+    pub fn validate(&self) -> Result<(), String> {
+        self.grant.validate()?;
+        require_nonempty("signingPrivateKey", &self.signing_private_key)?;
+        require_nonempty("sealingPrivateKey", &self.sealing_private_key)?;
+        if let Some(s) = &self.refresh_state {
+            if s != "uncertain" {
+                return Err("refreshState must be \"uncertain\"".to_string());
+            }
+        }
+        if let Some(v) = &self.credential_generation {
+            require_nonempty("credentialGeneration", v)?;
+        }
+        if let Some(v) = &self.account_id {
+            require_nonempty("accountId", v)?;
+        }
+        Ok(())
+    }
+}
+
+fn device_code_pattern() -> Regex {
+    Regex::new(r"^dc\.[A-Za-z0-9_-]{43}$").expect("static regex")
+}
+
+fn user_code_pattern() -> Regex {
+    Regex::new(r"^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$").expect("static regex")
+}
+
+fn matching_code_pattern() -> Regex {
+    Regex::new(r"^\d{3} \d{3}$").expect("static regex")
+}
+
+/// `deviceCodeSchema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceCode {
+    pub device_code: String,
+    pub user_code: String,
+    pub matching_code: String,
+    pub verification_uri: String,
+    pub expires_at: String,
+    pub interval_seconds: u8,
+}
+
+impl DeviceCode {
+    pub fn validate(&self) -> Result<(), String> {
+        if !device_code_pattern().is_match(&self.device_code) {
+            return Err("deviceCode must match ^dc\\.[A-Za-z0-9_-]{43}$".to_string());
+        }
+        if !user_code_pattern().is_match(&self.user_code) {
+            return Err("userCode has the wrong shape".to_string());
+        }
+        if !matching_code_pattern().is_match(&self.matching_code) {
+            return Err("matchingCode must be \"ddd ddd\"".to_string());
+        }
+        let cleaned = terminal_text(&self.verification_uri);
+        if Url::parse(&cleaned).is_err() {
+            return Err("verificationUri must be a URL".to_string());
+        }
+        require_timestamp("expiresAt", &self.expires_at)?;
+        if !(1..=60).contains(&self.interval_seconds) {
+            return Err("intervalSeconds must be an integer in 1..=60".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// `limitSchema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limit {
+    pub reason: String,
+    pub management_token: String,
+    pub used: u64,
+    pub limit: u64,
+}
+
+impl Limit {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.reason != "device_limit" {
+            return Err("reason must be \"device_limit\"".to_string());
+        }
+        require_nonempty("managementToken", &self.management_token)
+    }
+}
+
+/// `machineDeviceSchema` (#14032): the earlier device a `machine_exists` refusal names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineDevice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+}
+
+/// `replaceMismatchSchema` (#14032).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceMismatch {
+    pub reason: String,
+}
+
+/// The service resource a refused request named, so a 404 can say what was not found (#14523).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceResource {
+    #[serde(rename = "account")]
+    Account,
+    #[serde(rename = "device")]
+    Device,
+}
+
+/// The envelope's code and detail as the service sent them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireRefusal {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefusalContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_device: Option<MachineDevice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_mismatch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<ServiceResource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<WireRefusal>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurrentDeviceRow {
+    id: String,
+    current: bool,
+    revoked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CurrentDeviceList {
+    devices: Vec<CurrentDeviceRow>,
+}
+
+/// `currentServiceDevice`: the one unrevoked device the calling token authenticates, or
+/// `None` when the list does not name exactly one.
+pub fn current_service_device(body: &serde_json::Value) -> Option<String> {
+    let parsed: CurrentDeviceList = serde_json::from_value(body.clone()).ok()?;
+    let current: Vec<&CurrentDeviceRow> = parsed.devices.iter().filter(|d| d.current).collect();
+    let only = current.first()?;
+    if current.len() == 1 && only.revoked_at.is_none() && nonempty(&only.id) {
+        Some(only.id.clone())
+    } else {
+        None
+    }
+}
+
+/// The closed set of refusal codes; anything else reads as `unknown`.
+pub const REFUSAL_CODES: [&str; 21] = [
+    "unauthorized",
+    "account_deleted",
+    "reauth_required",
+    "invalid_grant",
+    "device_revoked",
+    "entitlement_required",
+    "authorization_pending",
+    "slow_down",
+    "access_denied",
+    "expired_token",
+    "rate_limited",
+    "internal",
+    "unavailable",
+    "forbidden",
+    "invalid_request",
+    "not_found",
+    "client_upgrade_required",
+    "writer_floor_mismatch",
+    "service_upgrade_required",
+    "refresh_recovery_expired",
+    "machine_exists",
+];
+
+/// A refusal `code`: one of `REFUSAL_CODES`, or `unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusalCode(&'static str);
+
+impl RefusalCode {
+    pub fn parse(code: &str) -> Self {
+        if REFUSAL_CODES.contains(&code) {
+            // SAFETY-free: the table holds only 'static strs and we just checked membership.
+            Self(
+                REFUSAL_CODES
+                    .iter()
+                    .find(|c| **c == code)
+                    .copied()
+                    .unwrap_or("unknown"),
+            )
+        } else {
+            Self("unknown")
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        self.0
+    }
+}
+
+/// What a refused request asks of the person; the message keys on this, never on the
+/// server's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalGuidance {
+    SignInAgain,
+    Wait,
+    ServiceTrouble,
+    UpdateOmo,
+    AccountDeleted,
+    AccountRefused,
+    MachineExists,
+}
+
+pub fn refusal_guidance(code: RefusalCode, status: u16) -> RefusalGuidance {
+    match code.as_str() {
+        "unauthorized" | "reauth_required" | "invalid_grant" | "device_revoked"
+        | "expired_token" => RefusalGuidance::SignInAgain,
+        "rate_limited" | "slow_down" => RefusalGuidance::Wait,
+        "internal" | "unavailable" => RefusalGuidance::ServiceTrouble,
+        "invalid_request" | "not_found" => RefusalGuidance::UpdateOmo,
+        "account_deleted" => RefusalGuidance::AccountDeleted,
+        "machine_exists" => RefusalGuidance::MachineExists,
+        "entitlement_required" | "forbidden" | "access_denied" | "authorization_pending" => {
+            RefusalGuidance::AccountRefused
+        }
+        _ => {
+            if status == 401 {
+                RefusalGuidance::SignInAgain
+            } else if status == 429 {
+                RefusalGuidance::Wait
+            } else if status >= 500 {
+                RefusalGuidance::ServiceTrouble
+            } else {
+                RefusalGuidance::AccountRefused
+            }
+        }
+    }
+}
+
+pub fn refusal_message(guidance: RefusalGuidance) -> String {
+    match guidance {
+        RefusalGuidance::SignInAgain => format!(
+            "Your OmO sign-in ended. {}",
+            sign_in_hint(Hint::Again, default_sign_in_route())
+        ),
+        RefusalGuidance::Wait => {
+            "OmO accounts got too many requests from this computer. Wait a minute, then try again.".to_string()
+        }
+        RefusalGuidance::ServiceTrouble => {
+            "OmO accounts are having trouble right now. Try again in a few minutes.".to_string()
+        }
+        RefusalGuidance::UpdateOmo => {
+            "This version of omo can't complete that request. Update omo with omo update, then try again.".to_string()
+        }
+        RefusalGuidance::AccountDeleted => {
+            "This OmO account was deleted. Sign in with another account to keep using OmO.".to_string()
+        }
+        RefusalGuidance::AccountRefused => {
+            "OmO accounts refused this request for your account. Check your account and its devices, then try again."
+                .to_string()
+        }
+        RefusalGuidance::MachineExists => {
+            "This computer already has an OmO device. Use its existing sign-in, or remove or replace that device on the Devices page of your OmO account, then try again."
+                .to_string()
+        }
+    }
+}
+
+/// `ApiRefusal`: a typed refusal. Server messages and unknown codes can contain
+/// credentials; never echo either.
+#[derive(Debug, Clone)]
+pub struct ApiRefusal {
+    pub message: String,
+    pub retryable: bool,
+    pub code: RefusalCode,
+    pub status: u16,
+    pub detail: Option<Limit>,
+    pub retry_after: Option<String>,
+    pub context: RefusalContext,
+}
+
+impl ApiRefusal {
+    pub fn new(
+        code: &str,
+        status: u16,
+        detail: Option<Limit>,
+        retry_after: Option<String>,
+        context: RefusalContext,
+    ) -> Self {
+        let known = RefusalCode::parse(code);
+        Self {
+            message: refusal_message(refusal_guidance(known, status)),
+            retryable: status == 429 || status >= 500,
+            code: known,
+            status,
+            detail,
+            retry_after,
+            context,
+        }
+    }
+
+    /// The earlier device a `machine_exists` refusal names; empty when the service names none.
+    pub fn machine_device(&self) -> MachineDevice {
+        self.context.machine_device.clone().unwrap_or_default()
+    }
+
+    pub fn replace_mismatch(&self) -> bool {
+        self.context.replace_mismatch == Some(true)
+    }
+
+    pub fn wire(&self) -> Option<&WireRefusal> {
+        self.context.wire.as_ref()
+    }
+
+    /// `retryDelay`: the retry-after as a delay in ms, clamped to [fallback, 60_000].
+    pub fn retry_delay(&self, now_ms: i64, fallback_ms: i64) -> i64 {
+        let delay = match &self.retry_after {
+            None => fallback_ms,
+            Some(raw) if !raw.is_empty() && raw.chars().all(|c| c.is_ascii_digit()) => {
+                raw.parse::<i64>().map(|s| s * 1000).unwrap_or(fallback_ms)
+            }
+            Some(raw) => chrono::DateTime::parse_from_rfc3339(raw)
+                .map(|t| t.timestamp_millis() - now_ms)
+                .unwrap_or(fallback_ms),
+        };
+        delay.clamp(fallback_ms, 60_000)
+    }
+}
+
+impl fmt::Display for ApiRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiRefusal {}
+
+/// `ServiceRefusal`: a caught service error as plain data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceRefusal {
+    pub status: Option<u16>,
+    pub code: Option<String>,
+    pub detail: Option<serde_json::Value>,
+    pub retry_after_seconds: Option<u64>,
+}
+
+pub fn service_refusal(error: &(dyn std::error::Error + 'static)) -> Option<ServiceRefusal> {
+    if let Some(f) = error.downcast_ref::<RequestFailure>() {
+        return Some(ServiceRefusal {
+            status: f.response_status,
+            code: None,
+            detail: None,
+            retry_after_seconds: None,
+        });
+    }
+    let r = error.downcast_ref::<ApiRefusal>()?;
+    Some(ServiceRefusal {
+        status: Some(r.status),
+        code: Some(
+            r.wire()
+                .map(|w| w.code.clone())
+                .unwrap_or_else(|| r.code.as_str().to_string()),
+        ),
+        detail: r.wire().and_then(|w| w.detail.clone()),
+        retry_after_seconds: r
+            .retry_after
+            .as_ref()
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .and_then(|s| s.parse().ok()),
+    })
+}
+
+/// `serviceOrigin`: HTTPS origins only, or `http://127.0.0.1:<port>` for local testing.
+pub fn service_origin(value: &str) -> Result<String, SignInError> {
+    let url = Url::parse(value).map_err(|_| SignInError::new("Invalid service URL.", false))?;
+    let loopback =
+        url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some();
+    if (url.scheme() != "https" && !loopback)
+        || !url.username().is_empty()
+        || !url.password().is_empty()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(SignInError::new(
+            "Service URLs must be HTTPS origins, or http://127.0.0.1:<port> for local testing.",
+            false,
+        ));
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+/// `jsonRequest`: a POST with a JSON body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonRequest {
+    pub body: String,
+}
+
+pub fn json_request(body: &serde_json::Value) -> JsonRequest {
+    JsonRequest {
+        body: body.to_string(),
+    }
+}

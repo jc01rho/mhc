@@ -23,5 +23,10 @@ pub use credential_owner::CredentialOwner;
 pub use device_name::{UNNAMED, device_name, device_platform, is_generated_device_name};
 pub use listed_device::{ListedDevice, live_devices};
 pub use live_device::LiveDevice;
-pub use protocol::{Platform, SignInError};
+pub use protocol::{
+    ApiRefusal, Credentials, DeviceCode, DeviceRef, DeviceTokenGrant, Grant, Limit, MachineDevice,
+    Platform, RefusalCode, RefusalContext, RefusalGuidance, ReplaceMismatch, RequestFailure,
+    ServiceRefusal, SignInError, Token, WireRefusal, current_service_device, json_request,
+    refusal_guidance, refusal_message, service_origin, service_refusal,
+};
 pub use terminal_text::terminal_text;
