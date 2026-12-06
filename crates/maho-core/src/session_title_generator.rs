@@ -50,7 +50,13 @@ pub fn session_title_retry_policy(
         enabled: settings.enabled,
         max_retries: settings.max_retries.min(MAX_TITLE_RETRIES),
         base_delay_ms: settings.base_delay_ms.min(MAX_TITLE_RETRY_DELAY_MS),
-        max_agent_delay_ms: Some(MAX_TITLE_RETRY_DELAY_MS),
+        max_agent_delay_ms: Some(
+            settings
+                .max_agent_delay_ms
+                .map_or(MAX_TITLE_RETRY_DELAY_MS, |delay| {
+                    delay.min(MAX_TITLE_RETRY_DELAY_MS)
+                }),
+        ),
         random: settings.random,
     }
 }
@@ -112,6 +118,8 @@ pub fn build_title_options(
 ) -> SimpleStreamOptions {
     let mut title_options = options.base_options.clone().unwrap_or_default();
     title_options.stream.session_id = Some(options.session_id.clone());
+    // A title is a background request: tagged auxiliary it stays out of the session's own usage.
+    title_options.stream.request.stream_kind = Some(maho_ai::types::StreamKind::Auxiliary);
     title_options.stream.cache_retention = Some(
         if options.model.cache_retention == Some(CacheRetention::None) {
             CacheRetention::None
@@ -446,6 +454,16 @@ mod tests {
             already_small.max_agent_delay_ms,
             Some(MAX_TITLE_RETRY_DELAY_MS)
         );
+
+        // A ceiling the user set below the title cap is kept, not raised.
+        let low_ceiling = session_title_retry_policy(RetryPolicy {
+            enabled: true,
+            max_retries: 3,
+            base_delay_ms: 100,
+            max_agent_delay_ms: Some(500),
+            random: None,
+        });
+        assert_eq!(low_ceiling.max_agent_delay_ms, Some(500));
     }
 
     #[test]
@@ -540,6 +558,10 @@ mod tests {
             Some("session-1")
         );
         assert_eq!(title_options.stream.max_tokens, Some(TITLE_MAX_TOKENS));
+        assert_eq!(
+            title_options.stream.request.stream_kind,
+            Some(maho_ai::types::StreamKind::Auxiliary)
+        );
         assert_eq!(title_options.reasoning, None);
         assert_eq!(title_options.stream.request.api_key.as_deref(), Some("key"));
         assert_eq!(
@@ -581,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_without_a_title_tag_is_a_failure() {
+    fn a_reply_without_a_title_tag_parses_as_a_miss_but_is_not_empty() {
         // Parsing succeeds as a miss, but the reply did carry text, so it was not a decline.
         assert_eq!(
             parse_session_title(&assistant_with_text("no tags here")),

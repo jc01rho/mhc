@@ -1637,6 +1637,9 @@ fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
     let cache_write_tokens = details
         .and_then(|details| details.get("cache_write_tokens"))
         .and_then(Value::as_u64)
+        // A provider that sends both fields with `cache_write_tokens: 0` still reports the write
+        // in `cache_creation_tokens`.
+        .filter(|tokens| *tokens > 0)
         .or_else(|| {
             details
                 .and_then(|details| details.get("cache_creation_tokens"))
@@ -3355,6 +3358,23 @@ mod audit_compat_tests {
         );
         assert_eq!(usage.cache_write, 100);
         assert_eq!(usage.input, 600);
+    }
+
+    #[test]
+    fn a_zero_cache_write_field_falls_back_to_cache_creation_tokens() {
+        let model = crate::models_generated::get_builtin_provider_models("openai").expect("models")
+            [0]
+        .clone();
+        let usage = parse_chunk_usage(
+            &json!({
+                "prompt_tokens": 1000,
+                "completion_tokens": 20,
+                "prompt_tokens_details": { "cached_tokens": 300, "cache_write_tokens": 0, "cache_creation_tokens": 200 }
+            }),
+            &model,
+        );
+        assert_eq!(usage.cache_write, 200);
+        assert_eq!(usage.input, 500);
     }
 
     #[tokio::test]
