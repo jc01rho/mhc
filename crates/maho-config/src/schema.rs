@@ -456,6 +456,24 @@ fn memory_fields(with_defaults: bool) -> Vec<Field> {
             f(name, rule)
         }
     };
+    let mut reflection_fields = vec![
+        dd("enabled", Rule::Bool, json!(true)),
+        dd(
+            "trigger",
+            obj(vec![
+                dd("step_count", int_min(0.0), json!(25)),
+                dd("on_compaction", Rule::Bool, json!(true)),
+            ]),
+            json!({}),
+        ),
+        dd("merge", e(&["auto", "integration"]), json!("auto")),
+        dd("category", s1(), json!("quick")),
+        dd("timeout_minutes", pos_int(), json!(15)),
+        dd("sandbox", e(&["auto", "required", "off"]), json!("auto")),
+    ];
+    if with_defaults {
+        reflection_fields.push(d("max_concurrent_runs", pos_int(), json!(1)));
+    }
     vec![
         dd("enabled", Rule::Bool, json!(true)),
         dd("agent", s1(), json!("auto")),
@@ -467,25 +485,7 @@ fn memory_fields(with_defaults: bool) -> Vec<Field> {
             ]),
             json!({"max_entries_per_directory": 0, "max_bytes": 40960}),
         ),
-        dd(
-            "reflection",
-            obj(vec![
-                dd("enabled", Rule::Bool, json!(true)),
-                dd(
-                    "trigger",
-                    obj(vec![
-                        dd("step_count", int_min(0.0), json!(25)),
-                        dd("on_compaction", Rule::Bool, json!(true)),
-                    ]),
-                    json!({}),
-                ),
-                dd("merge", e(&["auto", "integration"]), json!("auto")),
-                dd("category", s1(), json!("quick")),
-                dd("timeout_minutes", pos_int(), json!(15)),
-                dd("sandbox", e(&["auto", "required", "off"]), json!("auto")),
-            ]),
-            json!({}),
-        ),
+        dd("reflection", obj(reflection_fields), json!({})),
         dd(
             "nudge",
             obj(vec![
@@ -589,6 +589,15 @@ fn memory_fields(with_defaults: bool) -> Vec<Field> {
 
 fn memory() -> Rule {
     let mut fields = memory_fields(true);
+    fields.push(d("auto_identity", e(&["path", "git"]), json!("path")));
+    fields.push(d(
+        "project_scope",
+        obj(vec![
+            d("nudge", Rule::Bool, json!(true)),
+            d("recall", Rule::Bool, json!(true)),
+        ]),
+        json!({}),
+    ));
     fields.push(d("agents", map(obj(memory_fields(false))), json!({})));
     obj(fields)
 }
