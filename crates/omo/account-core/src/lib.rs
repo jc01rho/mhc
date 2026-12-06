@@ -1,11 +1,23 @@
 //! omo `packages/account-core`: account sign-in, device registration, and credential
 //! storage (SUL-1.0).
 //!
-//! First slice of the v5.1.99 track ports `device-name.ts` plus the `protocol.ts` error and
-//! platform types; the remaining modules are open scope in `docs/omo-sync/v5.1.99/open-scope.md`.
+//! Slices of the v5.1.99 track port `device-name.ts`, `terminal-text.ts`,
+//! `credential-owner.ts`, `accounts-gate.ts`, `calls/outcome.ts`, and the `protocol.ts`
+//! error/platform types; the remaining modules are open scope in
+//! `docs/omo-sync/v5.1.99/open-scope.md`.
 
+pub mod accounts_gate;
+pub mod calls;
+pub mod credential_owner;
 pub mod device_name;
 pub mod protocol;
+pub mod terminal_text;
 
+pub use accounts_gate::{
+    Hint, SERVICE_ACCOUNTS_OPEN, SignInRoute, default_sign_in_route, service_accounts_open,
+    sign_in_hint, sign_in_route,
+};
+pub use credential_owner::CredentialOwner;
 pub use device_name::{UNNAMED, device_name, device_platform, is_generated_device_name};
 pub use protocol::{Platform, SignInError};
+pub use terminal_text::terminal_text;
