@@ -10,6 +10,8 @@ pub mod accounts_gate;
 pub mod calls;
 pub mod credential_owner;
 pub mod device_name;
+pub mod listed_device;
+pub mod live_device;
 pub mod protocol;
 pub mod terminal_text;
 
@@ -19,5 +21,7 @@ pub use accounts_gate::{
 };
 pub use credential_owner::CredentialOwner;
 pub use device_name::{UNNAMED, device_name, device_platform, is_generated_device_name};
+pub use listed_device::{ListedDevice, live_devices};
+pub use live_device::LiveDevice;
 pub use protocol::{Platform, SignInError};
 pub use terminal_text::terminal_text;

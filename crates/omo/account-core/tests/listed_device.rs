@@ -1,0 +1,51 @@
+use account_core::listed_device::{ListedDevice, live_devices};
+
+fn row(revoked_at: Option<String>) -> ListedDevice {
+    ListedDevice {
+        id: "dev-1".to_string(),
+        name: "build-box".to_string(),
+        kind: Some("cli".to_string()),
+        platform: Some("linux".to_string()),
+        created_at: Some("2026-12-01T00:00:00Z".to_string()),
+        last_seen_at: None,
+        current: Some(true),
+        revoked_at,
+        machine_bound: Some(true),
+        syncing: Some(false),
+        sync_principal: Some(Some("sync-principal-1".to_string())),
+    }
+}
+
+#[test]
+fn live_devices_drops_revoked_rows_and_maps_fields() {
+    let listed = vec![row(None), row(Some("2026-12-02T00:00:00Z".to_string()))];
+    let live = live_devices(listed);
+    assert_eq!(live.len(), 1);
+    let d = &live[0];
+    assert_eq!(d.id, "dev-1");
+    assert_eq!(d.name, "build-box");
+    assert_eq!(d.kind.as_deref(), Some("cli"));
+    assert_eq!(d.last_seen_at, None);
+    assert!(d.current);
+    assert_eq!(d.machine_bound, Some(true));
+    assert_eq!(d.syncing, Some(false));
+    assert_eq!(d.sync_principal, Some(Some("sync-principal-1".to_string())));
+}
+
+#[test]
+fn listed_device_validation() {
+    assert!(row(None).validate().is_ok());
+    let mut bad = row(None);
+    bad.id = String::new();
+    assert!(bad.validate().is_err());
+    let mut bad_principal = row(None);
+    bad_principal.sync_principal = Some(Some(String::new()));
+    assert!(bad_principal.validate().is_err());
+}
+
+#[test]
+fn current_defaults_to_false() {
+    let mut r = row(None);
+    r.current = None;
+    assert!(!r.to_live().current);
+}
