@@ -8,6 +8,7 @@ These skill directories were replaced with the MIT-licensed copies published in
 
 | Skill | Changes made in mhc |
 | --- | --- |
+| github | `code-yeongyu/lazycodex` @ `7f3ef9e32e4476f5b24bb4d7d8e3618efed181ee` (MIT); matches omo v5.1.101 except trailing blank-line cleanup in four scripts; excludes the already-filtered Codex `agents/openai.yaml` |
 | coding-agent-sessions | Removed Codex-only `agents/` role files and the "Codex Harness Tool Compatibility" section |
 | data-scientist | same |
 | debugging | same |

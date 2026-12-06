@@ -21,6 +21,7 @@ fn fixture_skills(root: &Path) -> std::path::PathBuf {
     let skills = root.join("skills");
     support::write_skill(&skills, "beta");
     support::write_skill(&skills, "alpha");
+    support::write_skill(&skills, "github");
     std::fs::create_dir_all(skills.join("not-a-skill")).expect("plain directory");
     std::fs::write(skills.join("notes.txt"), "ignored").expect("plain file");
     skills
@@ -60,7 +61,7 @@ async fn given_a_bundled_skills_directory_when_discovery_runs_then_every_skill_m
         .await
         .expect("discover");
 
-    let expected: Vec<String> = ["alpha", "beta"]
+    let expected: Vec<String> = ["alpha", "beta", "github"]
         .iter()
         .map(|name| {
             skills
@@ -90,12 +91,12 @@ async fn given_a_bundled_skills_directory_when_discovery_runs_then_every_skill_m
 }
 
 #[tokio::test]
-async fn given_disabled_skills_names_a_bundled_skill_when_discovery_runs_then_it_is_absent_and_reported()
+async fn given_disabled_skills_names_bundled_skills_when_discovery_runs_then_they_are_absent_and_reported()
  {
     let root = tempfile::tempdir().expect("temp");
     let skills = fixture_skills(root.path());
     let home = fixture_home(root.path());
-    write_disabled_skills(&home, &["beta"]);
+    write_disabled_skills(&home, &["beta", "github"]);
     let env = support::env_for_home(&home);
     let logger = std::sync::Arc::new(support::RecordingLogger::default());
 
@@ -129,7 +130,7 @@ async fn given_disabled_skills_names_a_bundled_skill_when_discovery_runs_then_it
     assert_eq!(messages[0].0, "bundled skills hidden by disabled_skills");
     assert_eq!(
         messages[0].1,
-        Some(serde_json::json!({"component": "bundled-skills", "hidden": ["beta"]}))
+        Some(serde_json::json!({"component": "bundled-skills", "hidden": ["beta", "github"]}))
     );
 }
 
@@ -149,7 +150,7 @@ async fn given_an_edited_denylist_when_a_reload_discovers_again_then_the_new_con
         .emit_resources_discover(home.clone(), SessionReason::Startup)
         .await
         .expect("discover");
-    assert_eq!(first.skill_paths.len(), 1);
+    assert_eq!(first.skill_paths.len(), 2);
 
     write_disabled_skills(&home, &["alpha"]);
     let second = runner
@@ -169,7 +170,12 @@ async fn given_an_edited_denylist_when_a_reload_discovers_again_then_the_new_con
                 .join("beta")
                 .join("SKILL.md")
                 .to_string_lossy()
-                .into_owned()
+                .into_owned(),
+            skills
+                .join("github")
+                .join("SKILL.md")
+                .to_string_lossy()
+                .into_owned(),
         ]
     );
 }

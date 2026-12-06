@@ -12,7 +12,7 @@ use maho_omo_bundled_skills::{
     is_opt_in_skill_enabled, resolve_bundled_skill_provenance, resolve_contributed_skill,
 };
 
-const EXPECTED_SKILLS: [&str; 28] = [
+const EXPECTED_SKILLS: [&str; 29] = [
     "adversarial-plan",
     "ast-grep",
     "browser",
@@ -23,6 +23,7 @@ const EXPECTED_SKILLS: [&str; 28] = [
     "eval-integrity",
     "frontend",
     "git-master",
+    "github",
     "give-me-tips",
     "hyperplan",
     "init-deep",
@@ -76,7 +77,7 @@ fn extract_frontmatter_field(content: &str, key: &str) -> Option<String> {
 }
 
 #[test]
-fn all_29_bundled_entries_and_28_skill_frontmatters_and_manifest_are_valid() {
+fn all_30_bundled_entries_and_29_skill_frontmatters_and_manifest_are_valid() {
     let root = skills_root();
     assert!(root.is_dir(), "skills root missing: {}", root.display());
 
@@ -90,7 +91,7 @@ fn all_29_bundled_entries_and_28_skill_frontmatters_and_manifest_are_valid() {
         EXPECTED_SKILLS.iter().map(|s| (*s).to_owned()).collect();
     expected_entries.push("AGENTS.md".to_owned());
     expected_entries.sort();
-    assert_eq!(entries.len(), 29);
+    assert_eq!(entries.len(), 30);
     assert_eq!(entries, expected_entries);
 
     for skill_name in EXPECTED_SKILLS {
@@ -196,12 +197,13 @@ async fn eval_integrity_is_off_by_default_and_enabled_when_opted_in() {
         .iter()
         .map(|e| e.path.as_str())
         .collect();
-    assert_eq!(default_paths.len(), 27);
+    assert_eq!(default_paths.len(), 28);
     assert!(
         !default_paths
             .iter()
             .any(|p| p.contains("eval-integrity/SKILL.md"))
     );
+    assert!(default_paths.iter().any(|p| p.contains("github/SKILL.md")));
     assert!(
         default_paths
             .iter()
@@ -230,12 +232,18 @@ async fn eval_integrity_is_off_by_default_and_enabled_when_opted_in() {
         .emit_resources_discover(home.clone(), SessionReason::Startup)
         .await
         .expect("discover opt-in");
-    assert_eq!(discovered_opt_in.skill_paths.len(), 28);
+    assert_eq!(discovered_opt_in.skill_paths.len(), 29);
     assert!(
         discovered_opt_in
             .skill_paths
             .iter()
             .any(|e| e.path.contains("eval-integrity/SKILL.md"))
+    );
+    assert!(
+        discovered_opt_in
+            .skill_paths
+            .iter()
+            .any(|e| e.path.contains("github/SKILL.md"))
     );
 
     assert_eq!(
