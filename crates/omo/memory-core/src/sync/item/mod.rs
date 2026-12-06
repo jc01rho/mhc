@@ -13,6 +13,7 @@ pub mod frontmatter;
 pub mod history;
 pub mod key;
 pub mod key_writers;
+mod line_update;
 pub mod machine_id;
 pub mod render;
 pub mod render_for_disk;
@@ -69,6 +70,8 @@ pub(crate) fn crdt(e: impl std::fmt::Display) -> ItemError {
 mod capture_tests;
 #[cfg(test)]
 mod device_tests;
+#[cfg(test)]
+mod line_update_capture_tests;
 #[cfg(test)]
 mod property_model;
 #[cfg(test)]
