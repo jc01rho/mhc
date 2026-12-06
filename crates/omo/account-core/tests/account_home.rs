@@ -74,11 +74,17 @@ impl AccountFacts for FakeAccount {
                 "ro",
             ));
         }
-        self.prepared.lock().unwrap().push(directory.to_path_buf());
+        self.prepared
+            .lock()
+            .expect("prepared lock")
+            .push(directory.to_path_buf());
         Ok(())
     }
     fn warn(&self, message: &str) {
-        self.warnings.lock().unwrap().push(message.to_string());
+        self.warnings
+            .lock()
+            .expect("warnings lock")
+            .push(message.to_string());
     }
 }
 

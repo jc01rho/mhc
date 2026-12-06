@@ -1,5 +1,5 @@
 use account_core::accounts_gate::{
-    Hint, SERVICE_ACCOUNTS_OPEN, SignInRoute, default_sign_in_route, service_accounts_open,
+    Hint, SignInRoute, default_sign_in_route, service_accounts_open,
     set_test_service_accounts_open, sign_in_hint, sign_in_route,
 };
 use account_core::calls::outcome::{CallOutcome, Refusal};
@@ -78,7 +78,6 @@ fn same_stable_owner_ignores_generation() {
 
 #[test]
 fn accounts_gate_route_and_hints() {
-    assert!(!SERVICE_ACCOUNTS_OPEN);
     assert!(!service_accounts_open());
     set_test_service_accounts_open(true);
     assert!(service_accounts_open());

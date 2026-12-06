@@ -101,11 +101,15 @@ pub fn device_name(host: &str) -> String {
 /// Case-insensitive `.local` suffix removal (`/\.local$/i`).
 fn strip_local_suffix(name: &str) -> &str {
     const SUFFIX: &str = ".local";
-    if name.len() >= SUFFIX.len() && name[name.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
-    {
-        &name[..name.len() - SUFFIX.len()]
-    } else {
-        name
+    match name.len().checked_sub(SUFFIX.len()) {
+        Some(cut)
+            if name
+                .get(cut..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(SUFFIX)) =>
+        {
+            &name[..cut]
+        }
+        _ => name,
     }
 }
 

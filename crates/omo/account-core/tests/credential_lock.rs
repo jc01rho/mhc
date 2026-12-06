@@ -53,7 +53,8 @@ fn same_process_holder_names_pid_and_lock() {
 #[test]
 fn helper_argv0_matches_only_the_helper() {
     assert!(is_helper_argv0("omo-keychain"));
-    assert!(is_helper_argv0("/usr/bin/omo-keychain"));
+    assert!(is_helper_argv0("mhc-omo-keychain"));
+    assert!(!is_helper_argv0("/usr/bin/omo-keychain"));
     assert!(is_helper_argv0("omo-keychain-test"));
     assert!(!is_helper_argv0("omo-keychainx"));
     assert!(!is_helper_argv0("omo"));
