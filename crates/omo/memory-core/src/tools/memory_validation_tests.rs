@@ -1,3 +1,4 @@
+// Source: packages/memory-core/src/tools/memory-validation.test.ts.
 use std::fs;
 
 use crate::git::GitMemoryRepo;
@@ -204,7 +205,7 @@ fn test_rejects_no_changes_and_missing_strings() {
             .contains("old_string was not found in the target memory block")
     );
 
-    let err_no_change = run_memory_tool(
+    let no_change = run_memory_tool(
         &repo,
         &author,
         &MemoryToolParams {
@@ -217,12 +218,8 @@ fn test_rejects_no_changes_and_missing_strings() {
         },
         None,
     )
-    .unwrap_err();
-    assert!(
-        err_no_change
-            .message
-            .contains("str_replace made no effective changes")
-    );
+    .expect("identical replacement is a successful no-op");
+    assert!(no_change.commit.is_none());
 }
 
 #[test]
@@ -447,13 +444,12 @@ fn test_every_editable_command_rejects_read_only_content() {
     }
 }
 
-// memory-validation.test.ts: byte-identical description reports no effective changes, HEAD unchanged.
 #[test]
-fn test_byte_identical_description_reports_no_effective_changes() {
+fn test_byte_identical_description_succeeds_without_a_commit() {
     let (_temp, repo) = fixture();
     seed_read_only(&repo, "note.md", "false");
     let head = repo.head().expect("head");
-    let err = run_memory_tool(
+    let result = run_memory_tool(
         &repo,
         &test_author(),
         &MemoryToolParams {
@@ -462,33 +458,27 @@ fn test_byte_identical_description_reports_no_effective_changes() {
         },
         None,
     )
-    .unwrap_err();
-    assert!(
-        err.message
-            .contains("update_description made no effective changes"),
-        "{}",
-        err.message
-    );
+    .expect("identical description is a successful no-op");
+    assert!(result.commit.is_none());
     assert_eq!(repo.head().expect("head"), head);
+    assert_eq!(repo.status(&[] as &[&str]).expect("status").trim(), "");
 }
 
-// memory-validation.test.ts: an untracked empty directory delete reports made no changes.
 #[test]
-fn test_untracked_empty_directory_delete_reports_no_changes() {
+fn test_untracked_empty_directory_delete_succeeds_without_a_commit() {
     let (_temp, repo) = fixture();
     fs::create_dir(repo.dir.join("empty")).expect("empty dir");
-    let err = run_memory_tool(
+    let head = repo.head().expect("head");
+    let result = run_memory_tool(
         &repo,
         &test_author(),
         &params("delete", Some("empty")),
         None,
     )
-    .unwrap_err();
-    assert!(
-        err.message.contains("delete made no changes"),
-        "{}",
-        err.message
-    );
+    .expect("empty directory deletion is a successful no-op");
+    assert!(result.commit.is_none());
+    assert_eq!(repo.head().expect("head"), head);
+    assert!(!repo.dir.join("empty").exists());
 }
 
 // memory-validation.test.ts: unrelated dirty files make cleanCheck fail first with the porcelain listing.

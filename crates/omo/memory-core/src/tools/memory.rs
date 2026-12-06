@@ -1,5 +1,7 @@
 //! Memory tool implementation executing CRUD operations against markdown memory repositories.
+//! Source: packages/memory-core/src/tools/memory.ts and commit-write.ts.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +22,7 @@ use super::memfs::{
     MemoryFrontmatter, ValidateMemoryPathOptions, parse_memory_file, render_memory_file,
     validate_memory_path,
 };
+use super::observed_versions::{MemoryReadObservations, check_directory_versions, stale_read};
 use super::soul::{SOUL_EDIT_RESULT_LINE, touches_soul_path};
 use super::tool_errors::MemoryToolError;
 use crate::memfs::validate_repository_path_with_field;
@@ -222,6 +225,43 @@ pub fn run_memory_tool_with_stage(
     )
 }
 
+pub fn run_memory_tool_with_observations(
+    repo: &GitMemoryRepo,
+    author: &GitCommitAuthor,
+    params: &MemoryToolParams,
+    lock: Option<&dyn MemoryToolLock>,
+    observations: &MemoryReadObservations,
+) -> Result<MemoryToolResult, MemoryToolError> {
+    run_memory_tool_as_with_observations(
+        repo,
+        author,
+        params,
+        lock,
+        MemoryWriter::MemoryTool,
+        None,
+        observations,
+    )
+}
+
+pub fn run_memory_tool_with_stage_and_observations(
+    repo: &GitMemoryRepo,
+    author: &GitCommitAuthor,
+    params: &MemoryToolParams,
+    lock: Option<&dyn MemoryToolLock>,
+    observations: &MemoryReadObservations,
+    on_stage: &(dyn Fn(MemoryWriteStage) + Send + Sync),
+) -> Result<MemoryToolResult, MemoryToolError> {
+    run_memory_tool_as_with_observations(
+        repo,
+        author,
+        params,
+        lock,
+        MemoryWriter::MemoryTool,
+        Some(on_stage),
+        observations,
+    )
+}
+
 /// [`run_memory_tool`] with an explicit writer identity.
 pub fn run_memory_tool_as(
     repo: &GitMemoryRepo,
@@ -242,6 +282,26 @@ pub fn run_memory_tool_as_with_stage(
     writer: MemoryWriter,
     on_stage: Option<&(dyn Fn(MemoryWriteStage) + Send + Sync)>,
 ) -> Result<MemoryToolResult, MemoryToolError> {
+    run_memory_tool_as_with_observations(
+        repo,
+        author,
+        params,
+        lock,
+        writer,
+        on_stage,
+        &MemoryReadObservations::default(),
+    )
+}
+
+fn run_memory_tool_as_with_observations(
+    repo: &GitMemoryRepo,
+    author: &GitCommitAuthor,
+    params: &MemoryToolParams,
+    lock: Option<&dyn MemoryToolLock>,
+    writer: MemoryWriter,
+    on_stage: Option<&(dyn Fn(MemoryWriteStage) + Send + Sync)>,
+    observations: &MemoryReadObservations,
+) -> Result<MemoryToolResult, MemoryToolError> {
     if let Some(enter) = on_stage {
         enter(MemoryWriteStage::Lock);
     }
@@ -249,7 +309,7 @@ pub fn run_memory_tool_as_with_stage(
     let effective_lock = lock.unwrap_or(&default_lock);
 
     effective_lock.with_lock("memory-write", &mut || {
-        run_memory_tool_inner(repo, author, params, writer, on_stage)
+        run_memory_tool_inner(repo, author, params, writer, on_stage, observations)
     })
 }
 
@@ -259,6 +319,7 @@ fn run_memory_tool_inner(
     params: &MemoryToolParams,
     writer: MemoryWriter,
     on_stage: Option<&(dyn Fn(MemoryWriteStage) + Send + Sync)>,
+    observations: &MemoryReadObservations,
 ) -> Result<MemoryToolResult, MemoryToolError> {
     if params.reason.trim().is_empty() {
         return Err(err("'reason' must be a non-empty string"));
@@ -273,7 +334,7 @@ fn run_memory_tool_inner(
 
     if command_str == "apply_patch" {
         let input = require_str("apply_patch", "input", params.input.as_deref())?;
-        let result = super::memory_apply_patch::run_memory_apply_patch_with_stage(
+        let result = super::memory_apply_patch::run_memory_apply_patch_with_stage_and_observations(
             repo,
             &super::memory_apply_patch::MemoryApplyPatchParams {
                 reason: params.reason.clone(),
@@ -283,15 +344,16 @@ fn run_memory_tool_inner(
             },
             None,
             on_stage,
+            observations,
+            writer == MemoryWriter::MemoryTool,
         )
-        .map_err(|error| {
+        .map_err(|mut error| {
             // Pin `memory.ts` runMemoryTool: every failure surfaces as a `memory:` tool error
             // (`MemoryToolError` only skips the prefix when the message already carries it).
-            if error.message.starts_with("memory:") {
-                error
-            } else {
-                err(error.message)
+            if !error.message.starts_with("memory:") {
+                error.message = format!("memory: {}", error.message);
             }
+            error
         })?;
         // Pin `memory.ts` successLabel `Memory ${command}`.
         let message = match result.message.strip_prefix("memory_apply_patch committed") {
@@ -321,6 +383,7 @@ fn run_memory_tool_inner(
     repo.clean_check().map_err(|e| err(e.to_string()))?;
     let mut affected_relative_paths: Vec<String> = Vec::new();
     let mut stripped_paths = Vec::new();
+    let mut no_op_message = None;
     let claim = params.provenance.as_ref().and_then(|p| p.claim.as_ref());
 
     if let Some(enter) = on_stage {
@@ -369,6 +432,9 @@ fn run_memory_tool_inner(
 
                 let target = validate_path(root, path_str, "file_path")?;
                 let rel = to_relative(root, &target);
+                if let Some(conflict) = stale_read(&target, observations)? {
+                    return Err(conflict);
+                }
                 affected_relative_paths.push(rel.clone());
 
                 let content = read_existing_file(&target, &rel)?;
@@ -403,13 +469,31 @@ fn run_memory_tool_inner(
 
                 let target = validate_path(root, path_str, "file_path")?;
                 let rel = to_relative(root, &target);
+                let conflict = stale_read(&target, observations)?;
+                let loaded = (|| {
+                    let content = read_existing_file(&target, &rel)?;
+                    let parsed = parse_memory_file(&content).map_err(|e| err(e.0))?;
+                    assert_not_readonly(&parsed.frontmatter, &rel)?;
+                    Ok::<_, MemoryToolError>((content, parsed))
+                })()
+                .map_err(|error| conflict.clone().unwrap_or(error))?;
+                let (content, parsed) = loaded;
+                if format!("\n{}\n", parsed.body).contains(&format!("\n{insert_text}\n")) {
+                    no_op_message = Some(format!(
+                        "Memory insert: identical block already present in {path_str}; nothing committed."
+                    ));
+                    return Ok(());
+                }
+                if let Some(conflict) = conflict {
+                    return Err(conflict);
+                }
                 affected_relative_paths.push(rel.clone());
 
-                let content = read_existing_file(&target, &rel)?;
-                let parsed = parse_memory_file(&content).map_err(|e| err(e.0))?;
-                assert_not_readonly(&parsed.frontmatter, &rel)?;
-
-                let mut lines: Vec<&str> = parsed.body.split('\n').collect();
+                let mut lines: Vec<&str> = if parsed.body.is_empty() {
+                    Vec::new()
+                } else {
+                    parsed.body.split('\n').collect()
+                };
                 let line_idx = if insert_line <= 1 {
                     0
                 } else {
@@ -447,16 +531,32 @@ fn run_memory_tool_inner(
                         },
                     )?;
                 if repository_path.is_dir() {
-                    assert_dir_not_readonly(&repository_path, root)?;
-                    let mut tracked = Vec::new();
-                    collect_files(&repository_path, root, &mut tracked)?;
-                    affected_relative_paths.extend(tracked);
+                    let mut entries = Vec::new();
+                    collect_delete_entries(&repository_path, &mut entries)?;
+                    let regular_files: BTreeSet<PathBuf> = entries
+                        .iter()
+                        .filter(|(_, is_file)| *is_file)
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    check_directory_versions(root, &repository_path, &regular_files, observations)?;
+                    for (path, is_file) in &entries {
+                        if *is_file && path.extension().is_some_and(|ext| ext == "md") {
+                            let rel = to_relative(root, path);
+                            let content = read_existing_file(path, &rel)?;
+                            let parsed = parse_memory_file(&content).map_err(|e| err(e.0))?;
+                            assert_not_readonly(&parsed.frontmatter, &rel)?;
+                        }
+                        affected_relative_paths.push(to_relative(root, path));
+                    }
                     fs::remove_dir_all(&repository_path).map_err(|e| err(e.to_string()))?;
                     return Ok(());
                 }
 
                 let target = validate_path(root, path_str, "file_path")?;
                 let rel = to_relative(root, &target);
+                if let Some(conflict) = stale_read(&target, observations)? {
+                    return Err(conflict);
+                }
                 affected_relative_paths.push(rel.clone());
                 let content = read_existing_file(&target, &rel)?;
                 let parsed = parse_memory_file(&content).map_err(|e| err(e.0))?;
@@ -473,18 +573,20 @@ fn run_memory_tool_inner(
 
                 let src_rel = to_relative(root, &src);
                 let dst_rel = to_relative(root, &dst);
+                if dst.exists() {
+                    return Err(err(format!(
+                        "rename: destination already exists at {dst_rel}"
+                    )));
+                }
+                if let Some(conflict) = stale_read(&src, observations)? {
+                    return Err(conflict);
+                }
                 affected_relative_paths.push(src_rel.clone());
                 affected_relative_paths.push(dst_rel.clone());
 
                 if !src.exists() {
                     return Err(err(format!("rename: source does not exist at {src_rel}")));
                 }
-                if dst.exists() {
-                    return Err(err(format!(
-                        "rename: destination already exists at {dst_rel}"
-                    )));
-                }
-
                 if src.is_dir() {
                     assert_dir_not_readonly(&src, root)?;
                 } else {
@@ -542,6 +644,9 @@ fn run_memory_tool_inner(
 
                 let target = validate_path(root, path_str, "file_path")?;
                 let rel = to_relative(root, &target);
+                if let Some(conflict) = stale_read(&target, observations)? {
+                    return Err(conflict);
+                }
                 affected_relative_paths.push(rel.clone());
 
                 let content = read_existing_file(&target, &rel)?;
@@ -568,10 +673,12 @@ fn run_memory_tool_inner(
     if let Err(error) = execute_command() {
         return Err(rolled_back(repo, &affected_relative_paths, error));
     }
+    if let Some(message) = no_op_message {
+        return Ok(noop_result(author, message));
+    }
 
-    // Pin `memory.ts:71-73`: a command that touched no tracked path is refused before commit.
     if affected_relative_paths.is_empty() {
-        return Err(err(format!("{command_str} made no changes")));
+        return no_changes(author, writer, command_str);
     }
 
     if writer == MemoryWriter::MemoryTool
@@ -584,6 +691,9 @@ fn run_memory_tool_inner(
     if let Some(enter) = on_stage {
         enter(MemoryWriteStage::Commit);
     }
+    let head_before = repo
+        .head()
+        .map_err(|error| rolled_back(repo, &affected_relative_paths, err(error.to_string())))?;
     let commit_res = repo.commit_write(
         &affected_relative_paths,
         &memory_commit_message(
@@ -598,7 +708,37 @@ fn run_memory_tool_inner(
     let commit_info = match commit_res {
         Ok(res) => res,
         Err(GitError::NoEffectiveChanges { .. }) => {
-            return Err(err(format!("{command_str} made no effective changes")));
+            return no_changes(author, writer, command_str);
+        }
+        Err(GitError::Command {
+            argv,
+            code,
+            stdout,
+            stderr,
+            termination,
+        }) => {
+            let is_commit = argv.iter().any(|arg| arg == "commit");
+            let detail = format!("{stdout}{stderr}");
+            let git_error = GitError::Command {
+                argv,
+                code,
+                stdout,
+                stderr,
+                termination,
+            };
+            let failure = if is_commit {
+                let head_after = repo.head().map_err(|error| {
+                    rolled_back(repo, &affected_relative_paths, err(error.to_string()))
+                })?;
+                if head_after == head_before {
+                    MemoryToolError::commit_hook_refused(&detail)
+                } else {
+                    err(git_error.to_string())
+                }
+            } else {
+                err(git_error.to_string())
+            };
+            return Err(rolled_back(repo, &affected_relative_paths, failure));
         }
         Err(err_val) => {
             return Err(rolled_back(
@@ -653,6 +793,33 @@ fn run_memory_tool_inner(
             lock_domain: "memory-write".to_string(),
         },
     })
+}
+
+fn noop_result(author: &GitCommitAuthor, message: String) -> MemoryToolResult {
+    MemoryToolResult {
+        result: message,
+        commit: None,
+        provenance: MemoryToolProvenance {
+            agent_id: author.agent_id.clone(),
+            author_name: author.author_name.clone(),
+            timestamp: now_iso(),
+            commit_sha: None,
+            lock_domain: "memory-write".into(),
+        },
+    }
+}
+
+fn no_changes(
+    author: &GitCommitAuthor,
+    writer: MemoryWriter,
+    command: &str,
+) -> Result<MemoryToolResult, MemoryToolError> {
+    let message = format!("memory: {command} made no changes");
+    if writer == MemoryWriter::HumanCommand {
+        Err(MemoryToolError::new(message))
+    } else {
+        Ok(noop_result(author, message))
+    }
 }
 
 /// Build the commit message for a memory write (pin `memory.ts:257-264`).
@@ -743,6 +910,23 @@ fn collect_files(
             collect_files(&path, root, collected)?;
         } else if path.is_file() {
             collected.push(to_relative(root, &path));
+        }
+    }
+    Ok(())
+}
+
+fn collect_delete_entries(
+    dir: &Path,
+    entries: &mut Vec<(PathBuf, bool)>,
+) -> Result<(), MemoryToolError> {
+    for entry in fs::read_dir(dir).map_err(|error| err(error.to_string()))? {
+        let entry = entry.map_err(|error| err(error.to_string()))?;
+        let kind = entry.file_type().map_err(|error| err(error.to_string()))?;
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_delete_entries(&path, entries)?;
+        } else if kind.is_file() || kind.is_symlink() {
+            entries.push((path, kind.is_file()));
         }
     }
     Ok(())
