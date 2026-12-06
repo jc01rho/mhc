@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use omo_config_core::internal::posix_path::posix_dirname;
 use omo_config_core::migration::*;
-use omo_config_core::writer::types::{FsError, OmoConfigWriteFileSystem};
+use omo_config_core::writer::types::{FsError, OmoConfigWriteFileSystem, StdWriteFileSystem};
 use serde_json::{Value, json};
 
 #[test]
@@ -349,12 +349,91 @@ fn merge_commit_colliding_value_keeps_target_with_diagnostic() {
     .expect("run migration");
 
     assert_eq!(result.status, MigrationStatus::Migrated);
-    assert_eq!(
-        result.diagnostics,
-        vec!["skipped: task.default_concurrency legacy=3 kept=5"]
-    );
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].contains("task.default_concurrency"));
     let target = parse_file(&file_system, fixture.target_path);
     assert_eq!(target["task"]["default_concurrency"], 5);
+}
+
+#[test]
+fn merge_commit_keeps_credentials_without_exposing_them_in_diagnostics() {
+    let file_system = MemoryMigrationFileSystem::new();
+    let fixture = migration_fixture();
+    let legacy_secret = "legacy-example-secret";
+    let kept_secret = "kept-example-secret";
+    file_system
+        .write(
+            fixture.source_path,
+            &json!({ "token": legacy_secret }).to_string(),
+        )
+        .unwrap();
+    file_system
+        .write(
+            fixture.target_path,
+            &json!({ "token": kept_secret }).to_string(),
+        )
+        .unwrap();
+
+    let result = run_migration(RunMigrationOptions {
+        clock: None,
+        env: Some(fixture.env.clone()),
+        file_system: Some(&file_system),
+        id: "legacy-secret".to_string(),
+        is_process_alive: None,
+        lease_duration_ms: None,
+        mode: MigrationMode::Merge,
+        on_boundary: None,
+        pid: Some(100),
+        should_run: None,
+        sources: vec![MigrationSourceDescriptor::new(fixture.source_path)],
+        target_path: fixture.target_path.to_string(),
+        transform: Box::new(|_| Ok(json!({ "token": "legacy-example-secret" }).into())),
+        write_target: None,
+    })
+    .expect("run migration");
+
+    assert_eq!(result.status, MigrationStatus::Migrated);
+    assert_eq!(
+        parse_file(&file_system, fixture.target_path)["token"],
+        kept_secret
+    );
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].contains("token"));
+    assert!(!result.diagnostics[0].contains(legacy_secret));
+    assert!(!result.diagnostics[0].contains(kept_secret));
+}
+
+#[test]
+fn invalid_migration_journal_does_not_expose_its_contents() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let directory = home.path().join(".omo");
+    std::fs::create_dir(&directory).expect("config directory");
+    let secret = "journal-example-secret";
+    std::fs::write(
+        directory.join(".migration-journal.json"),
+        format!(r#"{{"token":"{secret}", invalid"#),
+    )
+    .expect("journal fixture");
+    let mut env = MigrationEnvironment::new();
+    env.insert("HOME".into(), home.path().to_string_lossy().into_owned());
+
+    let error =
+        read_migration_journal(&StdWriteFileSystem, &env).expect_err("invalid journal must fail");
+    assert!(matches!(&error, MigrationError::Transaction(_)));
+    assert!(!error.to_string().contains(secret));
+}
+
+#[test]
+fn migration_journal_preserves_filesystem_read_errors() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let journal = home.path().join(".omo").join(".migration-journal.json");
+    std::fs::create_dir_all(&journal).expect("directory at journal path");
+    let mut env = MigrationEnvironment::new();
+    env.insert("HOME".into(), home.path().to_string_lossy().into_owned());
+
+    let error = read_migration_journal(&StdWriteFileSystem, &env)
+        .expect_err("a directory cannot be read as a journal");
+    assert!(matches!(error, MigrationError::Fs(_)));
 }
 
 #[test]

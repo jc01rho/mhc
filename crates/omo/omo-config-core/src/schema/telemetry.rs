@@ -3,7 +3,7 @@ use serde_json::Value;
 use crate::internal::validate::{Field, Node, boolean, defaulted, number_between, strict_object};
 
 pub const TELEMETRY_HARNESS_SUPPORT: [(&str, &[&str]); 2] = [
-    ("telemetry.enabled", &["native"]),
+    ("telemetry.enabled", &["native", "opencode", "codex"]),
     ("telemetry.rawTurnSampleRate", &["native"]),
 ];
 
