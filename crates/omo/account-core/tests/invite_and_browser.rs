@@ -268,3 +268,105 @@ fn windows_runs_rundll32_from_system32_when_system_root_is_drive_absolute() {
         ]
     );
 }
+
+#[test]
+fn the_browser_opens_only_http_urls_and_honours_wayland() {
+    let calls = RefCell::new(Vec::<String>::new());
+    let exec = |file: &str, _args: &[&str], _env: &BTreeMap<String, String>| {
+        calls.borrow_mut().push(file.to_string());
+        true
+    };
+    let wayland = |key: &str| (key == "WAYLAND_DISPLAY").then(|| "wayland-0".to_string());
+    let empty_display = |key: &str| (key == "DISPLAY").then(String::new);
+    for bad in [
+        "file:///etc/passwd",
+        "-psn_0_1",
+        "\\\\host\\share\\x.exe",
+        "javascript:alert(1)",
+        "https://a b.example",
+        "https://example.com/\u{7}",
+    ] {
+        assert!(
+            !open_sign_in_browser(bad, &exec, "linux", &wayland),
+            "{bad}"
+        );
+    }
+    assert!(calls.borrow().is_empty());
+    assert!(open_sign_in_browser(
+        "https://accounts.example.com/x",
+        &exec,
+        "linux",
+        &wayland
+    ));
+    assert!(!open_sign_in_browser(
+        "https://accounts.example.com/x",
+        &exec,
+        "linux",
+        &empty_display
+    ));
+    assert_eq!(calls.borrow().as_slice(), &["xdg-open".to_string()]);
+}
+
+#[test]
+fn optional_transcript_fields_land_in_their_lines() {
+    let body = GrantSpendBody {
+        mint: mint_body(),
+        grant: "g".to_string(),
+        session: "s".to_string(),
+        provider: Some("github".to_string()),
+    };
+    let spend = grant_spend_transcript(ISSUER, &claims(), &body).expect("printable");
+    assert!(spend.ends_with(&sha256_hex("sk\nlinux\nbox\ng\ns\ngithub")));
+    let redeem = RedeemClaims {
+        invite: "dit1.a.b".to_string(),
+        iat: 5,
+        jti: "j".to_string(),
+        machine_digest: Some("abc123".to_string()),
+        signing_key: "sk".to_string(),
+        sealing_key: "xk".to_string(),
+    };
+    let text = invite_redeem_transcript(ISSUER, &redeem).expect("printable");
+    assert_eq!(text.split('\n').nth(5), Some("abc123"));
+}
+
+#[test]
+fn an_interactive_yes_replaces_and_empty_labels_are_left_out() {
+    let log = |_: &str| {};
+    let yes = |_: &str| true;
+    let ask = ReplaceOptions {
+        replace: false,
+        interactive: true,
+        confirm: &yes,
+        log: &log,
+    };
+    assert_eq!(decide_replace(&ask, &MachineDevice::default()), Ok(true));
+    let control_only = MachineDevice {
+        device_id: Some("d1".to_string()),
+        device_name: Some("\x1b[0m\u{200D}".to_string()),
+    };
+    assert_eq!(earlier_device_label(&control_only), " (id d1)");
+    let both_empty = MachineDevice {
+        device_id: Some(String::new()),
+        device_name: Some(String::new()),
+    };
+    assert_eq!(earlier_device_label(&both_empty), "");
+}
+
+#[test]
+fn refusal_counts_are_nonnegative_safe_integers() {
+    let detail = invite_refusal_detail(&serde_json::json!({"used": 3.5, "limit": 0}));
+    assert_eq!(detail.used, None);
+    assert_eq!(detail.limit, Some(0));
+    let huge = invite_refusal_detail(&serde_json::json!({"used": 18446744073709551616.0_f64}));
+    assert_eq!(huge.used, None);
+}
+
+#[test]
+fn a_two_part_token_still_names_its_claims_like_upstream() {
+    // upstream reads token.split(".")[1] without checking the segment count.
+    let payload = URL_SAFE_NO_PAD.encode(br#"{"acc":"a1"}"#);
+    assert_eq!(
+        access_token_claims(&format!("h.{payload}")).acc.as_deref(),
+        Some("a1")
+    );
+}

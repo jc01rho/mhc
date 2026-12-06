@@ -51,6 +51,13 @@ fn windows_rundll32(system_root: Option<&str>) -> String {
     }
 }
 
+/// Recorded hardening over upstream: only an `http(s)` URL of visible ASCII reaches the
+/// launcher, so no `file://`, UNC path, other URI handler or `-`-led argument is opened.
+fn is_browser_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && url.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// `platform` is Node's `process.platform` ("darwin", "win32", "linux", ...).
 pub fn open_sign_in_browser(
     url: &str,
@@ -58,6 +65,9 @@ pub fn open_sign_in_browser(
     platform: &str,
     environment: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
+    if !is_browser_url(url) {
+        return false;
+    }
     let env: BTreeMap<String, String> = BROWSER_ENV_KEYS
         .iter()
         .filter_map(|key| environment(key).map(|value| ((*key).to_owned(), value)))

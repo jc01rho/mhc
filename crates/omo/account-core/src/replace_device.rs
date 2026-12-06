@@ -6,13 +6,20 @@
 use crate::protocol::{MachineDevice, SignInError};
 use crate::terminal_text::terminal_text;
 
+/// A name or id that cleans down to nothing is left out, so the label never reads `" ()"`.
 pub fn earlier_device_label(existing: &MachineDevice) -> String {
+    let clean = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(terminal_text)
+            .filter(|text| !text.is_empty())
+    };
     let mut parts = Vec::new();
-    if let Some(name) = &existing.device_name {
-        parts.push(terminal_text(name));
+    if let Some(name) = clean(&existing.device_name) {
+        parts.push(name);
     }
-    if let Some(id) = &existing.device_id {
-        parts.push(format!("id {}", terminal_text(id)));
+    if let Some(id) = clean(&existing.device_id) {
+        parts.push(format!("id {id}"));
     }
     if parts.is_empty() {
         String::new()

@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::recovery_clock::MAX_SAFE_INTEGER;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InviteRefusalDetail {
     pub reason: Option<String>,
@@ -81,7 +83,7 @@ fn count(detail: &Value, key: &str) -> Option<u64> {
     value.as_u64().or_else(|| {
         value
             .as_f64()
-            .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= u64::MAX as f64)
+            .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= MAX_SAFE_INTEGER as f64)
             .map(|n| n as u64)
     })
 }
