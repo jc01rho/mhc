@@ -3418,6 +3418,8 @@ dependencies = [
  "chrono",
  "dirs",
  "getrandom 0.4.2",
+ "maho-memory-core",
+ "nix 0.28.0",
  "regex",
  "serde",
  "serde_json",
