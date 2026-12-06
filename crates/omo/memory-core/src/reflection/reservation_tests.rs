@@ -8,7 +8,8 @@ use crate::identity::resolve::MemoryIdentity;
 use crate::journal::store::TranscriptJournal;
 
 use crate::reflection::machine::{
-    CapturedConversation, ReflectionOutcome, ReflectionRequest, ReflectionTrigger, TriggerConfig,
+    CapturedConversation, CompleteOptions, ReflectionOutcome, ReflectionRequest, ReflectionTrigger,
+    TriggerConfig,
 };
 use crate::reflection::reservation::{
     ReflectionLauncherIdentity, ReflectionReservationStore, ReflectionReservationStoreOptions,
@@ -170,6 +171,73 @@ fn given_completed_active_run_when_pending_exists_then_pending_is_promoted_to_ac
         pending_res.run.run_id
     );
     assert!(state.pending.is_none());
+}
+
+#[test]
+fn deferred_failed_completion_preserves_pending_work_and_journal_cursor() {
+    let temp = TempDir::new().expect("temp dir");
+    let (store, journal, _) = journal_fixture(&temp, 2);
+    let request = captured(&journal, ReflectionTrigger::StepCount);
+    let active = store.try_reserve(request.clone(), None).expect("active");
+    let pending = store
+        .try_reserve(
+            ReflectionRequest {
+                trigger: ReflectionTrigger::Manual,
+                ..request
+            },
+            None,
+        )
+        .expect("pending");
+
+    let completion = store
+        .complete_with_options(
+            &active.run.run_id,
+            ReflectionOutcome::Failed,
+            CompleteOptions {
+                promote_pending: false,
+            },
+        )
+        .expect("defer");
+
+    assert!(completion.launch.is_none());
+    let state = store.read_state().expect("state");
+    assert!(state.active.is_none());
+    assert_eq!(state.pending.expect("pending").run_id, pending.run.run_id);
+    assert_eq!(
+        journal
+            .get_state()
+            .expect("journal")
+            .reflected_completed_steps,
+        0
+    );
+}
+
+#[test]
+fn deferring_an_unrelated_run_cannot_release_the_active_reservation() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = setup_store(&temp);
+    let active = store
+        .try_reserve(make_request(ReflectionTrigger::Manual, "convo-1"), None)
+        .expect("active");
+    let pending = store
+        .try_reserve(make_request(ReflectionTrigger::Manual, "convo-2"), None)
+        .expect("pending");
+
+    assert!(
+        store
+            .complete_with_options(
+                "another-run",
+                ReflectionOutcome::Failed,
+                CompleteOptions {
+                    promote_pending: false,
+                },
+            )
+            .is_err()
+    );
+
+    let state = store.read_state().expect("state");
+    assert_eq!(state.active.expect("active").run_id, active.run.run_id);
+    assert_eq!(state.pending.expect("pending").run_id, pending.run.run_id);
 }
 
 #[test]
