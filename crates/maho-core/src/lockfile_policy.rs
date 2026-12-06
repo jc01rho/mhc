@@ -242,22 +242,20 @@ fn broker_refresh_target(path: &str, config: &FactsLockBrokerConfig) -> Option<S
 }
 
 #[cfg(unix)]
-fn acquire_broker_lease(
+fn acquire_broker_lease_with(
+    config: &FactsLockBrokerConfig,
     path: &str,
     budget_ms: u64,
 ) -> Result<Option<LockGuard>, CredentialStoreBusyError> {
-    let Some(config) = broker_config() else {
+    let write_key = broker_target(path, config);
+    let Some(key) = write_key
+        .map(str::to_owned)
+        .or_else(|| broker_refresh_target(path, config))
+    else {
         return Ok(None);
     };
-    let write_key = broker_target(path, &config);
-    let key = write_key
-        .map(str::to_owned)
-        .or_else(|| broker_refresh_target(path, &config))
-        .ok_or_else(|| {
-            CredentialStoreBusyError::new(format!("{path}: unsupported facts lock target"), 0)
-        })?;
     let started = Instant::now();
-    let mut stream = UnixStream::connect(config.endpoint)
+    let mut stream = UnixStream::connect(&config.endpoint)
         .map_err(|error| CredentialStoreBusyError::new(format!("{path}: {error}"), 0))?;
     let timeout = Duration::from_millis(budget_ms.max(1));
     stream
@@ -370,7 +368,20 @@ pub fn acquire_lock_sync(
     budget_ms: u64,
 ) -> Result<LockGuard, CredentialStoreBusyError> {
     #[cfg(unix)]
-    if let Some(guard) = acquire_broker_lease(path, budget_ms)? {
+    return acquire_lock_sync_with_config(path, budget_ms, broker_config().as_ref());
+    #[cfg(not(unix))]
+    acquire_host_lock_sync(path, budget_ms)
+}
+
+#[cfg(unix)]
+fn acquire_lock_sync_with_config(
+    path: &str,
+    budget_ms: u64,
+    config: Option<&FactsLockBrokerConfig>,
+) -> Result<LockGuard, CredentialStoreBusyError> {
+    if let Some(config) = config
+        && let Some(guard) = acquire_broker_lease_with(config, path, budget_ms)?
+    {
         return Ok(guard);
     }
     acquire_host_lock_sync(path, budget_ms)
@@ -571,6 +582,90 @@ mod tests {
                 .starts_with("Credential store is busy: lock ")
         );
         assert!(error.message().contains("was held for"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrelated_target_uses_exclusive_host_lock_and_releases_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = FactsLockBrokerConfig {
+            endpoint: tmp.path().join("missing.sock"),
+            auth_path: tmp.path().join("auth.json"),
+            settings_path: tmp.path().join("settings.json"),
+        };
+        let path = tmp
+            .path()
+            .join("sessions.json")
+            .to_string_lossy()
+            .into_owned();
+        let guard = acquire_lock_sync_with_config(&path, 0, Some(&config)).expect("host lock");
+        assert!(guard.held_lock().is_some());
+        assert!(acquire_host_lock_sync(&path, 0).is_err());
+        drop(guard);
+        let next = acquire_host_lock_sync(&path, 0).expect("released host lock");
+        drop(next);
+        assert!(!lock_dir(&path).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broker_failure_for_owned_targets_does_not_fall_back_to_host() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = FactsLockBrokerConfig {
+            endpoint: tmp.path().join("missing.sock"),
+            auth_path: tmp.path().join("auth.json"),
+            settings_path: tmp.path().join("settings.json"),
+        };
+        let auth = config.auth_path.to_string_lossy().into_owned();
+        let settings = config.settings_path.to_string_lossy().into_owned();
+        let refresh = refresh_lock_path(&auth, "fixture", "slot");
+        for path in [&auth, &settings, &refresh] {
+            let error = acquire_lock_sync_with_config(path, 0, Some(&config))
+                .expect_err("owned target must report broker failure");
+            assert!(error.path.contains(path));
+            assert!(!lock_dir(path).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_target_acquires_and_releases_broker_lease() {
+        use std::os::unix::net::UnixListener;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = FactsLockBrokerConfig {
+            endpoint: tmp.path().join("broker.sock"),
+            auth_path: tmp.path().join("auth.json"),
+            settings_path: tmp.path().join("settings.json"),
+        };
+        let listener = UnixListener::bind(&config.endpoint).expect("bind broker");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept broker client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut request = String::new();
+            reader.read_line(&mut request).expect("read request");
+            let request: serde_json::Value = serde_json::from_str(&request).expect("parse request");
+            assert_eq!(request["acquire"], "auth");
+            writeln!(stream, "{}", serde_json::json!({"result": {"Ok": null}}))
+                .expect("grant lease");
+            let mut remaining = Vec::new();
+            reader
+                .read_to_end(&mut remaining)
+                .expect("wait for release");
+            tx.send(()).expect("send release");
+        });
+        let auth = config.auth_path.to_string_lossy().into_owned();
+        let guard = acquire_lock_sync_with_config(&auth, 1_000, Some(&config))
+            .expect("broker grants lease");
+        assert!(guard.held_lock().is_none());
+        assert!(!lock_dir(&auth).exists());
+        drop(guard);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("broker observes lease release");
+        server.join().expect("broker thread");
     }
 }
 
