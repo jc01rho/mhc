@@ -1,7 +1,8 @@
 use account_core::protocol::{
-    ApiRefusal, Credentials, DeviceCode, Grant, REFUSAL_CODES, RefusalCode, RefusalContext,
-    RefusalGuidance, RequestFailure, ServiceRefusal, Token, current_service_device, json_request,
-    refusal_guidance, refusal_message, service_origin, service_refusal,
+    ApiRefusal, Credentials, DeviceCode, DeviceRef, DeviceTokenGrant, Grant, REFUSAL_CODES,
+    RefusalCode, RefusalContext, RefusalGuidance, RequestFailure, ServiceRefusal, Token,
+    current_service_device, json_request, refusal_guidance, refusal_message, service_origin,
+    service_refusal,
 };
 
 fn token() -> Token {
@@ -266,4 +267,81 @@ fn service_origin_accepts_https_and_loopback_only() {
 fn json_request_serializes_the_body() {
     let req = json_request(&serde_json::json!({"a": 1}));
     assert_eq!(req.body, r#"{"a":1}"#);
+}
+
+#[test]
+fn a_null_refresh_attempt_journal_survives_the_round_trip() {
+    let base = serde_json::json!({
+        "accessToken": "at",
+        "accessTokenExpiresAt": "2026-12-06T00:00:00+00:00",
+        "refreshToken": "rt",
+        "device": {"id": "d1", "name": "box"},
+        "signingPrivateKey": "s",
+        "sealingPrivateKey": "x"
+    });
+    let missing: Credentials = serde_json::from_value(base.clone()).expect("missing journal");
+    assert_eq!(missing.refresh_attempt, None);
+    assert!(
+        serde_json::to_value(&missing)
+            .expect("serialize")
+            .get("refreshAttempt")
+            .is_none()
+    );
+    let mut with_null = base;
+    with_null["refreshAttempt"] = serde_json::Value::Null;
+    let kept: Credentials = serde_json::from_value(with_null).expect("null journal");
+    assert_eq!(kept.refresh_attempt, Some(serde_json::Value::Null));
+    assert_eq!(
+        serde_json::to_value(&kept).expect("serialize")["refreshAttempt"],
+        serde_json::Value::Null
+    );
+    assert!(
+        serde_json::to_value(&kept)
+            .expect("serialize")
+            .get("refreshAttempt")
+            .is_some()
+    );
+}
+
+#[test]
+fn a_device_token_grant_validates_its_grant_and_the_replaced_device() {
+    let grant = DeviceTokenGrant {
+        grant: Grant {
+            token: token(),
+            device: DeviceRef {
+                id: "d1".to_string(),
+                name: "box".to_string(),
+            },
+            offline_grant: None,
+            owner: None,
+            writer_floor: None,
+            fresh_authorization_proof: None,
+        },
+        replaced_device_id: Some("d0".to_string()),
+    };
+    assert!(grant.validate().is_ok());
+    let mut empty = grant.clone();
+    empty.replaced_device_id = Some(String::new());
+    assert!(empty.validate().is_err());
+    let mut bad_token = grant;
+    bad_token.grant.token.refresh_token = String::new();
+    assert!(bad_token.validate().is_err());
+}
+
+#[test]
+fn service_refusal_and_retry_delay_read_a_padded_retry_after_alike() {
+    let refusal = ApiRefusal::new(
+        "rate_limited",
+        429,
+        None,
+        Some(" 7 ".to_string()),
+        RefusalContext::default(),
+    );
+    assert_eq!(refusal.retry_delay(0, 1_000), 7_000);
+    assert_eq!(
+        service_refusal(&refusal)
+            .expect("api refusal")
+            .retry_after_seconds,
+        Some(7)
+    );
 }

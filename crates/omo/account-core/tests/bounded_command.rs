@@ -48,3 +48,11 @@ fn a_command_that_closes_stdout_and_keeps_running_is_killed_at_the_same_bound() 
     );
     assert!(killed.is_none());
 }
+
+#[test]
+fn an_unbounded_timeout_does_not_overflow_the_deadline() {
+    let (status, out) =
+        run_bounded(Command::new("sh").args(["-c", "echo ok"]), Duration::MAX).expect("finishes");
+    assert!(status.success());
+    assert_eq!(out.trim(), "ok");
+}

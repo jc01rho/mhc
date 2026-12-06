@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
 use crate::accounts_gate::{Hint, default_sign_in_route, sign_in_hint};
@@ -183,6 +183,25 @@ pub struct DeviceTokenGrant {
     pub replaced_device_id: Option<String>,
 }
 
+impl DeviceTokenGrant {
+    pub fn validate(&self) -> Result<(), String> {
+        self.grant.validate()?;
+        if let Some(id) = &self.replaced_device_id {
+            require_nonempty("replacedDeviceId", id)?;
+        }
+        Ok(())
+    }
+}
+
+/// A present field of any JSON value, `null` included, as `Some`; a missing one stays `None`
+/// through `#[serde(default)]`.
+fn present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
 /// `credentialSchema`: a grant plus the device's private keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,8 +217,13 @@ pub struct Credentials {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     /// Preserve even a malformed journal so the owning transaction fails closed without
-    /// re-keying.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// re-keying. zod's `z.unknown().optional()` keeps a present `null`, so a missing key is
+    /// `None` and `null` is `Some(Value::Null)`, written back as `null`.
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub refresh_attempt: Option<serde_json::Value>,
 }
 
@@ -608,8 +632,9 @@ pub fn service_refusal(error: &(dyn std::error::Error + 'static)) -> Option<Serv
         detail: r.wire().and_then(|w| w.detail.clone()),
         retry_after_seconds: r
             .retry_after
-            .as_ref()
-            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|s| s.parse().ok()),
     })
 }

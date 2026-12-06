@@ -60,9 +60,10 @@ pub fn parse_linux_clock(
     {
         return None;
     }
-    Some(RecoveryClockReading {
+    let reading = RecoveryClockReading {
         wall_time_ms,
         continuous_time_ms,
         boot_id: boot_id.to_owned(),
-    })
+    };
+    reading.is_valid().then_some(reading)
 }
