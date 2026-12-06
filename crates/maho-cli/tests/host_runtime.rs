@@ -193,6 +193,44 @@ async fn an_explicit_pair_outranks_a_scoped_selection() {
 }
 
 #[tokio::test]
+async fn host_factory_preserves_explicit_thinking_level() {
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        thinking: Some("medium".into()),
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    for level in [
+        maho_ai::types::ModelThinkingLevel::Off,
+        maho_ai::types::ModelThinkingLevel::High,
+    ] {
+        let profile = maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: cwd.clone(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                initial_thinking_level: Some(level.as_str().into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resolved = factory(profile).await.expect("host runtime");
+        assert_eq!(
+            resolved
+                .session()
+                .thinking_selection()
+                .map(|selection| selection.level),
+            Some(level)
+        );
+        resolved.dispose().await;
+    }
+}
+
+#[tokio::test]
 async fn a_resumed_session_resolves_no_model_and_keeps_no_origin() {
     let (_dir, provider, runtime, settings) = scoped_fixture();
     let scope = maho_core::model_resolver::resolve_model_scope_from_models(
