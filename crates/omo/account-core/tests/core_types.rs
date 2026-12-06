@@ -9,6 +9,8 @@ use account_core::terminal_text::terminal_text;
 #[test]
 fn terminal_text_strips_vt_sequences_and_controls() {
     assert_eq!(terminal_text("\x1b[31mred\x1b[0m"), "red");
+    assert_eq!(terminal_text("\u{9B}31mred\u{9B}0m"), "red");
+    assert_eq!(terminal_text("\x1b]0;title\x1b\\body"), "body");
     assert_eq!(
         terminal_text("\x1b]8;;https://x.example\x07link\x1b]8;;\x07"),
         "link"
@@ -62,6 +64,11 @@ fn credential_owner_validation() {
     let mut zero = owner();
     zero.generation = 0;
     assert!(zero.validate().is_err());
+    let mut largest = owner();
+    largest.generation = 9_007_199_254_740_991;
+    assert!(largest.validate().is_ok());
+    largest.generation += 1;
+    assert!(largest.validate().is_err());
     let mut spaced = owner();
     spaced.owner_handle = "has space".to_string();
     assert!(spaced.validate().is_err());

@@ -3,8 +3,12 @@
 //! the name.
 
 use std::process::Command;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use regex::Regex;
+
+use crate::bounded_command::run_bounded;
 
 use crate::protocol::{Platform, SignInError};
 
@@ -17,19 +21,30 @@ const LEGACY_PREFIXES: [&str; 2] = ["omo CLI on ", "OmO Desktop on "];
 /// Characters stripped from a host name before it becomes a device name: control
 /// characters, line/paragraph separators, format characters, and the Hangul filler code
 /// points (`\u3164`, `\u115F`, `\u1160`, `\uFFA0`).
-fn forbidden() -> Regex {
-    Regex::new(r"[\p{Cc}\p{Zl}\p{Zp}\p{Cf}\u{3164}\u{115F}\u{1160}\u{FFA0}]").expect("static regex")
+fn forbidden() -> &'static Regex {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[\p{Cc}\p{Zl}\p{Zp}\p{Cf}\u{3164}\u{115F}\u{1160}\u{FFA0}]")
+            .expect("static regex")
+    });
+    &RE
 }
 
-/// `os.hostname()`: the kernel host name.
+/// `os.hostname()`: the kernel host name. Linux reads it from `/proc`; elsewhere the
+/// `hostname` command answers, and only a successful run counts.
 fn hostname() -> String {
-    if let Ok(out) = Command::new("hostname").output() {
-        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !name.is_empty() {
-            return name;
-        }
-    }
-    std::env::var("HOSTNAME").unwrap_or_default()
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    kernel
+        .or_else(|| {
+            run_bounded(&mut Command::new("hostname"), Duration::from_secs(2))
+                .filter(|(status, _)| status.success())
+                .map(|(_, out)| out.trim().to_owned())
+                .filter(|name| !name.is_empty())
+        })
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_default()
 }
 
 /// macOS's kernel hostname can be a reverse-DNS name (a tailnet FQDN); `LocalHostName` is
@@ -47,40 +62,12 @@ fn machine_host() -> String {
 /// the child is killed when the bound expires.
 #[cfg(target_os = "macos")]
 fn scutil_local_host_name() -> Option<String> {
-    use std::process::Stdio;
-    use std::sync::{Arc, Mutex, mpsc};
-    use std::thread;
-    use std::time::Duration;
-
-    let child = Command::new("/usr/sbin/scutil")
-        .args(["--get", "LocalHostName"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let child = Arc::new(Mutex::new(child));
-    let (tx, rx) = mpsc::channel();
-    let handle = Arc::clone(&child);
-    thread::spawn(move || {
-        let out = match handle.lock() {
-            Ok(mut c) => c.wait_with_output(),
-            Err(_) => return,
-        };
-        let _ = tx.send(out);
-    });
-    match rx.recv_timeout(Duration::from_millis(2_000)) {
-        Ok(Ok(out)) if out.status.success() => {
-            let local = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if local.is_empty() { None } else { Some(local) }
-        }
-        _ => {
-            if let Ok(mut c) = child.try_lock() {
-                let _ = c.kill();
-            }
-            None
-        }
-    }
+    let (status, out) = run_bounded(
+        Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]),
+        Duration::from_millis(2_000),
+    )?;
+    let local = out.trim();
+    (status.success() && !local.is_empty()).then(|| local.to_owned())
 }
 
 /// The device name for `host` (default: the machine's own name): forbidden characters

@@ -46,11 +46,19 @@ pub fn write_signed_out_marker(path: &Path, device: Option<&str>) -> std::io::Re
         device: device.map(str::to_owned),
         at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
     };
-    let staging = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
-    let mut file = open_private_file(&staging)?;
-    file.write_all(serde_json::to_string(&marker)?.as_bytes())?;
-    drop(file);
-    fs::rename(&staging, path)
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
+    let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(format!(".{}.{suffix}.tmp", std::process::id()));
+    let staging = PathBuf::from(staging);
+    let written = open_private_file(&staging)
+        .and_then(|mut file| file.write_all(serde_json::to_string(&marker)?.as_bytes()))
+        .and_then(|()| fs::rename(&staging, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    written
 }
 
 pub fn clear_signed_out_marker(path: &Path) -> std::io::Result<()> {
@@ -73,7 +81,7 @@ fn create_private_dir(directory: &Path) -> std::io::Result<()> {
 
 fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

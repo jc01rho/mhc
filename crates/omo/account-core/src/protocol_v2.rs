@@ -6,13 +6,17 @@
 
 use crate::protocol::Credentials;
 
-pub fn validate_owned_credential(credentials: &Credentials) -> Result<(), String> {
-    credentials.validate()?;
-    if credentials.grant.owner.is_none() {
+/// The owned credential `ownedCredentialSchema.parse` yields: `freshAuthorizationProof` is
+/// dropped before the checks, so neither an empty nor a valid proof survives or refuses it.
+pub fn owned_credential(credentials: &Credentials) -> Result<Credentials, String> {
+    let mut owned = credentials.clone();
+    owned.grant.fresh_authorization_proof = None;
+    owned.validate()?;
+    if owned.grant.owner.is_none() {
         return Err("owner is required for an owned credential".to_string());
     }
-    if credentials.grant.writer_floor != Some(2) {
+    if owned.grant.writer_floor != Some(2) {
         return Err("writerFloor must be 2 for an owned credential".to_string());
     }
-    Ok(())
+    Ok(owned)
 }

@@ -8,6 +8,8 @@
 //! open scope; until then those platforms answer `None`, which TS treats as an explicit loss
 //! of proof, never a wall-clock fallback.
 
+use std::sync::LazyLock;
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -52,8 +54,9 @@ pub fn parse_linux_clock(
     let boot_id = boot.trim();
     let seconds: f64 = uptime.split_whitespace().next()?.parse().ok()?;
     let continuous_time_ms = seconds * 1000.0;
-    let boot_shape = Regex::new(r"(?i)^[a-f0-9-]{36}$").expect("static regex");
-    if !boot_shape.is_match(boot_id) || !continuous_time_ms.is_finite() || continuous_time_ms < 0.0
+    static BOOT_SHAPE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^[a-f0-9-]{36}$").expect("static regex"));
+    if !BOOT_SHAPE.is_match(boot_id) || !continuous_time_ms.is_finite() || continuous_time_ms < 0.0
     {
         return None;
     }

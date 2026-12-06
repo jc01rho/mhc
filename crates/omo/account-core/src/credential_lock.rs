@@ -4,6 +4,7 @@
 //! `getProcessCommandName`; both are open scope for a later slice.
 
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -73,10 +74,11 @@ pub fn same_process_holder(lock: &str, held_for_ms: i64, pid: u32) -> SignInErro
     )
 }
 
-/// The keychain helper's argv[0] shape: `omo-keychain` or `omo-keychain-test`, with or
-/// without a leading path/dash prefix.
+/// The keychain helper's process command name, as upstream's `/(^|-)omo-keychain(-test)?$/`
+/// reads it: `omo-keychain` or `omo-keychain-test`, alone or after a `-`-joined prefix. The
+/// name is the bare command name `getProcessCommandName` answers, so a path never matches.
 pub fn is_helper_argv0(name: &str) -> bool {
-    Regex::new(r"(^|-)omo-keychain(-test)?$")
-        .expect("static regex")
-        .is_match(name)
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(^|-)omo-keychain(-test)?$").expect("static regex"));
+    RE.is_match(name)
 }

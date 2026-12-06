@@ -3,6 +3,7 @@
 //! `serviceOrigin`/`jsonRequest`.
 
 use std::fmt;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -224,16 +225,23 @@ impl Credentials {
     }
 }
 
-fn device_code_pattern() -> Regex {
-    Regex::new(r"^dc\.[A-Za-z0-9_-]{43}$").expect("static regex")
+fn device_code_pattern() -> &'static Regex {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^dc\.[A-Za-z0-9_-]{43}$").expect("static regex"));
+    &RE
 }
 
-fn user_code_pattern() -> Regex {
-    Regex::new(r"^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$").expect("static regex")
+fn user_code_pattern() -> &'static Regex {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$").expect("static regex")
+    });
+    &RE
 }
 
-fn matching_code_pattern() -> Regex {
-    Regex::new(r"^\d{3} \d{3}$").expect("static regex")
+fn matching_code_pattern() -> &'static Regex {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[0-9]{3} [0-9]{3}$").expect("static regex"));
+    &RE
 }
 
 /// `deviceCodeSchema`.
@@ -249,6 +257,14 @@ pub struct DeviceCode {
 }
 
 impl DeviceCode {
+    /// The zod parse: `verificationUri` is replaced by its `terminalText` form before the URL
+    /// check, so a service-sent escape sequence never reaches the caller.
+    pub fn normalized(mut self) -> Result<Self, String> {
+        self.verification_uri = terminal_text(&self.verification_uri);
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !device_code_pattern().is_match(&self.device_code) {
             return Err("deviceCode must match ^dc\\.[A-Za-z0-9_-]{43}$".to_string());
@@ -259,8 +275,13 @@ impl DeviceCode {
         if !matching_code_pattern().is_match(&self.matching_code) {
             return Err("matchingCode must be \"ddd ddd\"".to_string());
         }
-        let cleaned = terminal_text(&self.verification_uri);
-        if Url::parse(&cleaned).is_err() {
+        if terminal_text(&self.verification_uri) != self.verification_uri {
+            return Err(
+                "verificationUri holds terminal control text; parse it with normalized()"
+                    .to_string(),
+            );
+        }
+        if Url::parse(&self.verification_uri).is_err() {
             return Err("verificationUri must be a URL".to_string());
         }
         require_timestamp("expiresAt", &self.expires_at)?;
@@ -524,17 +545,29 @@ impl ApiRefusal {
     }
 
     /// `retryDelay`: the retry-after as a delay in ms, clamped to [fallback, 60_000].
+    ///
+    /// Seconds too large for `u64` saturate (TS multiplies to a huge number that the 60 s cap
+    /// then bounds); an HTTP-date is the RFC 9110 IMF-fixdate form (RFC 2822 parser), with
+    /// RFC 3339 also accepted like `Date.parse`. The bound is `min(60_000, max(fallback,
+    /// delay))` as in TS, so a fallback above 60 s never panics.
     pub fn retry_delay(&self, now_ms: i64, fallback_ms: i64) -> i64 {
-        let delay = match &self.retry_after {
-            None => fallback_ms,
-            Some(raw) if !raw.is_empty() && raw.chars().all(|c| c.is_ascii_digit()) => {
-                raw.parse::<i64>().map(|s| s * 1000).unwrap_or(fallback_ms)
-            }
-            Some(raw) => chrono::DateTime::parse_from_rfc3339(raw)
-                .map(|t| t.timestamp_millis() - now_ms)
-                .unwrap_or(fallback_ms),
-        };
-        delay.clamp(fallback_ms, 60_000)
+        let delay = self
+            .retry_after
+            .as_deref()
+            .and_then(|raw| {
+                if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+                    let seconds = raw.parse::<u64>().unwrap_or(u64::MAX);
+                    Some(i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX))
+                } else {
+                    let raw = raw.trim();
+                    chrono::DateTime::parse_from_rfc2822(raw)
+                        .or_else(|_| chrono::DateTime::parse_from_rfc3339(raw))
+                        .ok()
+                        .map(|at| at.timestamp_millis().saturating_sub(now_ms))
+                }
+            })
+            .unwrap_or(fallback_ms);
+        delay.max(fallback_ms).min(60_000)
     }
 }
 

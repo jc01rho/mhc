@@ -4,7 +4,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use regex::Regex;
 
 /// What the OS says about the user running this process; tests pass their own (#12978).
 pub trait PlatformFacts {
@@ -41,12 +43,18 @@ pub fn lock_directory_in(home: &str) -> PathBuf {
 /// Service on the session bus, the login Keychain, Credential Manager), not to `$HOME`.
 pub fn user_record_home(facts: &dyn PlatformFacts) -> Option<String> {
     match facts.os() {
-        "linux" => passwd_home(facts),
-        "darwin" => darwin_home(facts),
-        "win32" => windows_profile(facts),
+        "linux" => passwd_home(facts).filter(|home| home.starts_with('/')),
+        "darwin" => darwin_home(facts).filter(|home| home.starts_with('/')),
+        "win32" => windows_profile(facts).filter(|home| is_win32_absolute(home)),
         _ => None,
     }
-    .filter(|home| Path::new(home).is_absolute())
+}
+
+/// `win32.isAbsolute`: a drive-rooted, root-relative or UNC path.
+fn is_win32_absolute(path: &str) -> bool {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:[A-Za-z]:)?[\\/]").expect("static regex"));
+    RE.is_match(path)
 }
 
 fn passwd_home(facts: &dyn PlatformFacts) -> Option<String> {
@@ -75,28 +83,22 @@ fn darwin_home(facts: &dyn PlatformFacts) -> Option<String> {
 }
 
 /// The profile directory the registry records for the token's SID; `%USERPROFILE%` only
-/// defaults to it.
-#[cfg(target_os = "windows")]
+/// defaults to it. Pure over `PlatformFacts`, so it is compiled and tested on every host.
 fn windows_profile(facts: &dyn PlatformFacts) -> Option<String> {
+    static SID: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"S-1-[0-9-]+").expect("static regex"));
+    static PROFILE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"ProfileImagePath\s+REG_(?:EXPAND_)?SZ\s+(.+)").expect("static regex")
+    });
     let whoami = system32_tool(facts, "whoami.exe")?;
     let reg = system32_tool(facts, "reg.exe")?;
     let out = facts.run(&whoami, &["/user", "/fo", "csv", "/nh"]).ok()?;
-    let sid = regex::Regex::new(r"S-1-[0-9-]+")
-        .ok()?
-        .find(&out)?
-        .as_str()
-        .to_string();
+    let sid = SID.find(&out)?.as_str().to_string();
     let key = format!("HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\{sid}");
     let out = facts
         .run(&reg, &["query", &key, "/v", "ProfileImagePath"])
         .ok()?;
-    let value = regex::Regex::new(r"ProfileImagePath\s+REG_(?:EXPAND_)?SZ\s+(.+)")
-        .ok()?
-        .captures(&out)?
-        .get(1)?
-        .as_str()
-        .trim()
-        .to_string();
+    let value = PROFILE.captures(&out)?.get(1)?.as_str().trim().to_string();
     let home = expand_percent_vars(&value, facts);
     if home.contains('%') {
         return None;
@@ -104,15 +106,9 @@ fn windows_profile(facts: &dyn PlatformFacts) -> Option<String> {
     Some(home)
 }
 
-#[cfg(not(target_os = "windows"))]
-fn windows_profile(_facts: &dyn PlatformFacts) -> Option<String> {
-    None
-}
-
-#[cfg(target_os = "windows")]
 fn expand_percent_vars(value: &str, facts: &dyn PlatformFacts) -> String {
-    let re = regex::Regex::new("%([^%]+)%").expect("static regex");
-    re.replace_all(value, |caps: &regex::Captures<'_>| {
+    static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new("%([^%]+)%").expect("static regex"));
+    VAR.replace_all(value, |caps: &regex::Captures<'_>| {
         facts
             .env_var(&caps[1])
             .unwrap_or_else(|| caps[0].to_string())
@@ -122,25 +118,19 @@ fn expand_percent_vars(value: &str, facts: &dyn PlatformFacts) -> String {
 
 /// Windows searches the current directory before PATH for a bare command name, so only the
 /// copy in `%SystemRoot%\System32` runs, and only when SystemRoot is a drive-absolute path
-/// without `..` and the tool exists there.
-#[cfg(target_os = "windows")]
+/// without `..` and the tool exists there. The path is built with `\` like `win32.join`.
 fn system32_tool(facts: &dyn PlatformFacts, name: &str) -> Option<String> {
+    static DRIVE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z]:[\\/]").expect("static regex"));
     let root = facts.env_var("SystemRoot")?;
-    if !regex::Regex::new(r"^[A-Za-z]:[\\/]")
-        .expect("static regex")
-        .is_match(&root)
-    {
+    if !DRIVE.is_match(&root) || root.split(['\\', '/']).any(|part| part == "..") {
         return None;
     }
-    if root.split(['\\', '/']).any(|part| part == "..") {
-        return None;
-    }
-    let tool = Path::new(&root).join("System32").join(name);
-    if facts.is_file(&tool.to_string_lossy()) {
-        Some(tool.to_string_lossy().into_owned())
-    } else {
-        None
-    }
+    let tool = format!(
+        "{}\\System32\\{name}",
+        root.trim_end_matches(['\\', '/']).replace('/', "\\")
+    );
+    facts.is_file(&tool).then_some(tool)
 }
 
 /// The record's home when it can hold the lock; otherwise today's homedir() with one
@@ -181,12 +171,12 @@ impl PlatformFacts for SystemPlatformFacts {
         }
     }
 
+    /// `process.getuid()`: the real uid, read through the absolute `/usr/bin/id -ru`;
+    /// `None` where there is no such tool (Windows, as `getuid` is undefined there).
     fn uid(&self) -> Option<u32> {
-        std::process::Command::new("id")
-            .arg("-u")
-            .output()
+        self.run("/usr/bin/id", &["-ru"])
             .ok()
-            .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
+            .and_then(|out| out.trim().parse().ok())
     }
 
     fn env_var(&self, key: &str) -> Option<String> {
@@ -203,14 +193,18 @@ impl PlatformFacts for SystemPlatformFacts {
             .unwrap_or(false)
     }
 
+    /// `execFileSync` with a 5 s timeout: a failed start, a nonzero exit or a timeout is an
+    /// error, never partial stdout.
     fn run(&self, command: &str, args: &[&str]) -> std::io::Result<String> {
-        let out = std::process::Command::new(command)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()?;
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        let mut child = std::process::Command::new(command);
+        child.args(args);
+        match crate::bounded_command::run_bounded(&mut child, std::time::Duration::from_secs(5)) {
+            Some((status, out)) if status.success() => Ok(out),
+            Some((status, _)) => Err(std::io::Error::other(format!(
+                "{command} exited with {status}"
+            ))),
+            None => Err(std::io::Error::other(format!("{command} did not finish"))),
+        }
     }
 }
 
@@ -241,23 +235,28 @@ impl AccountFacts for SystemAccountFacts {
         {
             std::fs::create_dir_all(directory)?;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(directory)?.permissions();
-            perms.set_mode(0o700);
-            std::fs::set_permissions(directory, perms)?;
-        }
-        // Prove writable.
-        let probe = directory.join(".write-probe");
-        std::fs::write(&probe, b"")?;
-        std::fs::remove_file(&probe)?;
-        Ok(())
+        prove_writable(directory)
     }
 
     fn warn(&self, message: &str) {
         eprintln!("{message}");
     }
+}
+
+/// `accessSync(directory, W_OK)` without `access(2)`: create and remove a probe whose name
+/// is unique to this process and call, so processes starting together never remove each
+/// other's probe and misjudge a writable home.
+fn prove_writable(directory: &Path) -> std::io::Result<()> {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
+    let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let probe = directory.join(format!(".write-probe-{}-{suffix}", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    drop(file);
+    std::fs::remove_file(&probe)
 }
 
 /// Names the lock home of a CLI child a test starts; read only in a process whose

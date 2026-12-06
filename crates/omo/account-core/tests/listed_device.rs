@@ -1,4 +1,33 @@
 use account_core::listed_device::{ListedDevice, live_devices};
+use account_core::live_device::LiveDevice;
+
+#[test]
+fn sync_principal_keeps_missing_null_and_value_apart() {
+    let parse = |extra: &str| -> ListedDevice {
+        serde_json::from_str(&format!(
+            r#"{{"id":"d","name":"n","revokedAt":null{extra}}}"#
+        ))
+        .expect("listed row")
+    };
+    assert_eq!(parse("").sync_principal, None);
+    assert_eq!(parse(r#","syncPrincipal":null"#).sync_principal, Some(None));
+    assert_eq!(
+        parse(r#","syncPrincipal":"p1""#).sync_principal,
+        Some(Some("p1".to_string()))
+    );
+    let live: LiveDevice =
+        serde_json::from_str(r#"{"id":"d","name":"n","current":false,"syncPrincipal":null}"#)
+            .expect("live device");
+    assert_eq!(live.sync_principal, Some(None));
+    let round = serde_json::to_value(&live).expect("serialize");
+    assert_eq!(round["syncPrincipal"], serde_json::Value::Null);
+    assert!(
+        serde_json::to_value(parse("").to_live())
+            .expect("serialize")
+            .get("syncPrincipal")
+            .is_none()
+    );
+}
 
 fn row(revoked_at: Option<String>) -> ListedDevice {
     ListedDevice {

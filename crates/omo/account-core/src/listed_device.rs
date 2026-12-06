@@ -30,7 +30,7 @@ pub struct ListedDevice {
     pub machine_bound: Option<bool>,
     #[serde(default)]
     pub syncing: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::live_device::present_or_null")]
     pub sync_principal: Option<Option<String>>,
 }
 

@@ -1,16 +1,24 @@
 //! omo `packages/account-core/src/credential-owner.ts`: `CredentialOwner` and its schemas.
 
+use std::sync::LazyLock;
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::recovery_clock::MAX_SAFE_INTEGER;
+
 /// `^[A-Za-z0-9_-]{1,128}$` — the identity fields.
-fn identity() -> Regex {
-    Regex::new(r"^[A-Za-z0-9_-]{1,128}$").expect("static regex")
+fn identity() -> &'static Regex {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,128}$").expect("static regex"));
+    &RE
 }
 
 /// `^[\x21-\x7e]{1,4096}$` — printable ASCII without space.
-fn owner_handle() -> Regex {
-    Regex::new(r"^[\x21-\x7e]{1,4096}$").expect("static regex")
+fn owner_handle() -> &'static Regex {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\x21-\x7e]{1,4096}$").expect("static regex"));
+    &RE
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,8 +44,8 @@ impl CredentialOwner {
                 return Err(format!("{field} must match ^[A-Za-z0-9_-]{{1,128}}$"));
             }
         }
-        if self.generation == 0 {
-            return Err("generation must be a positive integer".to_string());
+        if !(1..=MAX_SAFE_INTEGER.unsigned_abs()).contains(&self.generation) {
+            return Err("generation must be a positive safe integer".to_string());
         }
         if !owner_handle().is_match(&self.owner_handle) {
             return Err("ownerHandle must match ^[\\x21-\\x7e]{1,4096}$".to_string());

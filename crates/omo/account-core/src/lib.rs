@@ -1,13 +1,12 @@
 //! omo `packages/account-core`: account sign-in, device registration, and credential
 //! storage (SUL-1.0).
 //!
-//! Slices of the v5.1.99 track port `device-name.ts`, `terminal-text.ts`,
-//! `credential-owner.ts`, `accounts-gate.ts`, `calls/outcome.ts`, and the `protocol.ts`
-//! error/platform types; the remaining modules are open scope in
-//! `docs/omo-sync/v5.1.99/open-scope.md`.
+//! The ported modules and their status are listed in `parity.d/`; the remaining modules are
+//! open scope in `docs/omo-sync/v5.1.99/open-scope.md`.
 
 pub mod account_home;
 pub mod accounts_gate;
+pub mod bounded_command;
 pub mod calls;
 pub mod credential_lock;
 pub mod credential_owner;

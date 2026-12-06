@@ -1,6 +1,6 @@
 use account_core::credential_owner::CredentialOwner;
 use account_core::protocol::{Credentials, DeviceRef, Grant, Token};
-use account_core::protocol_v2::validate_owned_credential;
+use account_core::protocol_v2::owned_credential;
 use account_core::recovery_clock::{RecoveryClockReading, parse_linux_clock, read_recovery_clock};
 use account_core::refresh_attempt::{
     REFRESH_SEND_BUDGET_MS, RefreshAttemptState, eligible_attempt, new_idempotency_key,
@@ -208,10 +208,18 @@ fn credentials(owner: Option<CredentialOwner>, writer_floor: Option<u8>) -> Cred
 
 #[test]
 fn an_owned_credential_needs_an_owner_and_writer_floor_two() {
-    assert!(validate_owned_credential(&credentials(Some(owner(1)), Some(2))).is_ok());
-    assert!(validate_owned_credential(&credentials(None, Some(2))).is_err());
-    assert!(validate_owned_credential(&credentials(Some(owner(1)), Some(1))).is_err());
-    assert!(validate_owned_credential(&credentials(Some(owner(1)), None)).is_err());
+    let owned = owned_credential(&credentials(Some(owner(1)), Some(2))).expect("owned");
+    assert_eq!(owned.grant.fresh_authorization_proof, None);
+    assert_eq!(
+        owned.refresh_attempt,
+        Some(serde_json::json!({"garbage": true}))
+    );
+    let mut empty_proof = credentials(Some(owner(1)), Some(2));
+    empty_proof.grant.fresh_authorization_proof = Some(String::new());
+    assert!(owned_credential(&empty_proof).is_ok());
+    assert!(owned_credential(&credentials(None, Some(2))).is_err());
+    assert!(owned_credential(&credentials(Some(owner(1)), Some(1))).is_err());
+    assert!(owned_credential(&credentials(Some(owner(1)), None)).is_err());
 }
 
 #[test]

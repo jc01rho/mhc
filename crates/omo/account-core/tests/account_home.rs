@@ -1,15 +1,20 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use account_core::account_home::{
-    AccountFacts, PlatformFacts, SystemPlatformFacts, choose_lock_home, lock_directory_in,
-    test_lock_home, user_record_home,
+    AccountFacts, PlatformFacts, SystemAccountFacts, SystemPlatformFacts, choose_lock_home,
+    lock_directory_in, test_lock_home, user_record_home,
 };
 
+#[derive(Default)]
 struct FakePlatform {
     os: &'static str,
     uid: Option<u32>,
     passwd: String,
+    env: BTreeMap<String, String>,
+    files: Vec<String>,
+    runs: BTreeMap<String, String>,
 }
 
 impl PlatformFacts for FakePlatform {
@@ -19,8 +24,8 @@ impl PlatformFacts for FakePlatform {
     fn uid(&self) -> Option<u32> {
         self.uid
     }
-    fn env_var(&self, _key: &str) -> Option<String> {
-        None
+    fn env_var(&self, key: &str) -> Option<String> {
+        self.env.get(key).cloned()
     }
     fn read_file(&self, path: &str) -> std::io::Result<String> {
         if path == "/etc/passwd" {
@@ -29,12 +34,94 @@ impl PlatformFacts for FakePlatform {
             Err(std::io::Error::new(std::io::ErrorKind::NotFound, "nope"))
         }
     }
-    fn is_file(&self, _path: &str) -> bool {
-        false
+    fn is_file(&self, path: &str) -> bool {
+        self.files.iter().any(|file| file == path)
     }
-    fn run(&self, _command: &str, _args: &[&str]) -> std::io::Result<String> {
-        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "nope"))
+    fn run(&self, command: &str, args: &[&str]) -> std::io::Result<String> {
+        self.runs
+            .get(&format!("{command} {}", args.join(" ")))
+            .cloned()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "nope"))
     }
+}
+
+#[test]
+fn darwin_home_reads_id_p_for_the_same_uid() {
+    let facts = FakePlatform {
+        os: "darwin",
+        uid: Some(501),
+        runs: BTreeMap::from([(
+            "/usr/bin/id -P".to_string(),
+            "jc:********:501:20::0:0:JC:/Users/jc:/bin/zsh\n".to_string(),
+        )]),
+        ..FakePlatform::default()
+    };
+    assert_eq!(user_record_home(&facts).as_deref(), Some("/Users/jc"));
+    let other_uid = FakePlatform {
+        uid: Some(502),
+        ..facts
+    };
+    assert_eq!(user_record_home(&other_uid), None);
+}
+
+fn windows_facts() -> FakePlatform {
+    FakePlatform {
+        os: "win32",
+        env: BTreeMap::from([
+            ("SystemRoot".to_string(), "C:\\Windows".to_string()),
+            ("SystemDrive".to_string(), "C:".to_string()),
+        ]),
+        files: vec![
+            "C:\\Windows\\System32\\whoami.exe".to_string(),
+            "C:\\Windows\\System32\\reg.exe".to_string(),
+        ],
+        runs: BTreeMap::from([
+            (
+                "C:\\Windows\\System32\\whoami.exe /user /fo csv /nh".to_string(),
+                "\"host\\jc\",\"S-1-5-21-1-2-3-1001\"\r\n".to_string(),
+            ),
+            (
+                "C:\\Windows\\System32\\reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1-2-3-1001 /v ProfileImagePath".to_string(),
+                "\r\n    ProfileImagePath    REG_EXPAND_SZ    %SystemDrive%\\Users\\jc\r\n".to_string(),
+            ),
+        ]),
+        ..FakePlatform::default()
+    }
+}
+
+#[test]
+fn windows_profile_reads_the_registry_through_system32_tools_only() {
+    assert_eq!(
+        user_record_home(&windows_facts()).as_deref(),
+        Some("C:\\Users\\jc")
+    );
+    let mut relative_root = windows_facts();
+    relative_root
+        .env
+        .insert("SystemRoot".to_string(), "Windows".to_string());
+    assert_eq!(user_record_home(&relative_root), None);
+    let mut climbing_root = windows_facts();
+    climbing_root
+        .env
+        .insert("SystemRoot".to_string(), "C:\\Windows\\..\\x".to_string());
+    assert_eq!(user_record_home(&climbing_root), None);
+    let mut unexpanded = windows_facts();
+    unexpanded.env.remove("SystemDrive");
+    assert_eq!(user_record_home(&unexpanded), None);
+}
+
+#[test]
+fn the_system_lock_directory_is_created_and_left_without_a_probe() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let directory = lock_directory_in(&home.path().to_string_lossy());
+    SystemAccountFacts
+        .prepare_lock_directory(&directory)
+        .expect("writable");
+    SystemAccountFacts
+        .prepare_lock_directory(&directory)
+        .expect("idempotent");
+    assert!(directory.is_dir());
+    assert_eq!(std::fs::read_dir(&directory).expect("list").count(), 0);
 }
 
 #[test]
@@ -43,6 +130,7 @@ fn passwd_home_finds_the_uid_record() {
         os: "linux",
         uid: Some(1000),
         passwd: "root:x:0:0:root:/root:/bin/sh\njc:x:1000:1000:jc:/home/jc:/bin/zsh\n".to_string(),
+        ..FakePlatform::default()
     };
     assert_eq!(user_record_home(&facts).as_deref(), Some("/home/jc"));
     let other = FakePlatform {

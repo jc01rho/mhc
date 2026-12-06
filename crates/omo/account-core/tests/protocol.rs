@@ -1,7 +1,7 @@
 use account_core::protocol::{
-    ApiRefusal, Credentials, DeviceCode, Grant, RefusalCode, RefusalContext, RefusalGuidance,
-    RequestFailure, ServiceRefusal, Token, current_service_device, json_request, refusal_guidance,
-    refusal_message, service_origin, service_refusal,
+    ApiRefusal, Credentials, DeviceCode, Grant, REFUSAL_CODES, RefusalCode, RefusalContext,
+    RefusalGuidance, RequestFailure, ServiceRefusal, Token, current_service_device, json_request,
+    refusal_guidance, refusal_message, service_origin, service_refusal,
 };
 
 fn token() -> Token {
@@ -79,6 +79,76 @@ fn device_code_patterns() {
     let mut bad_uri = dc.clone();
     bad_uri.verification_uri = "not a url".to_string();
     assert!(bad_uri.validate().is_err());
+    let mut escaped = dc.clone();
+    escaped.verification_uri = "https://accounts.example.com/\x1b[31mdevice\u{200D}".to_string();
+    assert!(escaped.validate().is_err());
+    let normalized = escaped.normalized().expect("normalized");
+    assert_eq!(
+        normalized.verification_uri,
+        "https://accounts.example.com/device"
+    );
+}
+
+#[test]
+fn a_listed_row_without_current_fails_the_parse_like_upstream() {
+    // upstream currentDeviceListSchema has `current: z.boolean()` (required), so a row without
+    // it makes the whole list unreadable and currentServiceDevice answers null.
+    let body = serde_json::json!({
+        "devices": [
+            {"id": "a", "current": true, "revokedAt": null},
+            {"id": "b", "revokedAt": null}
+        ]
+    });
+    assert_eq!(current_service_device(&body), None);
+}
+
+#[test]
+fn the_upgrade_and_recovery_codes_fall_back_on_status_like_unknown() {
+    // upstream refusalGuidance groups these four codes with "unknown": the HTTP status decides.
+    for code in [
+        "client_upgrade_required",
+        "writer_floor_mismatch",
+        "service_upgrade_required",
+        "refresh_recovery_expired",
+    ] {
+        assert!(REFUSAL_CODES.contains(&code));
+        let parsed = RefusalCode::parse(code);
+        assert_eq!(parsed.as_str(), code);
+        for status in [401, 429, 503, 409] {
+            assert_eq!(
+                refusal_guidance(parsed, status),
+                refusal_guidance(RefusalCode::parse("unknown"), status)
+            );
+        }
+    }
+}
+
+#[test]
+fn retry_delay_reads_http_dates_and_never_overflows_or_panics() {
+    let with = |raw: &str| {
+        ApiRefusal::new(
+            "rate_limited",
+            429,
+            None,
+            Some(raw.to_string()),
+            RefusalContext::default(),
+        )
+    };
+    let now = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:28:00 GMT")
+        .expect("date")
+        .timestamp_millis();
+    assert_eq!(
+        with("Wed, 21 Oct 2015 07:28:20 GMT").retry_delay(now, 1_000),
+        20_000
+    );
+    assert_eq!(with("2015-10-21T07:28:10Z").retry_delay(now, 1_000), 10_000);
+    assert_eq!(with("9223372036854775807").retry_delay(0, 1_000), 60_000);
+    assert_eq!(
+        with("99999999999999999999999").retry_delay(0, 1_000),
+        60_000
+    );
+    assert_eq!(with("5").retry_delay(0, 120_000), 60_000);
+    assert_eq!(with("not a date").retry_delay(0, 2_000), 2_000);
 }
 
 #[test]

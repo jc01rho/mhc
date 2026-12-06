@@ -2,6 +2,8 @@
 //! credential carries while a token refresh is in flight, and the check that decides whether
 //! a journaled attempt may be resent.
 
+use std::sync::LazyLock;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use regex::Regex;
@@ -41,15 +43,15 @@ pub struct RefreshAttempt {
 impl RefreshAttempt {
     /// `refreshAttemptSchema` beyond what serde already enforces.
     fn is_valid(&self) -> bool {
+        static HASH: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^[a-f0-9]{64}$").expect("static regex"));
+        static KEY: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{43}$").expect("static regex"));
         self.writer_protocol == 2
             && Url::parse(&self.origin).is_ok()
             && self.owner.validate().is_ok()
-            && Regex::new(r"^[a-f0-9]{64}$")
-                .expect("static regex")
-                .is_match(&self.refresh_token_hash)
-            && Regex::new(r"^[A-Za-z0-9_-]{43}$")
-                .expect("static regex")
-                .is_match(&self.idempotency_key)
+            && HASH.is_match(&self.refresh_token_hash)
+            && KEY.is_match(&self.idempotency_key)
             && self.first_send.is_valid()
             && (0..=MAX_SAFE_INTEGER).contains(&self.deadline)
     }
