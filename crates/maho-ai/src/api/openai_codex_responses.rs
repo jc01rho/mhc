@@ -1179,6 +1179,7 @@ async fn run_web_socket_request(
     let adapter = CodexEventStream {
         body,
         buffer: String::new(),
+        decoder: Default::default(),
         done: false,
         state: adapter_state.clone(),
     };
@@ -1462,6 +1463,7 @@ fn state_provider(state: &Arc<Mutex<CodexStreamAdapterState>>) -> String {
 struct CodexEventStream {
     body: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     buffer: String,
+    decoder: crate::utils::utf8_stream::Utf8ChunkDecoder,
     done: bool,
     state: Arc<Mutex<CodexStreamAdapterState>>,
 }
@@ -1475,9 +1477,13 @@ impl Stream for CodexEventStream {
             if this.done {
                 return Poll::Ready(None);
             }
-            if let Some(index) = this.buffer.find("\n\n") {
+            if let Some((index, length)) = ["\n\n", "\r\n\r\n"]
+                .into_iter()
+                .filter_map(|separator| this.buffer.find(separator).map(|i| (i, separator.len())))
+                .min()
+            {
                 let chunk: String = this.buffer[..index].to_owned();
-                this.buffer = this.buffer[index + 2..].to_owned();
+                this.buffer = this.buffer[index + length..].to_owned();
                 match map_codex_frame(&chunk, &this.state) {
                     Ok(Some(bytes)) => return Poll::Ready(Some(Ok(bytes))),
                     Ok(None) => continue,
@@ -1493,6 +1499,7 @@ impl Stream for CodexEventStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
                     this.done = true;
+                    this.decoder.finish(&mut this.buffer);
                     let residual = std::mem::take(&mut this.buffer);
                     if residual.trim().is_empty() {
                         return Poll::Ready(None);
@@ -1521,7 +1528,7 @@ impl Stream for CodexEventStream {
                     return Poll::Ready(None);
                 }
                 Poll::Ready(Some(Ok(chunk))) => {
-                    this.buffer.push_str(&String::from_utf8_lossy(&chunk));
+                    this.decoder.push(&chunk, &mut this.buffer);
                 }
             }
         }
@@ -2218,6 +2225,7 @@ async fn drive(
             provenance.clone(),
         ),
         buffer: String::new(),
+        decoder: Default::default(),
         done: false,
         state: adapter_state.clone(),
     };
@@ -2528,6 +2536,7 @@ mod tests {
         let adapter = CodexEventStream {
             body: Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
             buffer: String::new(),
+            decoder: Default::default(),
             done: false,
             state,
         };
@@ -2537,6 +2546,36 @@ mod tests {
             String::from_utf8_lossy(collected[0].as_ref().expect("frame"))
                 .contains("response.completed")
         );
+    }
+
+    #[tokio::test]
+    async fn codex_stream_emits_crlf_frame_with_split_utf8_before_eof() {
+        let frame = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"한\"}\r\n\r\n";
+        let split = frame.find('한').expect("character") + 1;
+        let bytes = frame.as_bytes();
+        let chunks = vec![
+            Bytes::copy_from_slice(&bytes[..split]),
+            Bytes::copy_from_slice(&bytes[split..]),
+        ];
+        let body =
+            futures::stream::iter(chunks.into_iter().map(Ok)).chain(futures::stream::pending());
+        let mut adapter = CodexEventStream {
+            body: Box::pin(body),
+            buffer: String::new(),
+            decoder: Default::default(),
+            done: false,
+            state: Arc::new(Mutex::new(CodexStreamAdapterState::default())),
+        };
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), adapter.next())
+            .await
+            .expect("frame before EOF")
+            .expect("frame")
+            .expect("valid frame");
+        let text = std::str::from_utf8(&frame).expect("UTF-8");
+        let json: Value =
+            serde_json::from_str(text.trim().strip_prefix("data: ").expect("SSE data"))
+                .expect("JSON");
+        assert_eq!(json["delta"], "한");
     }
 
     async fn serve_codex_socket(frames: Vec<String>) -> (String, tokio::task::JoinHandle<Value>) {

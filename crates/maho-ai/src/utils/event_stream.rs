@@ -337,6 +337,11 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
             self.settle(&mut state, Ok(result));
         }
         Self::deliver(&mut state, Record::Event(event));
+        if state.done {
+            for waiter in state.waiting.drain(..) {
+                let _ = waiter.send(Ok(None));
+            }
+        }
     }
 
     fn deliver(state: &mut State<T, R>, entry: Record<T>) {
@@ -957,6 +962,22 @@ mod tests {
         stream.push(2);
         assert_eq!(first_task.await.expect("join"), Ok(Some(1)));
         assert_eq!(second_task.await.expect("join"), Ok(Some(2)));
+    }
+
+    #[tokio::test]
+    async fn terminal_event_wakes_every_registered_consumer() {
+        let stream: EventStream<i64, i64> = EventStream::new(|n| *n == 9, |n| *n);
+        let mut first = Box::pin(stream.next());
+        let mut second = Box::pin(stream.next());
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        stream.push(9);
+        let results = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            (first.await, second.await)
+        })
+        .await
+        .expect("terminal event wakes both consumers");
+        assert_eq!(results, (Ok(Some(9)), Ok(None)));
     }
 
     // event-stream.test.ts: "wakes all waiting consumers when ended without a result"
