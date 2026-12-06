@@ -725,6 +725,119 @@ fn disabled_mcp_builtins_are_a_union_across_layers() {
 // ---- memory.projection defaults (config-keys.md, Delta v5.1.52 D1) -------------------------
 
 #[test]
+fn memory_identity_reflection_and_project_scope_accept_values() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"memory":{"auto_identity":"git","reflection":{"max_concurrent_runs":3},"project_scope":{"nudge":false,"recall":false}}}"#,
+    );
+    let r = t.load("home");
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    assert_eq!(r.view["memory"]["auto_identity"], json!("git"));
+    assert_eq!(
+        r.view["memory"]["reflection"]["max_concurrent_runs"],
+        json!(3)
+    );
+    assert_eq!(
+        r.view["memory"]["project_scope"],
+        json!({"nudge":false,"recall":false})
+    );
+}
+
+#[test]
+fn memory_identity_reflection_and_project_scope_defaults_apply() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"memory":{"project_scope":{"nudge":false}}}"#,
+    );
+    let r = t.load("home");
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    assert_eq!(r.view["memory"]["auto_identity"], json!("path"));
+    assert_eq!(
+        r.view["memory"]["reflection"]["max_concurrent_runs"],
+        json!(1)
+    );
+    assert_eq!(
+        r.view["memory"]["project_scope"],
+        json!({"nudge":false,"recall":true})
+    );
+}
+
+#[test]
+fn invalid_memory_fields_are_reported_and_defaulted() {
+    for (input, path) in [
+        (
+            json!({"enabled":true,"auto_identity":"other"}),
+            "memory.auto_identity",
+        ),
+        (
+            json!({"enabled":true,"auto_identity":true}),
+            "memory.auto_identity",
+        ),
+        (
+            json!({"enabled":true,"reflection":{"max_concurrent_runs":0}}),
+            "memory.reflection.max_concurrent_runs",
+        ),
+        (
+            json!({"enabled":true,"reflection":{"max_concurrent_runs":-1}}),
+            "memory.reflection.max_concurrent_runs",
+        ),
+        (
+            json!({"enabled":true,"reflection":{"max_concurrent_runs":1.5}}),
+            "memory.reflection.max_concurrent_runs",
+        ),
+        (
+            json!({"enabled":true,"project_scope":{"nudge":"yes"}}),
+            "memory.project_scope.nudge",
+        ),
+        (
+            json!({"enabled":true,"project_scope":{"recall":3}}),
+            "memory.project_scope.recall",
+        ),
+    ] {
+        let t = Tree::new();
+        t.write("home/.omo/omo.jsonc", &json!({"memory":input}).to_string());
+        let r = t.load("home");
+        assert_eq!(kinds(&r), vec![DiagnosticKind::InvalidValue], "{path}");
+        assert_eq!(r.diagnostics[0].issues, vec![path.to_string()]);
+        assert_eq!(r.view["memory"]["auto_identity"], json!("path"));
+        assert_eq!(
+            r.view["memory"]["reflection"]["max_concurrent_runs"],
+            json!(1)
+        );
+        assert_eq!(
+            r.view["memory"]["project_scope"],
+            json!({"nudge":true,"recall":true})
+        );
+    }
+}
+
+#[test]
+fn per_agent_memory_rejects_global_only_fields() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"memory":{"agents":{"worker":{"enabled":true,"auto_identity":"git","project_scope":{"recall":false},"reflection":{"enabled":false,"max_concurrent_runs":2}}}}}"#,
+    );
+    let r = t.load("home");
+    assert_eq!(kinds(&r), vec![DiagnosticKind::UnknownKeys]);
+    let issues = &r.diagnostics[0].issues;
+    for path in [
+        "memory.agents.worker.auto_identity",
+        "memory.agents.worker.project_scope",
+        "memory.agents.worker.reflection.max_concurrent_runs",
+    ] {
+        assert!(issues.contains(&path.to_string()), "{issues:?}");
+    }
+    assert_eq!(issues.len(), 3);
+    assert_eq!(
+        r.view["memory"]["agents"]["worker"]["reflection"]["enabled"],
+        json!(false)
+    );
+}
+
+#[test]
 fn memory_without_projection_gets_the_new_projection_defaults() {
     let t = Tree::new();
     t.write("home/.omo/omo.jsonc", r#"{"memory": {"enabled": true}}"#);
