@@ -7,9 +7,12 @@
 pub mod account_home;
 pub mod accounts_gate;
 pub mod bounded_command;
+pub mod browser;
 pub mod calls;
 pub mod credential_lock;
 pub mod credential_owner;
+pub mod device_invite;
+pub mod device_invite_refusal;
 pub mod device_name;
 pub mod listed_device;
 pub mod live_device;
@@ -18,6 +21,7 @@ pub mod protocol;
 pub mod protocol_v2;
 pub mod recovery_clock;
 pub mod refresh_attempt;
+pub mod replace_device;
 pub mod signed_out_marker;
 pub mod terminal_text;
 
