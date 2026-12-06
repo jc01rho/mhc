@@ -9,6 +9,7 @@
 pub mod account_home;
 pub mod accounts_gate;
 pub mod calls;
+pub mod credential_lock;
 pub mod credential_owner;
 pub mod device_name;
 pub mod listed_device;
