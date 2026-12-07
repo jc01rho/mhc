@@ -502,7 +502,8 @@ fn default_build_doctor_keeps_its_lines_first_and_appends_the_shared_report() {
     };
     let cwd = root.join("work");
     std::fs::create_dir_all(&cwd).expect("work dir");
-    std::fs::create_dir_all(root.join(".omo")).expect("user dir");
+    // The model runtime reads its agent directory, so create it empty for a stable model list.
+    std::fs::create_dir_all(root.join(".omo").join("agent")).expect("user dir");
     std::fs::write(
         root.join(".omo").join("omo.jsonc"),
         r#"{"model_profile":"no-such-profile"}"#,
@@ -526,7 +527,7 @@ fn default_build_doctor_keeps_its_lines_first_and_appends_the_shared_report() {
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    let shared = maho_doctor::build_report(&cwd, &shared_env, None);
+    let shared = maho_doctor::build_report(&cwd, &shared_env, Some(&[]));
 
     let output = run_mhc_doctor(&root, &cwd, &[]);
 
@@ -542,18 +543,16 @@ fn default_build_doctor_keeps_its_lines_first_and_appends_the_shared_report() {
         .filter(|line| !line.contains("ast-grep"))
         .map(|line| (*line).to_owned())
         .collect();
-    assert_eq!(before[..existing.len()], existing[..], "{stdout}");
-    let after = &lines[header..];
-    for line in shared
-        .lines
-        .iter()
-        .take(shared.lines.len().saturating_sub(1))
-        .filter(|line| !line.is_empty())
-    {
-        assert!(after.contains(&line.as_str()), "{line}: {stdout}");
-    }
+    assert_eq!(
+        before.get(..existing.len()),
+        Some(&existing[..]),
+        "{stdout}"
+    );
+    // The appended section is exactly the shared report, to the last line.
+    assert_eq!(lines[header..], shared.lines[..], "{stdout}");
     assert!(
-        after
+        shared
+            .lines
             .iter()
             .any(|line| line.starts_with("FAIL unknown model profile")),
         "{stdout}"
@@ -579,7 +578,12 @@ fn default_build_doctor_fix_does_not_print_the_shared_report() {
     for args in [&["--fix"][..], &["--fix", "--dry-run"][..]] {
         let output = run_mhc_doctor(&root, &root, args);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(!stdout.contains("Configuration"), "{args:?}: {stdout}");
-        assert!(!stdout.contains("Model profile"), "{args:?}: {stdout}");
+        assert!(
+            !stdout
+                .lines()
+                .any(|line| line == "Configuration" || line == "Model profile"),
+            "{args:?}: {stdout}"
+        );
+        assert!(!stdout.trim().is_empty(), "{args:?}: no --fix output");
     }
 }

@@ -581,9 +581,15 @@ pub fn run_doctor(args: &[String]) -> Result<i32, String> {
 }
 
 /// The configuration and model-profile report that `maho-doctor` shares with the MIT build.
-/// A model list that cannot be read is reported inside the report, not as a doctor error.
+/// A model runtime that cannot be created is not a doctor error: the report warns that the model
+/// list is unreadable and the cause goes to stderr.
 fn shared_report_lines(cwd: &Path) -> Vec<String> {
-    let available = maho_doctor::available_models().unwrap_or(None);
+    let available = maho_doctor::available_models().unwrap_or_else(|error| {
+        maho_core::output_guard::maho_write_stderr(&format!(
+            "mhc doctor: cannot create the model runtime: {error}\n"
+        ));
+        None
+    });
     maho_doctor::build_report(cwd, &maho_config::process_env(), available.as_deref()).lines
 }
 
