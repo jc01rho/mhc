@@ -125,7 +125,7 @@ async fn retired_slots_try_both_identities_and_continue_after_one_fails() {
     assert_eq!(
         result.uncleared,
         [UnclearedCopy {
-            name: "account.old.3".to_owned(),
+            name: "account.old".to_owned(),
             own_error: None,
         }]
     );
