@@ -240,10 +240,10 @@ async fn host_factory_preserves_saved_thinking_when_resuming() {
         maho_core::session_manager::SessionManager::create(&cwd, Some(&sessions), None);
     manager.append_model_change("faux", "qa-beta", None, None);
     manager.append_thinking_level_change("high", None);
-    manager.append_message(serde_json::json!({"role":"user", "content":"hello"}));
-    manager.append_message(
-        serde_json::json!({"role":"assistant","content":[],"stopReason":"stop","timestamp":2}),
-    );
+    manager.append_message(serde_json::json!({"role":"user","content":"hello","timestamp":1}));
+    manager.append_message(serde_json::json!({"role":"assistant","content":[{"type":"text","text":"hello"}],"api":"faux","provider":"faux","model":"qa-beta",
+        "usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},
+        "stopReason":"stop","timestamp":2}));
     let path = manager.session_file().expect("session path").to_owned();
     let config = CliRuntimeConfiguration {
         cwd: cwd.clone(),
