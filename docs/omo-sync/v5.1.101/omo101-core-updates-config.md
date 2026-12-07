@@ -27,5 +27,8 @@
 - 텔레메트리 수집 경로가 새 사용자 홈 스위치 API를 별도로 확인해야
   프로필이나 프로젝트 설정이 루트의 `false`를 되돌리지 못한다. 소비자
   크레이트는 이 작업의 수정 범위 밖이며 상위 트랙에 연동을 요청했다.
-- 배포에 포함되는 `assets/omo.schema.json`은 새 알림 설정을 반영해 별도로
-  재생성해야 한다. 이 자산 역시 수정 범위 밖이며 상위 트랙에 알렸다.
+- 배포에 포함되는 `assets/omo.schema.json`은 새 알림 설정을 반영해 재생성했다.
+  `tests/schema_json.rs`의 바이트 동일성 검증이 이 자산이 v5.1.53-79 이식
+  이후 드리프트 상태였음을 잡았고(`session_wake`, 하네스 `cloud` 블록,
+  `parent_model_fallback`, `allow_edits`, `models_distribution` 누락),
+  크레이트의 `omo_schema` 예제 출력으로 맞췄다.
