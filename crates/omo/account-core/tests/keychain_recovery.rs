@@ -5,8 +5,8 @@ use account_core::keychain_helper::client::{
     HelperCall, HelperError, HelperReply, HelperVerb, OldSlot,
 };
 use account_core::keychain_helper::recovery::{
-    MigrationNames, RecoveryStep, names_from_read, old_slot_name, old_slots_of, recovery_plan,
-    run_recovery,
+    MigrationNames, RecoveryStep, delete_old_slots, names_from_read, old_slot_name, old_slots_of,
+    recovery_plan, run_recovery,
 };
 
 fn names(original: bool, staging: bool, old: bool) -> MigrationNames {
@@ -175,4 +175,92 @@ async fn lost_lock_during_old_slot_deletion_stops_recovery() {
         ));
         assert_eq!(*own_calls.lock().expect("own calls"), 0);
     }
+}
+
+/// A helper that never received the lock, or that gave it back before answering, leaves this process holding it,
+/// so the alternate deletion is allowed there and only there.
+#[tokio::test]
+async fn alternate_deletion_runs_only_where_the_lock_is_still_ours() {
+    let safe = [
+        HelperError::Spawn(std::io::Error::other("no helper")),
+        HelperError::MissingPid,
+        HelperError::MissingPipe("stdin"),
+        HelperError::Encode(serde_json::from_str::<HelperReply>("{").expect_err("syntax error")),
+        HelperError::Io(std::io::Error::other("broken pipe")),
+        HelperError::NoReply,
+        HelperError::InvalidJson,
+        HelperError::UnexpectedReply,
+    ];
+    for error in safe {
+        let own_calls = Arc::new(Mutex::new(0));
+        let observed = Arc::clone(&own_calls);
+        let mut pending = Some(error);
+        let mut helper = move |_call: HelperCall| {
+            let error = pending.take().expect("the helper is called once");
+            ready(Err::<HelperReply, _>(error))
+        };
+        let mut delete_own = move |_name: String| {
+            *observed.lock().expect("own calls") += 1;
+            ready(Ok::<bool, std::io::Error>(true))
+        };
+        let cleared = delete_old_slots("account", &[OldSlot::ZERO], &mut helper, &mut delete_own)
+            .await
+            .expect("alternate deletion");
+        assert!(cleared);
+        assert_eq!(*own_calls.lock().expect("own calls"), 1);
+    }
+}
+
+/// A lease that was never held and a task dropped after the handover both leave lock ownership unproven.
+#[tokio::test]
+async fn unexplained_lock_failures_never_reach_the_alternate_deletion() {
+    let attempted = tokio::spawn(async { std::future::pending::<()>().await });
+    attempted.abort();
+    let unproven = [
+        HelperError::LeaseRequired(HelperVerb::Remove),
+        HelperError::Task(attempted.await.expect_err("cancelled task")),
+    ];
+    for error in unproven {
+        let own_calls = Arc::new(Mutex::new(0));
+        let observed = Arc::clone(&own_calls);
+        let mut pending = Some(error);
+        let mut helper = move |_call: HelperCall| {
+            let error = pending.take().expect("the helper is called once");
+            ready(Err::<HelperReply, _>(error))
+        };
+        let mut delete_own = move |_name: String| {
+            *observed.lock().expect("own calls") += 1;
+            ready(Ok::<bool, std::io::Error>(true))
+        };
+        let result = run_recovery(
+            "account",
+            &names(true, false, true),
+            &mut helper,
+            &mut delete_own,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(HelperError::LeaseRequired(_) | HelperError::Task(_))
+        ));
+        assert_eq!(*own_calls.lock().expect("own calls"), 0);
+    }
+}
+
+/// A reply that reports `old` with no slot list deletes nothing, so the deletion step is not reported as applied.
+#[tokio::test]
+async fn a_retired_flag_without_slots_does_not_claim_a_deletion() {
+    let present = MigrationNames {
+        original: true,
+        staging: false,
+        old: true,
+        old_slots: Vec::new(),
+    };
+    assert!(recovery_plan(&present).is_empty());
+    let mut helper = |_call: HelperCall| ready(Ok::<HelperReply, _>(HelperReply::default()));
+    let mut delete_own = |_name: String| ready(Ok::<bool, std::io::Error>(true));
+    let result = run_recovery("account", &present, &mut helper, &mut delete_own)
+        .await
+        .expect("recovery");
+    assert!(result.applied.is_empty());
 }

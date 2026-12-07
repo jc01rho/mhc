@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use account_core::keychain_helper::approval_cache::{
-    ApprovalAnswer, ApprovalCache, ApprovalClock, ApprovalEntry, ApprovalError, ClockSleep,
-    ItemAttributes, is_entry_valid,
+    ApprovalAnswer, ApprovalCache, ApprovalClock, ApprovalEntry, ApprovalError, ApprovalResult,
+    ClockSleep, ItemAttributes, is_entry_valid,
 };
 use tokio::sync::oneshot;
 
@@ -264,4 +264,42 @@ async fn own_write_is_restamped_after_its_second_and_foreign_write_invalidates_i
     };
     assert_eq!(cache.consume(foreign), None);
     assert_eq!(cache.consume(written), None);
+}
+
+/// The approval task lives in the runtime that started it; a runtime dropped mid-approval takes that task with it.
+/// The process-level cache must then answer later callers instead of handing them a flight nobody can complete.
+#[tokio::test]
+async fn an_approval_lost_with_its_runtime_is_replaced_by_the_next_caller() {
+    let (cache, _) = cache_at(1_000.0);
+    let (started_tx, started_rx) = oneshot::channel();
+    let abandoned = Arc::clone(&cache);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("thread runtime");
+        {
+            let _entered = runtime.enter();
+            let _flight =
+                abandoned.approve(|| async { std::future::pending::<ApprovalResult>().await });
+            started_tx.send(()).expect("started receiver");
+        }
+        drop(runtime);
+    })
+    .join()
+    .expect("thread runtime");
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("approval did not start")
+        .expect("started sender");
+
+    assert!(cache.in_flight().is_none());
+    let attributes = ItemAttributes {
+        cdat: 1.0,
+        mdat: 2.0,
+    };
+    assert_eq!(
+        wait(cache.approve(move || async move { Ok(approved("retry", attributes)) })).await,
+        approved("retry", attributes)
+    );
 }

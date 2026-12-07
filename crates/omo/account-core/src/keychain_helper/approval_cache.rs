@@ -117,6 +117,22 @@ struct CacheState {
     pending: Option<watch::Receiver<Option<ApprovalResult>>>,
 }
 
+impl CacheState {
+    /// The in-flight approval, if one is still able to answer.
+    ///
+    /// The sender lives in the task that runs the approval, so a runtime that shut down in the middle of one drops
+    /// that task and closes the channel. A closed flight is discarded here: a process-level cache that kept it would
+    /// make every later `approve` wait on an answer that can never arrive.
+    fn live_pending(&mut self) -> Option<watch::Receiver<Option<ApprovalResult>>> {
+        let receiver = self.pending.as_mut()?;
+        if receiver.has_changed().is_err() {
+            self.pending = None;
+            return None;
+        }
+        self.pending.clone()
+    }
+}
+
 pub struct ApprovalCache {
     state: Mutex<CacheState>,
     clock: Arc<dyn ApprovalClock>,
@@ -160,11 +176,8 @@ impl ApprovalCache {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-            .as_ref()
-            .map(|receiver| ApprovalFlight {
-                receiver: receiver.clone(),
-            })
+            .live_pending()
+            .map(|receiver| ApprovalFlight { receiver })
     }
 
     pub fn approve<F, Fut>(self: &Arc<Self>, run: F) -> ApprovalFlight
@@ -176,10 +189,8 @@ impl ApprovalCache {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(receiver) = &state.pending {
-            return ApprovalFlight {
-                receiver: receiver.clone(),
-            };
+        if let Some(receiver) = state.live_pending() {
+            return ApprovalFlight { receiver };
         }
         let read_started_at = self.clock.now_seconds();
         let (sender, receiver) = watch::channel(None);

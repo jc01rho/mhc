@@ -4,7 +4,7 @@ use std::future::Future;
 
 use super::client::{HelperCall, HelperError, HelperReply, HelperVerb, OldSlot};
 
-pub const OLD_SLOT_COUNT: u8 = 8;
+pub use super::client::OLD_SLOT_COUNT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationNames {
@@ -30,7 +30,10 @@ pub fn old_slot_name(account: &str, slot: OldSlot) -> String {
 }
 
 pub fn recovery_plan(names: &MigrationNames) -> Vec<RecoveryStep> {
-    match (names.original, names.staging, names.old) {
+    // The plan follows the retired slots that are actually present, so a reply that reports `old` with an empty slot
+    // list never reports a deletion it did not make, and a reply that lists slots without `old` still clears them.
+    let retired = !names.old_slots.is_empty();
+    match (names.original, names.staging, retired) {
         (false, true, true) => vec![RecoveryStep::Promote, RecoveryStep::DeleteOld],
         (false, true, false) => vec![RecoveryStep::Promote],
         (true, true, true) => vec![RecoveryStep::RemoveStaging, RecoveryStep::DeleteOld],
@@ -84,11 +87,24 @@ where
     D: FnMut(String) -> DF,
     DF: Future<Output = Result<bool, E>>,
 {
+    // The alternate deletion runs only where this process is known to hold the lock: the request never reached a
+    // helper that could take it, or the helper gave the lock back before answering. Every other failure leaves lock
+    // ownership unproven (a lease that was never held, a task dropped between handover and restore), so the copy stays
+    // and the failure reaches the caller.
     match helper(call(HelperVerb::Remove, name.to_owned())).await {
         Ok(reply) if reply.ok == Some(true) => return Ok(true),
-        Err(error @ (HelperError::Handover(_) | HelperError::Restore(_)))
-        | Err(error @ HelperError::CallAndRestore { .. }) => return Err(error),
-        Ok(_) | Err(_) => {}
+        Ok(_) => {}
+        Err(
+            HelperError::Spawn(_)
+            | HelperError::MissingPid
+            | HelperError::MissingPipe(_)
+            | HelperError::Encode(_)
+            | HelperError::Io(_)
+            | HelperError::NoReply
+            | HelperError::InvalidJson
+            | HelperError::UnexpectedReply,
+        ) => {}
+        Err(error) => return Err(error),
     }
     Ok(delete_own(name.to_owned()).await.unwrap_or(false))
 }

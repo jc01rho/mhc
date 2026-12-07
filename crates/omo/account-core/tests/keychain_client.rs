@@ -14,6 +14,16 @@ use tokio::sync::oneshot;
 
 static HELPER_SCRIPTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The fixture helper is a Python script with an absolute interpreter path, because the child starts with a cleared
+/// environment and so cannot resolve one from `PATH`. A runner without that interpreter skips the protocol tests
+/// instead of failing them.
+fn fixture_interpreter() -> Option<&'static str> {
+    const INTERPRETER: &str = "/usr/bin/python3";
+    std::path::Path::new(INTERPRETER)
+        .is_file()
+        .then_some(INTERPRETER)
+}
+
 fn request(verb: HelperVerb) -> HelperCall {
     HelperCall {
         verb,
@@ -23,13 +33,13 @@ fn request(verb: HelperVerb) -> HelperCall {
     }
 }
 
-fn helper_script(directory: &Path, body: &str, receipt: &Path) -> PathBuf {
+fn helper_script(directory: &Path, interpreter: &str, body: &str, receipt: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let path = directory.join("helper");
     let receipt = serde_json::to_string(&receipt.to_string_lossy()).expect("encode receipt path");
     let source = format!(
-        "#!/usr/bin/python3\nimport json, os, socket, sys\n{body}\nsys.stdin.read()\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.connect({receipt})\ns.sendall(b'done')\nos._exit(0)\n"
+        "#!{interpreter}\nimport json, os, socket, sys\n{body}\nsys.stdin.read()\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.connect({receipt})\ns.sendall(b'done')\nos._exit(0)\n"
     );
     std::fs::write(&path, source).expect("write helper");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
@@ -185,11 +195,16 @@ async fn mutation_without_lease_is_refused_before_starting_a_child() {
 #[tokio::test]
 async fn read_exchanges_json_with_a_detached_child_and_closes_stdin() {
     let _serial = HELPER_SCRIPTS.lock().await;
+    let Some(interpreter) = fixture_interpreter() else {
+        eprintln!("skipping: fixture interpreter missing");
+        return;
+    };
     let directory = tempfile::tempdir().expect("temporary directory");
     let receipt = directory.path().join("receipt.sock");
     let listener = UnixListener::bind(&receipt).expect("receipt listener");
     let helper = helper_script(
         directory.path(),
+        interpreter,
         "request = json.loads(sys.stdin.readline())\nok = request == {'v': 1, 'verb': 'read', 'account': 'account'} and os.getsid(0) == os.getpid()\nprint(json.dumps({'ok': ok}), flush=True)",
         &receipt,
     );
@@ -208,6 +223,10 @@ async fn read_exchanges_json_with_a_detached_child_and_closes_stdin() {
 #[tokio::test]
 async fn mutation_hands_the_lock_to_the_child_before_sending_and_restores_it() {
     let _serial = HELPER_SCRIPTS.lock().await;
+    let Some(interpreter) = fixture_interpreter() else {
+        eprintln!("skipping: fixture interpreter missing");
+        return;
+    };
     let directory = tempfile::tempdir().expect("temporary directory");
     let receipt = directory.path().join("receipt.sock");
     let marker = directory.path().join("lease");
@@ -216,7 +235,7 @@ async fn mutation_hands_the_lock_to_the_child_before_sending_and_restores_it() {
     let body = format!(
         "request = json.loads(sys.stdin.readline())\nwith open({marker_json}, 'r') as marker:\n    owner = int(marker.read())\nok = owner == os.getpid() and request == {{'v': 1, 'verb': 'write', 'account': 'account', 'value': 'secret'}}\nprint(json.dumps({{'ok': ok}}), flush=True)"
     );
-    let helper = helper_script(directory.path(), &body, &receipt);
+    let helper = helper_script(directory.path(), interpreter, &body, &receipt);
     let lease = Arc::new(TestLease {
         marker,
         events: Mutex::new(Vec::new()),
@@ -244,11 +263,16 @@ async fn mutation_hands_the_lock_to_the_child_before_sending_and_restores_it() {
 #[tokio::test]
 async fn failed_restoration_reaches_the_caller_after_a_reply() {
     let _serial = HELPER_SCRIPTS.lock().await;
+    let Some(interpreter) = fixture_interpreter() else {
+        eprintln!("skipping: fixture interpreter missing");
+        return;
+    };
     let directory = tempfile::tempdir().expect("temporary directory");
     let receipt = directory.path().join("receipt.sock");
     let listener = UnixListener::bind(&receipt).expect("receipt listener");
     let helper = helper_script(
         directory.path(),
+        interpreter,
         "sys.stdin.readline()\nprint('{\"ok\":true}', flush=True)",
         &receipt,
     );
@@ -271,11 +295,16 @@ async fn failed_restoration_reaches_the_caller_after_a_reply() {
 #[tokio::test]
 async fn invalid_json_is_reported_without_exposing_the_reply() {
     let _serial = HELPER_SCRIPTS.lock().await;
+    let Some(interpreter) = fixture_interpreter() else {
+        eprintln!("skipping: fixture interpreter missing");
+        return;
+    };
     let directory = tempfile::tempdir().expect("temporary directory");
     let receipt = directory.path().join("receipt.sock");
     let listener = UnixListener::bind(&receipt).expect("receipt listener");
     let helper = helper_script(
         directory.path(),
+        interpreter,
         "sys.stdin.readline()\nprint('not json: secret', flush=True)",
         &receipt,
     );
@@ -291,8 +320,39 @@ async fn invalid_json_is_reported_without_exposing_the_reply() {
 }
 
 #[tokio::test]
+async fn an_oversized_reply_is_refused_instead_of_read_whole() {
+    let _serial = HELPER_SCRIPTS.lock().await;
+    let Some(interpreter) = fixture_interpreter() else {
+        eprintln!("skipping: fixture interpreter missing");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let receipt = directory.path().join("receipt.sock");
+    let listener = UnixListener::bind(&receipt).expect("receipt listener");
+    let helper = helper_script(
+        directory.path(),
+        interpreter,
+        "try:\n    sys.stdin.readline()\n    print('{\"reason\":\"' + 'x' * 70000 + '\"}', flush=True)\nexcept Exception:\n    pass",
+        &receipt,
+    );
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        call_helper(helper, request(HelperVerb::Read), None),
+    )
+    .await
+    .expect("helper call timed out");
+    assert!(matches!(result, Err(HelperError::UnexpectedReply)));
+    helper_exited(listener).await;
+}
+
+#[tokio::test]
 async fn missing_reply_restores_the_lease_and_preserves_both_failures() {
     let _serial = HELPER_SCRIPTS.lock().await;
+    let Some(interpreter) = fixture_interpreter() else {
+        eprintln!("skipping: fixture interpreter missing");
+        return;
+    };
     for fail_restore in [false, true] {
         let directory = tempfile::tempdir().expect("temporary directory");
         let receipt = directory.path().join("receipt.sock");
@@ -302,7 +362,7 @@ async fn missing_reply_restores_the_lease_and_preserves_both_failures() {
         let body = format!(
             "sys.stdin.readline()\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.connect({receipt_json})\ns.sendall(b'done')\nos._exit(0)"
         );
-        let helper = helper_script(directory.path(), &body, &receipt);
+        let helper = helper_script(directory.path(), interpreter, &body, &receipt);
         let lease = Arc::new(TestLease {
             marker: directory.path().join("lease"),
             events: Mutex::new(Vec::new()),
@@ -335,6 +395,10 @@ async fn missing_reply_restores_the_lease_and_preserves_both_failures() {
 #[tokio::test]
 async fn cancelled_waiter_keeps_the_helper_alive_and_restores_before_eof() {
     let _serial = HELPER_SCRIPTS.lock().await;
+    let Some(interpreter) = fixture_interpreter() else {
+        eprintln!("skipping: fixture interpreter missing");
+        return;
+    };
     let directory = tempfile::tempdir().expect("temporary directory");
     let control = directory.path().join("control.sock");
     let listener = UnixListener::bind(&control).expect("control listener");
@@ -343,7 +407,7 @@ async fn cancelled_waiter_keeps_the_helper_alive_and_restores_before_eof() {
     let body = format!(
         "import select\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.connect({control_json})\njson.loads(sys.stdin.readline())\ns.sendall(b'R')\nassert s.recv(1) == b'G'\nprint('{{\"ok\":true}}', flush=True)\nassert s.recv(1) == b'?'\nready, _, _ = select.select([sys.stdin.buffer], [], [], 0)\ns.sendall(b'EOF!' if ready else b'OPEN')\nsys.stdin.read()\ns.sendall(b'done')\nos._exit(0)"
     );
-    let helper = helper_script(directory.path(), &body, &control);
+    let helper = helper_script(directory.path(), interpreter, &body, &control);
     let (stream_tx, stream_rx) = oneshot::channel();
     let (restored_tx, restored_rx) = oneshot::channel();
     let lease: Arc<dyn HelperLease> = Arc::new(ProbeLease {

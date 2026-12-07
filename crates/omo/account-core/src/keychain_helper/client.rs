@@ -9,10 +9,13 @@ use std::sync::Arc;
 
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use serde::{Deserialize, Deserializer, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub type LeaseError = Box<dyn Error + Send + Sync>;
 pub type LeaseFuture<'a> = Pin<Box<dyn Future<Output = Result<(), LeaseError>> + Send + 'a>>;
+
+/// `<A>.old` is slot 0; retired copies rotate through `<A>.old.1` ... `<A>.old.7` (upstream RULING-73).
+pub const OLD_SLOT_COUNT: u8 = 8;
 
 pub trait HelperLease: Send + Sync {
     fn hand_over(&self, pid: u32) -> LeaseFuture<'_>;
@@ -123,7 +126,7 @@ impl TryFrom<u8> for OldSlot {
     type Error = &'static str;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if value < 8 {
+        if value < OLD_SLOT_COUNT {
             Ok(Self(value))
         } else {
             Err("old slot must be between 0 and 7")
@@ -134,7 +137,7 @@ impl TryFrom<u8> for OldSlot {
 impl<'de> Deserialize<'de> for OldSlot {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = f64::deserialize(deserializer)?;
-        (0_u8..8)
+        (0_u8..OLD_SLOT_COUNT)
             .find(|slot| f64::from(*slot) == value)
             .map(Self)
             .ok_or_else(|| serde::de::Error::custom("old slot must be an integer from 0 to 7"))
@@ -245,7 +248,7 @@ impl fmt::Debug for HelperReply {
 pub enum HelperError {
     #[error("the {0} helper call needs the session lock")]
     LeaseRequired(HelperVerb),
-    #[error("the keychain helper could not start: {0}")]
+    #[error("the keychain helper could not start")]
     Spawn(#[source] std::io::Error),
     #[error("the keychain helper did not provide its {0}")]
     MissingPipe(&'static str),
@@ -267,6 +270,7 @@ pub enum HelperError {
     Restore(#[source] LeaseError),
     #[error("the helper call failed and the session lock could not be restored")]
     CallAndRestore {
+        #[source]
         call: Box<HelperError>,
         restore: LeaseError,
     },
@@ -320,10 +324,20 @@ fn detach_windows(command: &mut tokio::process::Command) {
     command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
 }
 
+/// The largest reply this client accepts. A helper reply is a short JSON object, so anything past this bound is not a
+/// reply we can use, and reading it would let a misbehaving helper grow this process's memory without limit.
+const MAX_REPLY_BYTES: u64 = 64 * 1024;
+
 /// Run a helper from a path already verified by the helper-access layer.
 ///
 /// Once started, the call continues even if its waiting caller is cancelled, so an
-/// in-progress mutation retains the lock handover until the helper answers.
+/// in-progress mutation retains the lock handover until the helper answers. That holds
+/// while this process's runtime lives; a runtime shut down inside a call drops the task
+/// between handover and restore, and the session lock stays with the helper.
+///
+/// The wait for the reply has no wall-clock deadline on purpose. This process hands the session lock to the helper
+/// before sending a mutation, so abandoning the wait early would take the lock back while the helper may still be
+/// using it; the reply or the helper's exit is what ends the call.
 pub async fn call_helper(
     path: PathBuf,
     call: HelperCall,
@@ -379,10 +393,14 @@ async fn run_helper(
         stdin.write_all(&payload).await.map_err(HelperError::Io)?;
         stdin.flush().await.map_err(HelperError::Io)?;
         let mut line = Vec::new();
-        BufReader::new(stdout)
+        let mut reader = BufReader::new(stdout.take(MAX_REPLY_BYTES));
+        reader
             .read_until(b'\n', &mut line)
             .await
             .map_err(HelperError::Io)?;
+        if line.len() as u64 == MAX_REPLY_BYTES && line.last() != Some(&b'\n') {
+            return Err(HelperError::UnexpectedReply);
+        }
         if line.last() != Some(&b'\n') {
             return Err(HelperError::NoReply);
         }
@@ -395,7 +413,12 @@ async fn run_helper(
         None => Ok(()),
     };
     drop(stdin);
-    drop(child);
+    // The helper keeps its own session and reports on its own; waiting here would let a helper that never exits hold
+    // the caller forever, so the child is reaped by its own task instead of being dropped unreaped.
+    tokio::spawn(async move {
+        let mut child = child;
+        let _ = child.wait().await;
+    });
     let line = match (result, restored) {
         (Ok(line), Ok(())) => line,
         (Err(error), Ok(())) => return Err(error),
@@ -407,8 +430,9 @@ async fn run_helper(
             });
         }
     };
-    let text = String::from_utf8_lossy(&line);
-    let json: serde_json::Value =
-        serde_json::from_str(&text).map_err(|_| HelperError::InvalidJson)?;
-    serde_json::from_value(json).map_err(|_| HelperError::UnexpectedReply)
+    let text = std::str::from_utf8(&line).map_err(|_| HelperError::InvalidJson)?;
+    serde_json::from_str::<HelperReply>(text).map_err(|error| match error.classify() {
+        serde_json::error::Category::Data => HelperError::UnexpectedReply,
+        _ => HelperError::InvalidJson,
+    })
 }
