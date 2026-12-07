@@ -63,7 +63,9 @@ It is not a clean-room rewrite and carries no MIT base; its per-file source fiel
 
 The skill ships hand-written TypeScript under `scripts/` (including `scripts/src/sealed-box.ts`,
 `salsa20.ts`, `poly1305.ts`, `blake2b.ts`) that handles GitHub tokens. It is carried as an
-upstream byte copy and has had no independent security review in this repository.
+upstream byte copy and has had no independent security review in this repository. Upstream's own
+tests for that code (`*.test.ts` and `scripts/tests/`) are dropped by the filter, so the staged
+bundle carries no coverage of the crypto or token paths either.
 
 No whole skill under `assets/omo-latest/skills` is SUL-1.0 apart from `github`. One subtree is: `frontend/scripts/detect/**` and `frontend/references/perfection/detect.md` (the detect SDK) are copied unchanged from oh-my-openagent v5.1.52 (`354bcf9fc4`) and stay SUL-1.0 (`frontend/scripts/detect/LICENSE.md`, `frontend/ATTRIBUTION.md` section 7). The MIT profile (`package-native --mit`) stages no skills, so they never ship there. Out of scope
 for this file: the runtime crates under `crates/omo/**` (for example
