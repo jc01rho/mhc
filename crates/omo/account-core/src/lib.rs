@@ -17,6 +17,7 @@ pub mod device_name;
 pub mod listed_device;
 pub mod live_device;
 pub mod machine_digest;
+pub mod owned_refresh;
 pub mod protocol;
 pub mod protocol_v2;
 pub mod recovery_clock;
