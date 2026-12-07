@@ -67,7 +67,7 @@ pub fn interruption(record: &CustodyRecord, now: i64, own: Option<&str>) -> Opti
         ProcessState::Alive => {}
         ProcessState::Elsewhere | ProcessState::Unknown => {}
     }
-    if !age.is_some_and(|age| age >= RETENTION_MS) {
+    if age.is_none_or(|age| age < RETENTION_MS) {
         return None;
     }
     match state {
