@@ -25,12 +25,13 @@ async fn bounded_output(
         if listing {
             paths += chunk[..count].iter().filter(|&&byte| byte == 0).count();
         }
-        if count > limit - bytes.len() || paths > MAX_LIST_PATHS {
+        if listing && (count > limit - bytes.len() || paths > MAX_LIST_PATHS) {
             return Err(GrepEngineError::EngineUnavailable(
                 "ripgrep output resource limit exceeded".into(),
             ));
         }
-        bytes.extend_from_slice(&chunk[..count]);
+        let retained = count.min(limit - bytes.len());
+        bytes.extend_from_slice(&chunk[..retained]);
     }
 }
 
@@ -197,7 +198,6 @@ mod tests {
         for (size, zero, limit, listing) in [
             (MAX_LIST_BYTES, false, MAX_LIST_BYTES, true),
             (MAX_LIST_PATHS, true, MAX_LIST_BYTES, true),
-            (MAX_STDERR_BYTES, false, MAX_STDERR_BYTES, false),
         ] {
             let bytes = child_output(size, zero, limit, listing)
                 .await
@@ -208,5 +208,9 @@ mod tests {
                 Err(GrepEngineError::EngineUnavailable(_))
             ));
         }
+        let stderr = child_output(MAX_STDERR_BYTES + 1, false, MAX_STDERR_BYTES, false)
+            .await
+            .expect("oversized stderr is drained");
+        assert_eq!(stderr, vec![b'x'; MAX_STDERR_BYTES]);
     }
 }

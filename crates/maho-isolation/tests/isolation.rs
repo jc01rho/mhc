@@ -291,6 +291,42 @@ async fn branch_mode_preserves_an_existing_conflicted_cherry_pick() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn branch_mode_aborts_only_its_own_conflicted_cherry_pick() {
+    let repo = repo();
+    let wt = tempfile::tempdir().expect("wt");
+    let iso = backend(
+        wt.path(),
+        IsolationSettings {
+            merge: MergeMode::Branch,
+            ..IsolationSettings::default()
+        },
+    );
+    let ws = iso
+        .prepare("OwnConflict", repo.path())
+        .await
+        .expect("prepare");
+    std::fs::write(ws.cwd.join("a.txt"), "child\n").expect("child");
+    std::fs::write(repo.path().join("a.txt"), "parent\n").expect("parent");
+    git(repo.path(), &["commit", "-qam", "parent"]);
+    let parent = git(repo.path(), &["rev-parse", "HEAD"]);
+
+    iso.finish(&ws, true).await.expect("finish").expect("note");
+    assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), parent);
+    assert_eq!(git(repo.path(), &["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("a.txt")).expect("parent"),
+        "parent\n"
+    );
+    let pick = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["rev-parse", "--verify", "CHERRY_PICK_HEAD"])
+        .output()
+        .expect("read cherry-pick state");
+    assert!(!pick.status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn plain_directory_copy_and_write_back() {
     let src = tempfile::tempdir().expect("src");
     let wt = tempfile::tempdir().expect("wt");

@@ -5,20 +5,56 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const MAX_FRAME_LINE_BYTES: usize = 64 * 1024 * 1024;
 const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(250);
 
+enum BoundedLine {
+    Complete,
+    Final,
+    End,
+}
+
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     line: &mut Vec<u8>,
-) -> std::io::Result<Option<()>> {
+    exited: &mut watch::Receiver<bool>,
+) -> std::io::Result<BoundedLine> {
     line.clear();
     loop {
-        let available = reader.fill_buf().await?;
+        let draining = *exited.borrow();
+        let available = if draining {
+            tokio::select! {
+                biased;
+                result = reader.fill_buf() => Some(result?),
+                _ = tokio::time::sleep(DRAIN_AFTER_EXIT) => None,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                result = reader.fill_buf() => Some(result?),
+                changed = exited.changed() => {
+                    if changed.is_err() {
+                        return Ok(BoundedLine::End);
+                    }
+                    continue;
+                }
+            }
+        };
+        let Some(available) = available else {
+            return Ok(if line.is_empty() {
+                BoundedLine::End
+            } else {
+                BoundedLine::Final
+            });
+        };
         if available.is_empty() {
-            return Ok((!line.is_empty()).then_some(()));
+            return Ok(if line.is_empty() {
+                BoundedLine::End
+            } else {
+                BoundedLine::Final
+            });
         }
         let newline = available.iter().position(|byte| *byte == b'\n');
         let length = newline.unwrap_or(available.len());
@@ -34,7 +70,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            return Ok(Some(()));
+            return Ok(BoundedLine::Complete);
         }
     }
 }
@@ -72,8 +108,10 @@ pub struct SubprocessProcess {
     /// Captured at spawn: `Child::id` goes `None` once the child is reaped, and the group
     /// survives a crash.
     group_pid: Option<u32>,
+    group_swept: bool,
     input: mpsc::UnboundedSender<String>,
     output: mpsc::Receiver<Result<Value, ProcessError>>,
+    drain: watch::Sender<bool>,
     crash_cause: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
     readers: Vec<tokio::task::JoinHandle<()>>,
     retiring: bool,
@@ -127,6 +165,9 @@ impl SubprocessProcess {
             .take()
             .ok_or_else(|| ProcessError::Startup("stderr unavailable".into()))?;
         let (sender, output) = mpsc::channel(256);
+        let (drain, exit_rx) = watch::channel(false);
+        let mut stdout_exit = exit_rx.clone();
+        let mut stderr_exit = exit_rx;
         let error_sender = sender.clone();
         let write_errors = sender.downgrade();
         // Match child.stdin.write: enqueue in order without waiting for pipe capacity.
@@ -148,24 +189,30 @@ impl SubprocessProcess {
             let mut reader = BufReader::new(stdout);
             let mut line = Vec::new();
             loop {
-                match read_bounded_line(&mut reader, &mut line).await {
-                    Ok(Some(())) => {
-                        let line = match std::str::from_utf8(&line) {
-                            Ok(line) => line,
+                match read_bounded_line(&mut reader, &mut line, &mut stdout_exit).await {
+                    Ok(outcome @ (BoundedLine::Complete | BoundedLine::Final)) => {
+                        let text = match std::str::from_utf8(&line) {
+                            Ok(text) => text,
                             Err(error) => {
                                 let _ = sender.send(Ok(serde_json::json!({"type":"init-failed","error":{"message":error.to_string()}}))).await;
                                 return;
                             }
                         };
                         let message = match &token {
-                            Some(token) => super::super::js::process_worker::decode_process_frame(line, token),
-                            None => decode_bridge_frame(line, None).unwrap_or_else(|error| serde_json::json!({"type":"text","stream":"stderr","data":format!("{error}\n")})),
+                            Some(token) => super::super::js::process_worker::decode_process_frame(text, token),
+                            None => decode_bridge_frame(text, None).unwrap_or_else(|error| serde_json::json!({"type":"text","stream":"stderr","data":format!("{error}\n")})),
                         };
                         if sender.send(Ok(message)).await.is_err() {
                             return;
                         }
+                        if line.capacity() > 1024 * 1024 {
+                            line = Vec::new();
+                        }
+                        if matches!(outcome, BoundedLine::Final) {
+                            return;
+                        }
                     }
-                    Ok(None) => return,
+                    Ok(BoundedLine::End) => return,
                     Err(error) => {
                         if error.kind() == std::io::ErrorKind::InvalidData {
                             maho_ext_api::diagnostic(&error.to_string());
@@ -181,7 +228,29 @@ impl SubprocessProcess {
             let mut chunk = [0u8; 8192];
             let mut tail = Vec::new();
             loop {
-                match stderr.read(&mut chunk).await {
+                let draining = *stderr_exit.borrow();
+                let read = if draining {
+                    tokio::select! {
+                        biased;
+                        result = stderr.read(&mut chunk) => Some(result),
+                        _ = tokio::time::sleep(DRAIN_AFTER_EXIT) => None,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        result = stderr.read(&mut chunk) => Some(result),
+                        changed = stderr_exit.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                };
+                let Some(read) = read else {
+                    return;
+                };
+                match read {
                     Ok(0) => return,
                     Ok(length) => {
                         if let Some(token) = &stderr_token {
@@ -209,8 +278,10 @@ impl SubprocessProcess {
         Ok(Self {
             child,
             group_pid,
+            group_swept: false,
             input: input_sender,
             output,
+            drain,
             crash_cause,
             readers: vec![stdout_task, stderr_task, writer_task],
             retiring: false,
@@ -262,17 +333,27 @@ impl SubprocessProcess {
         if self.retiring {
             return Err(ProcessError::Exited);
         }
-        let message = {
+        if self.child.try_wait()?.is_some() {
+            self.drain.send_replace(true);
+            self.sweep_group(self.group_pid);
+        }
+        let (message, exited) = {
             let Self { child, output, .. } = self;
             tokio::select! {
-                message = output.recv() => message,
+                biased;
+                message = output.recv() => (message, false),
                 status = child.wait() => {
                     status?;
-                    tokio::time::timeout(DRAIN_AFTER_EXIT, output.recv())
-                        .await
-                        .unwrap_or_default()
+                    (None, true)
                 }
             }
+        };
+        let message = if exited {
+            self.drain.send_replace(true);
+            self.sweep_group(self.group_pid);
+            self.output.recv().await
+        } else {
+            message
         };
         match message {
             Some(message) => message,
@@ -280,7 +361,7 @@ impl SubprocessProcess {
                 let status = self.child.wait().await?;
                 let cause = self.crash_cause.lock().expect("JS crash cause lock").take();
                 // A crashed kernel still owns its group: reap descendants before reporting the exit.
-                self.sweep_group(self.group_pid).await;
+                self.sweep_group(self.group_pid);
                 match cause {
                     Some(cause) => Err(super::super::js::worker_host::error_from_bridge(&cause)),
                     None => Err(ProcessError::ExitedWithStatus(status)),
@@ -293,14 +374,7 @@ impl SubprocessProcess {
         for task in &self.readers {
             task.abort();
         }
-        #[cfg(unix)]
-        if let Some(pid) = self.group_pid
-            && let Some(pid) = i32::try_from(pid)
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-        }
+        self.sweep_group(self.group_pid);
     }
     pub async fn terminate(
         &mut self,
@@ -310,14 +384,14 @@ impl SubprocessProcess {
         self.retire();
         let pid = self.child.id();
         if self.child.try_wait()?.is_some() {
-            self.sweep_group(pid).await;
+            self.sweep_group(pid);
             self.join_readers().await;
             return Ok(());
         }
         self.signal(initial_signal).await?;
         if let Ok(status) = tokio::time::timeout(escalation, self.child.wait()).await {
             status?;
-            self.sweep_group(pid).await;
+            self.sweep_group(pid);
             self.join_readers().await;
             return Ok(());
         }
@@ -325,7 +399,7 @@ impl SubprocessProcess {
         tokio::time::timeout(Duration::from_millis(500), self.child.wait())
             .await
             .map_err(|_| ProcessError::Retirement)??;
-        self.sweep_group(pid).await;
+        self.sweep_group(pid);
         self.join_readers().await;
         Ok(())
     }
@@ -334,7 +408,11 @@ impl SubprocessProcess {
             let _ = reader.await;
         }
     }
-    async fn sweep_group(&self, pid: Option<u32>) {
+    fn sweep_group(&mut self, pid: Option<u32>) {
+        if self.group_swept || pid.is_none() {
+            return;
+        }
+        self.group_swept = true;
         #[cfg(unix)]
         if let Some(pid) = pid
             && let Some(pid) = i32::try_from(pid)
@@ -413,14 +491,52 @@ impl Drop for SubprocessProcess {
         if let Some(attestation) = self.attestation.take() {
             attestation.release();
         }
-        // Dropping a crashed kernel must not leave its descendants alive.
-        #[cfg(unix)]
-        if let Some(pid) = self.group_pid
-            && let Some(pid) = i32::try_from(pid)
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        self.sweep_group(self.group_pid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exit_waits_for_a_reader_delayed_past_the_old_drain_window() {
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let env = maho_ext_api::process_env::vars().into_iter().collect();
+        let mut process =
+            SubprocessProcess::spawn("bun", &["-e".into(), "process.exit(0)".into()], cwd, &env)
+                .expect("worker");
+        tokio::time::timeout(Duration::from_secs(5), process.wait())
+            .await
+            .expect("worker exits")
+            .expect("status");
+        for reader in &process.readers {
+            reader.abort();
         }
+        let (sender, output) = mpsc::channel(1);
+        process.output = output;
+        let mut exited = process.drain.subscribe();
+        tokio::time::pause();
+        let frame = serde_json::json!({"type": "ready"});
+        let pending = process.next_message();
+        tokio::pin!(pending);
+        let deliver = async {
+            exited.changed().await.expect("exit observed");
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let _elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+                .await
+                .expect_err("timer driver tick");
+            sender
+                .send(Ok(frame.clone()))
+                .await
+                .expect("delayed output");
+        };
+        tokio::pin!(deliver);
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("reader completed before output: {result:?}"),
+            () = &mut deliver => {}
+        }
+        assert_eq!(pending.await.expect("frame"), frame);
     }
 }

@@ -291,7 +291,7 @@ pub fn finish(prepared: &Prepared, succeeded: bool) -> String {
         Err(error) => {
             let at = retain(prepared);
             note.push_str(&format!(
-                "capturing the changes failed ({error}); the isolated workspace is kept at {} so nothing is lost.",
+                "capturing or applying the changes failed ({error}); the isolated workspace is kept at {}. Some changes may already have been applied.",
                 at.display()
             ));
         }
@@ -609,6 +609,66 @@ fn install_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
     destination.set_permissions(metadata.permissions())
 }
 
+fn replace_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    let builder = {
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    let mut staging = None;
+    for _ in 0..64 {
+        let candidate = parent.join(format!(
+            ".mhc-isolation-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match builder.create(&candidate) {
+            Ok(()) => {
+                staging = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let staging = staging.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create an isolation staging directory",
+        )
+    })?;
+    let staged = staging.join("entry");
+    let result = install_entry(src, &staged).and_then(|()| std::fs::rename(&staged, dst));
+    let cleanup_entry = tree::remove_existing(&staged);
+    let cleanup_dir = std::fs::remove_dir(&staging);
+    let cleanup = match (cleanup_entry, cleanup_dir) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(entry), Err(directory)) => Err(std::io::Error::other(format!(
+            "{entry}; removing directory: {directory}"
+        ))),
+    };
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(std::io::Error::other(format!(
+            "replacement completed, but cleanup of {} failed: {error}",
+            staging.display()
+        ))),
+        (Err(error), Err(cleanup)) => Err(std::io::Error::other(format!(
+            "{error}; could not remove staging directory {}: {cleanup}",
+            staging.display()
+        ))),
+    }
+}
+
 fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
     let changes = plain_changes(prepared, manifest)?;
     if changes.is_empty() {
@@ -626,7 +686,6 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
             true,
         ));
     }
-    // All or nothing: every target must still be as it was when the copy was made.
     let conflicts: Vec<&str> = changes
         .iter()
         .filter_map(|change| {
@@ -656,13 +715,14 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
     }
     for change in &changes {
         match change {
-            Change::Added(rel) | Change::Modified(rel) => {
+            Change::Added(rel) => {
                 let target = prepared.source.join(rel);
-                if matches!(change, Change::Modified(_)) {
-                    std::fs::remove_file(&target).map_err(|e| format!("replace {rel}: {e}"))?;
-                }
                 install_entry(&prepared.merged.join(rel), &target)
                     .map_err(|e| format!("write {rel}: {e}"))?;
+            }
+            Change::Modified(rel) => {
+                replace_entry(&prepared.merged.join(rel), &prepared.source.join(rel))
+                    .map_err(|e| format!("replace {rel}: {e}"))?;
             }
             Change::Removed(rel) => {
                 std::fs::remove_file(prepared.source.join(rel))
@@ -681,10 +741,11 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
     ))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn install_does_not_follow_an_existing_destination_symlink() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -698,6 +759,84 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(protected).expect("protected"),
             "untouched"
+        );
+    }
+
+    #[test]
+    fn failed_replacement_preserves_the_original_and_removes_staging() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&source).expect("source directory");
+        std::fs::write(&destination, "original").expect("destination");
+        assert!(replace_entry(&source, &destination).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&destination).expect("original"),
+            "original"
+        );
+        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 2);
+    }
+
+    #[test]
+    fn failed_rename_preserves_the_existing_directory_and_removes_staging() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::fs::write(&source, "replacement").expect("source");
+        std::fs::create_dir(&destination).expect("destination directory");
+        assert!(replace_entry(&source, &destination).is_err());
+        assert!(destination.is_dir());
+        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 2);
+    }
+
+    #[test]
+    fn replacement_installs_a_regular_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::fs::write(&source, "replacement").expect("source");
+        std::fs::write(&destination, "original").expect("destination");
+        replace_entry(&source, &destination).expect("replace");
+        assert_eq!(
+            std::fs::read_to_string(destination).expect("destination"),
+            "replacement"
+        );
+        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_does_not_follow_the_destination_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let protected = temp.path().join("protected");
+        let destination = temp.path().join("destination");
+        std::fs::write(&source, "replacement").expect("source");
+        std::fs::write(&protected, "untouched").expect("protected");
+        std::os::unix::fs::symlink(&protected, &destination).expect("symlink");
+        replace_entry(&source, &destination).expect("replace");
+        assert_eq!(
+            std::fs::read_to_string(destination).expect("destination"),
+            "replacement"
+        );
+        assert_eq!(
+            std::fs::read_to_string(protected).expect("protected"),
+            "untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_preserves_the_source_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::os::unix::fs::symlink("new-target", &source).expect("source link");
+        std::fs::write(&destination, "original").expect("destination");
+        replace_entry(&source, &destination).expect("replace");
+        assert_eq!(
+            std::fs::read_link(destination).expect("link"),
+            PathBuf::from("new-target")
         );
     }
 }

@@ -40,9 +40,43 @@ fn read_prefix(file: &mut File, cancel: &CancelToken) -> io::Result<Vec<u8>> {
 fn open_candidate(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(
+            target_os = "illumos",
+            target_os = "solaris",
+            all(
+                any(target_os = "linux", target_os = "android"),
+                any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_arch = "mips32r6",
+                    target_arch = "mips64r6"
+                )
+            )
+        ))]
+        const O_NONBLOCK: i32 = 0x0080;
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "sparc", target_arch = "sparc64")
+        ))]
+        const O_NONBLOCK: i32 = 0x4000;
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "mips32r6",
+                target_arch = "mips64r6",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
         const O_NONBLOCK: i32 = 0o4000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "illumos",
+            target_os = "solaris"
+        )))]
         const O_NONBLOCK: i32 = 0x0004;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
