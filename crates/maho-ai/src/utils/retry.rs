@@ -398,6 +398,16 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     {
         return false;
     }
+    if message
+        .provider_diagnostic
+        .as_ref()
+        .is_some_and(|diagnostic| {
+            diagnostic.evidence == crate::types::ProviderDiagnosticEvidence::StructuredTransport
+                && crate::types::sanitize_provider_diagnostic(diagnostic).is_some()
+        })
+    {
+        return true;
+    }
     match message.error_message.as_deref() {
         Some(error) if !error.is_empty() => is_retryable_error_message(error),
         _ => false,
@@ -683,6 +693,35 @@ mod tests {
         assert!(!is_retryable_assistant_error(&message));
     }
 
+    #[test]
+    fn retries_a_structured_transport_timeout_without_a_timeout_in_the_message() {
+        let mut message =
+            error_message("error sending request for url (http://proxy/v1/responses)");
+        message.provider_diagnostic = Some(crate::types::ProviderDiagnostic {
+            category: crate::types::ProviderDiagnosticCategory::Network,
+            http_status: None,
+            code: Some("APIConnectionTimeoutError".into()),
+            evidence: crate::types::ProviderDiagnosticEvidence::StructuredTransport,
+            resets_at: None,
+        });
+        assert!(is_retryable_assistant_error(&message));
+
+        message.stop_reason = StopReason::Aborted;
+        assert!(!is_retryable_assistant_error(&message));
+        message.stop_reason = StopReason::Error;
+        message.error_cause = Some(crate::types::AssistantErrorCause::ModelConfig {
+            model: "faux/faux-1".into(),
+        });
+        assert!(!is_retryable_assistant_error(&message));
+        message.error_cause = None;
+        message
+            .provider_diagnostic
+            .as_mut()
+            .expect("diagnostic")
+            .code = Some("unrecognized".into());
+        assert!(!is_retryable_assistant_error(&message));
+    }
+
     /// `fauxAssistantMessage("ok")` / `fauxAssistantMessage("recovered")`
     fn ok_message() -> AssistantMessage {
         faux(FauxOptions::default())
@@ -708,6 +747,37 @@ mod tests {
             max_agent_delay_ms: None,
             random: Some(Arc::new(|| 0.0)),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovers_after_a_structured_transport_timeout() {
+        let calls = AtomicU32::new(0);
+        let response = retry_assistant_call(
+            || {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt > 0 {
+                        return ok_message();
+                    }
+                    let mut message =
+                        error_message("error sending request for url (http://proxy/v1/responses)");
+                    message.provider_diagnostic = Some(crate::types::ProviderDiagnostic {
+                        category: crate::types::ProviderDiagnosticCategory::Network,
+                        http_status: None,
+                        code: Some("APIConnectionTimeoutError".into()),
+                        evidence: crate::types::ProviderDiagnosticEvidence::StructuredTransport,
+                        resets_at: None,
+                    });
+                    message
+                }
+            },
+            Some(&zero_delay_policy(true, 3)),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(response.stop_reason, StopReason::Stop);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     const OPENAI_EXPLICIT_RETRY_MESSAGE: &str = "An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_******** in your message.";
