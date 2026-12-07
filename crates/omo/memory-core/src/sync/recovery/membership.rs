@@ -117,15 +117,16 @@ pub async fn pinned_membership(
         Err(ServedRefusal::Unavailable) => Err(MembershipRefusal::Unavailable),
         Err(ServedRefusal::AnchorMismatch) => Err(MembershipRefusal::PinConflict),
         Err(ServedRefusal::Unverified) => {
+            // A hostile or half-served list is reported as a lasting pin conflict only when every
+            // row is a well-formed object and the genesis row (seq 1) names a different chain.
+            let keys = cached.keys.as_array();
             let well_formed = entries
                 .as_array()
-                .zip(cached.keys.as_array())
+                .zip(keys)
                 .is_some_and(|(rows, keys)| rows.iter().chain(keys.iter()).all(Value::is_object));
             let other_genesis = well_formed
-                && cached
-                    .keys
-                    .as_array()
-                    .and_then(|keys| keys.first())
+                && keys
+                    .and_then(|keys| keys.iter().find(|key| key["seq"].as_u64() == Some(1)))
                     .and_then(|key| key["digest"].as_str())
                     .is_some_and(|digest| digest != anchor.genesis_digest());
             Err(if other_genesis {

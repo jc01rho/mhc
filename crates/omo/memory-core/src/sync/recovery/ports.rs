@@ -224,7 +224,7 @@ pub enum TransportRefusal {
     Refused,
 }
 pub type AppendResult = Result<u64, TransportRefusal>;
-pub trait RecoveryTransport {
+pub trait RecoveryTransport: Send + Sync {
     // Keep hostile responses untyped until the receiver validates their exact wire schema.
     fn list_keys(&self) -> PortFuture<'_, Value>;
     fn list_entries(&self) -> PortFuture<'_, Value>;

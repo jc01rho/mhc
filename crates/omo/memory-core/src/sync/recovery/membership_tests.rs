@@ -12,10 +12,7 @@ use crate::sync::{
     recovery::testing::{ACCOUNT, Server, device},
 };
 use serde_json::json;
-use std::{
-    rc::Rc,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Inspected<'a> {
     source: &'a dyn RecoveryTransport,
@@ -174,11 +171,11 @@ async fn status_reports_conflicting_and_corrupt_pins() {
     );
 }
 
-struct KeyRows(Rc<Value>);
+struct KeyRows(Value);
 
 impl RecoveryTransport for KeyRows {
     fn list_keys(&self) -> PortFuture<'_, Value> {
-        Box::pin(async { Ok(self.0.as_ref().clone()) })
+        Box::pin(async { Ok(self.0.clone()) })
     }
     fn list_entries(&self) -> PortFuture<'_, Value> {
         Box::pin(async { Ok(Value::Null) })
@@ -202,9 +199,8 @@ async fn a_malformed_served_list_never_reports_a_pin_conflict() {
     let server = Server::new(&member, state.path());
     pin_member(state.path(), &server, &member).await;
 
-    let null_row = json!(null);
     let shaped = KeyRowsWithEntries(
-        json!([{"seq": 1, "digest": "foreign-genesis", "keyring_link": "link"}, null_row]),
+        json!([{"seq": 1, "digest": "foreign-genesis", "keyring_link": "link"}, null]),
         json!([]),
     );
     assert_eq!(
@@ -222,6 +218,35 @@ async fn a_malformed_served_list_never_reports_a_pin_conflict() {
 }
 
 struct KeyRowsWithEntries(Value, Value);
+
+#[tokio::test]
+async fn a_well_formed_foreign_genesis_reports_a_pin_conflict() {
+    let state = tempfile::tempdir().expect("pinned state");
+    let member = device(11);
+    let member_id = member.principal().id;
+    let server = Server::new(&member, state.path());
+    pin_member(state.path(), &server, &member).await;
+
+    let row = json!({"seq": 1, "digest": "foreign-genesis", "keyring_link": "link"});
+    let shaped = KeyRowsWithEntries(
+        json!([{"seq": 1, "digest": "foreign-genesis", "keyring_link": "link"}]),
+        json!([row]),
+    );
+    assert_eq!(
+        read_recovery_status(RecoveryStatusInput {
+            transport: &shaped,
+            account: ACCOUNT,
+            state_dir: state.path(),
+            device_id: &member_id,
+        })
+        .await
+        .expect("status"),
+        Some(RecoveryStatus::Blocked {
+            blocked: RecoveryStatusBlocker::PinConflict,
+        }),
+        "an intact chain from another genesis is a pin conflict, not a transient failure"
+    );
+}
 
 impl RecoveryTransport for KeyRowsWithEntries {
     fn list_keys(&self) -> PortFuture<'_, Value> {
@@ -258,7 +283,7 @@ async fn local_transport_classifies_each_available_recovery_method() {
         (vec![phrase.clone()], RecoveryMethod::Phrase),
         (vec![passkey, phrase], RecoveryMethod::Both),
     ] {
-        let transport = KeyRows(Rc::new(json!(rows)));
+        let transport = KeyRows(json!(rows));
         let status = read_recovery_status(RecoveryStatusInput {
             transport: &transport,
             account: ACCOUNT,

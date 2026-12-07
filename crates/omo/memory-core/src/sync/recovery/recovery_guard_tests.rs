@@ -219,6 +219,73 @@ async fn a_held_member_resumes_rotation_without_a_second_join() {
     );
 }
 
+#[tokio::test]
+async fn a_held_member_cannot_resume_with_a_different_credential() {
+    let dir = tempfile::tempdir().expect("state");
+    let member = device(11);
+    let fresh = device(12);
+    let mut server = Server::new(&member, dir.path());
+    let fresh_principal = principal(&fresh);
+    server.author = SyncAuthor::Device {
+        id: fresh_principal.id,
+        sealing_public_key: fresh_principal.sealing_public_key,
+        signing_public_key: fresh_principal.signing_public_key,
+    };
+    server.refuse_rotation = true;
+    let bridge = create_recovery_bridge(Arc::new(Authenticator::enrolled()), device(12));
+    let mut rejections = RejectionCounter::default();
+    let first = recover_on_fresh_device(RecoverInput {
+        account: ACCOUNT,
+        rp_id: RP,
+        keyring: &fresh,
+        bridge: Some(&bridge),
+        transport: &server,
+        rejections: &mut rejections,
+        state_dir: dir.path(),
+        acknowledge_unknown_credential: false,
+        on_event: None,
+    })
+    .await
+    .expect("first recovery");
+    assert_eq!(
+        first,
+        RecoverOutcome::JoinedReadOnly {
+            credential_id: "first".into(),
+        }
+    );
+
+    server.refuse_rotation = false;
+    hold_writes(dir.path(), ACCOUNT, "other").expect("foreign hold");
+    let second = recover_on_fresh_device(RecoverInput {
+        account: ACCOUNT,
+        rp_id: RP,
+        keyring: &fresh,
+        bridge: Some(&bridge),
+        transport: &server,
+        rejections: &mut rejections,
+        state_dir: dir.path(),
+        acknowledge_unknown_credential: true,
+        on_event: None,
+    })
+    .await
+    .expect("resumed recovery");
+    assert_eq!(
+        second,
+        RecoverOutcome::Refused(RecoverRefusalReason::Bridge(RecoverRefusal::KeyMismatch))
+    );
+    assert_eq!(
+        server
+            .rows
+            .lock()
+            .expect("rows")
+            .iter()
+            .filter(|row| row["body"]["kind"] == "recovery-join")
+            .count(),
+        1,
+        "a hold naming another credential must not append a second join"
+    );
+}
+
 #[test]
 fn recovery_bridge_decodes_each_new_refusal() {
     for (wire, expected) in [

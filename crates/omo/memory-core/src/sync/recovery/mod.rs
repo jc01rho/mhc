@@ -1,5 +1,4 @@
 //! Passkey recovery, bridge-side key custody, and persisted fail-closed write holds.
-//! Source: packages/memory-core/src/sync/recovery/membership.ts.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
