@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use account_core::keychain_helper::creator_handoff::desktop_runtime_candidates;
 use account_core::keychain_helper::location::{
     HelperLocation, bundle_candidates, locate_helper, machine_candidates,
 };
@@ -49,6 +50,19 @@ fn machine_candidates_start_with_the_app_bundle_and_never_come_from_path() {
 fn any_other_architecture_reads_the_x64_runtime_directory() {
     assert!(machine_candidates("/Users/someone", "x64")[0].contains("darwin-x64"));
     assert!(machine_candidates("/Users/someone", "ia32")[0].contains("darwin-x64"));
+}
+
+#[test]
+fn the_rust_name_for_apple_silicon_reads_the_arm64_runtime_directory() {
+    // std::env::consts::ARCH spells Apple Silicon `aarch64` and Intel `x86_64`, where upstream reads
+    // process.arch's `arm64` and `x64`; both spellings must name the same directory.
+    assert!(machine_candidates("/Users/someone", "aarch64")[0].contains("darwin-arm64"));
+    assert!(machine_candidates("/Users/someone", "x86_64")[0].contains("darwin-x64"));
+    assert!(
+        desktop_runtime_candidates("/Users/someone", "aarch64")
+            .iter()
+            .all(|runtime| runtime.runtime.contains("darwin-arm64"))
+    );
 }
 
 #[test]

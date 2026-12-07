@@ -56,7 +56,7 @@ fn posix_join(parts: &[&str]) -> String {
 /// The desktop app's macOS install locations, joined with POSIX separators on every host.
 #[must_use]
 pub fn desktop_runtime_candidates(home: &str, arch: &str) -> Vec<DesktopRuntime> {
-    let runtime_arch = if arch == "arm64" { "arm64" } else { "x64" };
+    let runtime_arch = super::location::runtime_arch(arch);
     [
         "/Applications/OmO.app".to_string(),
         posix_join(&[home, "Applications", "OmO.app"]),

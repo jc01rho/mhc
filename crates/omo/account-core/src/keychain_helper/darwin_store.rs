@@ -189,11 +189,16 @@ impl<'a> DarwinSection<'a> {
         }
     }
 
-    /// A read inside the section: it never prompts.
+    /// A read inside the section: it never prompts. Only a value a section read counts as "this process
+    /// read it" (upstream keeps `lastRead` for `kind: "value"` alone); a `Missing` answer leaves it
+    /// empty so row 8b still retires an unreadable item.
     pub fn read(&mut self) -> Result<Option<String>, HelperReadError> {
         let result = read_through_helper(&self.deps.read, false)?;
         let value = result.value().map(str::to_string);
-        self.last_read = Some(result);
+        self.last_read = match &result {
+            ReadResult::Value { .. } => Some(result),
+            ReadResult::Missing { .. } => None,
+        };
         Ok(value)
     }
 
@@ -264,14 +269,16 @@ impl<'a> DarwinSection<'a> {
                     .is_some(),
                 _ => false,
             };
-            let own_unreadable = match (self.deps.read.own_silent_get)() {
+            let own_readable = match (self.deps.read.own_silent_get)() {
                 Err(error) if error.failure == ReadFailure::InteractionUnavailable => {
                     return Err(WriteError::Read(error));
                 }
-                Err(_) => true,
-                Ok(_) => false,
+                // Upstream counts the item read only when the silent read answers a value; no value is
+                // the same as no read, so row 8b still moves an unreadable item aside.
+                Ok(Some(_)) => true,
+                _ => false,
             };
-            let readable = self.last_read.is_some() || approved || !own_unreadable;
+            let readable = self.last_read.is_some() || approved || own_readable;
             if readable || intent != WriteIntent::FreshSignIn {
                 (self.deps.own_overwrite)(value).map_err(WriteError::Read)?;
                 if self.last_read.as_ref().is_some_and(|read| {

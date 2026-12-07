@@ -32,9 +32,14 @@ pub fn bundle_candidates(module_file: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// The architecture directory the desktop app's copies live under.
-fn runtime_arch(arch: &str) -> &'static str {
-    if arch == "arm64" { "arm64" } else { "x64" }
+/// The architecture directory the desktop app's copies live under. Upstream reads `process.arch`, which
+/// spells Apple Silicon `arm64`; a Rust caller passing `std::env::consts::ARCH` spells it `aarch64` and
+/// Intel `x86_64`, so both spellings answer the same directory.
+pub(crate) fn runtime_arch(arch: &str) -> &'static str {
+    match arch {
+        "arm64" | "aarch64" => "arm64",
+        _ => "x64",
+    }
 }
 
 /// Other signature-valid copies on this machine, tried after the bundle's own (addendum rows 9 and
