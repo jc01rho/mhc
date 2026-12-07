@@ -51,21 +51,31 @@ fn guard_path(lock: &Path) -> PathBuf {
     PathBuf::from(format!("{}.guard", lock.display()))
 }
 
-fn operation_lock(path: &Path, wait: bool) -> io::Result<std::fs::File> {
+fn operation_file(path: &Path) -> io::Result<std::fs::File> {
     let mut name = path.as_os_str().to_owned();
     name.push(".mutex");
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(name)?;
-    if wait {
-        file.lock()?;
-    } else {
-        file.try_lock().map_err(io::Error::from)?;
-    }
+        .open(name)
+}
+
+fn operation_lock(path: &Path) -> io::Result<std::fs::File> {
+    let file = operation_file(path)?;
+    file.lock()?;
     Ok(file)
+}
+
+/// `Ok(None)` only for contention; an OS error that happens to be `WouldBlock` stays an error.
+fn try_operation_lock(path: &Path) -> io::Result<Option<std::fs::File>> {
+    let file = operation_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 fn reclaimable(text: &str, env: &MigrationEnv, lease_ms: i64) -> bool {
@@ -126,10 +136,8 @@ pub fn acquire(lock: &Path, env: &MigrationEnv) -> io::Result<Option<HeldLock>> 
     if let Some(parent) = lock.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let _operation = match operation_lock(lock, false) {
-        Ok(lock) => lock,
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(_operation) = try_operation_lock(lock)? else {
+        return Ok(None);
     };
     for _ in 0..ATTEMPTS {
         let content = LockRecord {
@@ -163,7 +171,7 @@ pub fn acquire(lock: &Path, env: &MigrationEnv) -> io::Result<Option<HeldLock>> 
 impl HeldLock {
     /// Extends the lease (before each file operation).
     pub fn renew(&mut self, env: &MigrationEnv) -> io::Result<()> {
-        let _operation = operation_lock(&self.path, true)?;
+        let _operation = operation_lock(&self.path)?;
         let current = std::fs::read_to_string(&self.path)?;
         if current != self.content {
             return Err(io::Error::other(
@@ -186,7 +194,7 @@ impl HeldLock {
 
 impl Drop for HeldLock {
     fn drop(&mut self) {
-        if let Err(error) = operation_lock(&self.path, true)
+        if let Err(error) = operation_lock(&self.path)
             .and_then(|_operation| remove_if_content(&self.path, &self.content).map(|_| ()))
         {
             eprintln!(
@@ -215,7 +223,7 @@ mod tests {
     fn operation_lock_rejects_competing_acquisition() {
         let root = tempfile::tempdir().expect("temp");
         let path = root.path().join("migration.lock");
-        let operation = operation_lock(&path, true).expect("operation lock");
+        let operation = operation_lock(&path).expect("operation lock");
         assert!(
             acquire(&path, &env_at(1_000, 1))
                 .expect("acquire")

@@ -70,7 +70,7 @@ impl HeldFileLock {
             .heartbeat
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if heartbeat.is_some() || self.released.load(Ordering::SeqCst) {
+        if heartbeat.is_some() || self.released.load(Ordering::SeqCst) || self.lost() {
             return;
         }
         let held = self.clone();
