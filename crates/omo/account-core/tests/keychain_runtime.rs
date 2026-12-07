@@ -193,32 +193,44 @@ fn the_same_second_defence_holds_at_real_epoch_magnitudes() {
 
 #[test]
 fn two_items_approving_at_once_each_cache_its_own_answer() {
-    // The guard is held across `run`, so a second caller of another item cannot be handed the first item's answer or
-    // label the cache with its own name over it.
+    // The guard is held across `run`, so the two dialogs never overlap and neither caller can label the cache with
+    // its own name over an answer it did not receive.
     let cache = create_approval_cache_with(Box::new(FakeClock::new(1_000.0)));
     let attributes = attributes(10.0, 20.0);
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let last = Arc::new(Mutex::new(String::new()));
     let mut handles = Vec::new();
     for item in [ACCOUNT, "second-account"] {
         let cache = cache.clone();
+        let active = Arc::clone(&active);
+        let peak = Arc::clone(&peak);
+        let last = Arc::clone(&last);
         handles.push(std::thread::spawn(move || {
             cache
-                .approve::<_, String>(item, || Ok(approved(item, 10.0, 20.0)))
+                .approve::<_, String>(item, || {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    *last.lock().expect("last") = item.to_string();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(approved(item, 10.0, 20.0))
+                })
                 .expect("an approval is an answer")
         }));
     }
     for handle in handles {
         let _ = handle.join();
     }
-    // Both callers reached the store, and each wrote under its own name; the last one holds the cache. Reading under
-    // the other name must miss, which is what keeps one item's answer out of the other's read.
-    let first = cache.consume(ACCOUNT, &attributes);
-    let second = cache.consume("second-account", &attributes);
-    assert!(
-        matches!(
-            (first.as_deref(), second.as_deref()),
-            (Some("account"), None) | (None, Some("second-account"))
-        ),
-        "cache served {first:?} / {second:?}"
+    assert_eq!(peak.load(Ordering::SeqCst), 1, "the dialogs overlapped");
+    let winner = last.lock().expect("last").clone();
+    assert_eq!(
+        cache.consume(&winner, &attributes).as_deref(),
+        Some(winner.as_str())
+    );
+    assert_eq!(
+        cache.consume("the-other-one", &attributes),
+        None,
+        "a name that never approved is not served"
     );
 }
 
