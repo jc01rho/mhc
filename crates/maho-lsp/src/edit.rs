@@ -1247,6 +1247,13 @@ mod tests {
         for link in [&absolute, &relative] {
             assert!(!rename_stays_inside(link, &elsewhere.join("moved"), &roots));
             assert!(rename_stays_inside(link, &root.join("moved"), &roots));
+            let moved = elsewhere.join("moved");
+            let edit_value = json!({"documentChanges": [
+                {"kind": "rename", "oldUri": path_to_uri(link), "newUri": path_to_uri(&moved)},
+            ]});
+            let result = apply_workspace_edit(&edit_value, &roots);
+            assert!(!result.success, "{result:?}");
+            assert!(link.is_symlink() && std::fs::symlink_metadata(&moved).is_err());
         }
     }
 
@@ -1310,7 +1317,7 @@ mod tests {
             {"kind": "rename", "oldUri": path_to_uri(&sub), "newUri": path_to_uri(&root.join("sub"))},
             {"kind": "create", "uri": path_to_uri(&landing)},
         ]});
-        let result = apply_workspace_edit(&edit_value, &[root.clone()]);
+        let result = apply_workspace_edit(&edit_value, std::slice::from_ref(&root));
         assert!(!result.success, "{result:?}");
         assert!(result.files_modified.is_empty(), "{result:?}");
         assert!(
@@ -1344,7 +1351,7 @@ mod tests {
             {"kind": "rename", "oldUri": path_to_uri(&link), "newUri": path_to_uri(&moved_link)},
             text_document_change(&moved_pkg.join("lib.txt"), (0, 0), (0, 3), "new"),
         ]});
-        let result = apply_workspace_edit(&edit_value, &[root.clone()]);
+        let result = apply_workspace_edit(&edit_value, std::slice::from_ref(&root));
         assert!(result.success, "{result:?}");
         assert!(!pkg.exists() && link.symlink_metadata().is_err());
         assert_eq!(
