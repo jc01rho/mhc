@@ -306,7 +306,13 @@ fn session_path_refs<'a>(entries: &'a [Value], leaf_id: Option<&str>) -> Vec<&'a
         Some(id) => index.get(id).copied().or_else(|| entries.last()),
     };
     let mut path = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     while let Some(current) = leaf {
+        if let Some(id) = current.get("id").and_then(Value::as_str)
+            && !visited.insert(id)
+        {
+            break;
+        }
         path.push(current);
         leaf = current
             .get("parentId")
@@ -766,17 +772,30 @@ fn find_persisted_entry(session_file: &str, matches: impl Fn(&Value) -> bool) ->
     found
 }
 
-fn read_session_header(file_path: &str) -> Option<Value> {
-    let mut file = std::fs::File::open(file_path).ok()?;
+enum HeaderProbe {
+    Found(Value),
+    Invalid,
+    Inconclusive,
+}
+
+fn probe_session_header(file_path: &str) -> HeaderProbe {
+    let Ok(mut file) = std::fs::File::open(file_path) else {
+        return HeaderProbe::Invalid;
+    };
     let mut scanned = 0usize;
     let mut chunk = vec![0u8; SESSION_HEADER_READ_BUFFER_SIZE];
     let mut pending: Vec<u8> = Vec::new();
     while scanned < MAX_SESSION_HEADER_SCAN_BYTES {
         let read_length = chunk.len().min(MAX_SESSION_HEADER_SCAN_BYTES - scanned);
-        let bytes_read = file.read(&mut chunk[..read_length]).ok()?;
+        let Ok(bytes_read) = file.read(&mut chunk[..read_length]) else {
+            return HeaderProbe::Invalid;
+        };
         if bytes_read == 0 {
             let line = String::from_utf8_lossy(&pending).into_owned();
-            return header_candidate(&line).unwrap_or(None);
+            return match header_candidate(&line) {
+                Some(Some(header)) => HeaderProbe::Found(header),
+                _ => HeaderProbe::Invalid,
+            };
         }
         scanned += bytes_read;
         pending.extend_from_slice(&chunk[..bytes_read]);
@@ -784,16 +803,48 @@ fn read_session_header(file_path: &str) -> Option<Value> {
             let line: Vec<u8> = pending.drain(..=newline).collect();
             let line = String::from_utf8_lossy(&line).into_owned();
             if let Some(candidate) = header_candidate(line.trim_end_matches(['\n', '\r'])) {
-                return candidate;
+                return match candidate {
+                    Some(header) => HeaderProbe::Found(header),
+                    None => HeaderProbe::Invalid,
+                };
             }
         }
     }
     let mut probe = [0u8; 1];
-    if file.read(&mut probe).ok()? == 0 {
-        let line = String::from_utf8_lossy(&pending).into_owned();
-        return header_candidate(&line).unwrap_or(None);
+    match file.read(&mut probe) {
+        Ok(0) => {
+            let line = String::from_utf8_lossy(&pending).into_owned();
+            match header_candidate(&line) {
+                Some(Some(header)) => HeaderProbe::Found(header),
+                _ => HeaderProbe::Invalid,
+            }
+        }
+        Ok(_) => HeaderProbe::Inconclusive,
+        Err(_) => HeaderProbe::Invalid,
     }
-    None
+}
+
+fn read_session_header(file_path: &str) -> Option<Value> {
+    match probe_session_header(file_path) {
+        HeaderProbe::Found(header) => return Some(header),
+        HeaderProbe::Invalid => return None,
+        HeaderProbe::Inconclusive => {}
+    }
+    let file = std::fs::File::open(file_path).ok()?;
+    let mut reader = BufReader::with_capacity(SESSION_READ_BUFFER_SIZE, file);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buffer);
+                if let Some(candidate) = header_candidate(line.trim_end_matches(['\n', '\r'])) {
+                    return candidate;
+                }
+            }
+        }
+    }
 }
 
 fn header_candidate(line: &str) -> Option<Option<Value>> {
@@ -3415,7 +3466,13 @@ impl SessionManager {
             Some(id) => lookup(id).or_else(last),
         };
         let mut path = Vec::new();
+        let mut visited = std::collections::HashSet::new();
         while let Some(current) = leaf {
+            if let Some(id) = current.get("id").and_then(Value::as_str)
+                && !visited.insert(id)
+            {
+                break;
+            }
             path.push(current);
             leaf = current
                 .get("parentId")
@@ -5294,6 +5351,73 @@ mod tests {
             find_most_recent_session(&dir, Some("/somewhere/else")).as_deref(),
             Some(other.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn recent_session_finds_header_after_an_oversized_malformed_line() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let path = tmp.path().join("large-prefix.jsonl");
+        let session_header = header("large-prefix", Some(3), &dir);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                "x".repeat(MAX_SESSION_HEADER_SCAN_BYTES + 1),
+                serialize_entry(&session_header)
+            ),
+        )
+        .expect("write");
+        assert_eq!(
+            find_most_recent_session(&dir, Some(&dir)).as_deref(),
+            Some(path.to_string_lossy().as_ref())
+        );
+        let manager = SessionManager::open(&path.to_string_lossy(), Some(&dir), None, None)
+            .expect("open session");
+        assert_eq!(manager.session_id(), "large-prefix");
+    }
+
+    #[test]
+    fn oversized_prefix_does_not_hide_an_invalid_first_record() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("invalid.jsonl");
+        let session_header = header("later", Some(3), "/tmp");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                "x".repeat(MAX_SESSION_HEADER_SCAN_BYTES + 1),
+                json!({"type":"message","id":"first"}),
+                serialize_entry(&session_header)
+            ),
+        )
+        .expect("write");
+        assert_eq!(read_session_header(&path.to_string_lossy()), None);
+    }
+
+    #[test]
+    fn cyclic_parent_ids_terminate_in_both_branch_readers() {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let entries = vec![
+                json!({"type":"message","id":"a","parentId":"b","message":{"role":"user","content":"a","timestamp":1}}),
+                json!({"type":"message","id":"b","parentId":"a","message":{"role":"user","content":"b","timestamp":2}}),
+            ];
+            let direct = build_session_path(&entries, Some("b"));
+            let mut session_entries = vec![header("cycle", Some(3), "/tmp")];
+            session_entries.extend(entries);
+            let manager = SessionManager::in_memory("/tmp", None, Some(session_entries));
+            let resident = manager.current_branch_of_types(&["message"]);
+            send.send((direct, resident)).expect("receiver");
+        });
+        let (direct, resident) = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("cyclic parent traversal must terminate");
+        for branch in [direct, resident] {
+            assert_eq!(branch.len(), 2);
+            assert_eq!(branch[0]["id"], "a");
+            assert_eq!(branch[1]["id"], "b");
+        }
     }
 
     #[test]
