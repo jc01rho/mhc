@@ -7,7 +7,7 @@
 //! name or guesses which one is dead, because the id is the caller's explicit choice, read from the
 //! list. This device ends its own sign-in with `mhc logout` or `mhc account forget`.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use memory_core::sync::contract_version::sync_request_headers;
@@ -53,20 +53,27 @@ pub type AccountRequestFn =
 /// helper, so one `devices revoke` (GET, DELETE, GET) reuses its pool and TLS session.
 pub fn reqwest_account_request(api: impl Into<String>) -> AccountRequestFn {
     let api = api.into().trim_end_matches('/').to_owned();
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
-        .timeout(REQUEST_TIMEOUT)
-        .build();
+    // Built once on the first request and shared by every later one, so one `devices revoke`
+    // (GET, DELETE, GET) reuses one pool and TLS session. `reqwest::Error` is not `Clone`, so the
+    // build's outcome is held instead of rebuilt per call.
+    let client: Arc<OnceLock<Result<reqwest::Client, String>>> = Arc::new(OnceLock::new());
     Arc::new(move |request| {
         let api = api.clone();
-        let client = client.clone();
+        let client = Arc::clone(&client);
         Box::pin(async move {
             maho_service_endpoints::refuse_if_local_only(
                 "omo-native/account-devices.ts accountRequest",
             )
             .map_err(|error| error.to_string())?;
-            let client = client.map_err(|error| error.to_string())?;
+            let client = client.get_or_init(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .https_only(true)
+                    .timeout(REQUEST_TIMEOUT)
+                    .build()
+                    .map_err(|error| error.to_string())
+            });
+            let client = client.as_ref().map_err(|error| error.clone())?;
             let method = reqwest::Method::from_bytes(request.method.as_bytes())
                 .map_err(|error| error.to_string())?;
             let mut builder = client.request(method, format!("{api}{}", request.path));
