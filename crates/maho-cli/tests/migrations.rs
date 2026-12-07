@@ -285,7 +285,8 @@ fn auth_migration_reads_commented_settings() {
 }
 
 #[test]
-fn auth_migration_recovers_after_archive_failure() {
+fn auth_migration_resumes_after_auth_json_was_published() {
+    // Given: a run interrupted after publishing auth.json, before cleaning its sources.
     let (_root, _home, _cwd, agent) = fixture();
     let oauth = r#"{"provider":{"access":"synthetic-token"}}"#;
     fs::write(agent.join("oauth.json"), oauth).expect("oauth fixture");
@@ -294,14 +295,29 @@ fn auth_migration_recovers_after_archive_failure() {
         r#"{"apiKeys":{"other":"synthetic-key","invalid":7}}"#,
     )
     .expect("settings fixture");
-    fs::create_dir(agent.join("oauth.json.migrated")).expect("archive obstruction");
+    let published = r#"{"other":{"type":"api_key","key":"synthetic-key"},"provider":{"type":"oauth","access":"synthetic-token"}}"#;
+    fs::write(agent.join("auth.json"), published).expect("published auth");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(agent.join("auth.json"), fs::Permissions::from_mode(0o600))
+            .expect("auth mode");
+    }
+    fs::write(agent.join(".auth-migration-in-progress"), "").expect("pending marker");
+    fs::write(agent.join("oauth.json.migrated"), "older archive").expect("older archive");
 
-    assert!(maho_cli::migrations::migrate_auth_to_auth_json(&agent).is_err());
-    assert_eq!(fs::read_to_string(agent.join("oauth.json")).unwrap(), oauth);
-    assert!(agent.join(".auth-migration-in-progress").is_file());
+    // When
+    maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("resumed migration");
 
-    fs::remove_dir(agent.join("oauth.json.migrated")).expect("remove obstruction");
-    maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("retry migration");
+    // Then: the sources are cleaned without touching auth.json or the older archive.
+    assert_eq!(
+        fs::read_to_string(agent.join("oauth.json.migrated")).unwrap(),
+        "older archive"
+    );
+    assert_eq!(
+        fs::read_to_string(agent.join("oauth.json.migrated.1")).unwrap(),
+        oauth
+    );
     let auth: serde_json::Value =
         serde_json::from_slice(&fs::read(agent.join("auth.json")).unwrap()).unwrap();
     assert_eq!(auth["provider"]["access"], "synthetic-token");
@@ -309,10 +325,6 @@ fn auth_migration_recovers_after_archive_failure() {
     let settings: serde_json::Value =
         serde_json::from_slice(&fs::read(agent.join("settings.json")).unwrap()).unwrap();
     assert_eq!(settings["apiKeys"]["invalid"], 7);
-    assert_eq!(
-        fs::read_to_string(agent.join("oauth.json.migrated")).unwrap(),
-        oauth
-    );
     assert!(!agent.join("oauth.json").exists());
     assert!(!agent.join(".auth-migration-in-progress").exists());
     #[cfg(unix)]
