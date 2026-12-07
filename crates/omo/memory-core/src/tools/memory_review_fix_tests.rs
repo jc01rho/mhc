@@ -24,8 +24,8 @@ fn rename(old_path: &str, new_path: &str) -> MemoryToolParams {
 
 #[test]
 fn directory_rename_refuses_an_observed_file_changed_after_the_read() {
-    let (_temp, repo) = create_patch_fixture(&[("reference/one.md", NOTE)]);
-    let one = repo.dir.join("reference/one.md");
+    let (_temp, repo) = create_patch_fixture(&[("bundle.md/one.md", NOTE)]);
+    let one = repo.dir.join("bundle.md/one.md");
     let observations = observe(&[&one]);
     run_memory_tool(
         &repo,
@@ -33,7 +33,7 @@ fn directory_rename_refuses_an_observed_file_changed_after_the_read() {
         &MemoryToolParams {
             command: Some("str_replace".into()),
             reason: "concurrent update".into(),
-            file_path: Some("reference/one.md".into()),
+            file_path: Some("bundle.md/one.md".into()),
             old_string: Some("original".into()),
             new_string: Some("changed".into()),
             ..Default::default()
@@ -46,7 +46,7 @@ fn directory_rename_refuses_an_observed_file_changed_after_the_read() {
     let error = run_memory_tool_with_observations(
         &repo,
         &test_author(),
-        &rename("reference", "archive"),
+        &rename("bundle.md", "archive.md"),
         None,
         &observations,
     )
@@ -55,7 +55,7 @@ fn directory_rename_refuses_an_observed_file_changed_after_the_read() {
     assert!(matches!(error.kind, MemoryToolErrorKind::StaleRead { .. }));
     assert_eq!(repo.head().expect("head"), head);
     assert!(one.exists());
-    assert!(!repo.dir.join("archive").exists());
+    assert!(!repo.dir.join("archive.md").exists());
 }
 
 #[cfg(unix)]
