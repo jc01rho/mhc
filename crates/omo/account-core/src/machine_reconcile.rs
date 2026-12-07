@@ -9,9 +9,12 @@
 //!
 //! `AbortSignal` is a [`CancellationToken`]. Every request the caller supplies is expected to
 //! stop on it; the one step that cannot be cancelled, the machine digest, is raced against it.
-//! The clock is `now_ms`, never read here, so a test pins every time-dependent decision.
+//! The token is also read before every step that sends, so a request that ignores it still ends
+//! the fix-up at the next step. The clock is `now_ms`, never read here, so a test pins every
+//! time-dependent decision.
 
 use std::error::Error;
+use std::fmt;
 use std::fs;
 use std::future::Future;
 use std::io::Write as _;
@@ -76,12 +79,25 @@ impl Method {
 }
 
 /// `request(path, init)`: one service call with its method, headers and JSON body.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ServiceRequest {
     pub method: Method,
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+}
+
+/// A request carries the bearer and the signed bind, so only its header names are printed.
+impl fmt::Debug for ServiceRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("ServiceRequest")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("headers", &names)
+            .field("has_body", &self.body.is_some())
+            .finish()
+    }
 }
 
 /// This machine as the service should know it: its hardware digest (`None` when none can be
@@ -192,11 +208,23 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<(
     options.open(path)?.write_all(bytes)
 }
 
-/// The file a write is staged in before it is renamed over `path`: one per process.
-pub(crate) fn staging_path(path: &Path) -> PathBuf {
+/// The file a write is staged in before it is renamed over `path`: one per process and thread,
+/// so two writers of one file never share a staging file. Public only so that a test can put an
+/// obstacle where the write will stage.
+#[doc(hidden)]
+pub fn staging_path(path: &Path) -> PathBuf {
+    let thread: String = format!("{:?}", std::thread::current().id())
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
     let mut staging = path.as_os_str().to_owned();
-    staging.push(format!(".{}.tmp", std::process::id()));
+    staging.push(format!(".{}.{thread}.tmp", std::process::id()));
     PathBuf::from(staging)
+}
+
+/// A failed write leaves no staging file behind; a staging path that is not a file is left alone.
+pub(crate) fn discard_staging(staging: &Path) {
+    let _ = fs::remove_file(staging);
 }
 
 #[derive(Serialize)]
@@ -207,10 +235,7 @@ struct RefusalNote<'a> {
 
 /// A missing, unreadable or malformed note, or one for another device or digest, never holds
 /// the bind back.
-fn refused_recently(path: &Path, key: &str, now_ms: i64, signal: &CancellationToken) -> bool {
-    if signal.is_cancelled() {
-        return false;
-    }
+fn refused_recently(path: &Path, key: &str, now_ms: i64) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
@@ -246,14 +271,12 @@ fn remember_refusal(
     let staging = staging_path(path);
     let note =
         serde_json::to_string(&RefusalNote { key, at: now_ms }).map_err(std::io::Error::other)?;
-    write_private_file(&staging, note.as_bytes())?;
+    write_private_file(&staging, note.as_bytes()).inspect_err(|_| discard_staging(&staging))?;
     if signal.is_cancelled() {
-        return match fs::remove_file(&staging) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        };
+        discard_staging(&staging);
+        return Ok(());
     }
-    fs::rename(&staging, path)
+    fs::rename(&staging, path).inspect_err(|_| discard_staging(&staging))
 }
 
 /// This device's own row of `GET /v1/devices` as `ownDeviceSchema` reads it: nonempty `id` and
@@ -325,9 +348,13 @@ fn json_headers(auth: &[(String, String)]) -> Vec<(String, String)> {
 /// machine once, and a label omo generated becomes the machine name once. The service's own
 /// device list says whether either is still owed, so a later refresh sends nothing. Never ends,
 /// revokes or replaces the sign-in. Once the signal aborts (the fix-up budget ran out) it
-/// settles at the next step and writes and logs nothing more.
+/// stops before the next step that sends, writes or logs, whatever the caller's request does
+/// with the token.
 pub async fn reconcile_device(options: ReconcileOptions<'_>) {
     let signal = options.signal;
+    if signal.is_cancelled() {
+        return;
+    }
     let auth = sync_request_headers(&options.credentials.grant.token.access_token);
     let listed = (options.request)(ServiceRequest {
         method: Method::Get,
@@ -336,6 +363,9 @@ pub async fn reconcile_device(options: ReconcileOptions<'_>) {
         body: None,
     })
     .await;
+    if signal.is_cancelled() {
+        return;
+    }
     let reply = match listed {
         Ok(reply) => reply,
         Err(error) => {
@@ -374,8 +404,11 @@ pub async fn reconcile_device(options: ReconcileOptions<'_>) {
     if own.machine_bound == Some(false) {
         bind_once(&options, &auth).await;
     }
+    if signal.is_cancelled() {
+        return;
+    }
     let name = (options.machine.name)();
-    if signal.is_cancelled() || !is_generated_device_name(&own.name) || own.name == name {
+    if !is_generated_device_name(&own.name) || own.name == name {
         return;
     }
     let rename = async {
@@ -417,15 +450,21 @@ async fn try_bind(
 ) -> Result<(), BoxError> {
     let signal = options.signal;
     let credentials = options.credentials;
+    if signal.is_cancelled() {
+        return Ok(());
+    }
     let Some(digest) = bounded((options.machine.digest)(), signal).await else {
         return Ok(());
     };
     let Some(machine_digest) = digest? else {
         return Ok(());
     };
+    if signal.is_cancelled() {
+        return Ok(());
+    }
     let device_id = credentials.grant.device.id.as_str();
     let key = refusal_key(device_id, &machine_digest);
-    if refused_recently(options.refusal_path, &key, options.now_ms, signal) {
+    if refused_recently(options.refusal_path, &key, options.now_ms) {
         return Ok(());
     }
     let known_account = credentials.account_id.clone().or_else(|| {
@@ -441,6 +480,9 @@ async fn try_bind(
             .await?
             .ok_or("the service named no account for this sign-in")?,
     };
+    if signal.is_cancelled() {
+        return Ok(());
+    }
     let issued_at = options.now_ms.div_euclid(1000);
     let signed = [
         MACHINE_BIND_CONTEXT,
