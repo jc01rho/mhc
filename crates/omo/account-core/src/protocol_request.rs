@@ -196,12 +196,7 @@ pub fn resource_of(path: &str) -> Option<ServiceResource> {
     }
 }
 
-fn refusal(
-    status: u16,
-    headers: &[(String, String)],
-    path: &str,
-    envelope: &Envelope,
-) -> ApiRefusal {
+fn refusal(status: u16, response: &ApiResponse, path: &str, envelope: &Envelope) -> ApiRefusal {
     let detail = envelope.detail.as_ref();
     let limit = detail
         .filter(|_| envelope.code == "entitlement_required")
@@ -211,15 +206,11 @@ fn refusal(
         .and_then(|value| parse_reply::<MachineDevice>(value).ok());
     let replace_mismatch = envelope.code == "invalid_grant"
         && detail.is_some_and(|value| parse_reply::<ReplaceMismatch>(value).is_ok());
-    let retry_after = headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("retry-after"))
-        .map(|(_, value)| value.clone());
     ApiRefusal::new(
         &envelope.code,
         status,
         limit,
-        retry_after,
+        response.header("retry-after").map(str::to_string),
         RefusalContext {
             machine_device,
             replace_mismatch: Some(replace_mismatch),
@@ -276,7 +267,7 @@ pub async fn request_api(
     };
     Err(Box::new(refusal(
         response.status,
-        &response.headers,
+        &response,
         path,
         &envelope,
     )))
