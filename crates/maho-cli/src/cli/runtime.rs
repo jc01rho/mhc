@@ -450,15 +450,38 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
             "runtime creation",
         ),
     );
+    let (widget_sender, widget_requests) = tokio::sync::mpsc::unbounded_channel();
+    let mut retention_task = None;
     // Opt-in retention: only the default sessions root is pruned, never a custom --session-dir.
-    if session_dir.is_none()
-        && let Some(warning) = maho_core::session_manager::prune_sessions_at_startup(
+    if session_dir.is_none() {
+        let warning_sender = widget_sender.clone();
+        let interactive = mode == AppMode::Interactive;
+        let root = std::path::PathBuf::from(&agent_dir).join("sessions");
+        match spawn_startup_retention_prune(
             settings.get_number("sessionRetentionDays"),
             manager.session_file(),
-        )
-    {
-        runtime_diagnostics
-            .push(maho_core::settings_diagnostics::AgentSessionRuntimeDiagnostic::warning(warning));
+            root,
+            move |warning| {
+                if interactive
+                    && warning_sender
+                        .send(
+                            maho_interactive::interactive_extension_ui::UiRequest::Notify(
+                                warning.clone(),
+                                maho_ext_api::NotificationType::Warning,
+                            ),
+                        )
+                        .is_ok()
+                {
+                    return;
+                }
+                maho_core::output_guard::maho_write_stderr(&format!("Warning: {warning}\n"));
+            },
+        ) {
+            Ok(task) => retention_task = task,
+            Err(warning) => runtime_diagnostics.push(
+                maho_core::settings_diagnostics::AgentSessionRuntimeDiagnostic::warning(warning),
+            ),
+        }
     }
     if let Some(warning) = manager.retention_lock_error() {
         runtime_diagnostics
@@ -506,7 +529,6 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         "createSessionManager",
         maho_core::timings::TimingLabel::Main,
     );
-    let (widget_sender, widget_requests) = tokio::sync::mpsc::unbounded_channel();
     let reload_widget_sender = widget_sender.clone();
     let task_parent = Arc::new(std::sync::OnceLock::new());
     // Builtins with the OAuth provider lanes, filtered by the builtin-extension settings selection.
@@ -870,29 +892,33 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         // senpi export-html resolves theme colors from the configured theme in every mode; the
         // single-session print/RPC path installs the same resolver as the shared host runtime.
         let mut theme_paths = Vec::new();
-        let session_cwd = session.cwd();
-        let session_agent_dir = session.agent_dir();
-        let mut theme_settings = maho_core::settings_manager::SettingsManager::in_memory(
-            session.with_settings_manager(|settings| settings.get_global().clone()),
-            false,
-        );
-        let packages = maho_core::package_manager::DefaultPackageManager::new(
-            maho_core::package_manager::PackageManagerOptions {
-                cwd: &session_cwd,
-                agent_dir: &session_agent_dir,
-                settings_manager: &mut theme_settings,
-            },
-        );
-        match packages.resolve(None).await {
-            Ok(paths) => theme_paths.extend(
-                paths
-                    .themes
-                    .into_iter()
-                    .filter(|resource| resource.enabled)
-                    .map(|resource| std::path::PathBuf::from(resource.path)),
-            ),
-            Err(error) => {
-                maho_core::output_guard::maho_write_stderr(&format!("package themes: {error}\n"));
+        if !parsed.no_themes {
+            let session_cwd = session.cwd();
+            let session_agent_dir = session.agent_dir();
+            let mut theme_settings = maho_core::settings_manager::SettingsManager::in_memory(
+                session.with_settings_manager(|settings| settings.get_global().clone()),
+                false,
+            );
+            let packages = maho_core::package_manager::DefaultPackageManager::new(
+                maho_core::package_manager::PackageManagerOptions {
+                    cwd: &session_cwd,
+                    agent_dir: &session_agent_dir,
+                    settings_manager: &mut theme_settings,
+                },
+            );
+            match packages.resolve(None).await {
+                Ok(paths) => theme_paths.extend(
+                    paths
+                        .themes
+                        .into_iter()
+                        .filter(|resource| resource.enabled)
+                        .map(|resource| std::path::PathBuf::from(resource.path)),
+                ),
+                Err(error) => {
+                    maho_core::output_guard::maho_write_stderr(&format!(
+                        "package themes: {error}\n"
+                    ));
+                }
             }
         }
         theme_paths.extend(
@@ -1182,6 +1208,14 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     let quit_cleanup = async {
         session.emit_session_shutdown_for_quit(true).await;
         session.dispose().await;
+        session.when_tool_child_closed().await;
+        if let Some(task) = retention_task
+            && let Err(error) = task.await
+        {
+            maho_core::output_guard::maho_write_stderr(&format!(
+                "Warning: Session retention task failed: {error}\n"
+            ));
+        }
     };
     if !run_bounded_quit_cleanup_within(quit_cleanup_cap, quit_cleanup).await {
         maho_core::hidden_stdout_log::append_debug_note(&format!(
@@ -1208,6 +1242,36 @@ pub enum ResolvedSession {
     Local(String),
     Global { path: String, cwd: String },
     NotFound(String),
+}
+
+fn spawn_startup_retention_prune(
+    setting: Option<f64>,
+    keep: Option<&str>,
+    root: std::path::PathBuf,
+    report: impl FnOnce(String) + Send + 'static,
+) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
+    let Some(days) = maho_core::session_manager::parse_retention_days(setting)? else {
+        return Ok(None);
+    };
+    let keep = keep.map(str::to_owned);
+    Ok(Some(tokio::task::spawn_blocking(move || {
+        let keep = std::path::Path::new(keep.as_deref().unwrap_or_default());
+        match maho_core::session_manager::prune_sessions(
+            &root,
+            days,
+            keep,
+            std::time::SystemTime::now(),
+        ) {
+            Ok(count) => maho_core::hidden_stdout_log::append_debug_note(&format!(
+                "session retention pruned {count} session file(s) older than {days} day(s)"
+            )),
+            Err(error) => {
+                let warning = format!("Session retention failed for {}: {error}", root.display());
+                maho_core::hidden_stdout_log::append_debug_note(&warning);
+                report(warning);
+            }
+        }
+    })))
 }
 
 use maho_core::session_manager::session_file_name_id;
@@ -1248,7 +1312,7 @@ pub fn resolve_session_path(
             &maho_core::paths::PathInputOptions::expanding_tilde(maho_core::config::home_dir()),
         ));
     }
-    let matching = |sessions: &[maho_core::session_discovery::SessionInfo]| {
+    let exact = |sessions: &[maho_core::session_discovery::SessionInfo]| {
         sessions
             .iter()
             .find(|session| session.id == session_arg)
@@ -1257,17 +1321,26 @@ pub fn resolve_session_path(
                     session_file_name_id(&session.path).as_deref() == Some(session_arg)
                 })
             })
-            .or_else(|| {
-                sessions
-                    .iter()
-                    .find(|session| session.id.starts_with(session_arg))
-            })
             .map(|session| (session.path.clone(), session.cwd.clone()))
     };
-    if let Some((path, _)) = matching(SessionManager::list(cwd, session_dir, None).as_slice()) {
+    let prefix = |sessions: &[maho_core::session_discovery::SessionInfo]| {
+        sessions
+            .iter()
+            .find(|session| session.id.starts_with(session_arg))
+            .map(|session| (session.path.clone(), session.cwd.clone()))
+    };
+    let local = SessionManager::list(cwd, session_dir, None);
+    if let Some((path, _)) = exact(&local) {
         return ResolvedSession::Local(path);
     }
-    if let Some((path, cwd)) = matching(SessionManager::list_all(session_dir, None).as_slice()) {
+    let global = SessionManager::list_all(session_dir, None);
+    if let Some((path, cwd)) = exact(&global) {
+        return ResolvedSession::Global { path, cwd };
+    }
+    if let Some((path, _)) = prefix(&local) {
+        return ResolvedSession::Local(path);
+    }
+    if let Some((path, cwd)) = prefix(&global) {
         return ResolvedSession::Global { path, cwd };
     }
     ResolvedSession::NotFound(session_arg.to_owned())
@@ -1445,5 +1518,39 @@ mod quit_cleanup_tests {
     async fn a_finished_teardown_is_reported_as_finished() {
         let finished = run_bounded_quit_cleanup_within(Duration::from_secs(30), async {}).await;
         assert!(finished);
+    }
+
+    #[tokio::test]
+    async fn background_retention_failure_is_reported_to_the_caller() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let missing = root.path().join("missing-sessions");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let task =
+            super::spawn_startup_retention_prune(Some(30.0), None, missing, move |warning| {
+                sender.send(warning).expect("warning receiver");
+            })
+            .expect("valid retention setting")
+            .expect("retention task");
+        let warning = tokio::time::timeout(Duration::from_secs(5), receiver)
+            .await
+            .expect("retention warning delivered")
+            .expect("retention warning sent");
+        task.await.expect("retention task joined");
+        assert!(
+            warning.starts_with("Session retention failed for "),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn retention_settings_are_validated_before_spawning() {
+        assert!(
+            super::spawn_startup_retention_prune(None, None, "unused".into(), |_| {})
+                .expect("unset retention")
+                .is_none()
+        );
+        assert!(
+            super::spawn_startup_retention_prune(Some(0.5), None, "unused".into(), |_| {}).is_err()
+        );
     }
 }

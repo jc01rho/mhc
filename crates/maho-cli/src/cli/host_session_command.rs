@@ -5,6 +5,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use maho_ai::types::ModelThinkingLevel;
 use maho_rpc::host_launch_spec::{
     HostLaunchSpecError, default_host_launch_spec, load_host_launch_spec,
 };
@@ -17,9 +18,9 @@ use maho_rpc::host_session_wait::{HostSessionWait, WaitUntil};
 
 const USAGE: &str = "usage: {app} host session <command> [--socket <path>] [--rpc-key-root <dir>] [--json]
 
-  open --cwd <dir> [--model <provider/id>] [--name <text>] [--prompt <text|@file>] [--launch-spec <file>]
+  open --cwd <dir> [--model <provider/id[:thinking]>] [--name <text>] [--prompt <text|@file>] [--launch-spec <file>]
   close <ref>
-  model <ref> <provider/id>
+  model <ref> <provider/id[:thinking]>
   prompt <ref> <text|@file>
   steer <ref> <text|@file>
   abort <ref>
@@ -49,6 +50,7 @@ pub enum HostSessionCommand {
     Model {
         reference: String,
         model: HostSessionModel,
+        thinking: Option<ModelThinkingLevel>,
     },
     Prompt {
         reference: String,
@@ -150,21 +152,30 @@ pub fn parse_host_session_args(args: &[String]) -> Result<ParsedHostSessionArgs,
             let Some(cwd) = values.get("--cwd").filter(|cwd| !cwd.is_empty()) else {
                 return Err("open requires --cwd <dir>.".to_owned());
             };
-            let model = values
+            let selection = values
                 .get("--model")
                 .map(|model| parse_model(model))
                 .transpose()?;
+            let (model, thinking) = match selection {
+                Some((model, thinking)) => (Some(model), thinking),
+                None => (None, None),
+            };
             HostSessionCommand::Open(HostSessionOpen {
                 cwd: resolve(cwd),
                 model,
+                thinking,
                 name: values.get("--name").cloned(),
                 prompt: values.get("--prompt").cloned(),
             })
         }
-        "model" => HostSessionCommand::Model {
-            reference,
-            model: parse_model(&positional[1])?,
-        },
+        "model" => {
+            let (model, thinking) = parse_model(&positional[1])?;
+            HostSessionCommand::Model {
+                reference,
+                model,
+                thinking,
+            }
+        }
         "prompt" => HostSessionCommand::Prompt {
             reference,
             text: positional[1].clone(),
@@ -233,15 +244,24 @@ pub fn parse_host_session_args(args: &[String]) -> Result<ParsedHostSessionArgs,
     })
 }
 
-fn parse_model(text: &str) -> Result<HostSessionModel, String> {
-    let parts = text.split('/').collect::<Vec<_>>();
-    match parts.as_slice() {
-        [provider, id] if !provider.is_empty() && !id.is_empty() => Ok(HostSessionModel {
-            provider: (*provider).to_owned(),
-            id: (*id).to_owned(),
-        }),
-        _ => Err("Model must be provider/id.".to_owned()),
+fn parse_model(text: &str) -> Result<(HostSessionModel, Option<ModelThinkingLevel>), String> {
+    let Some((provider, id)) = text.split_once('/') else {
+        return Err("Model must be provider/id.".to_owned());
+    };
+    let (id, thinking) = id
+        .rsplit_once(':')
+        .and_then(|(id, suffix)| ModelThinkingLevel::parse(suffix).map(|level| (id, Some(level))))
+        .unwrap_or((id, None));
+    if provider.is_empty() || id.is_empty() {
+        return Err("Model must be provider/id.".to_owned());
     }
+    Ok((
+        HostSessionModel {
+            provider: provider.to_owned(),
+            id: id.to_owned(),
+        },
+        thinking,
+    ))
 }
 
 /// A decimal integer at least `minimum` and within JavaScript's safe range (senpi `integer`).
@@ -344,9 +364,18 @@ fn into_action(
             clear_queue,
             children,
         },
-        HostSessionCommand::Model { reference, model } => {
-            HostSessionAction::Model { reference, model }
-        }
+        HostSessionCommand::Model {
+            reference,
+            model,
+            thinking,
+        } => match thinking {
+            Some(thinking) => HostSessionAction::ModelWithThinking {
+                reference,
+                model,
+                thinking,
+            },
+            None => HostSessionAction::Model { reference, model },
+        },
         HostSessionCommand::Prompt { reference, text } => HostSessionAction::Prompt {
             reference,
             text: prompt_text(&text)?,
@@ -451,6 +480,7 @@ mod tests {
                 HostSessionCommand::Open(HostSessionOpen {
                     cwd: resolve("."),
                     model: Some(model()),
+                    thinking: None,
                     name: None,
                     prompt: None,
                 }),
@@ -466,6 +496,7 @@ mod tests {
                 HostSessionCommand::Model {
                     reference: reference(),
                     model: model(),
+                    thinking: None,
                 },
             ),
             (
@@ -541,13 +572,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_nested_models_and_optional_thinking_for_both_commands() {
+        for (selector, id, thinking) in [
+            ("magpie/group/x", "group/x", None),
+            (
+                "magpie/group/x:high",
+                "group/x",
+                Some(ModelThinkingLevel::High),
+            ),
+            (
+                "magpie/group/x:off",
+                "group/x",
+                Some(ModelThinkingLevel::Off),
+            ),
+            ("magpie/group/x:preview", "group/x:preview", None),
+        ] {
+            let expected = HostSessionModel {
+                provider: "magpie".into(),
+                id: id.into(),
+            };
+            let HostSessionCommand::Open(open) =
+                parse(&["open", "--cwd", ".", "--model", selector]).command
+            else {
+                panic!("expected open");
+            };
+            assert_eq!(open.model, Some(expected.clone()));
+            assert_eq!(open.thinking, thinking);
+            assert_eq!(
+                parse(&["model", "rpc-1", selector]).command,
+                HostSessionCommand::Model {
+                    reference: "rpc-1".into(),
+                    model: expected,
+                    thinking
+                }
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_argv() {
         for args in [
             &[][..],
             &["bogus"],
             &["open"],
             &["open", "--cwd", ".", "--model", "foo"],
-            &["model", "ref", "p/a/b"],
+            &["model", "ref", "/id"],
+            &["model", "ref", "provider/"],
+            &["model", "ref", "provider/:high"],
             &["read", "ref", "--tail", "0"],
             &["read", "ref", "--tail", "1.2"],
             &["wait", "ref", "--until", "later"],

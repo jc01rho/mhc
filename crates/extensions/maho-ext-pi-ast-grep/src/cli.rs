@@ -21,7 +21,7 @@ pub fn build_sg_args(options: &RunSgOptions, include_update_all: bool) -> Vec<St
     if !write_pass {
         args.push("--json=compact".into());
     }
-    if let Some(rewrite) = options.rewrite.as_ref().filter(|value| !value.is_empty()) {
+    if let Some(rewrite) = options.rewrite.as_ref() {
         args.extend(["-r".into(), rewrite.clone()]);
         if include_update_all {
             args.push("--update-all".into());
@@ -137,11 +137,7 @@ async fn run_sg_once(
         )
         .await
     }
-    let separate = options.update_all
-        && options
-            .rewrite
-            .as_ref()
-            .is_some_and(|value| !value.is_empty());
+    let separate = options.update_all && options.rewrite.is_some();
     let mut read_options = options.clone();
     if separate {
         read_options.update_all = false;
@@ -261,6 +257,19 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--update-all")
         );
+    }
+    #[test]
+    fn empty_replacement_is_passed_to_ast_grep() {
+        let value = RunSgOptions {
+            rewrite: Some(String::new()),
+            ..options()
+        };
+        let args = build_sg_args(&value, false);
+        let position = args
+            .iter()
+            .position(|arg| arg == "-r")
+            .expect("rewrite flag");
+        assert_eq!(args.get(position + 1).map(String::as_str), Some(""));
     }
     #[test]
     fn update_when_included() {

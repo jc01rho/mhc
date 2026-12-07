@@ -2,9 +2,9 @@ use crate::signals::{kill_signal, send_signal};
 use portable_pty::ChildKiller;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
@@ -22,6 +22,28 @@ pub(crate) fn spawn_reader(
     })
 }
 
+pub(crate) struct TimeoutGuard {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TimeoutGuard {
+    pub(crate) fn detach(mut self) {
+        self.handle.take();
+    }
+}
+
+impl Drop for TimeoutGuard {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        *self.state.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.state.1.notify_one();
+        let _ = handle.join();
+    }
+}
+
 pub(crate) fn spawn_timeout(
     timeout: Duration,
     finished: Arc<AtomicBool>,
@@ -29,9 +51,28 @@ pub(crate) fn spawn_timeout(
     timed_out: Arc<AtomicBool>,
     process_group: Option<i32>,
     mut killer: Box<dyn ChildKiller + Send + Sync>,
-) {
-    std::thread::spawn(move || {
-        std::thread::sleep(timeout);
+) -> TimeoutGuard {
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    let thread_state = Arc::clone(&state);
+    let started = Instant::now();
+    let handle = std::thread::spawn(move || {
+        let (lock, wake) = &*thread_state;
+        let mut released = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if *released {
+                return;
+            }
+            match timeout.checked_sub(started.elapsed()) {
+                Some(left) if !left.is_zero() => {
+                    let (guard, _) = wake
+                        .wait_timeout(released, left)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    released = guard;
+                }
+                _ => break,
+            }
+        }
+        drop(released);
         if finished.load(Ordering::SeqCst) {
             return;
         }
@@ -39,4 +80,8 @@ pub(crate) fn spawn_timeout(
         cancelled.store(true, Ordering::SeqCst);
         let _ = send_signal(process_group, kill_signal(), &mut *killer);
     });
+    TimeoutGuard {
+        state,
+        handle: Some(handle),
+    }
 }

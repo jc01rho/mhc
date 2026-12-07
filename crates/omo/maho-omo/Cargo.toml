@@ -24,6 +24,7 @@ reqwest = { workspace = true, features = ["json", "rustls-tls", "stream"] }
 futures.workspace = true
 url.workspace = true
 maho-ext-mcp = { path = "../../builtins/maho-ext-mcp" }
+maho-mcp-client-core = { path = "../mcp-client-core" }
 claude-code-compat-core = { path = "../claude-code-compat-core" }
 maho-omo-task = { path = "../components/maho-omo-task" }
 senpi-task = { package = "maho-senpi-task", path = "../senpi-task" }

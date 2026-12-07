@@ -129,6 +129,7 @@ pub mod recall_transcript_mentions;
 pub mod recall_wiring;
 pub mod receipt_read_guard;
 pub mod receipts_port;
+pub mod reflection_fork_guard;
 pub mod reflection_run_id;
 pub mod reflection_settings;
 pub mod reflection_stale_active;

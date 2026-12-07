@@ -53,7 +53,7 @@ fn claude_generated_ids_and_optional_options() {
     );
     assert!(request.questions[0].options.is_empty());
     assert_eq!(request.questions[0].header, "Auth");
-    assert_eq!(request.timeout_ms, 1_800_000);
+    assert_eq!(request.timeout_ms, 600_000);
 }
 #[test]
 fn codex_ids_options_and_multiselect() {
