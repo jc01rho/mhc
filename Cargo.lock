@@ -3418,12 +3418,15 @@ dependencies = [
  "chrono",
  "dirs",
  "getrandom 0.4.2",
+ "libc",
  "regex",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "url",
+ "windows-sys 0.61.2",
+ "winsafe",
 ]
 
 [[package]]

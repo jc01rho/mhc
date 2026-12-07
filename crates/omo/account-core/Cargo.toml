@@ -21,8 +21,23 @@ serde_json.workspace = true
 sha2.workspace = true
 url.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Wdk_System_SystemInformation"] }
+winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 
-[lints]
-workspace = true
+# Mirrors the workspace lints with unsafe_code = "deny": the `darwin` and `windows` modules of
+# recovery_clock.rs read the OS clock through FFI, each behind a module-level allow with SAFETY
+# comments. The workspace tables hold exactly these two lints (`unsafe_code = "forbid"`,
+# `clippy::unwrap_used`), and every crate that lowers `forbid` to `deny` repeats them this way
+# (maho-core, maho-rpc, maho-isolation, memory-core).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
