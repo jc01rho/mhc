@@ -4,6 +4,7 @@
 //! compare-and-swap (`update-ref <new> <old>`), so an agent commit landing meanwhile is kept and
 //! the sync is rebuilt on top of it; finally only the committed paths' index entries are synced.
 //! A person's uncaptured edits elsewhere stay dirty and unstaged.
+//! Upstream: packages/memory-core/src/sync/engine/adapters/git-sync-repo.ts (omo v5.1.101).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -72,10 +73,21 @@ impl GitSyncRepo {
         env: BTreeMap<String, String>,
         stdin: Option<&str>,
     ) -> EngineResult<String> {
-        let result = self.exec.run(
-            argv,
-            &self.options(env.clone(), stdin.map(|s| s.as_bytes().to_vec())),
-        )?;
+        self.run_using_index(argv, env, stdin, None)
+    }
+
+    fn run_using_index(
+        &self,
+        argv: &[String],
+        env: BTreeMap<String, String>,
+        stdin: Option<&str>,
+        index: Option<&Path>,
+    ) -> EngineResult<String> {
+        let options = self.options(env.clone(), stdin.map(|s| s.as_bytes().to_vec()));
+        let result = match index {
+            Some(index) => self.exec.run_with_index(argv, &options, index),
+            None => self.exec.run(argv, &options),
+        }?;
         if result.code != 0 {
             if result
                 .stderr
@@ -84,7 +96,7 @@ impl GitSyncRepo {
                 && result.stderr.contains(".lock")
             {
                 if recover_stranded_locks(&self.root, &self.git_dir)? {
-                    return self.run(argv, env, stdin);
+                    return self.run_using_index(argv, env, stdin, index);
                 }
                 return Err(stranded_lock(&self.git_dir, &result.stderr));
             }
@@ -99,6 +111,10 @@ impl GitSyncRepo {
         Ok(result.stdout.trim().to_string())
     }
 
+    fn run_in_index(&self, argv: &[String], index: &Path) -> EngineResult<String> {
+        self.run_using_index(argv, BTreeMap::new(), None, Some(index))
+    }
+
     fn head_id(&self) -> EngineResult<Option<String>> {
         let result = self.exec.run(
             &args(&["rev-parse", "--verify", "-q", "HEAD"]),
@@ -111,15 +127,11 @@ impl GitSyncRepo {
         let dir = self.git_dir.join("omo-sync");
         let suffix: String = random_id().chars().take(12).collect();
         let index = dir.join(format!("index.{suffix}"));
-        let env = BTreeMap::from([(
-            "GIT_INDEX_FILE".to_string(),
-            index.to_string_lossy().into_owned(),
-        )]);
         resilient::create_dir_all(&dir)?;
         let built = (|| -> EngineResult<String> {
             match parent {
-                None => self.run(&args(&["read-tree", "--empty"]), env.clone(), None)?,
-                Some(p) => self.run(&args(&["read-tree", p]), env.clone(), None)?,
+                None => self.run_in_index(&args(&["read-tree", "--empty"]), &index)?,
+                Some(p) => self.run_in_index(&args(&["read-tree", p]), &index)?,
             };
             // A path on disk is staged as is; a missing one is removed from the index if tracked and
             // is a no-op otherwise. `git add` on a path in neither HEAD nor the working tree exits
@@ -131,14 +143,14 @@ impl GitSyncRepo {
             if !present.is_empty() {
                 let mut argv = args(&["add", "-A", "--"]);
                 argv.extend(present.into_iter().cloned());
-                self.run(&argv, env.clone(), None)?;
+                self.run_in_index(&argv, &index)?;
             }
             if !missing.is_empty() {
                 let mut argv = args(&["rm", "--cached", "-q", "--ignore-unmatch", "--"]);
                 argv.extend(missing.into_iter().cloned());
-                self.run(&argv, env.clone(), None)?;
+                self.run_in_index(&argv, &index)?;
             }
-            self.run(&args(&["write-tree"]), env.clone(), None)
+            self.run_in_index(&args(&["write-tree"]), &index)
         })();
         let _ = resilient::remove_file(&index);
         built

@@ -1,9 +1,67 @@
 use super::*;
 
+// Upstream: packages/memory-core/src/sync/engine/adapters/git-sync-repo.ts.
+struct SanitizingExec;
+
+impl SanitizingExec {
+    fn execute(
+        &self,
+        argv: &[String],
+        options: &GitExecOptions,
+        index: Option<&Path>,
+    ) -> std::io::Result<crate::git::exec::GitExecResult> {
+        if options.stdin.is_some() {
+            return Err(std::io::Error::other("test executor does not accept stdin"));
+        }
+        let mut command = std::process::Command::new("git");
+        command
+            .args(["-c", "core.fsmonitor=false"])
+            .args(argv)
+            .current_dir(&options.cwd)
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        for (name, value) in &options.env {
+            if !name.eq_ignore_ascii_case("GIT_INDEX_FILE") {
+                command.env(name, value);
+            }
+        }
+        if let Some(index) = index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        let output = command.output()?;
+        Ok(crate::git::exec::GitExecResult {
+            code: output.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            termination: None,
+        })
+    }
+}
+
+impl GitExec for SanitizingExec {
+    fn run(
+        &self,
+        argv: &[String],
+        options: &GitExecOptions,
+    ) -> std::io::Result<crate::git::exec::GitExecResult> {
+        self.execute(argv, options, None)
+    }
+
+    fn run_with_index(
+        &self,
+        argv: &[String],
+        options: &GitExecOptions,
+        index: &Path,
+    ) -> std::io::Result<crate::git::exec::GitExecResult> {
+        self.execute(argv, options, Some(index))
+    }
+}
+
 fn git(dir: &Path, argv: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
     let out = std::process::Command::new("git")
         .args(argv)
         .current_dir(dir)
+        .env_remove("GIT_INDEX_FILE")
         .output()?;
     if !out.status.success() {
         return Err(format!("git {argv:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
@@ -23,6 +81,77 @@ fn repo(dir: &Path) -> GitSyncRepo {
         root: dir.to_path_buf(),
         exec: None,
     })
+}
+
+fn sanitizing_repo(dir: &Path) -> GitSyncRepo {
+    create_git_sync_repo(GitSyncRepoOptions {
+        root: dir.to_path_buf(),
+        exec: Some(Arc::new(SanitizingExec)),
+    })
+}
+
+#[test]
+fn private_index_keeps_staged_changes_when_git_environment_is_sanitized()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    init(dir.path())?;
+    for name in ["a.md", "remove.md", "other.md"] {
+        std::fs::write(dir.path().join(name), "original")?;
+    }
+    git(dir.path(), &["add", "--", "a.md", "remove.md", "other.md"])?;
+    git(
+        dir.path(),
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "seed"],
+    )?;
+    std::fs::write(dir.path().join("a.md"), "updated")?;
+    std::fs::remove_file(dir.path().join("remove.md"))?;
+    std::fs::write(dir.path().join("other.md"), "staged")?;
+    git(dir.path(), &["add", "--", "other.md"])?;
+    let index = dir.path().join(".git/index");
+    let before = std::fs::read(&index)?;
+
+    let tree = sanitizing_repo(dir.path()).stage_tree(&["a.md".into(), "remove.md".into()])?;
+
+    assert_eq!(std::fs::read(index)?, before);
+    assert_eq!(
+        git(dir.path(), &["ls-tree", "-r", "--name-only", &tree])?,
+        "a.md\nother.md"
+    );
+    assert_eq!(
+        git(dir.path(), &["show", &format!("{tree}:a.md")])?,
+        "updated"
+    );
+    assert_eq!(
+        git(dir.path(), &["show", &format!("{tree}:other.md")])?,
+        "original"
+    );
+    assert_eq!(git(dir.path(), &["show", ":other.md"])?, "staged");
+    for entry in std::fs::read_dir(dir.path().join(".git/omo-sync"))? {
+        assert!(!entry?.file_name().to_string_lossy().starts_with("index."));
+    }
+    Ok(())
+}
+
+#[test]
+fn private_index_starts_empty_without_head_when_git_environment_is_sanitized()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    init(dir.path())?;
+    std::fs::write(dir.path().join("sync.md"), "sync")?;
+    std::fs::write(dir.path().join("other.md"), "staged")?;
+    git(dir.path(), &["add", "--", "other.md"])?;
+    let index = dir.path().join(".git/index");
+    let before = std::fs::read(&index)?;
+
+    let tree = sanitizing_repo(dir.path()).stage_tree(&["sync.md".into()])?;
+
+    assert_eq!(std::fs::read(index)?, before);
+    assert_eq!(
+        git(dir.path(), &["ls-tree", "-r", "--name-only", &tree])?,
+        "sync.md"
+    );
+    assert_eq!(git(dir.path(), &["show", ":other.md"])?, "staged");
+    Ok(())
 }
 
 #[test]
