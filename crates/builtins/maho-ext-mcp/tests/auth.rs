@@ -509,6 +509,44 @@ fn writing_without_a_held_lock_is_refused() {
     );
     assert!(!store.tokens_path().exists(), "nothing was written");
 }
+#[test]
+fn an_update_on_a_broken_lock_refuses_the_commit() {
+    // `a_broken_token_lock_stops_the_write` drives `write_unlocked` directly. This one goes through
+    // the public write path so the guard is fixed where callers actually enter.
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "broken-update", "https://fixture.test");
+    store
+        .write(McpStoredAuth {
+            code_verifier: Some("kept".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let breaker = store.clone();
+    let error = store
+        .update(|current| {
+            // Another process broke this lock and took it with its own directory.
+            std::fs::remove_dir(breaker.lock_path()).unwrap();
+            std::fs::create_dir(breaker.lock_path()).unwrap();
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+            filetime_dir(&breaker.lock_path(), past);
+            Some(McpStoredAuth {
+                code_verifier: Some("lost".into()),
+                ..current.unwrap_or_default()
+            })
+        })
+        .expect_err("an update on a lost lock refuses the commit");
+    assert!(
+        error
+            .to_string()
+            .contains(&store.lock_path().display().to_string())
+    );
+    std::fs::remove_dir(store.lock_path()).unwrap();
+    assert_eq!(
+        store.read().unwrap().unwrap().code_verifier.as_deref(),
+        Some("kept"),
+        "the refused commit did not reach the record"
+    );
+}
 fn filetime_dir(path: &std::path::Path, time: std::time::SystemTime) {
     let mut options = std::fs::OpenOptions::new();
     #[cfg(windows)]

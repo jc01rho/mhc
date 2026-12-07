@@ -121,6 +121,12 @@ fn stale_mtime(path: &Path, stale: Duration) -> Option<SystemTime> {
 
 /// A regular file at the lock path is an older mhc's OS file lock. It is deleted only when an OS
 /// lock on it succeeds; `Ok(false)` means an older process still holds it.
+///
+/// Unix unlinks while the lock is still held, which is the narrowest gap this scheme can offer: a
+/// process that opened the file before the unlink keeps a lock on an inode nobody can open again.
+/// Windows cannot delete a file it holds open, so the handle is released first; the residual window
+/// is absorbed by the retry loop in `acquire`, which never treats a failed delete as the path being
+/// free.
 fn clear_legacy_file_lock(path: &Path) -> std::io::Result<bool> {
     let file = match fs::OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
@@ -132,12 +138,29 @@ fn clear_legacy_file_lock(path: &Path) -> std::io::Result<bool> {
         Err(fs::TryLockError::WouldBlock) => return Ok(false),
         Err(fs::TryLockError::Error(error)) => return Err(error),
     }
-    file.unlock()?;
-    drop(file);
-    match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error),
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Unlink only a file we still hold: a no-op delete when it was already replaced.
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            _ => return Ok(false),
+        }
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        file.unlock()?;
+        drop(file);
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 }
 

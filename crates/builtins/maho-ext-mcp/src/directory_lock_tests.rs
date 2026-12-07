@@ -1,5 +1,5 @@
 use super::{DirectoryLock, DirectoryLockOptions};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const NO_WAIT: DirectoryLockOptions = DirectoryLockOptions {
     retries: 0,
@@ -97,8 +97,23 @@ fn the_heartbeat_keeps_a_held_lock_fresh() {
         ..NO_WAIT
     };
     let lock = DirectoryLock::acquire(&path, &short).expect("lock");
-    // Elapsed time is the behaviour under test: three stale windows pass while the lock is held.
-    std::thread::sleep(Duration::from_millis(900));
+    // Elapsed time is the behaviour under test, so the wait ends on the observed mtime refresh
+    // instead of a sleep that has to guess how many stale windows it covers. Three refreshes is
+    // more than a full stale window, which is what would let another process break the lock.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = super::modified(&path).expect("mtime");
+    for refreshes in 1..=3 {
+        let mut current = seen;
+        while current == seen {
+            assert!(
+                Instant::now() < deadline,
+                "the heartbeat stopped refreshing the lock after {refreshes} refreshes"
+            );
+            std::thread::park_timeout(Duration::from_millis(1));
+            current = super::modified(&path).expect("mtime");
+        }
+        seen = current;
+    }
     lock.ensure_owned()
         .expect("still owned after several stale windows");
     assert!(
