@@ -15,9 +15,27 @@ fn shipped_schema_matches_generated_document() {
         serde_json::to_string_pretty(&document()).expect("serialize generated schema")
     );
     let shipped = include_str!("../../../../assets/omo.schema.json");
-    assert!(
-        shipped == generated,
-        "shipped schema differs from generated document\nMHC_GENERATED_SCHEMA_BEGIN\n{generated}MHC_GENERATED_SCHEMA_END"
+    if shipped == generated {
+        return;
+    }
+    let first_mismatch = shipped
+        .lines()
+        .zip(generated.lines())
+        .position(|(shipped_line, generated_line)| shipped_line != generated_line)
+        .map_or_else(
+            || {
+                format!(
+                    "line count {} vs {}",
+                    shipped.lines().count(),
+                    generated.lines().count()
+                )
+            },
+            |line| format!("first differing line {}", line + 1),
+        );
+    panic!(
+        "assets/omo.schema.json is stale: {first_mismatch} (shipped {} bytes, generated {} bytes)",
+        shipped.len(),
+        generated.len()
     );
 }
 

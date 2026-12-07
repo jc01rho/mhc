@@ -129,3 +129,29 @@ fn user_telemetry_switch_falls_back_to_userprofile_when_home_is_empty() {
         &StdReadFileSystem
     ));
 }
+
+#[test]
+fn telemetry_switch_reads_the_file_the_loader_resolves() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let directory = home.path().join(".omo");
+    std::fs::create_dir(&directory).expect("config directory");
+    std::fs::write(
+        directory.join("omo.jsonc"),
+        r#"{"telemetry":{"enabled":false}}"#,
+    )
+    .expect("JSONC fixture");
+    let mut env = OmoConfigEnv::new();
+    env.insert("HOME".into(), home.path().to_string_lossy().into_owned());
+
+    // The switch and the loader must resolve the same user file; otherwise a resolver change
+    // silently turns telemetry back on by reading a path nobody writes.
+    let loader_path = omo_config_core::resolve_user_omo_config_path(&env);
+    assert_eq!(
+        loader_path,
+        omo_config_core::to_posix_path(&directory.join("omo.jsonc").to_string_lossy())
+    );
+    assert!(is_telemetry_switched_off_in_user_config(
+        &env,
+        &StdReadFileSystem
+    ));
+}

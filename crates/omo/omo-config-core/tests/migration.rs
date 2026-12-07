@@ -349,8 +349,10 @@ fn merge_commit_colliding_value_keeps_target_with_diagnostic() {
     .expect("run migration");
 
     assert_eq!(result.status, MigrationStatus::Migrated);
-    assert_eq!(result.diagnostics.len(), 1);
-    assert!(result.diagnostics[0].contains("task.default_concurrency"));
+    assert_eq!(
+        result.diagnostics,
+        vec!["skipped: task.default_concurrency"]
+    );
     let target = parse_file(&file_system, fixture.target_path);
     assert_eq!(target["task"]["default_concurrency"], 5);
 }
@@ -399,8 +401,7 @@ fn merge_commit_keeps_credentials_without_exposing_them_in_diagnostics() {
         parse_file(&file_system, fixture.target_path)["[opencode]"]["token"],
         kept_secret
     );
-    assert_eq!(result.diagnostics.len(), 1);
-    assert!(result.diagnostics[0].contains("[opencode].token"));
+    assert_eq!(result.diagnostics, vec!["skipped: [opencode].token"]);
     assert!(!result.diagnostics[0].contains(legacy_secret));
     assert!(!result.diagnostics[0].contains(kept_secret));
 }

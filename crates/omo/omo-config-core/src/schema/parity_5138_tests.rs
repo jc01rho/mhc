@@ -258,3 +258,22 @@ fn telemetry_support_routes_enabled_setting_to_supported_harnesses() {
         .map(|(_, harnesses)| *harnesses);
     assert_eq!(supported, Some(["native", "opencode", "codex"].as_slice()));
 }
+
+#[test]
+fn every_supported_harness_layer_keeps_the_telemetry_enabled_switch() {
+    // The support table only lists names; this proves each named layer actually accepts and
+    // preserves `telemetry.enabled = false` instead of silently dropping it.
+    for harness in ["[native]", "[opencode]", "[codex]"] {
+        let layer = omo_config_layer_schema();
+        let parsed = safe_parse(
+            &layer,
+            &json!({ (harness): { "telemetry": { "enabled": false } } }),
+        )
+        .unwrap_or_else(|issues| panic!("{harness} must accept telemetry.enabled: {issues:?}"));
+        assert_eq!(
+            parsed[harness]["telemetry"]["enabled"],
+            json!(false),
+            "{harness} must keep the root telemetry switch"
+        );
+    }
+}
