@@ -148,6 +148,12 @@ pub struct JsonlLineReaderTask {
 impl JsonlLineReaderTask {
     /// Stop the reader without waiting for the stream to end (senpi's returned detach function).
     pub fn detach(self) {
+        drop(self);
+    }
+}
+
+impl Drop for JsonlLineReaderTask {
+    fn drop(&mut self) {
         self.task.abort();
     }
 }
@@ -198,6 +204,23 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn dropping_attached_reader_releases_the_stream() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut peer, stream) = tokio::io::duplex(64);
+        let handle = attach_jsonl_line_reader(stream, |_| {}, 64, || {}).unwrap();
+        drop(handle);
+
+        let mut byte = [0];
+        let count = tokio::time::timeout(std::time::Duration::from_secs(2), peer.read(&mut byte))
+            .await
+            .expect("reader task must release its stream")
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
     #[tokio::test]
     async fn attached_reader_frames_lf_lines_and_discards_an_oversized_record() {
         use tokio::io::AsyncWriteExt;
