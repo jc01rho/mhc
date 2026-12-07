@@ -133,9 +133,15 @@ pub fn run_bounded(
     let deadline = Instant::now() + Duration::from_millis(deadline_ms);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status.code().unwrap_or(1)),
+            // A child killed by a signal has no exit code; the shell convention (and the doc comment
+            // above) is 128 + signal, never 0.
+            Ok(Some(status)) => return Some(exit_code(status)),
             Ok(None) => {}
-            Err(_) => return Some(1),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(1);
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -144,6 +150,21 @@ pub fn run_bounded(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// `code()`, or `128 + signal` when the child was killed, as a shell reports it.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
 }
 
 /// What a hand-off needs; a test substitutes every entry point.

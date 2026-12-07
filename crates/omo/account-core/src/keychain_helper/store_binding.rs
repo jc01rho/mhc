@@ -148,7 +148,9 @@ impl Secrets for HelperReader {
             .backend
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        backend.read().map_err(|error| (self.pending)(&error.to_string()))
+        backend
+            .read()
+            .map_err(|error| (self.pending)(&error.to_string()))
     }
 
     fn set(&self, _service: &str, _name: &str, _value: &str) -> Result<(), KeychainError> {
