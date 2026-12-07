@@ -11,6 +11,7 @@ pub mod http;
 pub mod join;
 pub mod pairing;
 pub mod pairing_http;
+pub mod recovery_http;
 pub mod revocation_view;
 pub mod sealer;
 pub mod session;

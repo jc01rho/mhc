@@ -40,7 +40,7 @@
 | 추가로 배정된 원본 설정 파일 | Rust 대응 및 판정 |
 | --- | --- |
 | `packages/memory-core/package.json` | n/a: `./sync-trust-pin-read`는 JavaScript 패키지의 가져오기 경로다. Rust는 npm 내보내기 설정 대신 위 공개 모듈 경로를 사용하므로 이 설정을 복사하거나 TypeScript 파일을 수정하지 않는다. 별도 읽기 전용 모듈이 없는 차이는 위 행에 기록했다. |
-| `packages/memory-core/src/sync/account/http.ts` | 구현: 추가 조율 범위로 `account/http.rs`가 `phrase_key_blockers`를 정제해 `AccountState::phrase_key_blockers`에 노출한다. 타입과 디코더의 단일 소유 경계는 계정 HTTP이며, `account/http_tests.rs`가 입력 정제와 실제 상태 응답을 검사한다. |
+| `packages/memory-core/src/sync/account/http.ts` | 부분: 추가 조율 범위로 `account/http.rs`가 정제한 `phrase_key_blockers`를 노출하고 `account/recovery_http.rs`가 스레드 안전한 복구 전송을 제공한다. `account/http_tests.rs`, `account/recovery_http_tests.rs`가 응답 정제·요청·오류를 검사한다. 실제 제품의 공유 HTTP 클라이언트와 토큰·종료 알림 연결은 별도 제품 작업이 필요하다. |
 
 ## 공유 경계
 
@@ -48,4 +48,9 @@
   `Sealer::record_bytes`를 조율했다. 독립 계정 PR의 CI는 엔진 PR #150을 기준 브랜치에 반영한 뒤 진행한다.
 - 실제 제품 세션은 계정 크레이트와 별도의 체인·봉인기·검증기를 사용하며, 제품 상태 조회도 구형 마커 함수를 호출한다.
   `is_device_sync_off_for_device` 사용과 실제 체인·봉인기 연동은 담당 밖이므로 상위 작업에 전달했다.
+- 복구 전송의 `AccountRecoveryHttp`는 공유 가능한 HTTP 클라이언트와 토큰 공급자를 받는다.
+  실제 제품의 토큰 갱신·로그아웃 알림은 이 어댑터에 아직 연결되지 않았다.
+- 새 `server_inconsistent` 거절이 저널의 `paused.code`에 기록된 뒤 구버전 `51ab111c6`을 실행하면,
+  구버전에는 해당 열거형이 없고 저널 JSON 오류도 전파하므로 상태를 읽지 못할 위험이 있다.
+  혼합 버전·다운그레이드 호환은 엔진 및 릴리스 소유 경계에 전달했으며 아직 실행 검증하지 않았다.
 - 표의 미이식·부분 항목은 완료로 간주하지 않는다.
