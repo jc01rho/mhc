@@ -396,6 +396,14 @@ fn should_drop_raw_duplicate_character_after_matching_kitty_printable_sequence_a
 }
 
 #[test]
+fn drops_a_matching_astral_character_after_a_kitty_sequence() {
+    let mut h = H::default_test();
+    h.input("\x1b[128512u");
+    h.input("😀");
+    assert_eq!(h.data, ["\x1b[128512u"]);
+}
+
+#[test]
 fn should_keep_non_matching_plain_character_after_kitty_printable_sequence() {
     let mut h = H::default_test();
     h.input("\x1b[97ub");
@@ -696,6 +704,102 @@ fn should_terminate_paste_mode_when_the_end_marker_is_split_across_chunks() {
     h.input("1~a");
     assert_eq!(h.paste, ["hello"]);
     assert_eq!(h.data, ["a"]);
+}
+
+#[test]
+fn preserves_escape_before_a_bracketed_paste() {
+    let mut h = H::default_test();
+    h.input("\x1b\x1b[200~hello\x1b[201~");
+    assert_eq!(h.data, ["\x1b"]);
+    assert_eq!(h.paste, ["hello"]);
+}
+
+#[test]
+fn reassembles_every_split_of_the_paste_end_marker() {
+    for split in 1..BRACKETED_PASTE_END.len() {
+        let mut h = H::default_test();
+        h.input("\x1b[200~hello");
+        h.input(&BRACKETED_PASTE_END[..split]);
+        h.input(&BRACKETED_PASTE_END[split..]);
+        h.input("z");
+        assert_eq!(h.paste, ["hello"], "split at {split}");
+        assert_eq!(h.data, ["z"], "split at {split}");
+    }
+}
+
+#[test]
+fn keeps_a_false_end_marker_prefix_in_the_pasted_text() {
+    let mut h = H::default_test();
+    h.input("\x1b[200~hello\x1b[");
+    h.input("20");
+    h.input("xworld\x1b[201~");
+    assert_eq!(h.paste, ["hello\x1b[20xworld"]);
+    assert!(h.data.is_empty());
+}
+
+#[test]
+fn discards_an_incomplete_paste_after_its_idle_deadline() {
+    let mut h = H::default_test();
+    h.input("\x1b[200~unfinished");
+    h.advance(PASTE_IDLE_MS);
+    h.input("z");
+    assert!(h.paste.is_empty());
+    assert_eq!(h.data, ["z"]);
+}
+
+#[test]
+fn expires_a_paste_before_a_late_read_even_if_the_timer_has_not_fired() {
+    let mut h = H::default_test();
+    h.input("\x1b[200~unfinished");
+    h.clock.0.store(PASTE_IDLE_MS, Ordering::SeqCst);
+    h.input("z");
+    assert!(h.paste.is_empty());
+    assert_eq!(h.data, ["z"]);
+}
+
+#[test]
+fn paste_input_extends_the_idle_deadline() {
+    let mut h = H::default_test();
+    h.input("\x1b[200~a");
+    h.advance(PASTE_IDLE_MS - 1);
+    h.input("b");
+    h.advance(PASTE_IDLE_MS - 1);
+    h.input("\x1b[201~");
+    assert_eq!(h.paste, ["ab"]);
+}
+
+#[test]
+fn incomplete_utf8_bytes_extend_the_paste_idle_deadline() {
+    let mut h = H::default_test();
+    h.input("\x1b[200~");
+    h.advance(PASTE_IDLE_MS - 1);
+    h.input(&[0xf0_u8][..]);
+    h.advance(PASTE_IDLE_MS - 1);
+    h.input(&[0x9f_u8, 0x98, 0x80][..]);
+    h.input("\x1b[201~");
+    assert_eq!(h.paste, ["😀"]);
+}
+
+#[test]
+fn discards_an_oversized_paste_until_its_split_end_marker() {
+    let mut h = H::default_test();
+    h.input("\x1b[200~");
+    h.input("x".repeat(MAX_PASTE_BYTES).as_str());
+    h.input("y\x1b[20");
+    h.input("1~z");
+    assert!(h.paste.is_empty());
+    assert_eq!(h.data, ["z"]);
+}
+
+#[test]
+fn accepts_a_paste_exactly_at_the_size_limit() {
+    let mut h = H::default_test();
+    let content = "x".repeat(MAX_PASTE_BYTES);
+    h.input("\x1b[200~");
+    h.input(content.as_str());
+    h.input("\x1b[201~");
+    assert_eq!(h.paste, [content]);
+    assert!(h.data.is_empty());
 }
 
 #[test]

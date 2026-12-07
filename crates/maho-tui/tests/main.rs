@@ -19,6 +19,9 @@ pub mod markdown_golden;
 pub mod mouse_input_tests;
 #[path = "select_list_tests.rs"]
 pub mod select_list_tests;
+#[cfg(target_os = "linux")]
+#[path = "terminal_pty.rs"]
+pub mod terminal_pty;
 #[path = "tui_lifecycle_tests.rs"]
 pub mod tui_lifecycle_tests;
 #[path = "tui_main_screen_mouse.rs"]
