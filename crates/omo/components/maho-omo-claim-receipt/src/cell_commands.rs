@@ -163,23 +163,23 @@ fn list_words(list: &str) -> Vec<String> {
 // element is itself a command line (`for c in ["bun test x", "tsgo"]: sh(c)`) every element is a
 // command line, and a [name, command] pair (`["typecheck", "bun run typecheck"]`) contributes its
 // command; a message argument inside an argv is never read.
-fn list_kinds(list: &str, nested_pair: bool) -> Vec<CellCheckKind> {
+fn list_lines(list: &str, nested_pair: bool) -> Vec<String> {
     let words = list_words(list);
     let first = words.first().cloned().unwrap_or_default();
     let second = words.get(1).cloned().unwrap_or_default();
     if first.chars().any(char::is_whitespace) {
-        return words.iter().flat_map(|word| check_kinds(word)).collect();
+        return words;
     }
     let quoted: Vec<String> = words.iter().map(|word| shell_quote(word)).collect();
-    let mut kinds = check_kinds(&quoted.join(" "));
+    let argv = quoted.join(" ");
     if nested_pair
         && words.len() == 2
         && WORD_CHARS.is_match(&first)
         && second.chars().any(char::is_whitespace)
     {
-        kinds.extend(check_kinds(&second));
+        return vec![argv, second];
     }
-    kinds
+    vec![argv]
 }
 
 fn found(kinds: &mut Vec<CellCheckKind>, offset: &mut i64, at: usize, more: &[CellCheckKind]) {
@@ -197,23 +197,31 @@ fn found(kinds: &mut Vec<CellCheckKind>, offset: &mut i64, at: usize, more: &[Ce
     }
 }
 
+/// One command line (or the argv lines of one list) found in the cell code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellCommandLines {
+    /// Offset in the cell code of the literal (or list) the lines came from.
+    pub at: usize,
+    pub lines: Vec<String>,
+}
+
+/// `cellCommandLines`: shell command lines written inside eval cell code. Only string literals in
+/// command positions (see [`COMMAND_CONTEXT`]) are read as command lines, so prints, file
+/// contents, asserts, labels and any unknown position never count.
 #[must_use]
-pub fn cell_invoked_kinds(code: &str) -> CellInvokedKinds {
-    let mut kinds: Vec<CellCheckKind> = Vec::new();
-    let mut offset: i64 = -1;
+pub fn cell_command_lines(code: &str) -> Vec<CellCommandLines> {
+    let mut found: Vec<CellCommandLines> = Vec::new();
     let mut in_lists: Vec<(usize, usize)> = Vec::new();
-    for found_list in LIST_OF_STRINGS.find_iter(code) {
-        in_lists.push((found_list.start(), found_list.end()));
-        if is_command_list(code, found_list.start()) {
-            found(
-                &mut kinds,
-                &mut offset,
-                found_list.start(),
-                &list_kinds(
-                    found_list.as_str(),
-                    NESTED_PAIR.is_match(before(code, found_list.start())),
+    for list in LIST_OF_STRINGS.find_iter(code) {
+        in_lists.push((list.start(), list.end()));
+        if is_command_list(code, list.start()) {
+            found.push(CellCommandLines {
+                at: list.start(),
+                lines: list_lines(
+                    list.as_str(),
+                    NESTED_PAIR.is_match(before(code, list.start())),
                 ),
-            );
+            });
         }
     }
     for literal in STRING_LITERAL.find_iter(code) {
@@ -224,13 +232,26 @@ pub fn cell_invoked_kinds(code: &str) -> CellInvokedKinds {
             continue;
         }
         if is_command(code, literal.start()) {
-            found(
-                &mut kinds,
-                &mut offset,
-                literal.start(),
-                &check_kinds(&unquote(literal.as_str())),
-            );
+            found.push(CellCommandLines {
+                at: literal.start(),
+                lines: vec![unquote(literal.as_str())],
+            });
         }
+    }
+    found
+}
+
+#[must_use]
+pub fn cell_invoked_kinds(code: &str) -> CellInvokedKinds {
+    let mut kinds: Vec<CellCheckKind> = Vec::new();
+    let mut offset: i64 = -1;
+    for entry in cell_command_lines(code) {
+        let more: Vec<CellCheckKind> = entry
+            .lines
+            .iter()
+            .flat_map(|line| check_kinds(line))
+            .collect();
+        found(&mut kinds, &mut offset, entry.at, &more);
     }
     CellInvokedKinds { kinds, offset }
 }

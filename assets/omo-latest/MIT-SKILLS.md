@@ -53,7 +53,13 @@ Written by implementers who were given only a functional spec and the MIT base
 
 ## Still SUL-1.0
 
-No whole skill under `assets/omo-latest/skills` is SUL-1.0. One subtree is: `frontend/scripts/detect/**` and `frontend/references/perfection/detect.md` (the detect SDK) are copied unchanged from oh-my-openagent v5.1.52 (`354bcf9fc4`) and stay SUL-1.0 (`frontend/scripts/detect/LICENSE.md`, `frontend/ATTRIBUTION.md` section 7). The MIT profile (`package-native --mit`) stages no skills, so they never ship there. Out of scope
+`github` (2026-12-07) is SUL-1.0 in full: `skills/github/**` is a byte-exact copy of omo
+`f266518aa656bc0cd2ba5bf1bcfa2a673f36d94` (v5.1.101) `packages/shared-skills/skills/github`,
+filtered by `skill-source-filter.mjs` (drops `.npmignore`, `*.test.ts` and test directories).
+It is not a clean-room rewrite and carries no MIT base; its per-file source fields in
+`manifest.json` record the upstream revision and license.
+
+No whole skill under `assets/omo-latest/skills` is SUL-1.0 apart from `github`. One subtree is: `frontend/scripts/detect/**` and `frontend/references/perfection/detect.md` (the detect SDK) are copied unchanged from oh-my-openagent v5.1.52 (`354bcf9fc4`) and stay SUL-1.0 (`frontend/scripts/detect/LICENSE.md`, `frontend/ATTRIBUTION.md` section 7). The MIT profile (`package-native --mit`) stages no skills, so they never ship there. Out of scope
 for this file: the runtime crates under `crates/omo/**` (for example
 `maho-omo-skill-pointers`,
 `maho-omo-onboarding`, `maho-omo-init-deep-advisor`) remain
