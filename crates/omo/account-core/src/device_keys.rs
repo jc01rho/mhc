@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/device-keys.ts`: device signing and sealing key generation.
+
 use aws_lc_rs::{
     agreement,
     rand::{SecureRandom, SystemRandom},
