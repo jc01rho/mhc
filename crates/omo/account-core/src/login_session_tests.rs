@@ -16,7 +16,7 @@ fn counting_listener(runs: Arc<AtomicUsize>) -> impl FnOnce() + Send + 'static {
 fn an_abort_runs_each_listener_once() {
     let signal = AbortSignal::new();
     let runs = Arc::new(AtomicUsize::new(0));
-    signal.on_abort(counting_listener(Arc::clone(&runs)));
+    let _registration = signal.on_abort(counting_listener(Arc::clone(&runs)));
     assert!(!signal.is_aborted());
     signal.abort();
     signal.abort();
@@ -29,8 +29,19 @@ fn a_listener_added_after_the_abort_runs_at_once() {
     let signal = AbortSignal::new();
     signal.abort();
     let runs = Arc::new(AtomicUsize::new(0));
-    signal.on_abort(counting_listener(Arc::clone(&runs)));
+    let _registration = signal.on_abort(counting_listener(Arc::clone(&runs)));
     assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_dropped_registration_removes_its_listener() {
+    let signal = AbortSignal::new();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let registration = signal.on_abort(counting_listener(Arc::clone(&runs)));
+    drop(registration);
+    assert!(lock(&signal.state.listeners).is_empty());
+    signal.abort();
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -66,6 +77,13 @@ fn a_gate_that_stays_closed_times_out() {
 #[test]
 fn a_sleep_completes_when_its_time_is_up() {
     assert!(block_on(abortable_sleep(1, None)).is_ok());
+}
+
+#[test]
+fn a_finished_sleep_leaves_no_listener_on_the_signal() {
+    let signal = AbortSignal::new();
+    assert!(block_on(abortable_sleep(1, Some(signal.clone()))).is_ok());
+    assert!(lock(&signal.state.listeners).is_empty());
 }
 
 #[test]
