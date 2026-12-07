@@ -51,6 +51,23 @@ fn guard_path(lock: &Path) -> PathBuf {
     PathBuf::from(format!("{}.guard", lock.display()))
 }
 
+fn operation_lock(path: &Path, wait: bool) -> io::Result<std::fs::File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".mutex");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)?;
+    if wait {
+        file.lock()?;
+    } else {
+        file.try_lock().map_err(io::Error::from)?;
+    }
+    Ok(file)
+}
+
 fn reclaimable(text: &str, env: &MigrationEnv, lease_ms: i64) -> bool {
     let Some(record) = LockRecord::parse(text) else {
         return true;
@@ -109,6 +126,11 @@ pub fn acquire(lock: &Path, env: &MigrationEnv) -> io::Result<Option<HeldLock>> 
     if let Some(parent) = lock.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let _operation = match operation_lock(lock, false) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        Err(error) => return Err(error),
+    };
     for _ in 0..ATTEMPTS {
         let content = LockRecord {
             lease_expires_at: (env.now_ms)() + env.lease_ms,
@@ -141,6 +163,7 @@ pub fn acquire(lock: &Path, env: &MigrationEnv) -> io::Result<Option<HeldLock>> 
 impl HeldLock {
     /// Extends the lease (before each file operation).
     pub fn renew(&mut self, env: &MigrationEnv) -> io::Result<()> {
+        let _operation = operation_lock(&self.path, true)?;
         let current = std::fs::read_to_string(&self.path)?;
         if current != self.content {
             return Err(io::Error::other(
@@ -163,6 +186,104 @@ impl HeldLock {
 
 impl Drop for HeldLock {
     fn drop(&mut self) {
-        let _ = remove_if_content(&self.path, &self.content);
+        if let Err(error) = operation_lock(&self.path, true)
+            .and_then(|_operation| remove_if_content(&self.path, &self.content).map(|_| ()))
+        {
+            eprintln!(
+                "cannot release migration lock {}: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn env_at(now: i64, pid: i64) -> MigrationEnv {
+        MigrationEnv {
+            now_ms: Arc::new(move || now),
+            pid,
+            is_alive: Arc::new(|_| false),
+            ..MigrationEnv::default()
+        }
+    }
+
+    #[test]
+    fn operation_lock_rejects_competing_acquisition() {
+        let root = tempfile::tempdir().expect("temp");
+        let path = root.path().join("migration.lock");
+        let operation = operation_lock(&path, true).expect("operation lock");
+        assert!(
+            acquire(&path, &env_at(1_000, 1))
+                .expect("acquire")
+                .is_none()
+        );
+        assert!(!path.exists());
+        drop(operation);
+        assert!(
+            acquire(&path, &env_at(1_000, 1))
+                .expect("acquire")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn renewal_excludes_reentrant_reclamation() {
+        let root = tempfile::tempdir().expect("temp");
+        let path = root.path().join("migration.lock");
+        let mut held = acquire(&path, &env_at(1_000, 1))
+            .expect("acquire")
+            .expect("held");
+        let observed = Arc::new(Mutex::new(None));
+        let result = Arc::clone(&observed);
+        let worker = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&worker);
+        let other_path = path.clone();
+        let renewal = MigrationEnv {
+            now_ms: Arc::new(move || {
+                let path = other_path.clone();
+                let (sent, received) = std::sync::mpsc::channel();
+                let competing = std::thread::spawn(move || {
+                    let competitor = acquire(&path, &env_at(100_000, 2)).expect("compete");
+                    sent.send(competitor.is_some()).expect("report competitor");
+                });
+                *result.lock().expect("result") =
+                    received.recv_timeout(Duration::from_secs(5)).ok();
+                *worker_slot.lock().expect("worker") = Some(competing);
+                100_000
+            }),
+            ..env_at(100_000, 1)
+        };
+
+        held.renew(&renewal).expect("renew");
+        worker
+            .lock()
+            .expect("worker")
+            .take()
+            .expect("competitor started")
+            .join()
+            .expect("competitor finished");
+        assert_eq!(*observed.lock().expect("result"), Some(false));
+        let current = std::fs::read_to_string(&path).expect("current lease");
+        assert_eq!(LockRecord::parse(&current).expect("record").pid, 1);
+    }
+
+    #[test]
+    fn release_preserves_lease_when_operation_lock_fails() {
+        let root = tempfile::tempdir().expect("temp");
+        let path = root.path().join("migration.lock");
+        let held = acquire(&path, &env_at(1_000, 1))
+            .expect("acquire")
+            .expect("held");
+        let original = std::fs::read_to_string(&path).expect("lease");
+        let mutex = root.path().join("migration.lock.mutex");
+        std::fs::remove_file(&mutex).expect("remove mutex");
+        std::fs::create_dir(&mutex).expect("block mutex");
+
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&path).expect("lease"), original);
     }
 }

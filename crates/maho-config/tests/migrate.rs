@@ -190,6 +190,61 @@ fn live_lock_reports_locked_and_writes_nothing() {
 }
 
 #[test]
+fn operation_lock_contention_prevents_migration_until_released() {
+    let t = Tree::new();
+    let original = r#"{"categories": {"quick": {"model": "a/b", "fallback_models": ["c/d"]}}}"#;
+    let path = t.write("home/.omo/omo.jsonc", original);
+    let mutex = t.home.join(".omo/.migration.lock.mutex");
+    let operation = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(mutex)
+        .expect("operation lock file");
+    operation.lock().expect("operation lock");
+
+    let blocked = run(&t, &t.home, process());
+    assert!(
+        blocked
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("already running")),
+        "{blocked:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), original);
+    assert!(!t.home.join(".omo/.migration-journal.json").exists());
+
+    drop(operation);
+    let completed = run(&t, &t.home, process());
+    assert_eq!(completed.error, None, "{completed:?}");
+    assert_eq!(
+        read(&path)["categories"]["quick"],
+        json!({"models": ["a/b", "c/d"]})
+    );
+}
+
+#[test]
+fn operation_lock_error_does_not_modify_configuration() {
+    let t = Tree::new();
+    let original = r#"{"categories": {"quick": {"model": "a/b", "fallback_models": ["c/d"]}}}"#;
+    let path = t.write("home/.omo/omo.jsonc", original);
+    t.mkdir("home/.omo/.migration.lock.mutex");
+
+    let result = run(&t, &t.home, process());
+    assert!(
+        result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("cannot take the migration lock")),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), original);
+    assert!(!t.home.join(".omo/.migration.lock").exists());
+    assert!(!t.home.join(".omo/.migration-journal.json").exists());
+}
+
+#[test]
 fn stale_lock_of_a_dead_process_is_reclaimed() {
     let t = Tree::new();
     let path = t.write(
