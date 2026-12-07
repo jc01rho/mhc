@@ -16,7 +16,9 @@ const X25519_PKCS8_PREFIX: &[u8] = &[
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
 ];
 
-#[derive(Clone, PartialEq, Eq)]
+/// The pair a device registers. Deliberately not `Clone` or `PartialEq`: the private half would
+/// be duplicated in memory and compared in variable time. The secrets still live in `String`s
+/// because the wire contract carries them as base64 text.
 pub struct DeviceKeys {
     pub public: DevicePublicKeys,
     pub private: DevicePrivateKeys,
@@ -28,13 +30,14 @@ pub struct DevicePublicKeys {
     pub sealing_key: String,
 }
 
-#[derive(Clone, PartialEq, Eq)]
 pub struct DevicePrivateKeys {
     pub signing_private_key: String,
     pub sealing_private_key: String,
 }
 
 pub fn generate_device_keys() -> Result<DeviceKeys, SignInError> {
+    // Upstream `throw new SignInError("Unable to generate device keys.")` leaves `retryable` at
+    // its default, `false`.
     let error = || SignInError::new("Unable to generate device keys.", false);
     let rng = SystemRandom::new();
     let signing_der = Ed25519KeyPair::generate_pkcs8v1(&rng).map_err(|_| error())?;

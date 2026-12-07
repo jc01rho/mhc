@@ -12,7 +12,7 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
-use crate::protocol::Platform;
+use crate::protocol::{Platform, SignInError};
 
 const MINT_DOMAIN: &str = "omo-device-invite-mint/v1";
 const REDEEM_DOMAIN: &str = "omo-device-invite-redeem/v1";
@@ -172,8 +172,14 @@ pub fn new_jti() -> Result<String, getrandom::Error> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-/// Sign UTF-8 text using an Ed25519 PKCS#8 DER key encoded as standard base64.
-pub fn sign_with_device_key(private_key_pkcs8: &str, text: &str) -> Result<String, String> {
+/// Sign UTF-8 text with an Ed25519 PKCS#8 key held as standard base64, answering unpadded
+/// base64url.
+///
+/// The decoder mirrors `Buffer.from(key, "base64")`: it accepts the url-safe alphabet, skips any
+/// byte outside it, stops at the first `=`, and drops one trailing character when the surviving
+/// length leaves a single-byte remainder. A key that does not name this curve is refused.
+pub fn sign_with_device_key(private_key_pkcs8: &str, text: &str) -> Result<String, SignInError> {
+    let refusal = || SignInError::new("invalid device signing key", false);
     let mut encoded: String = private_key_pkcs8
         .bytes()
         .take_while(|&byte| byte != b'=')
@@ -193,11 +199,8 @@ pub fn sign_with_device_key(private_key_pkcs8: &str, text: &str) -> Result<Strin
             .with_decode_padding_mode(DecodePaddingMode::Indifferent)
             .with_decode_allow_trailing_bits(true),
     );
-    let der = decoder
-        .decode(encoded)
-        .map_err(|_| "invalid device signing key".to_string())?;
-    let key =
-        Ed25519KeyPair::from_pkcs8(&der).map_err(|_| "invalid device signing key".to_string())?;
+    let der = decoder.decode(encoded).map_err(|_| refusal())?;
+    let key = Ed25519KeyPair::from_pkcs8(&der).map_err(|_| refusal())?;
     Ok(URL_SAFE_NO_PAD.encode(key.sign(text.as_bytes()).as_ref()))
 }
 
