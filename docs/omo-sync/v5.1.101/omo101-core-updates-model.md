@@ -10,7 +10,7 @@
 | `src/model-capabilities-snapshot-merge.ts` | ported: `crates/omo/model-core/src/model_capabilities_snapshot_merge.rs`가 snapshot 병합과 변경 목록을 반환한다. |
 | `src/model-capabilities/get-model-capabilities.ts` | ported: `crates/omo/model-core/src/model_capabilities/get_model_capabilities.rs`가 context 한도와 registry 사실을 반영한다. |
 | `src/model-capabilities/index.ts` | ported: `crates/omo/model-core/src/model_capabilities/mod.rs`와 `crates/omo/model-core/src/lib.rs`가 관련 타입을 공개한다. |
-| `src/model-capabilities/registry-model-source.ts` | ported: `crates/omo/model-core/src/model_capabilities/registry_model_source.rs`가 각 registry 필드와 진단 출처를 우선 적용한다. 빈 thinking 목록은 기존 variants를 지운다. |
+| `src/model-capabilities/registry-model-source.ts` | ported: `crates/omo/model-core/src/model_capabilities/registry_model_source.rs`가 각 registry 필드와 진단 출처를 우선 적용한다. 빈 thinking 목록은 기존 variants를 지운다. 소비자 연결: memory-core 트랙. |
 | `src/model-capabilities/types.ts` | ported: `crates/omo/model-core/src/model_capabilities/types.rs`에 registry 입력, context 한도와 출처 타입을 추가한다. |
 | `src/model-error-classifier.test.ts` | ported: `crates/omo/model-core/tests/parity/model_error_classifier.rs`에서 일반 API 오류의 인증 실패와 중단 오류 우선순위를 검사한다. |
 | `src/model-error-classifier.ts` | ported: `crates/omo/model-core/src/model_error_classifier.rs`가 인증 실패와 만료된 OAuth 세션을 fallback 대상으로 분류한다. 단순 401은 그대로 제외한다. |
