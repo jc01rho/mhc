@@ -1,9 +1,7 @@
 //! Sticky space resolution, persisted only in the memory repository's local git config.
+//! Source: packages/memory-core/src/sync/space/space.ts.
 use super::{SpaceError, binding::*};
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::{Path, PathBuf};
 
 pub const SYNC_BINDING_CONFIG_KEY: &str = "omo.sync.binding";
 pub const SYNC_SPACE_CONFIG_KEY: &str = "omo.sync.space";
@@ -89,6 +87,20 @@ impl SpaceConfigStore for GitSpaceConfig {
         Ok(())
     }
 }
+pub fn repo_has_commit(repo_dir: &Path) -> bool {
+    crate::git::exec::system_git_exec()
+        .run_in(
+            repo_dir,
+            &[
+                "--git-dir=.git",
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "HEAD^{commit}",
+            ],
+        )
+        .is_ok_and(|result| result.code == 0)
+}
 pub fn list_remotes(repo_dir: &Path) -> Result<Vec<Remote>, SpaceError> {
     let mut remotes: Vec<Remote> = Vec::new();
     for line in run_git(repo_dir, &["remote", "-v"])?
@@ -125,9 +137,6 @@ pub fn resolve_space_in_repo(
     )
 }
 fn run_git(dir: &Path, args: &[&str]) -> Result<Option<String>, SpaceError> {
-    let output = Command::new("git").arg("-C").arg(dir).args(args).output()?;
-    Ok(output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
+    let result = crate::git::exec::system_git_exec().run_in(dir, args)?;
+    Ok((result.code == 0).then_some(result.stdout))
 }
