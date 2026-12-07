@@ -17,6 +17,7 @@ pub mod device_invite_refusal;
 pub mod device_keys;
 pub mod device_name;
 pub mod keychain_helper;
+pub mod keyring;
 pub mod linux_store_route;
 pub mod listed_device;
 pub mod live_device;
