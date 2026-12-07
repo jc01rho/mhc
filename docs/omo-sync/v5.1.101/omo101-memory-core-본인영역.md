@@ -18,6 +18,6 @@
 
 ## 남은 연결과 검증
 
-- 복구 상태를 사용자에게 노출하려면 담당 경계 밖 엔진 또는 설정 화면에서 `recovery::membership::read_recovery_status`를 호출해야 한다. 현재 `RecoveryTransport`는 `Send + Sync`를 요구하지만 실제 계정 HTTP 클라이언트는 `Rc` 기반이고 운영용 복구 전송 구현이 없다. 호출부와 전송 어댑터를 함께 연결해야 한다.
+- 복구 상태를 사용자에게 노출하려면 담당 경계 밖 엔진 또는 설정 화면에서 `recovery::membership::read_recovery_status`를 호출하고 실제 계정 HTTP 전송을 연결해야 한다. `RecoveryTransport`의 일괄 `Send + Sync` 강제를 제거해 기존 `Rc` 기반 클라이언트를 구현체로 허용했다. 이 변경으로 `dyn RecoveryTransport`의 기존 자동 스레드 안전 보장은 약해지며 외부 git/path 소비자와 제품 연결은 아직 검증하지 않았다.
 - 제네시스 차단 장치 목록은 계정 담당이 `account::http`에 공용 타입과 디코더를 추가한 뒤 제네시스에서 재사용하는 순서로 조율 중이다. 전체 클라이언트 헤더 감사는 별도 작업이 필요하다.
 - 공용 Git 실행기와 줄 단위 갱신의 병합, 이 변경의 GitHub Actions 및 최종 검토 결과는 확인 전이다.
