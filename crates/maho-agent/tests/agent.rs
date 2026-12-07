@@ -2,6 +2,7 @@ use crate::support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use maho_agent::{
     Agent, AgentContinuationOptions, AgentMessage, AgentOptions, AgentPromptInput, AgentTool,
@@ -237,6 +238,62 @@ async fn prompt_while_streaming_panics() {
         outcome.is_err(),
         "a second prompt while streaming must panic"
     );
+}
+
+#[tokio::test]
+async fn cancelled_prompt_releases_run_and_aborts_signal() {
+    let run = hanging_run();
+    let agent = agent_with(run.stream_fn);
+    let runner = agent.clone();
+    let task = tokio::spawn(async move { runner.prompt(AgentPromptInput::text("first")).await });
+    tokio::time::timeout(Duration::from_secs(5), run.started)
+        .await
+        .expect("run start timed out")
+        .expect("run started");
+    let signal = agent.signal().expect("active signal");
+    task.abort();
+    let error = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("cancelled task timed out")
+        .expect_err("task was cancelled");
+    assert!(error.is_cancelled());
+    assert!(signal.aborted());
+    assert!(agent.signal().is_none());
+    assert!(!agent.state().is_streaming);
+    tokio::time::timeout(Duration::from_secs(5), agent.wait_for_idle())
+        .await
+        .expect("agent did not become idle");
+
+    agent.set_stream_function(unused_stream_fn());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        agent.prompt(AgentPromptInput::text("second")),
+    )
+    .await
+    .expect("agent was not reusable");
+}
+
+#[tokio::test]
+async fn panicking_prompt_releases_run_for_the_next_prompt() {
+    let stream: StreamFn = Arc::new(|_, _, _| panic!("provider panic"));
+    let agent = agent_with(stream);
+    let runner = agent.clone();
+    let task = tokio::spawn(async move { runner.prompt(AgentPromptInput::text("first")).await });
+    let error = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("panicking task timed out")
+        .expect_err("provider panic propagated");
+    assert!(error.is_panic());
+    assert!(agent.signal().is_none());
+    assert!(!agent.state().is_streaming);
+
+    agent.set_stream_function(unused_stream_fn());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        agent.prompt(AgentPromptInput::text("second")),
+    )
+    .await
+    .expect("agent was not reusable after panic");
 }
 
 #[tokio::test]

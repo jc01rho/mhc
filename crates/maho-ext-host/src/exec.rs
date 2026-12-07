@@ -2,6 +2,19 @@ use maho_ext_api::{ExecOptions, ExecResult};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::AsyncReadExt;
 
+const IDLE_GRACE: Duration = Duration::from_millis(250);
+const TERMINATE_GRACE: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        signal_group(self.0, nix::sys::signal::Signal::SIGKILL);
+    }
+}
+
 /// Win32 `CREATE_NO_WINDOW`.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -24,6 +37,8 @@ pub async fn exec_command(
     // senpi#3965 (senpi#6279): hide the console window for console-subsystem children on Windows.
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -35,13 +50,13 @@ pub async fn exec_command(
             };
         }
     };
+    let group = child.id();
+    #[cfg(unix)]
+    let mut group_guard = ProcessGroupGuard(group);
     let pre_aborted = options
         .signal
         .as_ref()
         .is_some_and(|signal| signal.is_aborted());
-    if pre_aborted {
-        terminate(&mut child);
-    }
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let mut out = Vec::new();
@@ -50,50 +65,65 @@ pub async fn exec_command(
     let mut err_buffer = [0; 8192];
     let mut status = None;
     let mut killed = pre_aborted;
-    let mut idle_deadline = None;
-    let mut kill_deadline =
-        pre_aborted.then(|| tokio::time::Instant::now() + Duration::from_secs(5));
+    let mut exit_drain_deadline = None;
+    let mut terminate_deadline = None;
     let timeout = options
         .timeout_ms
         .filter(|ms| *ms > 0)
         .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+    if pre_aborted {
+        terminate(&mut child, group);
+        terminate_deadline = Some(tokio::time::Instant::now() + TERMINATE_GRACE);
+    }
     loop {
         if status.is_some() && stdout.is_none() && stderr.is_none() {
             break;
         }
         tokio::select! {
-            result = child.wait(), if status.is_none() => {
+            result = child.wait(), if status.is_none() && !killed => {
                 status = Some(result.map(|status| status.code().unwrap_or(0)).unwrap_or(1));
-                idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                #[cfg(unix)]
+                { group_guard.0 = None; }
+                exit_drain_deadline = Some(tokio::time::Instant::now() + IDLE_GRACE);
             }
             result = async { stdout.as_mut().expect("open stdout").read(&mut out_buffer).await }, if stdout.is_some() => {
                 match result {
                     Ok(0) | Err(_) => stdout = None,
-                    Ok(count) => { out.extend_from_slice(&out_buffer[..count]); if status.is_some() { idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(250)); } }
+                    Ok(count) => out.extend_from_slice(&out_buffer[..count]),
                 }
             }
             result = async { stderr.as_mut().expect("open stderr").read(&mut err_buffer).await }, if stderr.is_some() => {
                 match result {
                     Ok(0) | Err(_) => stderr = None,
-                    Ok(count) => { err.extend_from_slice(&err_buffer[..count]); if status.is_some() { idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(250)); } }
+                    Ok(count) => err.extend_from_slice(&err_buffer[..count]),
                 }
             }
             () = async { options.signal.as_ref().expect("abort signal").cancelled().await }, if options.signal.is_some() && !killed => {
                 killed = true;
-                terminate(&mut child);
-                kill_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                terminate(&mut child, group);
+                terminate_deadline = Some(tokio::time::Instant::now() + TERMINATE_GRACE);
             }
             () = deadline(timeout), if timeout.is_some() && !killed => {
                 killed = true;
-                terminate(&mut child);
-                kill_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                terminate(&mut child, group);
+                terminate_deadline = Some(tokio::time::Instant::now() + TERMINATE_GRACE);
             }
-            () = deadline(kill_deadline), if kill_deadline.is_some() && status.is_none() => {
-                let _ = child.start_kill();
-                status = Some(child.wait().await.map(|status| status.code().unwrap_or(0)).unwrap_or(1));
-                idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+            () = deadline(terminate_deadline), if terminate_deadline.is_some() => {
+                kill_group(&mut child, group);
+                #[cfg(unix)]
+                { group_guard.0 = None; }
+                if status.is_none() {
+                    status = Some(
+                        tokio::time::timeout(TERMINATE_GRACE, child.wait())
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .map_or(1, |status| status.code().unwrap_or(0)),
+                    );
+                }
+                break;
             }
-            () = deadline(idle_deadline), if idle_deadline.is_some() => break,
+            () = deadline(exit_drain_deadline), if exit_drain_deadline.is_some() && terminate_deadline.is_none() => break,
         }
     }
     ExecResult {
@@ -109,16 +139,32 @@ async fn deadline(deadline: Option<tokio::time::Instant>) {
 }
 
 #[cfg(unix)]
-fn terminate(child: &mut tokio::process::Child) {
-    if let Some(id) = child.id() {
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(id as i32),
-            nix::sys::signal::Signal::SIGTERM,
-        );
-    }
+fn terminate(_child: &mut tokio::process::Child, group: Option<u32>) {
+    signal_group(group, nix::sys::signal::Signal::SIGTERM);
 }
 
 #[cfg(not(unix))]
-fn terminate(child: &mut tokio::process::Child) {
+fn terminate(child: &mut tokio::process::Child, _group: Option<u32>) {
     let _ = child.start_kill();
+}
+
+#[cfg(unix)]
+fn kill_group(child: &mut tokio::process::Child, group: Option<u32>) {
+    signal_group(group, nix::sys::signal::Signal::SIGKILL);
+    let _ = child.start_kill();
+}
+
+#[cfg(not(unix))]
+fn kill_group(child: &mut tokio::process::Child, _group: Option<u32>) {
+    let _ = child.start_kill();
+}
+
+#[cfg(unix)]
+fn signal_group(group: Option<u32>, signal: nix::sys::signal::Signal) {
+    if let Some(raw) = group.and_then(|id| i32::try_from(id).ok())
+        && let Err(error) = nix::sys::signal::kill(nix::unistd::Pid::from_raw(-raw), signal)
+        && error != nix::errno::Errno::ESRCH
+    {
+        eprintln!("failed to signal extension process group {raw}: {error}");
+    }
 }

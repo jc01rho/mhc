@@ -10,7 +10,8 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -51,13 +52,43 @@ struct State {
     next_subscriber: u64,
 }
 
+struct WriteRequest {
+    message: String,
+    deadline: Option<Instant>,
+    ack: Option<mpsc::Sender<io::Result<()>>>,
+}
+
+fn spawn_writer(mut writer: Writer) -> mpsc::Sender<WriteRequest> {
+    let (requests, queue) = mpsc::channel::<WriteRequest>();
+    let _ = std::thread::Builder::new()
+        .name("cdp-writer".into())
+        .spawn(move || {
+            while let Ok(request) = queue.recv() {
+                let result = if request
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "CDP write expired"))
+                } else {
+                    writer(&request.message)
+                };
+                if let Some(ack) = request.ack {
+                    let _ = ack.send(result);
+                }
+            }
+        });
+    requests
+}
+
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
-    writer: Mutex<Writer>,
+    writer: mpsc::Sender<WriteRequest>,
     next_id: AtomicU64,
     /// omowright dialog policy: `{ accept: true }` unless changed.
     accept_dialogs: Mutex<bool>,
+    owners: AtomicUsize,
+    shut_down: AtomicBool,
 }
 
 impl Shared {
@@ -65,9 +96,19 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self, message: &str) -> io::Result<()> {
-        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        writer(message)
+    fn write(
+        &self,
+        message: &str,
+        deadline: Option<Instant>,
+        ack: Option<mpsc::Sender<io::Result<()>>>,
+    ) -> io::Result<()> {
+        self.writer
+            .send(WriteRequest {
+                message: message.to_owned(),
+                deadline,
+                ack,
+            })
+            .map_err(|_| io::Error::other("the CDP writer stopped"))
     }
 
     fn handle(&self, raw: &str) {
@@ -105,7 +146,7 @@ impl Shared {
                 .unwrap_or_else(PoisonError::into_inner);
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let reply = json!({"id": id, "method": "Page.handleJavaScriptDialog", "params": {"accept": accept}, "sessionId": session});
-            let _ = self.write(&reply.to_string());
+            let _ = self.write(&reply.to_string(), None, None);
         }
         let mut state = self.lock();
         let seq = state.next_event_seq;
@@ -138,10 +179,28 @@ impl Shared {
 }
 
 /// A connected CDP client. Cloning shares the connection.
-#[derive(Clone)]
 pub struct CdpClient {
     shared: Arc<Shared>,
     timeout: Duration,
+}
+
+impl Clone for CdpClient {
+    fn clone(&self) -> Self {
+        self.shared.owners.fetch_add(1, Ordering::SeqCst);
+        Self {
+            shared: Arc::clone(&self.shared),
+            timeout: self.timeout,
+        }
+    }
+}
+
+impl Drop for CdpClient {
+    fn drop(&mut self) {
+        if self.shared.owners.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.shared.shut_down.store(true, Ordering::SeqCst);
+            self.shared.close("CDP client dropped".to_owned());
+        }
+    }
 }
 
 impl CdpClient {
@@ -150,23 +209,39 @@ impl CdpClient {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
-            writer: Mutex::new(writer),
+            writer: spawn_writer(writer),
             next_id: AtomicU64::new(1),
             accept_dialogs: Mutex::new(true),
+            owners: AtomicUsize::new(1),
+            shut_down: AtomicBool::new(false),
         });
-        let background = Arc::clone(&shared);
+        let background = Arc::downgrade(&shared);
         std::thread::Builder::new()
             .name("cdp-reader".into())
             .spawn(move || {
                 loop {
-                    match reader() {
-                        Ok(Some(message)) => background.handle(&message),
+                    let Some(shared) = background.upgrade() else {
+                        return;
+                    };
+                    if shared.shut_down.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    drop(shared);
+                    let result = reader();
+                    let Some(shared) = background.upgrade() else {
+                        return;
+                    };
+                    if shared.shut_down.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match result {
+                        Ok(Some(message)) => shared.handle(&message),
                         Ok(None) => {
-                            background.close("CDP connection closed by the browser".into());
+                            shared.close("CDP connection closed by the browser".into());
                             return;
                         }
                         Err(error) => {
-                            background.close(format!("CDP connection error: {error}"));
+                            shared.close(format!("CDP connection error: {error}"));
                             return;
                         }
                     }
@@ -227,17 +302,40 @@ impl CdpClient {
         if let Some(reason) = self.closed_reason() {
             return Err(reason);
         }
+        let deadline = Instant::now() + timeout;
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         let mut message = json!({"id": id, "method": method, "params": params});
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
         self.shared.lock().pending.insert(id, None);
-        if let Err(error) = self.shared.write(&message.to_string()) {
+        let (ack, written) = mpsc::channel();
+        if let Err(error) = self
+            .shared
+            .write(&message.to_string(), Some(deadline), Some(ack))
+        {
             self.shared.lock().pending.remove(&id);
             return Err(format!("CDP write failed ({method}): {error}"));
         }
-        let deadline = Instant::now() + timeout;
+        match written.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if error.kind() == io::ErrorKind::TimedOut => {
+                self.shared.lock().pending.remove(&id);
+                return Err(format!("CDP write timeout: {method}"));
+            }
+            Ok(Err(error)) => {
+                self.shared.lock().pending.remove(&id);
+                return Err(format!("CDP write failed ({method}): {error}"));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.shared.lock().pending.remove(&id);
+                return Err(format!("CDP write timeout: {method}"));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.shared.lock().pending.remove(&id);
+                return Err(format!("CDP write failed ({method}): the writer stopped"));
+            }
+        }
         let mut state = self.shared.lock();
         loop {
             if let Some(Some(_)) = state.pending.get(&id) {
@@ -487,6 +585,135 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|_| String::from("{}"));
         serde_json::from_str(&raw).unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn write_timeout_discards_expired_queued_commands() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let (incoming_tx, incoming_rx) = mpsc::channel::<Option<String>>();
+        let writer: Writer = Box::new(move |message| {
+            let value: Value = serde_json::from_str(message).map_err(io::Error::other)?;
+            if value["method"] == "first" {
+                entered_tx.send(()).map_err(io::Error::other)?;
+                release_rx.recv().map_err(io::Error::other)?;
+            }
+            sent_tx.send(message.to_owned()).map_err(io::Error::other)
+        });
+        let reader: Reader = Box::new(move || Ok(incoming_rx.recv().ok().flatten()));
+        let client = CdpClient::new(writer, reader);
+        let (first_tx, first_rx) = mpsc::channel();
+        let first = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                let _ = first_tx.send(client.send_with_timeout(
+                    "first",
+                    json!({}),
+                    None,
+                    Duration::from_secs(30),
+                ));
+            }
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first write started");
+
+        let (second_tx, second_rx) = mpsc::channel();
+        let second = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                let _ = second_tx.send(client.send_with_timeout(
+                    "second",
+                    json!({}),
+                    None,
+                    Duration::from_millis(100),
+                ));
+            }
+        });
+        let error = second_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second command did not return")
+            .expect_err("queued write must expire");
+        assert!(error.contains("write timeout"), "{error}");
+
+        release_tx.send(()).expect("release first write");
+        let first_request = sent_json(&sent_rx);
+        assert_eq!(first_request["method"], "first");
+        incoming_tx
+            .send(Some(
+                json!({"id": first_request["id"], "result": {}}).to_string(),
+            ))
+            .expect("reply to first command");
+        assert!(
+            first_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first command did not return")
+                .is_ok()
+        );
+
+        let (third_tx, third_rx) = mpsc::channel();
+        let third = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                let _ = third_tx.send(client.send_with_timeout(
+                    "third",
+                    json!({}),
+                    None,
+                    Duration::from_secs(5),
+                ));
+            }
+        });
+        let third_request = sent_json(&sent_rx);
+        assert_eq!(third_request["method"], "third");
+        incoming_tx
+            .send(Some(
+                json!({"id": third_request["id"], "result": {}}).to_string(),
+            ))
+            .expect("reply to third command");
+        assert!(
+            third_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("third command did not return")
+                .is_ok()
+        );
+        incoming_tx.send(None).expect("close reader");
+        assert!(first.join().is_ok());
+        assert!(second.join().is_ok());
+        assert!(third.join().is_ok());
+    }
+
+    #[test]
+    fn blocked_reader_does_not_keep_dropped_client_state_alive() {
+        struct DropNotice(mpsc::Sender<()>);
+        impl Drop for DropNotice {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let (incoming_tx, incoming_rx) = mpsc::channel::<Option<String>>();
+        let notice = DropNotice(dropped_tx);
+        let reader: Reader = Box::new(move || {
+            let _notice = &notice;
+            let _ = started_tx.send(());
+            Ok(incoming_rx.recv().ok().flatten())
+        });
+        let client = CdpClient::new(Box::new(|_| Ok(())), reader);
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader started");
+        let weak = Arc::downgrade(&client.shared);
+        drop(client);
+        assert!(weak.upgrade().is_none());
+        incoming_tx
+            .send(Some("{}".into()))
+            .expect("release blocked reader");
+        dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader did not stop after returning");
     }
 
     #[test]

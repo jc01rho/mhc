@@ -190,8 +190,6 @@ pub fn launch_args(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<String> {
     let mut args = vec![
-        "--no-sandbox".to_owned(),
-        "--disable-setuid-sandbox".to_owned(),
         "--disable-blink-features=AutomationControlled".to_owned(),
         "--hide-scrollbars".to_owned(),
         format!("--window-size={},{}", viewport.0, viewport.1),
@@ -326,5 +324,12 @@ mod tests {
             &no_env,
         );
         assert!(!headed.iter().any(|arg| arg.starts_with("--headless")));
+        for arguments in [&args, &headed] {
+            assert!(
+                !arguments
+                    .iter()
+                    .any(|arg| matches!(arg.as_str(), "--no-sandbox" | "--disable-setuid-sandbox"))
+            );
+        }
     }
 }
