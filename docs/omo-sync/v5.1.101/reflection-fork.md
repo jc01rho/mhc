@@ -50,10 +50,19 @@ The fork child enforces its limits when a tool call executes, so the cached pref
   and that variable are both present.
 - The guard refuses: effect and spawner tools (`apply_patch`, `task*`, `team_*`, `dag`, `workflow`,
   `workpool`, `computer`, `generate_image`, `lsp_rename`, `lsp_format`, `ast_grep_replace`); MCP tools
-  outside the read-only allowlist; `edit`/`write` outside the worktree (symlinks resolved, `.git`
-  excluded); `eval` code that starts a process without `tool.bash`; shell commands that run `gh`, a
-  `gh-*` helper, or any git subcommand except reads, `add` and `commit` aimed at the worktree. Commands
-  issued from an `eval` cell arrive as nested `bash` calls and are read the same way.
+  outside the read-only allowlist; `edit`/`write` outside the worktree (symlinks followed before `..`
+  applies, `.git` excluded case-insensitively); `eval` code that starts a process without `tool.bash`;
+  and shell text that runs `gh`, a `gh-*` helper, or any git subcommand except reads and `add`/`commit`.
+  Commands issued from an `eval` cell arrive as nested `bash` calls and are read the same way, as are
+  `bash_input` text and keys.
+- `add`/`commit` are allowed only when the effective directory is the worktree: the guard tracks `cd`,
+  `pushd`, `git -C` chains and `$MEMORY_DIR` per command, resets the tracked directory in subshells,
+  pipelines and after `)`, and treats an unknown directory (`cd -`, other variables) as outside.
+  A path merely mentioned in the text anchors nothing.
+- The shell reader unwraps `sh -c`/`eval` and command substitution inside double quotes (three levels
+  deep; deeper is refused), skips `env`/`sudo`/`timeout` options, drops redirection targets, here-strings
+  and here-document bodies, and refuses `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`/`GIT_INDEX_FILE`
+  assignments, `env -C`, git config other than `user.name`/`user.email`/`commit.gpgsign`, and `git ... --output`.
 - Reads stay open, so the fork can still inspect the parent context and the transcript payload.
 
 ## Limits
