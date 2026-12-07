@@ -62,6 +62,9 @@ unsafe fn enter_loop(loop_: *mut super::ffi::PwLoop) -> Result<LoopEntry, String
     // SAFETY: the caller provides PipeWire's live loop; these repr(C) prefixes
     // match pw_loop and spa_loop_control in the PipeWire 1.x headers.
     unsafe {
+        if loop_.is_null() {
+            return Err("PipeWire loop control is unavailable".to_owned());
+        }
         let control = (*loop_.cast::<LoopLayout>()).control;
         if control.is_null() || (*control).callbacks.funcs.is_null() {
             return Err("PipeWire loop control is unavailable".to_owned());

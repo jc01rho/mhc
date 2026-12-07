@@ -2,9 +2,11 @@
 //! child process with a stub `libpipewire-0.3.so.0` (built from
 //! `testdata/fake_pipewire.c`) on `LD_LIBRARY_PATH`, then drives the real
 //! `grab_frame` against it. The parent asserts the child exited successfully
-//! and that the fake's teardown log equals `SCXL`; the child asserts the
-//! mode-specific outcome. The child is always reaped by GNU `timeout`, so no
-//! test can wait unboundedly.
+//! and that the fake's log equals `SCXL`; the child asserts the mode-specific
+//! outcome. The fake models PipeWire 1.4.2's quit semantics and logs `H` when a
+//! stop would be lost and the real loop would hang, or `D` when loop entry and
+//! exit do not pair up, so either regression changes the log. The child is
+//! always reaped by GNU `timeout`, so no test can wait unboundedly.
 
 use std::env;
 use std::fs;
@@ -22,7 +24,8 @@ const MARKER: &str = "SENPI_PIPEWIRE_STREAM_FAKE_CHILD";
 /// Bounded deadline for the re-executed child (GNU timeout).
 const TIMEOUT: &str = "15s";
 
-/// Teardown log the fake PipeWire must write on quit.
+/// The fake's log for a capture with no lost stop, balanced loop entry, and
+/// teardown in order: stream, core, context, loop.
 const TEARDOWN_LOG: &str = "SCXL";
 
 /// Expected RGBA pixel for the frame/sync cases.
@@ -62,11 +65,17 @@ fn run_parent(mode: &str, test_name: &str) {
     let test_name = test_name
         .split_once("::")
         .map_or(test_name, |(_, name)| name);
+    let inherited = env::var_os("LD_LIBRARY_PATH");
+    let library_path = env::join_paths(
+        std::iter::once(tempdir.path().to_path_buf())
+            .chain(inherited.iter().flat_map(env::split_paths)),
+    )
+    .expect("join LD_LIBRARY_PATH for the fake pipewire child");
     let child = Command::new("timeout")
         .arg(TIMEOUT)
         .arg(env::current_exe().expect("locate test binary"))
         .args(["--exact", test_name, "--nocapture"])
-        .env("LD_LIBRARY_PATH", tempdir.path())
+        .env("LD_LIBRARY_PATH", library_path)
         .env("PW_FAKE_MODE", mode)
         .env("PW_FAKE_LOG", &log_out)
         .env(MARKER, "1")
@@ -98,7 +107,7 @@ fn run_parent(mode: &str, test_name: &str) {
         .unwrap_or_else(|error| panic!("read pipewire fake teardown log for mode {mode}: {error}"));
     assert_eq!(
         log, TEARDOWN_LOG,
-        "pipewire fake teardown log for mode {mode} must equal SCXL"
+        "pipewire fake log for mode {mode} must equal SCXL (H: a stop was lost and the real loop would hang; D: loop enter/leave did not pair)"
     );
 }
 
@@ -128,12 +137,12 @@ fn run_child(mode: &str) {
                 "frame pixel in {mode} mode"
             );
         }
-        "silent" => {
+        "silent" | "race" => {
             let error =
-                result.expect_err("grab_frame in silent mode should return a timeout error");
+                result.expect_err("grab_frame without a frame should return a timeout error");
             assert!(
                 error.contains("timeout"),
-                "silent mode should return a timeout error, got: {error}"
+                "{mode} mode should return a timeout error, got: {error}"
             );
         }
         other => panic!("unknown PW_FAKE_MODE {other:?}"),
@@ -161,5 +170,16 @@ fn stream_fake_silent_returns_timeout_error() {
     run_case(
         "silent",
         concat!(module_path!(), "::stream_fake_silent_returns_timeout_error"),
+    );
+}
+
+#[test]
+fn stream_fake_deadline_before_loop_start_still_stops_the_loop() {
+    run_case(
+        "race",
+        concat!(
+            module_path!(),
+            "::stream_fake_deadline_before_loop_start_still_stops_the_loop"
+        ),
     );
 }
