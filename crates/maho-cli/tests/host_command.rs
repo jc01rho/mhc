@@ -1,4 +1,88 @@
 use maho_cli::cli::host_command::*;
+
+#[test]
+fn drain_wait_accepts_numeric_forms_and_rejects_nonpositive_or_unsafe_values() {
+    for (text, expected) in [
+        (" 1e2 ", 100),
+        ("0x20", 32),
+        ("0o10", 8),
+        ("0b11", 3),
+        ("+3.0", 3),
+        ("9007199254740991", 9_007_199_254_740_991),
+    ] {
+        let args = ["stop", "--drain", "--wait-ms", text].map(str::to_owned);
+        assert_eq!(parse_host_args(&args).unwrap().wait_ms, Some(expected));
+    }
+    for text in ["0", "-1", "1.5", "0x+1", "9007199254740992", "Infinity"] {
+        let args = ["stop", "--drain", "--wait-ms", text].map(str::to_owned);
+        assert!(parse_host_args(&args).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn host_stop_cli_accepts_exponent_wait_and_rejects_zero() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("absent.sock");
+    for (wait, code) in [("1e2", 3), ("0", 2)] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"));
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", temp.path())
+            .env("MAHO_CODING_AGENT_DIR", temp.path().join("agent"))
+            .current_dir(temp.path())
+            .args(["host", "stop", "--drain", "--wait-ms", wait, "--socket"])
+            .arg(&socket);
+        #[cfg(windows)]
+        {
+            command.env("USERPROFILE", temp.path());
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", root);
+            }
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        if wait == "1e2" {
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["reason"], "unknown_owner");
+        }
+    }
+}
+
+#[test]
+fn launch_spec_rejects_unported_extensions_for_ensure_and_handoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = temp.path().join("spec.json");
+    std::fs::write(temp.path().join("arbitrary.ts"), "export default () => {};").unwrap();
+    std::fs::write(temp.path().join("pi-ast-grep.ts"), "").unwrap();
+    for subcommand in ["ensure", "handoff"] {
+        std::fs::write(
+            &spec,
+            r#"{"spec_version":1,"core":{"session_runtime":"worker","multi_session":true,"extensions":["arbitrary.ts"]}}"#,
+        )
+        .unwrap();
+        let args = [subcommand, "--launch-spec", spec.to_str().unwrap()].map(str::to_owned);
+        let parsed = parse_host_args(&args).unwrap();
+        let result =
+            maho_cli::cli::host_request::build_host_request(&parsed, "unused.sock", temp.path());
+        let Err(error) = result else {
+            panic!("an unported extension must not start a host");
+        };
+        assert_eq!(error.exit_code(), 1);
+        assert_eq!(error.payload()["reason"], "host_error");
+
+        std::fs::write(
+            &spec,
+            r#"{"spec_version":1,"core":{"session_runtime":"worker","multi_session":true,"extensions":["pi-ast-grep.ts"]}}"#,
+        )
+        .unwrap();
+        assert!(
+            maho_cli::cli::host_request::build_host_request(&parsed, "unused.sock", temp.path())
+                .is_ok()
+        );
+    }
+}
+
 #[test]
 fn host_options_parse_and_last_policy_wins() {
     let args = [

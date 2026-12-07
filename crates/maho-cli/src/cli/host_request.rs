@@ -70,7 +70,7 @@ fn platform() -> &'static str {
 pub fn resolve_launch_spec(
     spec_path: Option<&str>,
 ) -> Result<ResolvedHostLaunchSpec, HostCommandError> {
-    match spec_path {
+    let spec = match spec_path {
         None => Ok(ResolvedHostLaunchSpec {
             host_args: Vec::new(),
             policy: Default::default(),
@@ -82,7 +82,17 @@ pub fn resolve_launch_spec(
                 detail: error.detail,
             },
         ),
+    }?;
+    if let Some(path) = spec.host_args.chunks_exact(2).find_map(|pair| {
+        let [flag, path] = pair else { return None };
+        (flag == "--extension" && !super::user_extensions::is_native_extension_path(path))
+            .then_some(path)
+    }) {
+        return Err(HostCommandError::Host(format!(
+            "launch spec extension {path} has no native port; mhc cannot load arbitrary JavaScript or TypeScript extensions"
+        )));
     }
+    Ok(spec)
 }
 
 fn decision_policy(policy: &str) -> HostDecisionPolicy {

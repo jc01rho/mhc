@@ -661,10 +661,12 @@ impl WorkerSessionRegistry {
         Ok(())
     }
     pub fn list_sessions(&self, include_workers: bool) -> Vec<serde_json::Value> {
+        let now = crate::connection_handler::now_ms();
         lock(&self.state).entries.iter().filter(|(_,entry)|include_workers||entry.identity.kind!=maho_ext_api::SessionKind::Worker).map(|(handle,entry)|{
             let snapshot=entry.worker.snapshot();let state=snapshot.as_ref().map(|snapshot|&snapshot.state);
             let status=match entry.close.state{RpcSessionState::Opening=>"opening",RpcSessionState::Open=>"open",RpcSessionState::Closing|RpcSessionState::Quarantined=>"closing",RpcSessionState::Closed=>"closed"};
             let mut row=serde_json::json!({"sessionId":handle,"cwd":state.and_then(|state|state["cwd"].as_str()).unwrap_or(entry.cwd.as_str()),"status":status,"attachments":entry.close.attachments.max(0),"kind":if entry.identity.kind==maho_ext_api::SessionKind::Worker{"worker"}else{"interactive"},"tool_child":{"state":"none"}});
+            row["idleMs"]=(now-entry.last_command_at).max(0.0).into();
             // senpi: a worker isolate's session has no tool child of its own yet (senpi#3566 todo 4 serves the in-process host), so the row stays `none`.
             row["retain_on_disconnect"]=entry.close.retain_on_disconnect.into();
             if let Some(id)=state.and_then(|state|state["sessionId"].as_str()).map(str::to_owned).or_else(||entry.durable_session_id.clone()){row["durableSessionId"]=id.into();}
@@ -866,6 +868,14 @@ mod tests {
             attached.with_entry("rpc-1", |entry| entry.last_command_at),
             Some(9.)
         );
+    }
+    #[test]
+    fn worker_listing_clamps_future_activity_to_zero_idle_time() {
+        let registry = registry_with_entry(RpcSessionState::Open, 0);
+        registry
+            .get_for_command("rpc-1", "prompt", f64::MAX)
+            .unwrap();
+        assert_eq!(registry.list_sessions(false)[0]["idleMs"], 0.0);
     }
     // senpi `attachSession`: only an open entry takes a live attach, and joining a parked one is reported.
     #[test]

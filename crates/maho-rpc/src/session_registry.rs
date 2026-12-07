@@ -595,9 +595,11 @@ impl RpcSessionRegistry {
         self.settle_open(handle, false);
     }
     pub fn list_sessions(&self, include_workers: bool) -> Vec<serde_json::Value> {
+        let now = crate::connection_handler::now_ms();
         self.entries.iter().filter(|(_,entry)|!entry.speculative&&entry.close.state!=RpcSessionState::Quarantined&&(include_workers||entry.identity.kind!=maho_ext_api::SessionKind::Worker)).map(|(handle,entry)|{
             let status=match entry.close.state{RpcSessionState::Opening=>"opening",RpcSessionState::Open=>"open",RpcSessionState::Closing=>"closing",RpcSessionState::Quarantined=>"quarantined",RpcSessionState::Closed=>"closed"};
             let mut row=serde_json::json!({"sessionId":handle,"cwd":entry.runtime.as_ref().map_or_else(||entry.profile.runtime.cwd.clone(),|runtime|runtime.session().cwd()),"status":status,"attachments":entry.close.attachments,"kind":if entry.identity.kind==maho_ext_api::SessionKind::Worker{"worker"}else{"interactive"},"tool_child":entry.runtime.as_ref().and_then(|runtime|serde_json::to_value(runtime.session().tool_child_row()).ok()).unwrap_or_else(||serde_json::json!({"state":"none"}))});
+            row["idleMs"]=(now-entry.last_command_at).max(0.0).into();
             row["retain_on_disconnect"]=entry.close.retain_on_disconnect.into();
             if let Some(id)=&entry.durable_session_id{row["durableSessionId"]=id.clone().into();}
             if let Some(path)=&entry.session_path{row["sessionPath"]=path.clone().into();}
@@ -915,6 +917,14 @@ mod tests {
         let mut attached = registry_with(RpcSessionState::Open, 1);
         attached.get_for_command("rpc-1", "get_state", 7.).unwrap();
         assert_eq!(attached.get("rpc-1").unwrap().last_command_at, 7.);
+    }
+    #[test]
+    fn session_listing_clamps_future_activity_to_zero_idle_time() {
+        let mut registry = registry_with(RpcSessionState::Open, 0);
+        registry
+            .get_for_command("rpc-1", "prompt", f64::MAX)
+            .unwrap();
+        assert_eq!(registry.list_sessions(false)[0]["idleMs"], 0.0);
     }
     // senpi `attachSession`: only an open entry is joined; a parked one reports its runtime for the resume.
     #[test]
