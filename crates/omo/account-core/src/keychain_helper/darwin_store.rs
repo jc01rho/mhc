@@ -5,7 +5,6 @@
 //! before the lock); recovery runs at the start of every section, migration only from the section
 //! that read a value the helper does not own yet.
 
-use super::access::HelperAccess;
 use super::client::{HelperCall, HelperError, HelperLease, HelperReply, HelperVerb};
 use super::darwin_read::{
     ACL_DENIAL_MESSAGE, DarwinReadDeps, HelperReadError, ReadFailure, ReadResult,

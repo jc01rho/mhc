@@ -303,6 +303,7 @@ pub fn create_darwin_backend(options: &DarwinBackendOptions) -> DarwinBackend {
     let delete_service = service.clone();
     let delete_account = account.clone();
     let delete_secrets = secrets.clone();
+    let prompt_account = account.clone();
     let notice = options.notice.clone();
     let deps = DarwinStoreDeps {
         read: DarwinReadDeps {
@@ -320,7 +321,10 @@ pub fn create_darwin_backend(options: &DarwinBackendOptions) -> DarwinBackend {
                 .clone()
                 .unwrap_or_else(|| process_approval_cache().clone()),
             take_prompt_lock: Box::new(move || {
-                prompt_lock_at(&prompt_lock_path(&home, &account), &PromptLockHooks::none())
+                prompt_lock_at(
+                    &prompt_lock_path(&home, &prompt_account),
+                    &PromptLockHooks::none(),
+                )
             }),
             hand_off: options.hand_off.as_ref().map(|hand_off| {
                 let hand_off = hand_off.clone();
