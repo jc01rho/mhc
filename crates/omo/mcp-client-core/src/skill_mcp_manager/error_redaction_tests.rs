@@ -49,3 +49,22 @@ fn removes_short_header_and_query_credentials_from_errors() {
         assert!(!redact_error(message).contains(secret));
     }
 }
+
+#[test]
+fn removes_bearer_jwts_dashed_keys_and_every_query_secret() {
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c2lnbmF0dXJlLXZhbHVl";
+    let dashed = "sk-proj-abcdefghij_klmnopqrstuv";
+    let message = format!(
+        "request failed: bearer {jwt}; key {dashed}; https://example.test/mcp?api_key=abcdefghijklmnop&token=short"
+    );
+    let redacted = redact_error(&message);
+    for secret in [
+        "eyJzdWIiOiJzeW50aGV0aWMifQ",
+        "c2lnbmF0dXJlLXZhbHVl",
+        "abcdefghij_klmnopqrstuv",
+        "abcdefghijklmnop",
+        "token=short",
+    ] {
+        assert!(!redacted.contains(secret), "{secret} leaked");
+    }
+}

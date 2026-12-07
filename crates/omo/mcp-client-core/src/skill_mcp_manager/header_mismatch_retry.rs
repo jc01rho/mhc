@@ -22,6 +22,13 @@ fn remote_code(error: &McpError) -> Option<i64> {
         .or_else(|| cause.get("remoteCode").and_then(Value::as_i64))
 }
 
+fn aborted(call: &Call<'_>) -> bool {
+    call.options
+        .signal
+        .as_ref()
+        .is_some_and(maho_ext_api::AbortSignal::is_aborted)
+}
+
 pub(super) async fn retry(call: Call<'_>, mismatch: McpError) -> Result<Value, McpError> {
     if remote_code(&mismatch) != Some(HEADER_MISMATCH) {
         return Err(mismatch);
@@ -30,7 +37,8 @@ pub(super) async fn retry(call: Call<'_>, mismatch: McpError) -> Result<Value, M
         return Err(mismatch);
     };
 
-    let mut cursor = None;
+    let mut cursor: Option<String> = None;
+    let mut seen = std::collections::BTreeSet::new();
     let mut found = false;
     for _ in 0..100 {
         let params = cursor
@@ -43,6 +51,7 @@ pub(super) async fn retry(call: Call<'_>, mismatch: McpError) -> Result<Value, M
             .await
         {
             Ok(page) => page,
+            Err(error) if aborted(&call) => return Err(error),
             Err(error) => {
                 eprintln!(
                     "MCP catalog refresh failed: {}",
@@ -54,7 +63,10 @@ pub(super) async fn retry(call: Call<'_>, mismatch: McpError) -> Result<Value, M
         found |= page["tools"]
             .as_array()
             .is_some_and(|tools| tools.iter().any(|tool| tool["name"].as_str() == Some(name)));
-        cursor = page["nextCursor"].as_str().map(str::to_owned);
+        cursor = page["nextCursor"]
+            .as_str()
+            .filter(|next| !next.is_empty() && seen.insert((*next).to_owned()))
+            .map(str::to_owned);
         if cursor.is_some() {
             continue;
         }
@@ -74,7 +86,7 @@ pub(super) async fn retry(call: Call<'_>, mismatch: McpError) -> Result<Value, M
             .await
         {
             Ok(result) => Ok(result),
-            Err(error) if remote_code(&error).is_some() => Err(error),
+            Err(error) if remote_code(&error).is_some() || aborted(&call) => Err(error),
             Err(error) => {
                 eprintln!(
                     "MCP retry failed: {}",

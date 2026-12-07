@@ -7,3 +7,7 @@ pub fn create_clean_mcp_environment(custom: &Environment, ambient: &Environment)
     clean.extend(custom.clone());
     clean
 }
+
+#[cfg(test)]
+#[path = "env_cleaner_tests.rs"]
+mod tests;

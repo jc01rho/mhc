@@ -275,7 +275,7 @@ impl Fixture {
                     if lists > 1 && matches!(replies, Replies::HeaderMismatch { removed: true }) {
                         json!({"tools":[]})
                     } else if lists > 1 {
-                        json!({"tools":[{"name":"regional","inputSchema":{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}}]})
+                        json!({"tools":[{"name":"regional","inputSchema":{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}}],"nextCursor":""})
                     } else {
                         json!({"tools":[{"name":"regional","inputSchema":{"type":"object"}}]})
                     }

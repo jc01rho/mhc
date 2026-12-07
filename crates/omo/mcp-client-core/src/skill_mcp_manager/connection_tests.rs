@@ -1,6 +1,6 @@
 //! Tests for `packages/mcp-client-core/src/skill-mcp-manager/connection.ts`.
 
-use super::{ConnectOptions, ReconnectContext, get_or_create_client_inner};
+use super::{ConnectOptions, ReconnectContext, apply_scopes, get_or_create_client_inner};
 use crate::skill_mcp_manager::{
     SkillMcpClientInfo, SkillMcpManager, manager::build_skill_mcp_client_key, types::Environment,
 };
@@ -11,8 +11,25 @@ use std::{
 };
 use tokio::{net::TcpListener, time::timeout};
 
-#[tokio::test]
-async fn reauthorization_does_not_reopen_a_disconnected_session() {
+#[test]
+fn reconnect_config_carries_the_accumulated_scopes() {
+    let scopes = Mutex::new(vec!["read".to_owned(), "write".to_owned()]);
+    let mut oauth =
+        json!({"url":"https://example.test/mcp","oauth":{"clientId":"client","scopes":["read"]}});
+    apply_scopes(&mut oauth, &scopes);
+    assert_eq!(oauth["oauth"]["scopes"], json!(["read", "write"]));
+    assert_eq!(oauth["oauth"]["clientId"], "client");
+
+    let mut plain = json!({"url":"https://example.test/mcp"});
+    apply_scopes(&mut plain, &scopes);
+    assert_eq!(plain, json!({"url":"https://example.test/mcp"}));
+
+    let mut unchanged = json!({"oauth":{"scopes":["read"]}});
+    apply_scopes(&mut unchanged, &Mutex::new(Vec::new()));
+    assert_eq!(unchanged["oauth"]["scopes"], json!(["read"]));
+}
+
+async fn assert_reauthorization_refused(disconnect_all: bool) {
     let root = tempfile::tempdir().expect("config root");
     let manager = SkillMcpManager::new(Some(root.path()), None, None);
     let info = SkillMcpClientInfo {
@@ -27,7 +44,11 @@ async fn reauthorization_does_not_reopen_a_disconnected_session() {
         shutdown: 0,
         disconnect: 0,
     };
-    manager.disconnect_session(&info.session_id).await;
+    if disconnect_all {
+        manager.disconnect_all().await;
+    } else {
+        manager.disconnect_session(&info.session_id).await;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let config = json!({"type":"http","url":format!("http://{}/mcp", listener.local_addr().expect("address"))});
     let explicit = Environment::new();
@@ -49,4 +70,14 @@ async fn reauthorization_does_not_reopen_a_disconnected_session() {
     assert!(result.is_err());
     assert!(manager.state.lock().await.clients.is_empty());
     manager.disconnect_all().await;
+}
+
+#[tokio::test]
+async fn reauthorization_does_not_reopen_a_disconnected_session() {
+    assert_reauthorization_refused(false).await;
+}
+
+#[tokio::test]
+async fn reauthorization_does_not_reopen_after_disconnect_all() {
+    assert_reauthorization_refused(true).await;
 }

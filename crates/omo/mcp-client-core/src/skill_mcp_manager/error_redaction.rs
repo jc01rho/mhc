@@ -10,8 +10,8 @@ static SENSITIVE_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r#"(?i)[a-zA-Z0-9_-]*(?:access[_-]?token|accesstoken)["\s]*[:=]["\s]*[a-zA-Z0-9_-]{16,}"#,
         r#"(?i)[a-zA-Z0-9_-]*secret["\s]*[:=]["\s]*[a-zA-Z0-9_-]{16,}"#,
         r#"(?i)[a-zA-Z0-9_-]*password["\s]*[:=]["\s]*[a-zA-Z0-9_-]{8,}"#,
-        r"(?i)bearer\s+[a-zA-Z0-9_-]{20,}",
-        r"sk-[a-zA-Z0-9]{20,}",
+        r"(?i)bearer\s+[a-zA-Z0-9_.+/=-]{20,}",
+        r"sk-[a-zA-Z0-9_-]{20,}",
         r"(?i)gh[pousr]_[a-zA-Z0-9]{20,}",
         r"(?i)glpat-[a-zA-Z0-9_-]{20,}",
         r"(?i)xox[baprs]-[a-zA-Z0-9-]{10,}",
@@ -35,8 +35,8 @@ pub fn redact_error(input: &str) -> String {
         Ok(text) => text,
         Err(_) => return "[REDACTED]".to_owned(),
     };
-    let secrets = redact_sensitive_data(&headers);
-    maho_ext_mcp::log::redact_urls_in_text(&secrets)
+    let urls = maho_ext_mcp::log::redact_urls_in_text(&headers);
+    redact_sensitive_data(&urls)
 }
 
 #[cfg(test)]

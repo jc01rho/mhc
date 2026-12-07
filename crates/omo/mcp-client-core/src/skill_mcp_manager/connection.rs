@@ -19,6 +19,21 @@ struct ReconnectContext {
     disconnect: u64,
 }
 
+/// Writes the scopes accumulated by step-up into the resolved OAuth config, after the policy
+/// digest was taken from the declaration, so a reconnect signs in with them.
+fn apply_scopes(config: &mut Value, scopes: &std::sync::Mutex<Vec<String>>) {
+    if !config.get("oauth").is_some_and(Value::is_object) {
+        return;
+    }
+    let scopes = scopes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if !scopes.is_empty() {
+        config["oauth"]["scopes"] = serde_json::json!(scopes);
+    }
+}
+
 struct ConnectOptions<'a> {
     explicit: &'a Environment,
     cdp_url: Option<&'a str>,
@@ -178,6 +193,7 @@ async fn get_or_create_client_inner(
                     .unwrap_or_default(),
             ))
         });
+    apply_scopes(&mut config, &scopes);
     let reconnect = ReconnectContext {
         scopes,
         shutdown,
