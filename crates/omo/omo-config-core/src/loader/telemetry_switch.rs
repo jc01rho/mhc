@@ -8,9 +8,11 @@ pub fn is_telemetry_switched_off_in_user_config(
     env: &OmoConfigEnv,
     file_system: &dyn OmoConfigReadFileSystem,
 ) -> bool {
-    let home = env
-        .get("HOME")
-        .or_else(|| env.get("USERPROFILE"))
+    // `env.HOME || env.USERPROFILE || homedir()`: an empty variable falls through like in JS.
+    let home = ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(|key| env.get(*key))
+        .find(|value| !value.is_empty())
         .cloned()
         .unwrap_or_else(account_home_dir);
     let directory = posix_join(&[&home, ".omo"]);

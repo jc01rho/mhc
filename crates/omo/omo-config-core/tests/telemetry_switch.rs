@@ -36,7 +36,7 @@ fn user_telemetry_switch_reads_only_the_root_of_the_preferred_home_file() {
         ),
         (
             "product key only",
-            Some("{\"[opencode]\":{\"telemetry\":false}}"),
+            Some("{\"[opencode]\":{\"telemetry\":{\"enabled\":false}}}"),
             None,
             false,
         ),
@@ -96,6 +96,29 @@ fn user_telemetry_switch_falls_back_to_userprofile_when_home_is_absent() {
     )
     .expect("JSONC fixture");
     let mut env = OmoConfigEnv::new();
+    env.insert(
+        "USERPROFILE".into(),
+        home.path().to_string_lossy().into_owned(),
+    );
+
+    assert!(is_telemetry_switched_off_in_user_config(
+        &env,
+        &StdReadFileSystem
+    ));
+}
+
+#[test]
+fn user_telemetry_switch_falls_back_to_userprofile_when_home_is_empty() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let directory = home.path().join(".omo");
+    std::fs::create_dir(&directory).expect("config directory");
+    std::fs::write(
+        directory.join("omo.jsonc"),
+        r#"{"telemetry":{"enabled":false}}"#,
+    )
+    .expect("JSONC fixture");
+    let mut env = OmoConfigEnv::new();
+    env.insert("HOME".into(), String::new());
     env.insert(
         "USERPROFILE".into(),
         home.path().to_string_lossy().into_owned(),
