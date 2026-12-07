@@ -59,18 +59,23 @@ struct State {
 struct WriteRequest {
     message: String,
     ack: Option<mpsc::Sender<io::Result<()>>>,
-    /// Set by a caller whose deadline expired: the writer skips the message instead of running a
-    /// command it already reported as failed.
+    /// Set by a caller whose deadline expired: the writer skips a message it has not reached yet.
+    /// A message already inside the transport call cannot be recalled; the transport is a blocking
+    /// closure with no cancel signal under it.
     cancelled: Arc<AtomicBool>,
 }
 
+/// Queued messages beyond this many mean the transport has stopped accepting bytes; new commands
+/// fail instead of piling up behind a writer that never drains.
+const WRITE_QUEUE_LIMIT: usize = 64;
+
 /// The writer thread's channel plus why it could not start, when it could not.
-type WriterHandle = (mpsc::Sender<WriteRequest>, Option<String>);
+type WriterHandle = (mpsc::SyncSender<WriteRequest>, Option<String>);
 
 /// Hands the transport closure to its own thread: a write that blocks because the browser stopped
 /// reading then delays only its own command, never the caller past the command deadline.
 fn spawn_writer(mut writer: Writer) -> WriterHandle {
-    let (requests, queue) = mpsc::channel::<WriteRequest>();
+    let (requests, queue) = mpsc::sync_channel::<WriteRequest>(WRITE_QUEUE_LIMIT);
     let spawned = std::thread::Builder::new()
         .name("cdp-writer".into())
         .spawn(move || {
@@ -97,7 +102,7 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     /// Messages go to the writer thread, which owns the transport closure.
-    writer: mpsc::Sender<WriteRequest>,
+    writer: mpsc::SyncSender<WriteRequest>,
     /// Why the writer thread never started, reported instead of a bare "writer stopped".
     writer_start_error: Mutex<Option<String>>,
     next_id: AtomicU64,
@@ -122,18 +127,23 @@ impl Shared {
         cancelled: Arc<AtomicBool>,
     ) -> io::Result<()> {
         self.writer
-            .send(WriteRequest {
+            .try_send(WriteRequest {
                 message: message.to_owned(),
                 ack,
                 cancelled,
             })
-            .map_err(|_| {
-                let reason = self
-                    .writer_start_error
-                    .lock()
-                    .ok()
-                    .and_then(|slot| slot.clone());
-                io::Error::other(reason.unwrap_or_else(|| "the CDP writer stopped".to_owned()))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => {
+                    io::Error::other("the CDP writer is not draining: too many queued messages")
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    let reason = self
+                        .writer_start_error
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.clone());
+                    io::Error::other(reason.unwrap_or_else(|| "the CDP writer stopped".to_owned()))
+                }
             })
     }
 

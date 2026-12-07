@@ -84,11 +84,23 @@ async fn timeout_terminates_running_process() {
 
 #[tokio::test]
 async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
+    let marker = std::env::temp_dir().join(format!(
+        "maho-exec-group-kill-{}-{}.pid",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    ));
+    let script = format!(
+        "sh -c 'while :; do :; done' & echo $! > {}; wait",
+        marker.display()
+    );
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         exec_command(
             "sh",
-            &["-c".into(), "sh -c 'while :; do :; done' & wait".into()],
+            &["-c".into(), script],
             Path::new("/tmp"),
             ExecOptions {
                 timeout_ms: Some(100),
@@ -98,5 +110,27 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
     )
     .await
     .expect("the group kill must end the call even while a descendant holds the pipes");
+    let descendant = std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok())
+        .unwrap_or_else(|| panic!("descendant pid was not recorded"));
+    let _ = std::fs::remove_file(&marker);
     assert!(result.killed);
+    assert!(
+        !descendant_alive(descendant),
+        "the group kill must take the descendant down, not just end the drain"
+    );
+}
+
+fn descendant_alive(pid: i32) -> bool {
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+        Ok(()) => {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+            true
+        }
+        Err(_) => false,
+    }
 }

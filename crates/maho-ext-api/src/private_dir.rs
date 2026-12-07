@@ -17,8 +17,11 @@ pub fn create_private_dir(dir: &Path) -> Option<()> {
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir).ok()?;
     // What was just created is checked the same way, so a competing creator cannot slip in. A
-    // directory this call created but cannot vouch for is removed again instead of left behind.
-    let created = private_dir_of_this_user(&std::fs::symlink_metadata(dir).ok()?);
+    // directory this call created but cannot vouch for is removed again instead of left behind,
+    // including when the re-check cannot even read it back.
+    let created = std::fs::symlink_metadata(dir)
+        .ok()
+        .and_then(|metadata| private_dir_of_this_user(&metadata));
     if created.is_none() {
         let _ = std::fs::remove_dir(dir);
     }
