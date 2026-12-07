@@ -313,10 +313,63 @@ fn runtime_override_wins_when_socket_is_requested() {
     assert!(resolve_session_runtime(&value) == SessionRuntime::Worker);
 }
 #[test]
-fn listen_remains_extension_flag_when_rpc_mode_is_not_yet_selected() {
-    let value = parse(&["--listen", "unix://", "--mode", "rpc"]);
+fn listen_and_rpc_mode_parse_in_either_order() {
+    for args in [
+        &["--listen", "unix://", "--mode", "rpc"][..],
+        &["--mode", "rpc", "--listen", "unix://"][..],
+    ] {
+        let value = parse(args);
+        assert_eq!(value.listen.as_deref(), Some("unix://"));
+        assert!(value.multi_session);
+        assert!(value.diagnostics.is_empty());
+        assert!(!value.unknown_flags.contains_key("listen"));
+    }
+}
+#[test]
+fn listen_without_rpc_mode_is_rejected() {
+    let value = parse(&["--listen", "unix://"]);
+    assert!(value.diagnostics.iter().any(|diagnostic| diagnostic.error));
+    let value = parse(&["--listen", "unix://", "--mode", "json"]);
+    assert!(value.mode == Some(Mode::Json));
+    assert_eq!(value.diagnostics.len(), 1);
+    assert!(value.diagnostics[0].error);
+}
+#[test]
+fn missing_listen_value_keeps_the_following_mode() {
+    let value = parse(&["--listen", "--mode", "rpc"]);
+    assert!(value.mode == Some(Mode::Rpc));
     assert!(value.listen.is_none());
-    assert!(value.unknown_flags.contains_key("listen"));
+    assert_eq!(value.diagnostics.len(), 1);
+    assert!(value.diagnostics[0].error);
+}
+#[test]
+fn missing_values_do_not_consume_following_options() {
+    for option in ["--model", "--name", "--mcp-presenter-fd", "--listen"] {
+        let value = parse(&[option, "--help"]);
+        assert!(value.help, "{option}");
+        assert!(value.diagnostics.iter().any(|diagnostic| diagnostic.error));
+    }
+    let value = parse(&["--model", "--", "--offline"]);
+    assert_eq!(value.messages, ["--offline"]);
+    assert!(value.model.is_none());
+    assert!(value.diagnostics.iter().any(|diagnostic| diagnostic.error));
+}
+#[test]
+fn missing_value_preserves_registered_boolean_extension_flag() {
+    let boolean_flags = std::collections::BTreeSet::from(["quiet-addon".to_owned()]);
+    let argv = ["--model", "--quiet-addon", "prompt"].map(str::to_owned);
+    let value = parse_args_with_options(
+        &argv,
+        ParseArgsOptions {
+            grok_neo_enabled: false,
+            boolean_extension_flags: Some(&boolean_flags),
+        },
+    )
+    .expect("parse");
+    assert!(value.model.is_none());
+    assert!(value.unknown_flags.get("quiet-addon") == Some(&FlagValue::Boolean(true)));
+    assert_eq!(value.messages, ["prompt"]);
+    assert!(value.diagnostics.iter().any(|diagnostic| diagnostic.error));
 }
 #[test]
 fn unknown_values_preserve_equals_and_boolean_forms() {

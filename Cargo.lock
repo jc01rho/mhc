@@ -5274,6 +5274,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "maho-mcp-client-core"
+version = "0.0.0"
+dependencies = [
+ "claude-code-compat-core",
+ "futures",
+ "libc",
+ "maho-ext-api",
+ "maho-ext-mcp",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "maho-mcp-stdio-core"
 version = "0.0.0"
 dependencies = [
@@ -5374,6 +5395,7 @@ dependencies = [
  "maho-ai",
  "maho-ext-api",
  "maho-ext-mcp",
+ "maho-mcp-client-core",
  "maho-memory-core",
  "maho-omo-ast-grep",
  "maho-omo-browser-bridge",

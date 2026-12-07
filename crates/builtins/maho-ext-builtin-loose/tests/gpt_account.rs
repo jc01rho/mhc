@@ -149,6 +149,35 @@ fn context(ui: Arc<RecordingUi>) -> ExtensionContext {
 }
 
 #[tokio::test]
+async fn import_command_propagates_failures() {
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("builtin-loose", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    maho_ext_builtin_loose::import_repro::ImportRepro {
+        session_dir: Arc::new(|_| Err(ExtensionFailure::new("fixture failure"))),
+        fetch: Arc::new(|_| Box::pin(async { Err(ExtensionFailure::new("unexpected fetch")) })),
+    }
+    .register(&mut api);
+    let handler = api
+        .registered
+        .commands
+        .iter()
+        .find(|command| command.name == "ir")
+        .expect("import command")
+        .handler
+        .clone();
+    let ui = Arc::new(RecordingUi::default());
+    let mut ctx = context(ui);
+    assert!(handler("", &ctx).await.is_err());
+    assert!(handler("fixture", &ctx).await.is_err());
+    ctx.is_idle_fn = Arc::new(|| false);
+    assert!(handler("fixture", &ctx).await.is_err());
+}
+
+#[tokio::test]
 async fn a_successful_add_routes_accounts_changed_through_the_core_registry_and_unsubscribes() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let sink = observed.clone();

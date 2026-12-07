@@ -38,6 +38,48 @@ pub fn extract_zip_archive(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     std::fs::create_dir_all(destination)?;
     let destination = destination.canonicalize()?;
+    static NEXT_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    let stage = loop {
+        let id = NEXT_STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = destination.join(format!(".extract-{}-{id}", std::process::id()));
+        match builder.create(&path) {
+            Ok(()) => break path,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let result = extract_entries(archive, &stage).and_then(|()| {
+        for entry in std::fs::read_dir(&stage)? {
+            let entry = entry?;
+            std::fs::rename(entry.path(), destination.join(entry.file_name()))?;
+        }
+        Ok(())
+    });
+    let cleanup = std::fs::remove_dir_all(&stage);
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error.into()),
+        (Err(error), Err(cleanup)) => Err(std::io::Error::other(format!(
+            "{error}; could not remove extraction staging directory: {cleanup}"
+        ))
+        .into()),
+    }
+}
+
+fn extract_entries(
+    archive: &Path,
+    destination: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut archive = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
@@ -59,7 +101,7 @@ pub fn extract_zip_archive(
             .ok_or_else(|| std::io::Error::other("archive entry has no parent"))?;
         std::fs::create_dir_all(parent)?;
         let canonical_parent = parent.canonicalize()?;
-        if !canonical_parent.starts_with(&destination) {
+        if !canonical_parent.starts_with(destination) {
             return Err(std::io::Error::other(format!(
                 "Out of bound path \"{}\" found while processing file {name}",
                 canonical_parent.display()
@@ -74,6 +116,9 @@ pub fn extract_zip_archive(
             (metadata.external_attributes, metadata.system as u8 == 0)
         };
         let entry_mode = (external_attributes >> 16) & 0xFFFF;
+        if entry_mode & 0o170000 == 0o120000 {
+            return Err(std::io::Error::other(format!("symlink entry: {name}")).into());
+        }
         let directory = entry_mode & 0o170000 == 0o040000
             || name.ends_with('/')
             || (made_by_dos && external_attributes == 16);
@@ -93,16 +138,9 @@ pub fn extract_zip_archive(
             }
             #[cfg(not(unix))]
             std::fs::create_dir_all(&output)?;
-        } else if mode & 0o170000 == 0o120000 {
-            let mut target = String::new();
-            std::io::Read::read_to_string(&mut entry, &mut target)?;
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(target, &output)?;
-            #[cfg(windows)]
-            std::os::windows::fs::symlink_file(target, &output)?;
         } else {
             let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
+            options.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -272,6 +310,14 @@ mod tests {
         assert_eq!(mode & 0o111, 0, "a DOS entry must not gain execute bits");
     }
     #[test]
+    fn archive_symlink_is_rejected_without_leaving_staging_files() {
+        let fixture = tempfile::tempdir().unwrap();
+        let archive = dos_entry_archive(fixture.path(), "link", 0o120777 << 16);
+        let output = fixture.path().join("output");
+        assert!(extract_zip_archive(&archive, &output).is_err());
+        assert_eq!(std::fs::read_dir(output).unwrap().count(), 0);
+    }
+    #[test]
     fn extracts_binary_and_removes_archive() {
         use std::io::Write;
         let fixture = tempfile::tempdir().expect("create archive fixture");
@@ -354,13 +400,29 @@ mod tests {
             .unwrap();
         writer.write_all(b"data").unwrap();
         writer.finish().unwrap();
-        assert_eq!(
-            extract_zip_archive(&path, &output).unwrap_err().to_string(),
-            format!(
-                "Out of bound path \"{}\" found while processing file link/escaped",
-                outside.display()
-            )
-        );
+        assert!(extract_zip_archive(&path, &output).is_err());
         assert!(!outside.join("escaped").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_file_symlink_does_not_overwrite_target() {
+        use std::io::Write;
+        let fixture = tempfile::tempdir().unwrap();
+        let outside = fixture.path().join("outside");
+        std::fs::write(&outside, b"unchanged").unwrap();
+        let output = fixture.path().join("output");
+        std::fs::create_dir(&output).unwrap();
+        std::os::unix::fs::symlink(&outside, output.join("sg")).unwrap();
+        let archive = fixture.path().join("archive.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        writer
+            .start_file("sg", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"new binary").unwrap();
+        writer.finish().unwrap();
+        extract_zip_archive(&archive, &output).unwrap();
+        assert_eq!(std::fs::read(outside).unwrap(), b"unchanged");
+        assert_eq!(std::fs::read(output.join("sg")).unwrap(), b"new binary");
     }
 }

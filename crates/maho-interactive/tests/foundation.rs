@@ -41,16 +41,23 @@ fn footer_matches_pinned_output_at_all_widths_and_themes() {
                 env!("CARGO_MANIFEST_DIR")
             ))
             .expect("valid test fixture and successful operation");
-            let actual = footer
+            let rendered = footer
                 .render(width, &theme)
-                .expect("valid test fixture and successful operation")
-                .join("\n");
+                .expect("valid test fixture and successful operation");
+            let actual = rendered.join("\n");
+            let mut expected_lines = expected.lines().map(str::to_owned).collect::<Vec<_>>();
+            expected_lines.push(" ".repeat(width));
             assert_eq!(
                 actual.lines().collect::<Vec<_>>(),
-                expected.lines().collect::<Vec<_>>(),
+                expected_lines
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
                 "{name} at {width}"
             );
-            assert_eq!(maho_tui::utils::visible_width(&actual), width);
+            for line in &rendered {
+                assert_eq!(maho_tui::utils::visible_width(line), width);
+            }
         }
     }
 }
