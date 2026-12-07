@@ -78,8 +78,6 @@ impl std::error::Error for SignInError {}
 pub struct RequestFailure {
     pub not_sent: bool,
     pub response_status: Option<u16>,
-    /// Always `true`: the TS subclass passes it to `SignInError` at construction.
-    pub retryable: bool,
 }
 
 impl RequestFailure {
@@ -87,8 +85,13 @@ impl RequestFailure {
         Self {
             not_sent,
             response_status,
-            retryable: true,
         }
+    }
+
+    /// The `SignInError` flag the TS subclass passes at construction: always `true`, so no
+    /// caller can build a `RequestFailure` that reads as not worth retrying.
+    pub fn retryable(&self) -> bool {
+        true
     }
 }
 
@@ -398,14 +401,26 @@ impl DeviceCode {
     }
 }
 
-/// `limitSchema`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `limitSchema`. The management token is the one thing a refused request must never print, so
+/// `Debug` shows only the numbers.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Limit {
     pub reason: String,
     pub management_token: String,
     pub used: u64,
     pub limit: u64,
+}
+
+impl fmt::Debug for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Limit")
+            .field("reason", &self.reason)
+            .field("management_token", &"<redacted>")
+            .field("used", &self.used)
+            .field("limit", &self.limit)
+            .finish()
+    }
 }
 
 impl Limit {
@@ -467,13 +482,23 @@ pub enum ServiceResource {
     Device,
 }
 
-/// The envelope's code and detail as the service sent them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The envelope's code and detail as the service sent them. `detail` is the service's own text and
+/// can echo a credential, so `Debug` shows only the code.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireRefusal {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<serde_json::Value>,
+}
+
+impl fmt::Debug for WireRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireRefusal")
+            .field("code", &self.code)
+            .field("detail", &self.detail.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

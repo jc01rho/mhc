@@ -609,6 +609,32 @@ fn a_machine_device_is_valid_only_when_every_named_field_is_nonempty() {
 }
 
 #[test]
+fn parse_reply_checks_the_machine_device_and_replace_mismatch_schemas() {
+    for value in [
+        serde_json::json!({}),
+        serde_json::json!({"deviceId": "d0"}),
+        serde_json::json!({"deviceId": "d0", "deviceName": "old box"}),
+    ] {
+        assert!(parse_reply::<MachineDevice>(&value).is_ok(), "{value}");
+    }
+    for value in [
+        serde_json::json!({"deviceId": ""}),
+        serde_json::json!({"deviceName": ""}),
+    ] {
+        assert!(parse_reply::<MachineDevice>(&value).is_err(), "{value}");
+    }
+    assert!(
+        parse_reply::<ReplaceMismatch>(&serde_json::json!({"reason": "replace_mismatch"})).is_ok()
+    );
+    for value in [
+        serde_json::json!({"reason": "machine_exists"}),
+        serde_json::json!({}),
+    ] {
+        assert!(parse_reply::<ReplaceMismatch>(&value).is_err(), "{value}");
+    }
+}
+
+#[test]
 fn a_replace_mismatch_is_valid_only_with_its_one_reason() {
     assert!(
         ReplaceMismatch {
@@ -635,12 +661,14 @@ fn a_request_failure_is_always_retryable_like_the_sign_in_error_subclass() {
         RequestFailure::new(true, None),
         RequestFailure::new(false, Some(502)),
     ] {
-        assert!(failure.retryable, "{failure:?}");
+        assert!(failure.retryable(), "{failure:?}");
     }
     assert_eq!(
         RequestFailure::new(false, Some(502)).to_string(),
         "Unable to complete the service request. Check the connection and retry."
     );
+    let plain = service_refusal(&RequestFailure::new(true, None)).expect("a readable refusal");
+    assert_eq!(plain.status, None);
 }
 
 #[test]
@@ -667,7 +695,7 @@ fn a_credential_shows_no_secret_through_debug() {
         refresh_state: None,
         credential_generation: Some("generation-a".to_string()),
         account_id: Some("account-a".to_string()),
-        refresh_attempt: None,
+        refresh_attempt: Some(serde_json::json!({"accessToken": "journal-token-secret"})),
     };
     let shown = format!("{:?}", credentials);
     assert!(shown.contains("<redacted>"), "{shown}");
@@ -678,6 +706,7 @@ fn a_credential_shows_no_secret_through_debug() {
         "proof-secret",
         "signing-secret",
         "sealing-secret",
+        "journal-token-secret",
     ] {
         assert!(!shown.contains(secret), "shows {secret}: {shown}");
     }
@@ -698,6 +727,22 @@ fn a_credential_shows_no_secret_through_debug() {
     assert!(!shown.contains("offline-secret"), "{shown}");
     assert!(!shown.contains("proof-secret"), "{shown}");
     assert!(shown.contains("d0"), "{shown}");
+    let limit = Limit {
+        reason: "device_limit".to_string(),
+        management_token: "management-token-secret".to_string(),
+        used: 3,
+        limit: 3,
+    };
+    let shown = format!("{limit:?}");
+    assert!(!shown.contains("management-token-secret"), "{shown}");
+    assert!(shown.contains("device_limit"), "{shown}");
+    let wire = WireRefusal {
+        code: "entitlement_required".to_string(),
+        detail: Some(serde_json::json!({"managementToken": "wire-token-secret"})),
+    };
+    let shown = format!("{wire:?}");
+    assert!(!shown.contains("wire-token-secret"), "{shown}");
+    assert!(shown.contains("entitlement_required"), "{shown}");
 }
 
 #[test]
