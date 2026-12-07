@@ -42,11 +42,40 @@ fn absent_and_unreadable_scope_fields_remain_distinct() {
     let legacy = NamedProcess::from_fields(&json!({"pid": 1}), "start", "scope").expect("pid");
     let unknown = NamedProcess::from_fields(&json!({"pid": 1, "scope": null}), "start", "scope")
         .expect("pid");
-    assert_eq!(legacy.scope, NamedScope::Legacy);
+    assert_eq!(legacy.scope, NamedScope::Absent);
     assert_eq!(unknown.scope, NamedScope::Unknown);
     assert!(NamedProcess::from_fields(&json!({"pid": 0}), "start", "scope").is_none());
     assert!(NamedProcess::from_fields(&json!({"pid": 1.0}), "start", "scope").is_some());
     assert!(NamedProcess::from_fields(&json!({"pid": 1.5}), "start", "scope").is_none());
+}
+
+#[test]
+fn an_empty_identity_field_is_an_unreadable_identity_not_a_value_to_compare() {
+    let blank = NamedProcess::from_fields(
+        &json!({"pid": 1, "start": "", "scope": "  "}),
+        "start",
+        "scope",
+    )
+    .expect("pid");
+    assert_eq!(blank.start, None);
+    assert_eq!(blank.scope, NamedScope::Unknown);
+}
+
+#[test]
+fn a_record_without_a_scope_field_is_judged_with_the_supplied_start_reader() {
+    let named = NamedProcess {
+        pid: std::process::id(),
+        start: Some("boot:start".to_owned()),
+        scope: NamedScope::Absent,
+    };
+    assert_eq!(
+        process_state_with(&named, None, |_| Some("boot:start".into())),
+        ProcessState::Alive
+    );
+    assert_eq!(
+        process_state_with(&named, None, |_| Some("boot:other".into())),
+        ProcessState::Gone
+    );
 }
 
 #[cfg(target_os = "linux")]

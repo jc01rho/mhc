@@ -8,10 +8,11 @@ use serde_json::Value;
 #[cfg(not(target_os = "macos"))]
 use crate::recovery_clock::read_recovery_clock;
 
-/// An absent scope is a legacy record; a present null is an unreadable identity.
+/// An absent identity field is a record written before the field existed; a present null is an
+/// identity the writer could not read, which proves nothing about the process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NamedScope {
-    Legacy,
+    Absent,
     Unknown,
     Known(String),
 }
@@ -39,10 +40,16 @@ impl NamedProcess {
         if pid == 0 {
             return None;
         }
-        let start = value.get(start).and_then(Value::as_str).map(str::to_owned);
+        let start = value
+            .get(start)
+            .and_then(Value::as_str)
+            .filter(|start| !start.trim().is_empty())
+            .map(str::to_owned);
         let scope = match value.get(scope) {
-            None => NamedScope::Legacy,
-            Some(Value::String(scope)) => NamedScope::Known(scope.clone()),
+            None => NamedScope::Absent,
+            Some(Value::String(scope)) if !scope.trim().is_empty() => {
+                NamedScope::Known(scope.clone())
+            }
             Some(_) => NamedScope::Unknown,
         };
         Some(Self { pid, start, scope })
@@ -58,6 +65,15 @@ pub enum ProcessState {
 }
 
 fn boot_identity() -> Option<String> {
+    static BOOT: OnceLock<String> = OnceLock::new();
+    if let Some(boot) = BOOT.get() {
+        return Some(boot.clone());
+    }
+    let boot = read_boot_identity()?;
+    Some(BOOT.get_or_init(|| boot).clone())
+}
+
+fn read_boot_identity() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
@@ -86,7 +102,6 @@ fn boot_identity() -> Option<String> {
 
 /// The boot and creation identity of a PID, or no proof when either is unreadable.
 pub fn process_start(pid: u32) -> Option<String> {
-    let boot = boot_identity()?;
     let start = get_process_start_identity(pid)?;
     #[cfg(target_os = "macos")]
     if !start.starts_with("proc-start-epoch:") {
@@ -97,6 +112,7 @@ pub fn process_start(pid: u32) -> Option<String> {
         "win32-creation-filetime:{}",
         start.strip_prefix("windows-process-creation-filetime:")?
     );
+    let boot = boot_identity()?;
     Some(format!("{boot}:{start}"))
 }
 
@@ -118,7 +134,8 @@ fn read_scope() -> Option<String> {
     }
 }
 
-/// The current process-number space; unreadable identity is never treated as legacy.
+/// The current process-number space, read once per process like upstream; an unreadable
+/// identity is never treated as an absent field.
 pub fn process_scope() -> Option<String> {
     static SCOPE: OnceLock<Option<String>> = OnceLock::new();
     SCOPE.get_or_init(read_scope).clone()
@@ -155,7 +172,7 @@ fn judge(
     start_of: impl FnOnce(u32) -> Option<String>,
 ) -> ProcessState {
     let legacy = match &named.scope {
-        NamedScope::Legacy => true,
+        NamedScope::Absent => true,
         NamedScope::Unknown => return ProcessState::Unknown,
         NamedScope::Known(scope) => match own {
             None => return ProcessState::Unknown,
@@ -163,11 +180,13 @@ fn judge(
             Some(_) => false,
         },
     };
-    if liveness(named.pid) == ProcessLiveness::Dead {
-        return ProcessState::Gone;
-    }
+    let confirmed_alive = match liveness(named.pid) {
+        ProcessLiveness::Dead => return ProcessState::Gone,
+        ProcessLiveness::Alive => true,
+        ProcessLiveness::Unknown => false,
+    };
     let Some(expected) = named.start.as_deref() else {
-        return if legacy {
+        return if legacy && confirmed_alive {
             ProcessState::Alive
         } else {
             ProcessState::Unknown
@@ -176,7 +195,7 @@ fn judge(
     match start_of(named.pid) {
         Some(actual) if actual != expected => ProcessState::Gone,
         Some(_) => ProcessState::Alive,
-        None if legacy => ProcessState::Alive,
+        None if legacy && confirmed_alive => ProcessState::Alive,
         None => ProcessState::Unknown,
     }
 }
@@ -192,11 +211,7 @@ pub fn process_state_with(
     own: Option<&str>,
     start_of: impl FnOnce(u32) -> Option<String>,
 ) -> ProcessState {
-    if matches!(&named.scope, NamedScope::Legacy) {
-        judge(named, own, pid_liveness, process_start)
-    } else {
-        judge(named, own, pid_liveness, start_of)
-    }
+    judge(named, own, pid_liveness, start_of)
 }
 
 #[cfg(test)]
@@ -232,7 +247,7 @@ mod tests {
         let mut named = NamedProcess {
             pid: 123,
             start: None,
-            scope: NamedScope::Legacy,
+            scope: NamedScope::Absent,
         };
         let alive = |_| ProcessLiveness::Alive;
         assert_eq!(judge(&named, None, alive, |_| None), ProcessState::Alive);
@@ -244,5 +259,38 @@ mod tests {
         );
         named.scope = NamedScope::Unknown;
         assert_eq!(judge(&named, None, alive, |_| None), ProcessState::Unknown);
+    }
+
+    #[test]
+    fn a_pid_whose_liveness_cannot_be_read_is_never_called_alive_without_a_matching_start() {
+        let unreadable = |_| ProcessLiveness::Unknown;
+        for scope in [NamedScope::Absent, NamedScope::Known("here".to_owned())] {
+            let mut named = NamedProcess {
+                pid: 123,
+                start: None,
+                scope,
+            };
+            assert_eq!(
+                judge(&named, Some("here"), unreadable, |_| None),
+                ProcessState::Unknown
+            );
+            named.start = Some("boot:start".to_owned());
+            assert_eq!(
+                judge(&named, Some("here"), unreadable, |_| None),
+                ProcessState::Unknown
+            );
+            assert_eq!(
+                judge(&named, Some("here"), unreadable, |_| Some(
+                    "boot:start".into()
+                )),
+                ProcessState::Alive
+            );
+            assert_eq!(
+                judge(&named, Some("here"), unreadable, |_| Some(
+                    "boot:other".into()
+                )),
+                ProcessState::Gone
+            );
+        }
     }
 }
