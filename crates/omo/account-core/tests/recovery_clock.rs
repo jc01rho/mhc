@@ -193,6 +193,11 @@ fn windows_with(guid: [u8; 16]) -> WindowsClockSample {
 fn the_windows_clock_reads_the_boot_guid_as_hex_and_the_tick_count() {
     let reading = parse_windows_clock(&windows_with(GUID), WALL).expect("valid");
     assert_eq!(reading.boot_id, GUID_HEX);
+    // The schema demands only a nonempty boot id, so the 32-character Windows GUID shape and the
+    // 36-character Linux/macOS UUID shape both survive it; a 36-character rule here would make
+    // every Windows reading `None`.
+    assert_eq!(reading.boot_id.len(), 32);
+    assert_ne!(reading.boot_id.len(), BOOT.len());
     assert_eq!(reading.continuous_time_ms, 3_600_000.0);
     assert_eq!(reading.wall_time_ms, WALL);
 

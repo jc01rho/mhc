@@ -33,7 +33,9 @@ tempfile.workspace = true
 
 # Mirrors the workspace lints with unsafe_code = "deny": the `darwin` and `windows` modules of
 # recovery_clock.rs read the OS clock through FFI, each behind a module-level allow with SAFETY
-# comments.
+# comments. The workspace tables hold exactly these two lints (`unsafe_code = "forbid"`,
+# `clippy::unwrap_used`), and every crate that lowers `forbid` to `deny` repeats them this way
+# (maho-core, maho-rpc, maho-isolation, memory-core).
 [lints.rust]
 unsafe_code = "deny"
 

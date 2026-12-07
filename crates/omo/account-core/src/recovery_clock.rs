@@ -116,7 +116,13 @@ pub fn parse_darwin_clock(
     {
         return None;
     }
-    let uuid = sample.boot_session.split(|byte| *byte == 0).next()?;
+    // `split` always yields at least one piece, so an empty buffer reaches the shape check as
+    // an empty id rather than through a separate None branch.
+    let uuid = sample
+        .boot_session
+        .split(|byte| *byte == 0)
+        .next()
+        .unwrap_or(&[]);
     let boot_id = std::str::from_utf8(uuid).ok()?;
     if !BOOT_SHAPE.is_match(boot_id) {
         return None;
@@ -152,9 +158,10 @@ pub fn parse_windows_clock(
     sample: &WindowsClockSample,
     wall_time_ms: i64,
 ) -> Option<RecoveryClockReading> {
+    // The boot id is the 16-byte GUID as 32 lowercase hex characters, not a 36-character UUID;
+    // `is_valid` only requires it to be nonempty, so the Windows shape survives the schema.
     let guid = &sample.boot_environment[..WINDOWS_BOOT_IDENTIFIER_LEN];
-    let wrote_guid = usize::try_from(sample.returned)
-        .is_ok_and(|returned| returned >= WINDOWS_BOOT_IDENTIFIER_LEN);
+    let wrote_guid = sample.returned as usize >= WINDOWS_BOOT_IDENTIFIER_LEN;
     if sample.status != 0 || !wrote_guid || guid.iter().all(|byte| *byte == 0) {
         return None;
     }
