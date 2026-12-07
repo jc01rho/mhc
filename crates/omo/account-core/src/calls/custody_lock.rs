@@ -169,8 +169,8 @@ fn release_own(path: &Path, acquisition: &str) {
     }
 }
 
-/// A holder that could not take the break lock removes a stale one by renaming it aside first:
-/// a live breaker's file is put back, and two cleaners can never both delete one file.
+/// A holder that could not take the break lock removes a stale one by renaming it aside first: a
+/// live breaker's file is put back with a link, which never replaces a claim created meanwhile.
 fn clear_stale_break(break_path: &Path, clock: &dyn LockClock) -> std::io::Result<()> {
     let Ok(tomb) = random_id() else {
         return Ok(());
@@ -182,11 +182,10 @@ fn clear_stale_break(break_path: &Path, clock: &dyn LockClock) -> std::io::Resul
         Err(error) => return Err(error),
     }
     let text = read_text(&tomb);
-    if breakable(&tomb, text.as_deref(), clock) {
-        let _ = fs::remove_file(&tomb);
-    } else {
-        let _ = fs::rename(&tomb, break_path);
+    if !breakable(&tomb, text.as_deref(), clock) {
+        let _ = fs::hard_link(&tomb, break_path);
     }
+    let _ = fs::remove_file(&tomb);
     Ok(())
 }
 
@@ -218,11 +217,14 @@ fn break_if_breakable(
     outcome
 }
 
-struct Held(PathBuf);
+struct Held {
+    path: PathBuf,
+    acquisition: String,
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        release_own(&self.path, &self.acquisition);
     }
 }
 
@@ -250,8 +252,11 @@ pub fn with_custody_lock_at<T>(
         let mut seen = read_text(&lock_path);
         let mut moved = false;
         if seen.is_none() {
-            if take(&lock_path)?.is_some() {
-                let _held = Held(lock_path);
+            if let Some(acquisition) = take(&lock_path)? {
+                let _held = Held {
+                    path: lock_path,
+                    acquisition,
+                };
                 return Ok(Some(action()));
             }
             seen = match fs::read_to_string(&lock_path) {
