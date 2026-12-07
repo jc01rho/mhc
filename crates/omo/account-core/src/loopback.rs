@@ -99,9 +99,12 @@ async fn authorize(
         .append_pair("state", &state)
         .finish();
     url.set_query(Some(&query));
-    if let Some(signal) = &signal {
+    let registration = signal.as_ref().map(|signal| {
         let abandoned = Arc::clone(&answer);
-        signal.on_abort(move || abandoned.settle(Err(cancelled())));
+        signal.on_abort(move || abandoned.settle(Err(cancelled())))
+    });
+    let _registration = registration;
+    if let Some(signal) = &signal {
         signal.throw_if_aborted()?;
     }
     let waiting = async { received.await.unwrap_or_else(|_| Err(cancelled())) };
