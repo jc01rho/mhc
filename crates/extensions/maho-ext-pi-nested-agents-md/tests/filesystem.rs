@@ -94,6 +94,27 @@ fn excluded_when_symlink_escapes_root() {
     assert!(result.injected_files.is_empty());
     assert!(result.injected_text.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn instruction_symlink_outside_root_is_not_injected() {
+    let tree = tree();
+    let outside = tempfile::NamedTempFile::new().expect("outside fixture");
+    std::fs::write(outside.path(), "outside secret").expect("write outside fixture");
+    let rules = tree.path().join("src/deep/AGENTS.md");
+    std::fs::remove_file(&rules).expect("remove existing fixture");
+    std::os::unix::fs::symlink(outside.path(), &rules).expect("link outside instructions");
+    let result = inject_directory_context(
+        Path::new("src/deep/file.ts"),
+        tree.path(),
+        &mut InjectionCache::default(),
+        "a",
+        &InjectionConfig::default(),
+    );
+    assert!(!result.injected_text.contains("outside secret"));
+    assert_eq!(result.injected_files.len(), 1);
+    assert_eq!(result.errors.len(), 1);
+}
 #[test]
 fn outermost_when_nested_files() {
     let tree = tree();

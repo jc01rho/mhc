@@ -167,3 +167,27 @@ fn symlink_target_outside_project_is_not_injected() {
     let result = resolve_and_contain(Path::new("link"), root.path());
     assert!(result.is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn instruction_symlink_outside_project_is_not_injected() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(outside.path(), "outside secret").unwrap();
+    let child = root.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(child.join("target"), "target").unwrap();
+    std::os::unix::fs::symlink(outside.path(), child.join("AGENTS.md")).unwrap();
+    let mut cache = InjectionCache::default();
+    let result = inject_directory_context(
+        &child.join("target"),
+        root.path(),
+        &mut cache,
+        "s",
+        &InjectionConfig::default(),
+    );
+    assert!(result.injected_text.is_empty());
+    assert!(result.injected_files.is_empty());
+    assert_eq!(result.errors.len(), 1);
+    assert_eq!(cache.get_cache_size("s"), 0);
+}

@@ -35,27 +35,25 @@ pub async fn collect_process_output_with_timeout(
     match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), operation).await {
         Ok(result) => result.map_err(ProcessError::Spawn),
         Err(_) => {
-            // Upstream sends SIGTERM, then after 1000ms sends SIGKILL only when the child is still
-            // running and `proc.killed` is false (the SIGTERM could not be delivered).
             #[cfg(unix)]
-            let killed = child.id().is_some_and(|id| {
+            let exited = if let Some(id) = child.id() {
                 nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(id as i32),
                     nix::sys::signal::Signal::SIGTERM,
                 )
                 .is_ok()
-            });
+                    && matches!(
+                        tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await,
+                        Ok(Ok(_))
+                    )
+            } else {
+                true
+            };
             #[cfg(not(unix))]
-            let killed = child.start_kill().is_ok();
-            tokio::spawn(async move {
-                if !killed {
-                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                    if matches!(child.try_wait(), Ok(None)) {
-                        let _kill = child.start_kill();
-                    }
-                }
-                let _exit = child.wait().await;
-            });
+            let exited = child.id().is_none();
+            if !exited {
+                child.kill().await.map_err(ProcessError::Spawn)?;
+            }
             Err(ProcessError::Timeout(SearchTimeoutError::new(timeout_ms)))
         }
     }
@@ -102,6 +100,41 @@ mod tests {
             collect_process_output_with_timeout(child("exec sleep 60"), 20).await,
             Err(ProcessError::Timeout(SearchTimeoutError { timeout_ms: 20 }))
         ));
+    }
+    #[tokio::test]
+    async fn timeout_reaps_child_that_ignores_termination() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; printf ready; read line"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn fixture");
+        let pid = child.id().expect("pid");
+        let mut ready = [0; 5];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            child
+                .stdout
+                .as_mut()
+                .expect("stdout")
+                .read_exact(&mut ready),
+        )
+        .await
+        .expect("ready timeout")
+        .expect("ready");
+        assert_eq!(&ready, b"ready");
+        let stdin = child.stdin.take().expect("stdin");
+        assert!(matches!(
+            collect_process_output_with_timeout(child, 20).await,
+            Err(ProcessError::Timeout(_))
+        ));
+        drop(stdin);
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
     }
     #[tokio::test]
     async fn timeout_message_matches_upstream() {
