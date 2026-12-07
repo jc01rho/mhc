@@ -135,31 +135,47 @@ fn held_error(path: &Path, retries: u32) -> std::io::Error {
     )
 }
 
+/// Removes a lock directory whose mtime is older than `stale`. `Ok(false)` leaves a live one and
+/// `Ok(true)` means the path is free again, so the create is retried without spending an attempt.
+fn break_stale_directory(path: &Path, stale: Duration) -> std::io::Result<bool> {
+    let Some(seen) = stale_mtime(path, stale) else {
+        return Ok(false);
+    };
+    // A heartbeat between the check and the removal means the holder is alive; wait it out.
+    if modified(path).ok() != Some(seen) {
+        return Ok(false);
+    }
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Breaks a stale lock or clears a legacy file lock at most this often per retry, so a path that
+/// another process keeps recreating falls back to the retry budget instead of spinning here.
+const BREAKS_PER_ATTEMPT: usize = 8;
+
 impl DirectoryLock {
     /// Takes the lock at `path` (conventionally `<file>.lock`), retrying per `options`.
     pub fn acquire(path: &Path, options: &DirectoryLockOptions) -> std::io::Result<Self> {
         for attempt in 0..=options.retries {
-            match fs::create_dir(path) {
-                Ok(()) => return Self::held(path, options),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let is_file = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
-                    if is_file {
-                        if clear_legacy_file_lock(path)? {
-                            continue;
-                        }
-                    } else if let Some(seen) = stale_mtime(path, options.stale) {
-                        // A heartbeat between the check and the removal means the holder is alive.
-                        if modified(path).ok() != Some(seen) {
-                            continue;
-                        }
-                        match fs::remove_dir(path) {
-                            Ok(()) => continue,
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                            Err(error) => return Err(error),
-                        }
-                    }
+            // Breaking a stale lock or clearing a legacy file frees the path; proper-lockfile
+            // retries the create at once instead of counting that as a failed attempt.
+            for _ in 0..BREAKS_PER_ATTEMPT {
+                match fs::create_dir(path) {
+                    Ok(()) => return Self::held(path, options),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
+                let freed = if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+                    clear_legacy_file_lock(path)?
+                } else {
+                    break_stale_directory(path, options.stale)?
+                };
+                if !freed {
+                    break;
+                }
             }
             if attempt < options.retries {
                 std::thread::sleep(options.delay(attempt));

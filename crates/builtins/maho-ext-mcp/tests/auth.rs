@@ -473,8 +473,7 @@ fn a_broken_token_lock_stops_the_write() {
             filetime_dir(&store.lock_path(), past);
             store.write_unlocked(Some(&McpStoredAuth::default()))
         })
-        .err()
-        .expect("lost lock refuses the write");
+        .expect_err("lost lock refuses the write");
     assert!(
         error
             .to_string()
