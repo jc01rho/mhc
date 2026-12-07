@@ -5229,7 +5229,7 @@
         "path": "SKILL.md",
         "bytes": 15600,
         "sha256": "bc1c0a555465572d9d1c203849471f57e612017cf9ac0252d5cc0b9afeeb7904",
-        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/SKILL.md (SUL-1.0)"
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/SKILL.md (SUL-1.0; local edit: line 3 names the git-master skill)"
       },
       {
         "path": "references/branch-rules.md",
