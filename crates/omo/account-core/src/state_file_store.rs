@@ -334,8 +334,7 @@ impl<T> StateFileStore<T> {
             Ok(text) => Ok(text),
             Err(StateFileFailure::Refused(refusal)) => {
                 (self.log)(&format!(
-                    "omo: {} in {} and is not used; this computer reads as signed out.",
-                    refusal,
+                    "omo: {refusal} in {} and is not used; this computer reads as signed out.",
                     self.directory.display()
                 ));
                 Ok(None)
