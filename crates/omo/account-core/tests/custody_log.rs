@@ -158,7 +158,9 @@ fn a_successful_call_records_started_before_it_runs_and_a_terminal_ok_after() {
                 .iter()
                 .map(|record| record["phase"].clone())
                 .collect();
-            Ok::<_, Boom>(CallOutcome::ok(json!({"forgotten": true})))
+            Ok::<_, Boom>(CallOutcome::<_, TestRefusal>::ok(
+                json!({"forgotten": true}),
+            ))
         },
         None,
     )
@@ -289,7 +291,7 @@ fn a_value_the_call_classes_as_partial_reads_partial_with_its_code() {
         Some(&log),
         CustodyCapability::SignOut,
         || {
-            Ok::<_, Boom>(CallOutcome::ok(
+            Ok::<_, Boom>(CallOutcome::<_, TestRefusal>::ok(
                 json!({"signedOut": true, "revoked": false}),
             ))
         },
@@ -317,7 +319,9 @@ fn a_log_that_cannot_be_written_leaves_the_call_running_and_says_so() {
         CustodyCapability::SignOut,
         || {
             ran = true;
-            Ok::<_, Boom>(CallOutcome::ok(json!({"signedOut": true, "revoked": true})))
+            Ok::<_, Boom>(CallOutcome::<_, TestRefusal>::ok(
+                json!({"signedOut": true, "revoked": true}),
+            ))
         },
         None,
     )
@@ -351,7 +355,11 @@ fn an_operation_open_in_another_log_is_left_open_and_closes_itself() {
     audited(
         Some(&other),
         CustodyCapability::SignOut,
-        || Ok::<_, Boom>(CallOutcome::ok(json!({"signedOut": true}))),
+        || {
+            Ok::<_, Boom>(CallOutcome::<_, TestRefusal>::ok(
+                json!({"signedOut": true}),
+            ))
+        },
         None,
     )
     .expect("no failure");
@@ -529,7 +537,7 @@ fn no_record_holds_the_value_the_call_returned() {
         Some(&log),
         CustodyCapability::Forget,
         || {
-            Ok::<_, Boom>(CallOutcome::ok(
+            Ok::<_, Boom>(CallOutcome::<_, TestRefusal>::ok(
                 json!({"forgotten": true, "secret": "custody-canary-value"}),
             ))
         },
