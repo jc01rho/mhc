@@ -7,7 +7,7 @@
 
 use std::error::Error;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -53,10 +53,28 @@ pub struct AbortSignal {
     state: Arc<AbortState>,
 }
 
+type Listener = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 struct AbortState {
     aborted: AtomicBool,
-    listeners: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    next_listener: AtomicU64,
+    listeners: Mutex<Vec<(u64, Listener)>>,
+}
+
+/// A listener's place on a signal. Dropping it removes the listener, as `removeEventListener` does.
+#[must_use = "dropping the registration removes the listener"]
+pub struct AbortRegistration {
+    state: Option<Arc<AbortState>>,
+    id: u64,
+}
+
+impl Drop for AbortRegistration {
+    fn drop(&mut self) {
+        if let Some(state) = &self.state {
+            lock(&state.listeners).retain(|(id, _)| *id != self.id);
+        }
+    }
 }
 
 impl AbortSignal {
@@ -83,19 +101,24 @@ impl AbortSignal {
             return;
         }
         let listeners = std::mem::take(&mut *lock(&self.state.listeners));
-        for listener in listeners {
+        for (_, listener) in listeners {
             listener();
         }
     }
 
     /// `addEventListener("abort", listener, { once: true })`. A signal that is already aborted runs it at once.
-    pub fn on_abort(&self, listener: impl FnOnce() + Send + 'static) {
+    pub fn on_abort(&self, listener: impl FnOnce() + Send + 'static) -> AbortRegistration {
         let mut listeners = lock(&self.state.listeners);
         if self.is_aborted() {
             drop(listeners);
             listener();
-        } else {
-            listeners.push(Box::new(listener));
+            return AbortRegistration { state: None, id: 0 };
+        }
+        let id = self.state.next_listener.fetch_add(1, Ordering::SeqCst);
+        listeners.push((id, Box::new(listener)));
+        AbortRegistration {
+            state: Some(Arc::clone(&self.state)),
+            id,
         }
     }
 }
@@ -235,19 +258,23 @@ pub(crate) fn abortable_sleep(
 ) -> BoxFuture<'static, Result<(), LoginError>> {
     let (first, receiver) = First::<Result<(), LoginError>>::new();
     let gate = Arc::new(Gate::default());
-    if let Some(signal) = signal {
+    let registration = signal.map(|signal| {
         let (first, gate) = (Arc::clone(&first), Arc::clone(&gate));
         signal.on_abort(move || {
             first.settle(Err(aborted()));
             gate.open();
-        });
-    }
+        })
+    });
     thread::spawn(move || {
         if gate.timed_out(Duration::from_millis(ms)) {
             first.settle(Ok(()));
         }
     });
-    async move { receiver.await.unwrap_or_else(|_| Err(aborted())) }.boxed()
+    async move {
+        let _registration = registration;
+        receiver.await.unwrap_or_else(|_| Err(aborted()))
+    }
+    .boxed()
 }
 
 #[cfg(test)]
