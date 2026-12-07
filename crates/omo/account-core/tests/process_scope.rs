@@ -42,7 +42,7 @@ fn absent_and_unreadable_scope_fields_remain_distinct() {
     let legacy = NamedProcess::from_fields(&json!({"pid": 1}), "start", "scope").expect("pid");
     let unknown = NamedProcess::from_fields(&json!({"pid": 1, "scope": null}), "start", "scope")
         .expect("pid");
-    assert_eq!(legacy.scope, NamedScope::Legacy);
+    assert_eq!(legacy.scope, NamedScope::Absent);
     assert_eq!(unknown.scope, NamedScope::Unknown);
     assert!(NamedProcess::from_fields(&json!({"pid": 0}), "start", "scope").is_none());
     assert!(NamedProcess::from_fields(&json!({"pid": 1.0}), "start", "scope").is_some());

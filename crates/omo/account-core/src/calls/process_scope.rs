@@ -3,17 +3,45 @@
 use std::sync::OnceLock;
 
 use memory_core::locks::{ProcessLiveness, get_process_start_identity};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 #[cfg(not(target_os = "macos"))]
 use crate::recovery_clock::read_recovery_clock;
 
-/// An absent scope is a legacy record; a present null is an unreadable identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An absent identity field is a record written before the field existed; a present null is an
+/// identity the writer could not read, which proves nothing about the process.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum NamedScope {
-    Legacy,
+    #[default]
+    Absent,
     Unknown,
     Known(String),
+}
+
+impl NamedScope {
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+}
+
+impl Serialize for NamedScope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Absent => serializer.serialize_unit(),
+            Self::Unknown => serializer.serialize_none(),
+            Self::Known(value) => serializer.serialize_some(value),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NamedScope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<String>::deserialize(deserializer)? {
+            Some(value) => Self::Known(value),
+            None => Self::Unknown,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +69,7 @@ impl NamedProcess {
         }
         let start = value.get(start).and_then(Value::as_str).map(str::to_owned);
         let scope = match value.get(scope) {
-            None => NamedScope::Legacy,
+            None => NamedScope::Absent,
             Some(Value::String(scope)) => NamedScope::Known(scope.clone()),
             Some(_) => NamedScope::Unknown,
         };
@@ -155,7 +183,7 @@ fn judge(
     start_of: impl FnOnce(u32) -> Option<String>,
 ) -> ProcessState {
     let legacy = match &named.scope {
-        NamedScope::Legacy => true,
+        NamedScope::Absent => true,
         NamedScope::Unknown => return ProcessState::Unknown,
         NamedScope::Known(scope) => match own {
             None => return ProcessState::Unknown,
@@ -192,7 +220,7 @@ pub fn process_state_with(
     own: Option<&str>,
     start_of: impl FnOnce(u32) -> Option<String>,
 ) -> ProcessState {
-    if matches!(&named.scope, NamedScope::Legacy) {
+    if named.scope.is_absent() {
         judge(named, own, pid_liveness, process_start)
     } else {
         judge(named, own, pid_liveness, start_of)
@@ -232,7 +260,7 @@ mod tests {
         let mut named = NamedProcess {
             pid: 123,
             start: None,
-            scope: NamedScope::Legacy,
+            scope: NamedScope::Absent,
         };
         let alive = |_| ProcessLiveness::Alive;
         assert_eq!(judge(&named, None, alive, |_| None), ProcessState::Alive);
