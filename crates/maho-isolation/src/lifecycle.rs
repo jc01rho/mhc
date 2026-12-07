@@ -601,12 +601,49 @@ fn install_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // Open `dst` itself: a dangling link there must refuse the write, not create its target.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
     let mut destination = options.open(dst)?;
     std::io::copy(&mut source, &mut destination)?;
     if let Ok(mtime) = metadata.modified() {
         let _ = destination.set_modified(mtime);
     }
     destination.set_permissions(metadata.permissions())
+}
+
+/// A Windows directory symlink: `remove_file` cannot delete it and a rename cannot replace it.
+fn is_directory_symlink(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+            std::os::windows::fs::FileTypeExt::is_symlink_dir(&metadata.file_type())
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn directory_in_the_way() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::IsADirectory, "is a directory")
+}
+
+/// Removes the file or symlink at `path`; a real directory is refused, never emptied.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        return Err(directory_in_the_way());
+    }
+    if is_directory_symlink(path) {
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    }
 }
 
 fn replace_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -645,7 +682,16 @@ fn replace_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
         )
     })?;
     let staged = staging.join("entry");
-    let result = install_entry(src, &staged).and_then(|()| std::fs::rename(&staged, dst));
+    let result = install_entry(src, &staged).and_then(|()| {
+        // A rename replaces a file or a file symlink by itself. A real directory must stay, and
+        // Windows cannot rename onto a directory symlink, so that one goes once the copy is staged.
+        match std::fs::symlink_metadata(dst) {
+            Ok(metadata) if metadata.is_dir() => return Err(directory_in_the_way()),
+            Ok(_) if is_directory_symlink(dst) => std::fs::remove_dir(dst)?,
+            _ => {}
+        }
+        std::fs::rename(&staged, dst)
+    });
     let cleanup_entry = tree::remove_existing(&staged);
     let cleanup_dir = std::fs::remove_dir(&staging);
     let cleanup = match (cleanup_entry, cleanup_dir) {
@@ -725,7 +771,7 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
                     .map_err(|e| format!("replace {rel}: {e}"))?;
             }
             Change::Removed(rel) => {
-                std::fs::remove_file(prepared.source.join(rel))
+                remove_entry(&prepared.source.join(rel))
                     .map_err(|e| format!("remove {rel}: {e}"))?;
             }
         }
@@ -745,7 +791,28 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+
+    fn dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link)
+        }
+    }
+
     #[test]
     fn install_does_not_follow_an_existing_destination_symlink() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -754,11 +821,28 @@ mod tests {
         let destination = temp.path().join("destination");
         std::fs::write(&source, "replacement").expect("source");
         std::fs::write(&protected, "untouched").expect("protected");
-        std::os::unix::fs::symlink(&protected, &destination).expect("symlink");
+        file_symlink(&protected, &destination).expect("symlink");
         assert!(install_entry(&source, &destination).is_err());
         assert_eq!(
             std::fs::read_to_string(protected).expect("protected"),
             "untouched"
+        );
+    }
+
+    #[test]
+    fn install_does_not_create_through_a_dangling_destination_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let outside = temp.path().join("outside");
+        let destination = temp.path().join("destination");
+        std::fs::write(&source, "replacement").expect("source");
+        file_symlink(&outside, &destination).expect("symlink");
+        assert!(install_entry(&source, &destination).is_err());
+        assert!(!outside.exists(), "the write went through the link");
+        assert!(
+            std::fs::symlink_metadata(&destination)
+                .expect("link")
+                .is_symlink()
         );
     }
 
@@ -804,7 +888,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 2);
     }
 
-    #[cfg(unix)]
     #[test]
     fn replacement_does_not_follow_the_destination_symlink() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -813,7 +896,7 @@ mod tests {
         let destination = temp.path().join("destination");
         std::fs::write(&source, "replacement").expect("source");
         std::fs::write(&protected, "untouched").expect("protected");
-        std::os::unix::fs::symlink(&protected, &destination).expect("symlink");
+        file_symlink(&protected, &destination).expect("symlink");
         replace_entry(&source, &destination).expect("replace");
         assert_eq!(
             std::fs::read_to_string(destination).expect("destination"),
@@ -837,6 +920,62 @@ mod tests {
         assert_eq!(
             std::fs::read_link(destination).expect("link"),
             PathBuf::from("new-target")
+        );
+    }
+
+    #[test]
+    fn replacement_does_not_follow_a_destination_directory_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let real = temp.path().join("real");
+        let destination = temp.path().join("destination");
+        std::fs::write(&source, "replacement").expect("source");
+        std::fs::create_dir(&real).expect("real");
+        std::fs::write(real.join("inner.txt"), "kept").expect("inner");
+        dir_symlink(&real, &destination).expect("symlink");
+        replace_entry(&source, &destination).expect("replace");
+        assert!(
+            std::fs::symlink_metadata(&destination)
+                .expect("destination")
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&destination).expect("destination"),
+            "replacement"
+        );
+        assert_eq!(
+            std::fs::read_to_string(real.join("inner.txt")).expect("inner"),
+            "kept"
+        );
+        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 3);
+    }
+
+    #[test]
+    fn remove_entry_refuses_a_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let directory = temp.path().join("directory");
+        std::fs::create_dir(&directory).expect("directory");
+        std::fs::write(directory.join("inner.txt"), "kept").expect("inner");
+        assert!(remove_entry(&directory).is_err());
+        assert_eq!(
+            std::fs::read_to_string(directory.join("inner.txt")).expect("inner"),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn remove_entry_unlinks_a_directory_symlink_and_not_its_target() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real = temp.path().join("real");
+        let link = temp.path().join("link");
+        std::fs::create_dir(&real).expect("real");
+        std::fs::write(real.join("inner.txt"), "kept").expect("inner");
+        dir_symlink(&real, &link).expect("symlink");
+        remove_entry(&link).expect("remove");
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(
+            std::fs::read_to_string(real.join("inner.txt")).expect("inner"),
+            "kept"
         );
     }
 }
