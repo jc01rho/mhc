@@ -138,29 +138,30 @@ fn clear_legacy_file_lock(path: &Path) -> std::io::Result<bool> {
         Err(fs::TryLockError::WouldBlock) => return Ok(false),
         Err(fs::TryLockError::Error(error)) => return Err(error),
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // Unlink only a file we still hold: a no-op delete when it was already replaced.
-        match fs::metadata(path) {
-            Ok(metadata) if metadata.is_file() => {}
-            _ => return Ok(false),
-        }
-        match fs::remove_file(path) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(error) => Err(error),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        file.unlock()?;
-        drop(file);
-        match fs::remove_file(path) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(error) => Err(error),
-        }
+    remove_locked_legacy_file(path, file)
+}
+
+/// Unix unlinks while the lock is still held: a process that opened the file before the unlink keeps
+/// a lock on an inode nobody can open again, so the window closes here.
+#[cfg(unix)]
+fn remove_locked_legacy_file(path: &Path, _held: fs::File) -> std::io::Result<bool> {
+    remove_legacy_file(path)
+}
+
+/// Windows refuses to delete a file it holds open, so the handle is released first. The residual
+/// window is absorbed by the retry loop in `acquire`.
+#[cfg(not(unix))]
+fn remove_locked_legacy_file(path: &Path, held: fs::File) -> std::io::Result<bool> {
+    held.unlock()?;
+    drop(held);
+    remove_legacy_file(path)
+}
+
+fn remove_legacy_file(path: &Path) -> std::io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
     }
 }
 
