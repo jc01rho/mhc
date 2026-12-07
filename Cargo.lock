@@ -3420,12 +3420,15 @@ dependencies = [
  "dirs",
  "getrandom 0.4.2",
  "libc",
+ "maho-service-endpoints",
  "maho-team-core",
  "regex",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "url",
  "windows-sys 0.61.2",
  "winsafe",
@@ -5296,7 +5299,6 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6029,6 +6031,7 @@ dependencies = [
  "maho-service-endpoints",
  "maho-thread-address-core",
  "mhc-relayd",
+ "reqwest 0.12.28",
  "serde_json",
  "tempfile",
  "tokio",

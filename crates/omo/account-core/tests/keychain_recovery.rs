@@ -10,7 +10,8 @@ use account_core::keychain_helper::migration::{
     MigrationOutcome, MigrationSource, MigrationStep, migrate,
 };
 use account_core::keychain_helper::recovery::{
-    MigrationNames, RecoveryStep, names_from_read, old_slots_of, recovery_plan, run_recovery,
+    MigrationNames, RecoveryStep, delete_old_slots, names_from_read, old_slots_of, recovery_plan,
+    run_recovery,
 };
 
 const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -390,4 +391,30 @@ fn a_helper_that_answers_nothing_fails_where_it_stopped() {
         }
     );
     assert_eq!(calls.borrow().as_slice(), ["Stage <A>".to_string()]);
+}
+
+#[test]
+fn every_retired_slot_is_attempted_even_when_an_earlier_one_cannot_be_deleted() {
+    let attempts = RefCell::new(Vec::new());
+    let helper = |call: HelperCall| {
+        attempts.borrow_mut().push(call.account.clone());
+        Err("the helper did not answer".to_string())
+    };
+    let own = |name: &str| name.ends_with(".old.2");
+    assert!(!delete_old_slots(ACCOUNT, &[0, 1, 2], &helper, &own));
+    assert_eq!(
+        attempts.borrow().as_slice(),
+        [
+            format!("{ACCOUNT}.old"),
+            format!("{ACCOUNT}.old.1"),
+            format!("{ACCOUNT}.old.2")
+        ]
+    );
+}
+
+#[test]
+fn a_slot_deleted_by_this_process_still_lets_the_others_be_cleared() {
+    let helper = |_call: HelperCall| Err("the helper did not answer".to_string());
+    let own = |_name: &str| true;
+    assert!(delete_old_slots(ACCOUNT, &[0, 1, 2], &helper, &own));
 }

@@ -84,7 +84,10 @@ fn clear_removes_record_and_index() {
     let store = McpTokenStore::new(root.path(), "gone", "https://example.test");
     store.write(McpStoredAuth::default()).unwrap();
     store.clear().unwrap();
-    assert!(!store.dir().exists());
+    // The directory itself stays: it holds the lock that a clear is performed under, and removing
+    // it would let another process take the lock mid-clear and recreate the record.
+    assert!(store.dir().is_dir());
+    assert!(!store.tokens_path().exists());
     assert!(store.read().unwrap().is_none());
     let index: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(store.root_dir().join("index.json")).unwrap(),
@@ -326,9 +329,12 @@ fn held_auth_lock_reports_its_path_without_mutating_tokens() {
             ..Default::default()
         })
         .unwrap();
+    // An older mhc held this path as an OS-locked regular file; it must still exclude writers.
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .create(true)
+        .truncate(false)
         .open(store.lock_path())
         .unwrap();
     lock.lock().unwrap();
@@ -346,6 +352,227 @@ fn held_auth_lock_reports_its_path_without_mutating_tokens() {
         Some("seed")
     );
     lock.unlock().unwrap();
+}
+#[test]
+fn an_unheld_legacy_file_lock_is_replaced_by_the_directory_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "legacy", "https://fixture.test");
+    std::fs::create_dir_all(store.dir()).unwrap();
+    std::fs::write(store.lock_path(), b"").unwrap();
+    store
+        .write(McpStoredAuth {
+            code_verifier: Some("after".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!store.lock_path().exists());
+    assert_eq!(
+        store.read().unwrap().unwrap().code_verifier.as_deref(),
+        Some("after")
+    );
+}
+#[test]
+fn the_token_lock_is_the_shared_directory_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "shared", "https://fixture.test");
+    let no_wait = maho_ext_mcp::directory_lock::DirectoryLockOptions {
+        retries: 0,
+        ..maho_ext_mcp::directory_lock::DirectoryLockOptions::TOKENS
+    };
+    store
+        .with_lock(|store| {
+            assert!(store.lock_path().is_dir());
+            assert!(
+                maho_ext_mcp::directory_lock::DirectoryLock::acquire(&store.lock_path(), &no_wait)
+                    .is_err()
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert!(!store.lock_path().exists());
+}
+// Both refresh paths take this lock through McpTokenStore::with_lock: McpRefreshManager in
+// auth/oauth_refresh.rs and mcp-client-core's mcp_oauth::refresh. Two stores for one server stand
+// in for two processes (or the two paths) writing the same record.
+#[test]
+fn two_stores_for_one_server_serialize_their_token_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let first = McpTokenStore::new(root.path(), "shared", "https://fixture.test");
+    let mut impatient = McpTokenStore::new(root.path(), "shared", "https://fixture.test");
+    impatient.lock_retries = 0;
+    first
+        .with_lock(|_| {
+            assert!(
+                impatient
+                    .update(|_| Some(McpStoredAuth::default()))
+                    .is_err(),
+                "a second writer is excluded while the first holds the lock"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let first = first.clone();
+        move || {
+            first.with_lock(|store| {
+                started.send(()).unwrap();
+                released.recv().unwrap();
+                store.write_unlocked(Some(&McpStoredAuth {
+                    code_verifier: Some("first".into()),
+                    ..Default::default()
+                }))
+            })
+        }
+    });
+    waiting.recv().unwrap();
+    let patient = McpTokenStore::new(root.path(), "shared", "https://fixture.test");
+    let writer = std::thread::spawn(move || {
+        patient.update(|current| {
+            assert_eq!(
+                current.and_then(|record| record.code_verifier).as_deref(),
+                Some("first"),
+                "the waiting writer reads what the holder committed"
+            );
+            Some(McpStoredAuth {
+                code_verifier: Some("second".into()),
+                ..Default::default()
+            })
+        })
+    });
+    release.send(()).unwrap();
+    holder.join().unwrap().unwrap();
+    writer.join().unwrap().unwrap();
+    assert_eq!(
+        first.read().unwrap().unwrap().code_verifier.as_deref(),
+        Some("second")
+    );
+}
+#[test]
+fn the_token_lock_follows_the_proper_lockfile_path_convention() {
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "path", "https://fixture.test");
+    let mut expected = store.tokens_path().into_os_string();
+    expected.push(".lock");
+    assert_eq!(store.lock_path().into_os_string(), expected);
+}
+#[test]
+fn a_broken_token_lock_stops_the_write() {
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "broken", "https://fixture.test");
+    store
+        .write(McpStoredAuth {
+            code_verifier: Some("kept".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let error = store
+        .with_lock(|store| {
+            // Another process broke this lock after a stall and took it with its own directory.
+            std::fs::remove_dir(store.lock_path()).unwrap();
+            std::fs::create_dir(store.lock_path()).unwrap();
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+            filetime_dir(&store.lock_path(), past);
+            store.write_unlocked(Some(&McpStoredAuth::default()))
+        })
+        .expect_err("lost lock refuses the write");
+    assert!(
+        error
+            .to_string()
+            .contains(&store.lock_path().display().to_string())
+    );
+    assert!(store.lock_path().is_dir(), "the new holder's lock stays");
+    std::fs::remove_dir(store.lock_path()).unwrap();
+    assert_eq!(
+        store.read().unwrap().unwrap().code_verifier.as_deref(),
+        Some("kept")
+    );
+}
+#[test]
+fn writing_without_a_held_lock_is_refused() {
+    // `write_unlocked` trusts its caller to hold the lock; a store that holds none and did not
+    // disable locking must fail loudly instead of writing underneath another process's lock.
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "unguarded", "https://fixture.test");
+    let error = store
+        .write_unlocked(Some(&McpStoredAuth {
+            code_verifier: Some("unguarded".into()),
+            ..Default::default()
+        }))
+        .expect_err("an unheld store refuses the write");
+    assert!(
+        error
+            .to_string()
+            .contains(&store.lock_path().display().to_string()),
+        "the error names the lock that was not held: {error}"
+    );
+    assert!(!store.tokens_path().exists(), "nothing was written");
+}
+#[test]
+fn an_update_on_a_broken_lock_refuses_the_commit() {
+    // `a_broken_token_lock_stops_the_write` drives `write_unlocked` directly. This one goes through
+    // the public write path so the guard is fixed where callers actually enter.
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "broken-update", "https://fixture.test");
+    store
+        .write(McpStoredAuth {
+            code_verifier: Some("kept".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let breaker = store.clone();
+    // `expect_err` needs `Debug` on the committed record, which the stored auth deliberately does
+    // not implement, so the refusal is taken by pattern instead.
+    let Err(error) = store.update(|current| {
+        // Another process broke this lock and took it with its own directory.
+        std::fs::remove_dir(breaker.lock_path()).unwrap();
+        std::fs::create_dir(breaker.lock_path()).unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        filetime_dir(&breaker.lock_path(), past);
+        Some(McpStoredAuth {
+            code_verifier: Some("lost".into()),
+            ..current.unwrap_or_default()
+        })
+    }) else {
+        panic!("an update on a lost lock refuses the commit");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains(&store.lock_path().display().to_string())
+    );
+    std::fs::remove_dir(store.lock_path()).unwrap();
+    assert_eq!(
+        store.read().unwrap().unwrap().code_verifier.as_deref(),
+        Some("kept"),
+        "the refused commit did not reach the record"
+    );
+}
+fn filetime_dir(path: &std::path::Path, time: std::time::SystemTime) {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options
+            .access_mode(
+                maho_ext_mcp::directory_lock::win32::FILE_READ_ATTRIBUTES
+                    | maho_ext_mcp::directory_lock::win32::FILE_WRITE_ATTRIBUTES,
+            )
+            .share_mode(
+                maho_ext_mcp::directory_lock::win32::FILE_SHARE_READ
+                    | maho_ext_mcp::directory_lock::win32::FILE_SHARE_WRITE
+                    | maho_ext_mcp::directory_lock::win32::FILE_SHARE_DELETE,
+            )
+            .custom_flags(maho_ext_mcp::directory_lock::win32::FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options
+        .open(path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(time))
+        .unwrap();
 }
 #[test]
 fn disabling_lock_allows_explicit_single_process_access() {

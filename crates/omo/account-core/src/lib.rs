@@ -21,6 +21,7 @@ pub mod listed_device;
 pub mod live_device;
 pub mod machine_digest;
 pub mod protocol;
+pub mod protocol_request;
 pub mod protocol_v2;
 pub mod recovery_clock;
 pub mod refresh_attempt;
@@ -44,4 +45,5 @@ pub use protocol::{
     ServiceRefusal, SignInError, Token, WireRefusal, current_service_device, json_request,
     refusal_guidance, refusal_message, service_origin, service_refusal,
 };
+pub use protocol_request::{ApiRequest, InvalidApiResponse, request_api, resource_of};
 pub use terminal_text::terminal_text;

@@ -112,17 +112,21 @@ where
 }
 
 /// Clears every retired slot that is present and that some identity here can delete; true when none
-/// is left.
+/// is left. Every slot is attempted, as upstream's accumulating loop does, so one slot this process
+/// may not delete never hides the rest.
 pub fn delete_old_slots<H, D>(account: &str, slots: &[u8], helper: &H, delete_own: &D) -> bool
 where
     H: Fn(HelperCall) -> Result<HelperReply, String>,
     D: Fn(&str) -> bool,
 {
-    slots.iter().all(|slot| {
+    let mut cleared = true;
+    for slot in slots {
         let name = old_slot_name(account, *slot);
-        let deleted = delete_old(&name, helper, delete_own);
-        deleted || false
-    })
+        if !delete_old(&name, helper, delete_own) {
+            cleared = false;
+        }
+    }
+    cleared
 }
 
 /// What one recovery section did.
