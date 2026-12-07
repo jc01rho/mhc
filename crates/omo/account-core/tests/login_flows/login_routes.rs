@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use account_core::device_flow::DeviceLoginOptions;
+use account_core::device_flow::{DeviceLoginOptions, DeviceLoginResult};
 use account_core::login_routes::SignInRoutes;
 use account_core::login_session::{AbortSignal, LoginError};
 use account_core::loopback::OpenBrowser;
@@ -188,4 +188,57 @@ fn a_cancelled_browser_wait_does_not_fall_back_to_the_device_code() {
         !locked(&calls).iter().any(|call| call == "/v1/device/code"),
         "the device code must not be requested after a cancel"
     );
+}
+
+// The browser route's success path was never asserted: it must report the loopback default and save the
+// credential the exchange produced, without falling into the device flow.
+#[test]
+fn a_browser_sign_in_that_succeeds_reports_the_default_result_and_saves() {
+    let clock = Clock::new();
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&calls);
+    let api = FakeApi::start(move |request: &Request| {
+        locked(&recorded).push(request.path.clone());
+        Response::json(200, &grant_replacing("dev-earlier"))
+    });
+    let routes = SignInRoutes {
+        loopback: Some(loopback_options(
+            "https://signin.omo.dev",
+            approve_in_browser(),
+        )),
+        device: device_options(&clock),
+    };
+    let (result, session) = run_routes(&api, &routes);
+    let result = result.expect("the browser sign-in");
+    assert_eq!(result, DeviceLoginResult::default());
+    assert!(result.replaced_device_id.is_none());
+    assert_eq!(locked(&calls).clone(), vec!["/v1/session/exchange"]);
+    assert_eq!(session.saved().len(), 1);
+}
+
+// Nothing to open a browser with means the device code runs on its own.
+#[test]
+fn a_sign_in_without_a_browser_route_uses_the_device_code() {
+    let clock = Clock::new();
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&calls);
+    let api = FakeApi::start(move |request: &Request| {
+        locked(&recorded).push(request.path.clone());
+        match request.path.as_str() {
+            "/v1/device/code" => Response::json(200, &minted()),
+            _ => Response::json(200, &grant_replacing("dev-earlier")),
+        }
+    });
+    let routes = SignInRoutes {
+        loopback: None,
+        device: device_options(&clock),
+    };
+    let (result, session) = run_routes(&api, &routes);
+    let result = result.expect("the device sign-in");
+    assert_eq!(result.replaced_device_id.as_deref(), Some("dev-earlier"));
+    assert_eq!(
+        locked(&calls).clone(),
+        vec!["/v1/device/code", "/v1/device/token"]
+    );
+    assert_eq!(session.saved().len(), 1);
 }
