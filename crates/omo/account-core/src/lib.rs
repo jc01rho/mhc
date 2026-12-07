@@ -22,7 +22,7 @@ pub mod live_device;
 pub mod login_routes;
 pub mod login_session;
 pub mod loopback;
-pub mod loopback_server;
+mod loopback_server;
 pub mod machine_digest;
 pub mod protocol;
 pub mod protocol_request;

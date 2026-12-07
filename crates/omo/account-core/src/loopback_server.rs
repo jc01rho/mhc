@@ -4,7 +4,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -16,6 +16,10 @@ use crate::protocol::SignInError;
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// A browser opens a few pre-connections and a callback needs one; past this the server refuses the connection
+/// instead of growing a thread per socket. Without a cap, anything on the machine can reach this port with a
+/// matching `Host` and pile up file descriptors and threads for the whole callback window.
+const MAX_CONNECTIONS: usize = 16;
 
 pub(crate) type Answer = Arc<First<Result<String, LoginError>>>;
 
@@ -40,7 +44,36 @@ struct Shared {
     accepted: AtomicBool,
     stopped: AtomicBool,
     answer: Answer,
-    connections: Mutex<Vec<TcpStream>>,
+    connections: Mutex<Vec<(u64, TcpStream)>>,
+    next_connection: AtomicU64,
+}
+
+impl Shared {
+    /// Tracks a connection under a fresh id and returns it, or `None` past `MAX_CONNECTIONS`.
+    fn track(&self, stream: &TcpStream) -> Option<u64> {
+        let tracked = stream.try_clone().ok()?;
+        let id = self.next_connection.fetch_add(1, Ordering::SeqCst);
+        let mut connections = lock(&self.connections);
+        if connections.len() >= MAX_CONNECTIONS {
+            return None;
+        }
+        connections.push((id, tracked));
+        Some(id)
+    }
+
+    /// Forgets a finished connection and closes its duplicate handle, so a completed request leaves nothing open.
+    fn release(&self, id: u64) {
+        let taken = {
+            let mut connections = lock(&self.connections);
+            connections
+                .iter()
+                .position(|(tracked, _)| *tracked == id)
+                .map(|index| connections.swap_remove(index))
+        };
+        if let Some((_, connection)) = taken {
+            let _ = connection.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 /// A running callback server. Dropping it stops the timer, wakes and ends the accept loop, and closes every
@@ -71,6 +104,7 @@ impl CallbackServer {
             stopped: AtomicBool::new(false),
             answer,
             connections: Mutex::new(Vec::new()),
+            next_connection: AtomicU64::new(0),
         });
         let accepting = Arc::clone(&shared);
         let accept = thread::spawn(move || accept_loop(&listener, &accepting));
@@ -107,7 +141,7 @@ impl Drop for CallbackServer {
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
-        for connection in lock(&self.shared.connections).drain(..) {
+        for (_, connection) in lock(&self.shared.connections).drain(..) {
             let _ = connection.shutdown(Shutdown::Both);
         }
     }
@@ -134,11 +168,14 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
 }
 
 fn serve(stream: TcpStream, shared: &Arc<Shared>) {
-    if let Ok(tracked) = stream.try_clone() {
-        lock(&shared.connections).push(tracked);
-    }
+    let Some(id) = shared.track(&stream) else {
+        return;
+    };
     let shared = Arc::clone(shared);
-    thread::spawn(move || handle(stream, &shared));
+    thread::spawn(move || {
+        handle(stream, &shared);
+        shared.release(id);
+    });
 }
 
 fn handle(mut stream: TcpStream, shared: &Shared) {
@@ -199,6 +236,9 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
             return None;
         }
         buffer.extend_from_slice(chunk.get(..read)?);
+        if buffer.len() > MAX_HEAD_BYTES {
+            return None;
+        }
     }
 }
 

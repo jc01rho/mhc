@@ -2,10 +2,11 @@ use std::sync::{Arc, Mutex};
 
 use account_core::device_flow::DeviceLoginOptions;
 use account_core::login_routes::SignInRoutes;
-use account_core::login_session::LoginError;
+use account_core::login_session::{AbortSignal, LoginError};
 use account_core::loopback::OpenBrowser;
 use account_core::protocol::{Credentials, MachineDevice};
 use futures::FutureExt;
+use futures::executor::block_on;
 use futures::future::ready;
 use serde_json::{Value, json};
 
@@ -119,4 +120,72 @@ fn a_declined_replacement_keeps_the_refusal_without_a_device_code_or_a_save() {
     );
     assert_eq!(run.calls, vec!["/v1/session/exchange"]);
     assert!(saved_credentials(&run).is_empty());
+}
+
+// A browser that will not open must not lose the sign-in: the device code runs and saves.
+#[test]
+fn a_browser_that_does_not_open_falls_back_to_the_device_code_and_saves() {
+    let clock = Clock::new();
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (recorded_calls, recorded_bodies) = (
+        Arc::clone(&calls),
+        Arc::new(Mutex::new(Vec::<Value>::new())),
+    );
+    let bodies = Arc::clone(&recorded_bodies);
+    let api = FakeApi::start(move |request: &Request| {
+        locked(&recorded_calls).push(request.path.clone());
+        match request.path.as_str() {
+            "/v1/device/code" => {
+                locked(&bodies).push(request.json());
+                Response::json(200, &minted())
+            }
+            _ => Response::json(200, &grant_replacing("dev-earlier")),
+        }
+    });
+    let routes = SignInRoutes {
+        loopback: Some(loopback_options(
+            "https://signin.omo.dev",
+            Arc::new(|_: &str| opened(false)),
+        )),
+        device: device_options(&clock),
+    };
+    let (result, session) = run_routes(&api, &routes);
+    let result = result.expect("the device-code fallback");
+    assert_eq!(result.replaced_device_id.as_deref(), Some("dev-earlier"));
+    assert_eq!(
+        locked(&calls).clone(),
+        vec!["/v1/device/code", "/v1/device/token"]
+    );
+    assert_eq!(session.saved().len(), 1);
+}
+
+// Anything that is not a missing browser keeps its own error: a cancelled browser wait must not silently
+// start a device-code sign-in the person did not ask for.
+#[test]
+fn a_cancelled_browser_wait_does_not_fall_back_to_the_device_code() {
+    let clock = Clock::new();
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&calls);
+    let api = FakeApi::start(move |request: &Request| {
+        locked(&recorded).push(request.path.clone());
+        Response::json(200, &minted())
+    });
+    let signal = AbortSignal::new();
+    signal.abort();
+    let routes = SignInRoutes {
+        loopback: Some(loopback_options(
+            "https://signin.omo.dev",
+            Arc::new(|_: &str| opened(true)),
+        )),
+        device: device_options(&clock),
+    };
+    let session = TestSession::with_signal(&api, signal);
+    let result = block_on(account_core::login_routes::sign_in_by_route(
+        &session, &routes,
+    ));
+    assert!(result.is_err(), "a cancelled browser wait must not sign in");
+    assert!(
+        !locked(&calls).iter().any(|call| call == "/v1/device/code"),
+        "the device code must not be requested after a cancel"
+    );
 }

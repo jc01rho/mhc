@@ -23,6 +23,8 @@ use crate::loopback_server::{CallbackServer, cancelled};
 use crate::protocol::{ApiRefusal, Grant, Platform, SignInError, json_request, service_origin};
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// The device-limit recovery removes one device per round; a service that keeps naming another is bounded here.
+const MAX_LIMIT_RECOVERIES: usize = 5;
 
 /// The sign-in could not be opened in a browser: callers fall back to the device code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +131,9 @@ pub async fn login_loopback<S: LoginSession>(
 ) -> Result<(), LoginError> {
     session.ready().await?;
     let keys = generate_device_keys()?;
+    // The service may keep answering a recoverable refusal that names a removable device; a bound keeps a
+    // misbehaving service from driving an endless browser/replace loop.
+    let mut recoveries = 0usize;
     loop {
         let authorization = authorize(&options.accounts, &options.open, session.signal()).await?;
         throw_if_aborted(session.signal().as_ref())?;
@@ -148,6 +153,13 @@ pub async fn login_loopback<S: LoginSession>(
             .remove_for_limit(refusal, &options.choose_device)
             .await?
         {
+            recoveries += 1;
+            if recoveries > MAX_LIMIT_RECOVERIES {
+                return Err(Box::new(SignInError::new(
+                    "Sign-in gave up after removing several devices.",
+                    false,
+                )));
+            }
             continue;
         }
         return Err(Box::new(SignInError::new(
