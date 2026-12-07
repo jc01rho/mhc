@@ -14,7 +14,7 @@ maho-rpc = { path = "../../../maho-rpc", version = "=0.0.0" }
 maho-omo-idle-injection = { path = "../../idle-injection" }
 maho-tui = { path = "../../../maho-tui" }
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.149"
+serde_json = "=1.0.157"
 chrono = "=0.4.45"
 team-core = { package = "maho-team-core", path = "../../team-core" }
 regex = "=1.12.3"
