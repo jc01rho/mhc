@@ -77,15 +77,16 @@ fn id(detail: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `Number.isInteger(value) && value >= 0`, so `3.0` counts as 3 like in JavaScript.
-fn count(detail: &Value, key: &str) -> Option<u64> {
+fn safe_count(detail: &Value, key: &str) -> Option<u64> {
     let value = detail.get(key)?;
-    value.as_u64().or_else(|| {
-        value
-            .as_f64()
-            .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= MAX_SAFE_INTEGER as f64)
-            .map(|n| n as u64)
-    })
+    // Unlike upstream's Number.isInteger, reject counts outside the safe integer range (#146).
+    if let Some(n) = value.as_u64() {
+        return (n <= MAX_SAFE_INTEGER as u64).then_some(n);
+    }
+    value
+        .as_f64()
+        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= MAX_SAFE_INTEGER as f64)
+        .map(|n| n as u64)
 }
 
 pub fn invite_refusal_detail(detail: &Value) -> InviteRefusalDetail {
@@ -93,8 +94,8 @@ pub fn invite_refusal_detail(detail: &Value) -> InviteRefusalDetail {
         reason: reason(detail, "reason"),
         refusal: reason(detail, "refusal"),
         name_prefix: id(detail, "namePrefix"),
-        used: count(detail, "used"),
-        limit: count(detail, "limit"),
+        used: safe_count(detail, "used"),
+        limit: safe_count(detail, "limit"),
         device_id: id(detail, "deviceId"),
     }
 }

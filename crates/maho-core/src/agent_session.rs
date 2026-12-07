@@ -14096,68 +14096,48 @@ impl AgentSession {
         let session_id = self.session_id();
         let generation = async {
             let model = self.model();
+            // senpi `_generateSessionTitle`: `_getSummarizationRequestAuth`, not the compaction
+            // wrapper — the title request carries no compatibility `extraBody`.
             let auth = self.get_summarization_request_auth(&model).await?;
-            let context = crate::session_title_generator::build_title_context(prompt);
-            let options = maho_ai::types::StreamOptions {
-                request: maho_ai::types::ProviderRequestOptions {
+            // senpi passes `this.agent.streamFunction` (the SDK's settings-aware stream function).
+            // Going through it keeps the runtime's consent gate, request transforms, and retry
+            // settings instead of calling a provider directly.
+            let agent_stream_fn = self.agent.stream_function();
+            let stream_fn: crate::session_title_generator::TitleStreamFn = Arc::new(
+                move |model: &Model,
+                      context: &maho_ai::types::Context,
+                      options: maho_ai::types::SimpleStreamOptions| {
+                    agent_stream_fn(
+                        model,
+                        context,
+                        Some(maho_agent::types::AgentStreamOptions {
+                            simple: options,
+                            ..Default::default()
+                        }),
+                    )
+                },
+            );
+            let options = crate::session_title_generator::GenerateSessionTitleOptions {
+                first_prompt: prompt.to_owned(),
+                model: auth.model.clone(),
+                auth: crate::session_title_generator::SessionTitleAuth {
                     api_key: auth.api_key,
-                    signal: Some(signal.clone()),
                     headers: auth.headers.map(|headers| {
                         headers
                             .into_iter()
                             .map(|(key, value)| (key, Some(value)))
                             .collect()
                     }),
-                    stream_kind: Some(maho_ai::types::StreamKind::Auxiliary),
+                    extra_body: None,
                     env: auth.env,
-                    timeout_ms: self.agent.timeout_ms(),
-                    max_retry_delay_ms: self.agent.max_retry_delay_ms(),
-                    ..Default::default()
                 },
-                transport: self.agent.transport(),
-                max_tokens: Some(64),
-                session_id: Some(session_id.clone()),
-                cache_retention: Some(
-                    if auth.model.cache_retention == Some(maho_ai::types::CacheRetention::None) {
-                        maho_ai::types::CacheRetention::None
-                    } else {
-                        maho_ai::types::CacheRetention::Short
-                    },
-                ),
-                ..Default::default()
+                session_id: session_id.clone(),
+                base_options: Some(self.session_title_base_options()),
+                retry: Some(self.session_title_retry_policy()),
+                signal: Some(signal.clone()),
+                stream_fn,
             };
-            // `sessionTitleRetryPolicy(settingsManager.getRetrySettings())`.
-            let retry = self.with_settings_manager(|manager| manager.get_retry_settings());
-            let policy = maho_ai::utils::retry::RetryPolicy {
-                enabled: retry.enabled,
-                max_retries: retry.max_retries.min(1),
-                base_delay_ms: retry.base_delay_ms.min(2_000),
-                max_agent_delay_ms: None,
-                random: Some(self.retry_random.clone()),
-            };
-            let response = maho_ai::utils::retry::retry_transient_call(
-                || async {
-                    let response = self
-                        .model_runtime()
-                        .complete(&auth.model, &context, Some(options.clone()))
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if let Some(error) =
-                        crate::session_title_generator::title_error_message(&response)
-                    {
-                        return Err(error);
-                    }
-                    Ok(response)
-                },
-                |error: &String| maho_ai::utils::retry::is_retryable_error_message(error),
-                Some(&policy),
-                Some(&signal),
-                None,
-            )
-            .await?;
-            Ok::<_, String>(crate::session_title_generator::parse_session_title(
-                &response,
-            ))
+            crate::session_title_generator::generate_session_title(&options).await
         }
         .await;
         if signal.aborted() {
@@ -14194,6 +14174,28 @@ impl AgentSession {
                 }
             }
         }
+    }
+
+    /// senpi `_buildSessionTitleBaseOptions`: the agent settings a title request inherits.
+    fn session_title_base_options(&self) -> maho_ai::types::SimpleStreamOptions {
+        let mut options = maho_ai::types::SimpleStreamOptions::default();
+        options.stream.request.on_payload = self.agent.on_payload();
+        options.stream.request.on_response = self.agent.on_response();
+        options.stream.transport = self.agent.transport();
+        options.thinking_budgets = self.agent.thinking_budgets();
+        options.stream.request.timeout_ms = self.agent.timeout_ms();
+        options.stream.request.max_retry_delay_ms = self.agent.max_retry_delay_ms();
+        options
+    }
+
+    /// `sessionTitleRetryPolicy(settingsManager.getRetrySettings())`: the user's retry budget,
+    /// narrowed for a cosmetic background job.
+    fn session_title_retry_policy(&self) -> maho_ai::utils::retry::RetryPolicy {
+        let retry = self.with_settings_manager(|manager| manager.get_retry_settings());
+        let mut policy = crate::session_title_generator::session_title_retry_policy(retry);
+        // Keep the session's jitter source so title retries spread out like every other retry.
+        policy.random = Some(self.retry_random.clone());
+        policy
     }
 
     pub async fn native_tool_renderers_snapshot<TState: 'static, TArgs: 'static>(
@@ -21333,6 +21335,8 @@ impl AgentSession {
         }
         lock(&self.settled_delivery).cancel();
         self.fail_all_queued_custom_receipts("session disposed before custom message delivery");
+        // senpi `dispose`: nothing may title a session that no longer exists.
+        self.state().pending_session_title_prompt = None;
         if let Some(controller) = self.state().session_title_abort_controller.take() {
             controller.abort(None);
         }
