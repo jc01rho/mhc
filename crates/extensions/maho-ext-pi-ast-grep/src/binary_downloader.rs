@@ -39,12 +39,15 @@ pub fn extract_zip_archive(
     std::fs::create_dir_all(destination)?;
     let destination = destination.canonicalize()?;
     static NEXT_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
     let stage = loop {
         let id = NEXT_STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = destination.join(format!(".extract-{}-{id}", std::process::id()));

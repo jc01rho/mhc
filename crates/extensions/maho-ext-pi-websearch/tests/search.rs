@@ -415,10 +415,16 @@ async fn oversized_provider_response_is_rejected() {
             .expect("headers");
         match stream.write_all(&body).await {
             Ok(()) => {}
-            Err(error) => assert!(matches!(
-                error.kind(),
-                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-            )),
+            // The client aborts as soon as the cap is exceeded, so a closed peer here is expected.
+            Err(error) => assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                ),
+                "unexpected write error: {error}"
+            ),
         }
     };
     let client = async {
