@@ -47,8 +47,8 @@ credential, and each is pinned by a test in `tests/keychain_runtime.rs` or `test
   a caller cannot tell "nothing to clean up" from "an old credential is still there". `RecoveryOutcome::uncleared`
   names each surviving copy, and the session notices it.
 - **`after_own_write` stops waiting on a future stamp.** Upstream loops until the clock passes the written `mdat`,
-  holding the session lock for the whole skew. Past five seconds, or once the wait itself would pass five seconds,
-  the entry is dropped instead.
+  holding the session lock for the whole skew. Once the remaining wait would pass five seconds the entry is dropped
+  and the lock released, so the total wait stays under that ceiling.
 - **`ItemAttributes` is Unix epoch seconds.** A helper reporting CFAbsoluteTime (~9.78e8 s earlier) would make the
   same-second write defence always true and silently disable it, so the attribute fields say which clock they use and
   the defence is pinned at real epoch magnitudes as well as at small numbers.

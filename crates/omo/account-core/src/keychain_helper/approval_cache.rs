@@ -128,6 +128,9 @@ impl ApprovalCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let read_started_at = self.inner.clock.now_seconds();
         let answer = run()?;
+        // The entry is labelled with the item this call asked about, and the guard above makes that the item `run`
+        // read: no other caller can reach the store below while the guard is held, so a waiting caller cannot publish
+        // its own name over an answer it did not receive.
         match &answer {
             ApprovalAnswer::Approved { value, attributes } => {
                 *self
@@ -176,20 +179,15 @@ impl ApprovalCache {
             return;
         };
         while self.inner.clock.now_seconds().floor() <= written.mdat.floor() {
-            // A stamp far in the future (clock skew, a bad attribute) would otherwise hold the session lock for that
-            // whole span. Past the ceiling the entry is dropped instead: it cannot be proven fresh.
-            if written.mdat - self.inner.clock.now_seconds() > MAX_WRITE_SKEW_SECONDS {
+            let remaining_ms =
+                (written.mdat.floor() + 1.0 - self.inner.clock.now_seconds()) * 1_000.0;
+            // The ceiling bounds the whole wait, not one sleep, and passing it drops the entry. A stamp far in the
+            // future (clock skew, a bad attribute) would otherwise hold the session lock for that whole span.
+            if remaining_ms > MAX_WRITE_SKEW_SECONDS * 1_000.0 {
                 self.drop_entry();
                 return;
             }
-            let remaining_ms =
-                (written.mdat.floor() + 1.0 - self.inner.clock.now_seconds()) * 1_000.0;
-            // The ceiling applies to the wait itself, not just to the stamp: a 4.9s skew would otherwise sleep about
-            // 5.8s with the session lock still held.
-            let waiting = remaining_ms
-                .min(MAX_WRITE_SKEW_SECONDS * 1_000.0)
-                .ceil()
-                .max(1.0);
+            let waiting = remaining_ms.ceil().max(1.0);
             let wait = if waiting.is_finite() && waiting > 0.0 {
                 u64::try_from(waiting as i64).unwrap_or(1)
             } else {

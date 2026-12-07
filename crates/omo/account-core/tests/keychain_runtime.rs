@@ -2,8 +2,6 @@
 //! `signature.test.ts`: what a built runtime declares about itself, the one cached approval of this
 //! process, and one signature verdict per unchanged file identity.
 
-const ACCOUNT: &str = "account";
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +13,8 @@ use account_core::keychain_helper::runtime_capabilities::{
     declares_keychain_handoff, runtime_capabilities_text,
 };
 use account_core::keychain_helper::signature::{SignatureChecker, SignatureVerdict};
+
+const ACCOUNT: &str = "account";
 
 /// A clock a test moves by hand; every clone is the same clock.
 #[derive(Clone)]
@@ -167,8 +167,8 @@ fn a_write_stamped_far_in_the_future_drops_the_entry_instead_of_holding_the_lock
 
 #[test]
 fn the_same_second_defence_holds_at_real_epoch_magnitudes() {
-    // A real reply carries epoch seconds (~1.76e9); the defence must still reject a write in the read's second.
-    let cache = create_approval_cache_with(Box::new(FakeClock::new(1_760_000_124.5)));
+    // A real reply carries epoch seconds (~1.76e9).
+    let cache = create_approval_cache_with(Box::new(FakeClock::new(1_760_000_125.0)));
     cache
         .approve::<_, String>(ACCOUNT, || {
             Ok(approved("token", 1_760_000_000.0, 1_760_000_123.0))
@@ -181,12 +181,44 @@ fn the_same_second_defence_holds_at_real_epoch_magnitudes() {
     let cache = create_approval_cache_with(Box::new(FakeClock::new(1_760_000_124.5)));
     cache
         .approve::<_, String>(ACCOUNT, || {
-            Ok(approved("token", 1_760_000_000.0, 1_760_000_123.0))
+            Ok(approved("token", 1_760_000_000.0, 1_760_000_124.0))
         })
         .expect("an approval is an answer");
+    // Identical attributes, so only the same-second clause can refuse this read.
     assert_eq!(
         cache.consume(ACCOUNT, &attributes(1_760_000_000.0, 1_760_000_124.0)),
         None
+    );
+}
+
+#[test]
+fn two_items_approving_at_once_each_cache_its_own_answer() {
+    // The guard is held across `run`, so a second caller of another item cannot be handed the first item's answer or
+    // label the cache with its own name over it.
+    let cache = create_approval_cache_with(Box::new(FakeClock::new(1_000.0)));
+    let attributes = attributes(10.0, 20.0);
+    let mut handles = Vec::new();
+    for item in [ACCOUNT, "second-account"] {
+        let cache = cache.clone();
+        handles.push(std::thread::spawn(move || {
+            cache
+                .approve::<_, String>(item, || Ok(approved(item, 10.0, 20.0)))
+                .expect("an approval is an answer")
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    // Both callers reached the store, and each wrote under its own name; the last one holds the cache. Reading under
+    // the other name must miss, which is what keeps one item's answer out of the other's read.
+    let first = cache.consume(ACCOUNT, &attributes);
+    let second = cache.consume("second-account", &attributes);
+    assert!(
+        matches!(
+            (first.as_deref(), second.as_deref()),
+            (Some("account"), None) | (None, Some("second-account"))
+        ),
+        "cache served {first:?} / {second:?}"
     );
 }
 
