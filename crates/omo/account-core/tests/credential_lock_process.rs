@@ -184,7 +184,68 @@ async fn helper_handover_and_restore_preserve_the_lock() {
 #[cfg(unix)]
 #[tokio::test]
 async fn restore_rejects_a_replaced_record_without_deleting_it() {
+    use account_core::credential_lock::{CredentialLockError, LockError};
+
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().to_str().unwrap();
+    let helper = Process(
+        Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = helper.0.id();
+    let path = credential_lock_paths_in(API, home).unwrap().lock;
+    let action_path = path.clone();
+    let result = with_credential_lock_in(API, home, "owner", |lease| async move {
+        lease.hand_over(pid).unwrap();
+        std::fs::write(&action_path, "replacement").unwrap();
+        assert!(matches!(lease.restore(), Err(LockError::LeaseLost)));
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(CredentialLockError::Lock(LockError::LeaseLost))
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn release_while_handed_over_leaves_the_helper_holding_the_lock() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().to_str().unwrap();
+    let helper = Process(
+        Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = helper.0.id();
+    let path = credential_lock_paths_in(API, home).unwrap().lock;
+    with_credential_lock_in(API, home, "owner", |lease| async move {
+        lease.hand_over(pid)?;
+        Ok::<_, account_core::credential_lock::LockError>(())
+    })
+    .await
+    .unwrap();
+    let held = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(held.lines().nth(1).unwrap(), pid.to_string());
+    drop(helper);
+    with_credential_lock_in(API, home, "next", |_| async { Ok::<_, std::io::Error>(()) })
+        .await
+        .unwrap();
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hand_over_refuses_while_the_owner_record_guard_is_held() {
     use account_core::credential_lock::LockError;
+    use sha2::{Digest, Sha256};
 
     let home = tempfile::tempdir().unwrap();
     let home = home.path().to_str().unwrap();
@@ -199,18 +260,23 @@ async fn restore_rejects_a_replaced_record_without_deleting_it() {
     let path = credential_lock_paths_in(API, home).unwrap().lock;
     let action_path = path.clone();
     with_credential_lock_in(API, home, "owner", |lease| async move {
-        lease.hand_over(pid).unwrap();
-        std::fs::write(&action_path, "replacement").unwrap();
-        assert!(matches!(lease.restore(), Err(LockError::LeaseLost)));
-        assert_eq!(
-            std::fs::read_to_string(&action_path).unwrap(),
-            "replacement"
-        );
+        let owner = std::fs::read_to_string(&action_path).unwrap();
+        let digest = format!("{:x}", Sha256::digest(owner.as_bytes()));
+        let mut guard = action_path.clone().into_os_string();
+        guard.push(format!(".reclaim-{}", &digest[..16]));
+        std::fs::write(
+            &guard,
+            format!("reaper test\n{pid}\n1\nforeign-instance\nunavailable\n"),
+        )
+        .unwrap();
+        assert!(matches!(lease.hand_over(pid), Err(LockError::LeaseLost)));
+        assert_eq!(std::fs::read_to_string(&action_path).unwrap(), owner);
+        std::fs::remove_file(&guard).unwrap();
         Ok::<_, std::io::Error>(())
     })
     .await
     .unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+    assert!(!path.exists());
 }
 
 #[cfg(unix)]

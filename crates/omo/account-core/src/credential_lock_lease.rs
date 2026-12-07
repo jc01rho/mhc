@@ -95,13 +95,9 @@ impl CredentialLockLease {
                 "cannot hand the credential lock to pid {pid}"
             )));
         }
-        if record::observe(&state.path)?.is_none_or(|current| current.content != state.owner_record)
-        {
-            return Err(LockError::LeaseLost);
-        }
         remove_leftover_temps(&state.path)?;
         let handed = record::make_record(&state.owner_tag, pid)?;
-        replace_record(&state.path, &handed)?;
+        swap_record(&state.path, &state.owner_record, &handed)?;
         state.handed_to = Some(handed);
         Ok(())
     }
@@ -159,20 +155,13 @@ impl CredentialLockLease {
         if !state.active || state.closing {
             return Err(LockError::LeaseLost);
         }
-        let Some(handed) = state.handed_to.take() else {
+        let Some(handed) = state.handed_to.clone() else {
             return Err(LockError::InvalidHandover(
                 "the credential lock is not handed over".to_owned(),
             ));
         };
-        let restored = guard::with_guard(&state.path, &handed, || {
-            if record::observe(&state.path)?.is_none_or(|current| current.content != handed) {
-                return Err(LockError::LeaseLost);
-            }
-            replace_record(&state.path, &state.owner_record)
-        })?;
-        if restored.is_none() {
-            return Err(LockError::LeaseLost);
-        }
+        swap_record(&state.path, &handed, &state.owner_record)?;
+        state.handed_to = None;
         Ok(())
     }
 
@@ -184,10 +173,26 @@ impl CredentialLockLease {
         state.active = false;
         record::mark_released(&state.owner_record)?;
         match guard::reclaim(&state.path, &state.owner_record)? {
-            Reclaim::Removed | Reclaim::Absent | Reclaim::Changed => Ok(()),
+            Reclaim::Removed | Reclaim::Absent => Ok(()),
+            Reclaim::Changed => match (&state.handed_to, record::observe(&state.path)?) {
+                (Some(handed), Some(current)) if current.content == *handed => Ok(()),
+                _ => Err(LockError::LeaseLost),
+            },
             Reclaim::Busy => Err(io::Error::other("credential lock release guard is busy").into()),
         }
     }
+}
+
+/// Replaces `expected` with `replacement` under the reclaim guard of `expected`, so no reaper
+/// or other swap can act on the record between the compare and the rename.
+fn swap_record(path: &Path, expected: &str, replacement: &str) -> Result<(), LockError> {
+    let swapped = guard::with_guard(path, expected, || {
+        if record::observe(path)?.is_none_or(|current| current.content != expected) {
+            return Err(LockError::LeaseLost);
+        }
+        replace_record(path, replacement)
+    })?;
+    swapped.ok_or(LockError::LeaseLost)
 }
 
 fn replace_record(path: &Path, content: &str) -> Result<(), LockError> {

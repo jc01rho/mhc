@@ -135,8 +135,8 @@ pub(super) fn publish(path: &Path, record: &str) -> Result<bool, LockError> {
 }
 
 pub(super) fn observe(path: &Path) -> Result<Option<Observed>, LockError> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
+    let content = match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };

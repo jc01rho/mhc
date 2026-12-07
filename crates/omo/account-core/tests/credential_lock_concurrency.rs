@@ -315,3 +315,38 @@ async fn action_and_release_errors_are_both_reported() {
         })
     ));
 }
+
+#[tokio::test]
+async fn replaced_record_is_reported_as_lease_lost() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().to_str().unwrap();
+    let path = credential_lock_paths_in(API, home).unwrap().lock;
+    let action_path = path.clone();
+    let result = with_credential_lock_in(API, home, "owner", |_| async move {
+        std::fs::write(&action_path, "intruder").unwrap();
+        Ok::<_, &'static str>(())
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(CredentialLockError::Lock(LockError::LeaseLost))
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "intruder");
+}
+
+#[tokio::test]
+async fn old_non_utf8_record_is_reclaimed_before_action() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().to_str().unwrap();
+    let paths = credential_lock_paths_in(API, home).unwrap();
+    std::fs::create_dir_all(&paths.directory).unwrap();
+    std::fs::write(&paths.lock, [0xff_u8, 0xfe, 0x00, 0x80]).unwrap();
+    filetime::set_file_mtime(&paths.lock, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+    let result = with_credential_lock_in(API, home, "owner", |_| async {
+        Ok::<_, &'static str>("entered")
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, "entered");
+    assert!(!paths.lock.exists());
+}
