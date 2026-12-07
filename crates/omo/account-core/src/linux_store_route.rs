@@ -1,7 +1,7 @@
 //! omo `packages/account-core/src/linux-store-route.ts`: where the shared Linux sign-in lives (#7185b).
 //!
 //! The Secret Service whenever one exists, the private state file only when none is on the session bus.
-//! A probe that cannot answer keeps an existing file in use and otherwise asks libsecret, as before.
+//! A probe that cannot answer or finds a locked keyring keeps an existing file in use.
 //! Once the Secret Service answers unlocked, a state file moves into it, only over an empty slot or an
 //! older copy of the same sign-in, and is deleted only after the keyring returned exactly what was
 //! written. "No Secret Service" is per process (cron, `su`, `ssh` with no session bus), so a file can
@@ -86,7 +86,10 @@ impl<K: LinuxKeyring> LinuxStoreRoute<K> {
             return Ok(CredentialStorage::File);
         }
         if self.file.present() {
-            if answer == SecretServiceLockState::Unknown {
+            if matches!(
+                answer,
+                SecretServiceLockState::Unknown | SecretServiceLockState::Locked
+            ) {
                 return Ok(CredentialStorage::File);
             }
             self.migrate(notice)?;
@@ -174,7 +177,10 @@ impl<K: LinuxKeyring> LinuxStoreRoute<K> {
         let answer = self.keyring.probe()?;
         let present = self.file.present();
         self.storage = if answer == SecretServiceLockState::Absent
-            || (answer == SecretServiceLockState::Unknown && present)
+            || (matches!(
+                answer,
+                SecretServiceLockState::Unknown | SecretServiceLockState::Locked
+            ) && present)
         {
             CredentialStorage::File
         } else {

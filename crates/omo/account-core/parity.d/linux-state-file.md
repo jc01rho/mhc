@@ -23,17 +23,16 @@ a contract.
 
 - `state-file-store.ts`: `~/.omo/account-state/<name>`, created 0700 and written 0600 whatever the
   umask, through a temp file that is `fsync`ed, renamed, and followed by a directory `fsync`, with a
-  leftover temp file from a crash removed before the next write. A read opens with `O_NOFOLLOW`
+  temp file. A read opens with `O_NOFOLLOW`
   (`O_NONBLOCK` too, so a FIFO cannot hang it) and judges the open descriptor, so the file cannot be
   swapped between the check and the read.
 - The refusals are the upstream seven (`dir-not-a-directory`, `dir-other-owner`, `dir-open`, `symlink`,
   `not-a-file`, `other-owner`, `open`). A refused file reads as signed out and is never written to: the
   file is the credential, so a wider mode means it may already be someone else's.
-- A `clear` unlinks the symlink itself rather than its target, and removes crash leftovers of that name
-  first, because a leftover temp file holds a credential.
+- A `clear` unlinks the symlink itself rather than its target.
 - `linux-store-route.ts`: the route's `target`, `migrate`, `read`, `write` and `clear`. `Absent` sends
   the sign-in to the file; `Unknown` keeps an existing file in use and otherwise asks libsecret once
-  per process with a notice; `Locked` never falls back to the file. A file moves into the keyring only
+  per process with a notice; `Locked` keeps an existing file but does not create a fallback. A file moves into the keyring only
   over `Empty` or `Older`, and is deleted only after that move reported success.
 - `secret-service-lock.ts`: `Locked`/`Unlocked`/`Absent`/`Unknown`, the `(<true>,)` parse, and the two
   stderr answers that alone mean no Secret Service (no session bus, or a bus where the name is neither
@@ -47,6 +46,11 @@ a contract.
   is `credential-lock.ts`, ported separately (#183); this store exposes the same
   `text`/`read`/`read_authoritative`/`write`/`clear` seam the lock wraps, and its own reads never
   coalesce, so `read_authoritative` is the same read.
+- Without the credential lock, temporary files belonging to other writes cannot safely be identified as
+  crash leftovers. They are retained, including after sign-out, until lock-protected cleanup is added.
+  Concurrent updates are not serialized and may overwrite each other.
+- When a locked keyring coexists with an existing state file, the file stays in use rather than touching
+  the keyring and potentially triggering an unlock prompt.
 - Upstream's `SealedStore<T>` interface (`prepare`, `underLock`, `migrationPending`, `storage`) belongs
   to `keystore.ts`, which composes the OS store, the keychain helper and this file route. That file is
   open scope below; `linux_store_route::LinuxKeyring` is the seam it binds to.

@@ -173,7 +173,7 @@ fn a_symlink_in_the_files_place_is_refused_and_never_followed() {
 }
 
 #[test]
-fn a_crashed_write_leaves_no_temporary_file_behind() {
+fn another_writers_temporary_file_is_not_removed() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().expect("tempdir");
     let dir = state_file_directory(&home.path().to_string_lossy());
@@ -183,10 +183,15 @@ fn a_crashed_write_leaves_no_temporary_file_behind() {
     std::fs::write(&leftover, "half a credential").expect("leftover");
     let store = store(home.path(), "default.json", codec());
     store.write(&sign_in("fresh", 1)).expect("write");
-    assert!(!leftover.exists(), "the leftover held a credential");
+    assert!(leftover.exists(), "another writer may still own this file");
     assert_eq!(
         store.read().expect("read").expect("present"),
         sign_in("fresh", 1)
+    );
+    store.clear().expect("clear");
+    assert!(
+        leftover.exists(),
+        "clear must not remove another writer's file"
     );
 }
 
@@ -304,6 +309,7 @@ impl LinuxKeyring for FakeKeyring {
     }
 
     fn relation(&self, _text: &str) -> Result<KeyringRelation, String> {
+        assert_ne!(self.state, SecretServiceLockState::Locked);
         Ok(self.relation)
     }
 
@@ -445,6 +451,27 @@ fn a_locked_keyring_is_never_a_fallback_to_the_file() {
         "a locked keyring takes no file fallback"
     );
     assert!(!route.file().present());
+}
+
+#[test]
+fn a_locked_keyring_keeps_an_existing_file_without_migration() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let file = store(home.path(), "default.json", codec());
+    file.write(&sign_in("file", 4)).expect("file write");
+    let mut route = route(
+        home.path(),
+        FakeKeyring::new(SecretServiceLockState::Locked, KeyringRelation::Empty),
+    );
+    assert_eq!(
+        route.read(&mut no_notice()).expect("read"),
+        Some(sign_in("file", 4))
+    );
+    assert_eq!(route.storage(), CredentialStorage::File);
+    assert!(route.keyring().writes.borrow().is_empty());
+    assert!(file.present());
+    route.clear().expect("clear");
+    assert!(!file.present());
+    assert!(!route.keyring().cleared.get());
 }
 
 #[test]

@@ -182,26 +182,6 @@ fn is_symlink_refusal(_error: &std::io::Error) -> bool {
     false
 }
 
-/// Under the credential lock no other write is running, so a temp file of this name is one a crash left
-/// before its rename: it holds a credential and is removed, without following a symlink.
-fn remove_temp_leftovers(dir: &Path, name: &str) -> std::io::Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let prefix = format!(".{name}.");
-    for entry in entries.flatten() {
-        let Some(text) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if text.starts_with(&prefix) && text.ends_with(".tmp") {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-    Ok(())
-}
-
 /// Replaces the file atomically: a temp file created 0600 (never wider, whatever the umask) in the same
 /// private dir, written and synced, then renamed over the old one, then the dir synced. A refused dir is
 /// never written to.
@@ -220,7 +200,6 @@ pub fn write_state_file(
     }
     builder.create(dir).map_err(StateFileFailure::Io)?;
     check_dir(dir, uid)?;
-    remove_temp_leftovers(dir, name).map_err(StateFileFailure::Io)?;
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce)
         .map_err(|error| StateFileFailure::Io(std::io::Error::other(error)))?;
@@ -254,7 +233,6 @@ pub fn write_state_file(
 
 /// A symlink in the file's place is unlinked itself, never followed to its target.
 fn remove_state_file(dir: &Path, name: &str) -> std::io::Result<()> {
-    remove_temp_leftovers(dir, name)?;
     match fs::remove_file(dir.join(name)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,

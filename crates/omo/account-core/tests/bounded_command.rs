@@ -3,7 +3,7 @@
 use std::process::Command;
 use std::time::Duration;
 
-use account_core::bounded_command::run_bounded;
+use account_core::bounded_command::{run_bounded, run_bounded_with_stderr};
 
 #[test]
 fn a_finished_command_returns_its_status_and_stdout() {
@@ -55,4 +55,37 @@ fn an_unbounded_timeout_does_not_overflow_the_deadline() {
         run_bounded(Command::new("sh").args(["-c", "echo ok"]), Duration::MAX).expect("finishes");
     assert!(status.success());
     assert_eq!(out.trim(), "ok");
+}
+
+#[test]
+fn bounded_command_drains_large_stdout_and_stderr() {
+    let (status, out, err) = run_bounded_with_stderr(
+        Command::new("sh").args([
+            "-c",
+            "head -c 131072 /dev/zero | tr '\\0' x; head -c 131072 /dev/zero | tr '\\0' y >&2",
+        ]),
+        Duration::from_secs(10),
+    )
+    .expect("finishes");
+    assert!(status.success());
+    assert_eq!(out, "x".repeat(131072));
+    assert_eq!(err, "y".repeat(131072));
+}
+
+#[test]
+fn bounded_command_with_stderr_times_out_and_reports_spawn_failure() {
+    assert!(
+        run_bounded_with_stderr(
+            Command::new("sh").args(["-c", "exec sleep 30"]),
+            Duration::from_millis(200)
+        )
+        .is_none()
+    );
+    assert!(
+        run_bounded_with_stderr(
+            &mut Command::new("/nonexistent/binary"),
+            Duration::from_secs(1)
+        )
+        .is_none()
+    );
 }
