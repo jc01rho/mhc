@@ -1,6 +1,6 @@
 //! omo `packages/account-core/src/keychain-helper/recovery.ts`.
 
-use std::fmt::{self, Formatter};
+use std::fmt;
 use std::future::Future;
 
 use super::client::{HelperCall, HelperError, HelperReply, HelperVerb, OldSlot};
@@ -11,6 +11,8 @@ pub use super::client::OLD_SLOT_COUNT;
 pub struct MigrationNames {
     pub original: bool,
     pub staging: bool,
+    /// Whether the helper reported a retired copy at all. `recovery_plan` decides from `old_slots`, so a reply that sets
+    /// this flag with no slot list never claims a deletion; the flag stays as the raw reply's record.
     pub old: bool,
     pub old_slots: Vec<OldSlot>,
 }
@@ -110,7 +112,8 @@ where
     }
     // The source also keeps the copy when neither identity can delete it; what it does not record is why. A copy that
     // survives holds a single-use token and occupies a rotation slot, so the caller is told which copy stayed and what
-    // the alternate deletion said, instead of this function silently answering "false".
+    // the alternate deletion said, instead of this function silently answering "false". The alternate deletion is this
+    // process's own keychain API and its messages name a status, never the item value.
     match delete_own(name.to_owned()).await {
         Ok(true) => Ok(None),
         Ok(false) => Ok(Some(UnclearedCopy {
@@ -151,6 +154,8 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnclearedCopy {
     pub name: String,
+    /// The alternate deletion's own message. That error comes from this process's keychain API rather than from the
+    /// helper, so it names a status and not an item value; a caller whose error can hold a secret must not hand one here.
     pub own_error: Option<String>,
 }
 

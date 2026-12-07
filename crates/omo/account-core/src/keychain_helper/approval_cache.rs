@@ -9,6 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 
+/// The item's creation and modification times as the helper reports them: **Unix epoch seconds**, the same clock as
+/// `SystemApprovalClock`. A helper that reports CFAbsoluteTime instead would make `is_entry_valid`'s
+/// `floor(mdat) < floor(read_started_at)` test always true and silently drop the same-second write defence, so the
+/// helper-access layer must normalise before filling this in.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ItemAttributes {
     pub cdat: f64,
@@ -57,6 +61,10 @@ impl fmt::Debug for ApprovalAnswer {
 }
 
 pub type ClockSleep<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// How far a write's `mdat` may sit ahead of this process's clock before `after_own_write` stops waiting for the
+/// second to pass. A stamp past this is not a clock this code can reason about, so the entry is dropped instead.
+const MAX_WRITE_SKEW_SECONDS: f64 = 5.0;
 
 pub trait ApprovalClock: Send + Sync {
     fn now_seconds(&self) -> f64;
@@ -118,8 +126,7 @@ struct CacheState {
 }
 
 impl CacheState {
-    /// The in-flight approval, if one is still able to answer.
-    ///
+    /// The in-flight approval, if one is still able to answer.    ///
     /// The sender lives in the task that runs the approval, so a runtime that shut down in the middle of one drops
     /// that task and closes the channel. A closed flight is discarded here: a process-level cache that kept it would
     /// make every later `approve` wait on an answer that can never arrive.
@@ -180,6 +187,11 @@ impl ApprovalCache {
             .map(|receiver| ApprovalFlight { receiver })
     }
 
+    /// Runs an approval, one at a time per process, and caches an approved answer.
+    ///
+    /// Must be called inside a Tokio runtime: the approval runs as a spawned task so a panic in it becomes a
+    /// `JoinError` answer instead of taking down the coordinator. `after_own_write` needs the runtime too, for its
+    /// clock sleep.
     pub fn approve<F, Fut>(self: &Arc<Self>, run: F) -> ApprovalFlight
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -262,6 +274,13 @@ impl ApprovalCache {
             let now = self.clock.now_seconds();
             if now.floor() > written.mdat.floor() {
                 break;
+            }
+            // A stamp far in the future (clock skew, a bad attribute) would otherwise hold the session lock for that
+            // whole span. Past the ceiling the cache is dropped instead: it cannot be proven fresh, and refusing to
+            // serve it is always safe.
+            if written.mdat - now > MAX_WRITE_SKEW_SECONDS {
+                self.discard();
+                return Ok(());
             }
             let millis = ((written.mdat.floor() + 1.0 - now) * 1_000.0)
                 .ceil()

@@ -114,6 +114,33 @@ fn validity_rejects_changed_items_same_second_writes_and_backwards_clock() {
     assert!(!is_entry_valid(&same_second, same_second.attributes, 301.0));
 }
 
+/// The defence has to hold at the magnitudes a real reply carries, not at the small round numbers above.
+#[test]
+fn validity_holds_at_epoch_magnitudes() {
+    let entry = ApprovalEntry {
+        value: "token".to_owned(),
+        attributes: ItemAttributes {
+            cdat: 1_760_000_000.0,
+            mdat: 1_760_000_123.0,
+        },
+        read_started_at: 1_760_000_124.5,
+    };
+    assert!(is_entry_valid(&entry, entry.attributes, 1_760_000_125.0));
+    let rewritten_in_that_second = ApprovalEntry {
+        attributes: ItemAttributes {
+            cdat: 1_760_000_000.0,
+            mdat: 1_760_000_124.0,
+        },
+        ..entry
+    };
+    assert!(!is_entry_valid(
+        &rewritten_in_that_second,
+        rewritten_in_that_second.attributes,
+        1_760_000_125.0
+    ));
+    assert!(!is_entry_valid(&entry, entry.attributes, 1_760_000_123.9));
+}
+
 #[tokio::test]
 async fn concurrent_callers_share_one_approval_and_its_cached_value() {
     let (cache, _) = cache_at(1_000.0);

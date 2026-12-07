@@ -251,7 +251,7 @@ impl fmt::Debug for HelperReply {
 pub enum HelperError {
     #[error("the {0} helper call needs the session lock")]
     LeaseRequired(HelperVerb),
-    #[error("the keychain helper could not start ({0})")]
+    #[error("the keychain helper could not start")]
     Spawn(#[source] std::io::Error),
     #[error("the keychain helper did not provide its {0}")]
     MissingPipe(&'static str),
@@ -289,11 +289,11 @@ impl fmt::Debug for HelperError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LeaseRequired(verb) => f.debug_tuple("LeaseRequired").field(verb).finish(),
-            Self::Spawn(_) => f.write_str("Spawn"),
+            Self::Spawn(error) => f.debug_tuple("Spawn").field(error).finish(),
             Self::MissingPipe(pipe) => f.debug_tuple("MissingPipe").field(pipe).finish(),
             Self::MissingPid => f.write_str("MissingPid"),
-            Self::Encode(_) => f.write_str("Encode"),
-            Self::Io(_) => f.write_str("Io"),
+            Self::Encode(error) => f.debug_tuple("Encode").field(error).finish(),
+            Self::Io(error) => f.debug_tuple("Io").field(error).finish(),
             Self::NoReply => f.write_str("NoReply"),
             Self::InvalidJson => f.write_str("InvalidJson"),
             Self::UnexpectedReply => f.write_str("UnexpectedReply"),
