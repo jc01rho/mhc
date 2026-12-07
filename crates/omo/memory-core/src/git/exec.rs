@@ -1,4 +1,5 @@
 //! Git execution abstraction and process spawner.
+//! Port of `packages/memory-core/src/git/exec.ts`.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -61,6 +62,21 @@ impl GitExecBytesResult {
 /// output; a non-zero exit is a normal result, `Err` is reserved for spawn/IO failures.
 pub trait GitExec: Send + Sync {
     fn run(&self, argv: &[String], options: &GitExecOptions) -> std::io::Result<GitExecResult>;
+
+    /// Run with an explicitly selected index instead of an inherited `GIT_INDEX_FILE`.
+    fn run_with_index(
+        &self,
+        argv: &[String],
+        options: &GitExecOptions,
+        index_file: &Path,
+    ) -> std::io::Result<GitExecResult> {
+        let mut options = options.clone();
+        options.env.insert(
+            "GIT_INDEX_FILE".to_string(),
+            index_file.to_string_lossy().into_owned(),
+        );
+        self.run(argv, &options)
+    }
 
     /// Run `git` and keep `stdout` as raw bytes.
     ///

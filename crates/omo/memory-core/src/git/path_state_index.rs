@@ -1,4 +1,5 @@
 //! Atomic Git index file updates with cacheinfo and staging locks.
+//! Port of `packages/memory-core/src/git/path-state-index.ts` at omo v5.1.101.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -96,16 +97,10 @@ where
         return Err(GitError::Io(err));
     }
 
-    let mut git_index_env = env;
-    git_index_env.insert(
-        "GIT_INDEX_FILE".to_string(),
-        temp_path.to_string_lossy().into_owned(),
-    );
-
     let update_opts = GitExecOptions {
         cwd: dir.to_path_buf(),
         timeout_ms: GIT_TIMEOUT_MS,
-        env: git_index_env,
+        env,
         stdin: None,
     };
 
@@ -126,7 +121,7 @@ where
         ],
     };
 
-    let update_res = match exec.run(&update_argv, &update_opts) {
+    let update_res = match exec.run_with_index(&update_argv, &update_opts, &temp_path) {
         Ok(r) => r,
         Err(err) => {
             let _ = fs::remove_file(&temp_path);
