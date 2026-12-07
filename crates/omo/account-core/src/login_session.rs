@@ -249,3 +249,7 @@ pub(crate) fn abortable_sleep(
     });
     async move { receiver.await.unwrap_or_else(|_| Err(aborted())) }.boxed()
 }
+
+#[cfg(test)]
+#[path = "login_session_tests.rs"]
+mod tests;

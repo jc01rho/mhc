@@ -306,3 +306,7 @@ fn write_reply(stream: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
     stream.write_all(reply.body.as_bytes())?;
     stream.flush()
 }
+
+#[cfg(test)]
+#[path = "loopback_server_tests.rs"]
+mod tests;
