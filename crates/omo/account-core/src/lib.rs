@@ -18,6 +18,7 @@ pub mod listed_device;
 pub mod live_device;
 pub mod machine_digest;
 pub mod machine_reconcile;
+pub mod owed_revoke;
 pub mod protocol;
 pub mod protocol_v2;
 pub mod recovery_clock;
