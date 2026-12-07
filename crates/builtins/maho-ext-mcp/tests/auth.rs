@@ -476,7 +476,8 @@ fn a_broken_token_lock_stops_the_write() {
             filetime_dir(&store.lock_path(), past);
             store.write_unlocked(Some(&McpStoredAuth::default()))
         })
-        .expect_err("lost lock refuses the write");
+        .err()
+        .expect("lost lock refuses the write");
     assert!(
         error
             .to_string()
@@ -500,7 +501,8 @@ fn writing_without_a_held_lock_is_refused() {
             code_verifier: Some("unguarded".into()),
             ..Default::default()
         }))
-        .expect_err("an unheld store refuses the write");
+        .err()
+        .expect("an unheld store refuses the write");
     assert!(
         error
             .to_string()
@@ -534,7 +536,8 @@ fn an_update_on_a_broken_lock_refuses_the_commit() {
                 ..current.unwrap_or_default()
             })
         })
-        .expect_err("an update on a lost lock refuses the commit");
+        .err()
+        .expect("an update on a lost lock refuses the commit");
     assert!(
         error
             .to_string()

@@ -121,12 +121,6 @@ fn stale_mtime(path: &Path, stale: Duration) -> Option<SystemTime> {
 
 /// A regular file at the lock path is an older mhc's OS file lock. It is deleted only when an OS
 /// lock on it succeeds; `Ok(false)` means an older process still holds it.
-///
-/// Unix unlinks while the lock is still held, which is the narrowest gap this scheme can offer: a
-/// process that opened the file before the unlink keeps a lock on an inode nobody can open again.
-/// Windows cannot delete a file it holds open, so the handle is released first; the residual window
-/// is absorbed by the retry loop in `acquire`, which never treats a failed delete as the path being
-/// free.
 fn clear_legacy_file_lock(path: &Path) -> std::io::Result<bool> {
     let file = match fs::OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
@@ -142,7 +136,8 @@ fn clear_legacy_file_lock(path: &Path) -> std::io::Result<bool> {
 }
 
 /// Unix unlinks while the lock is still held: a process that opened the file before the unlink keeps
-/// a lock on an inode nobody can open again, so the window closes here.
+/// a lock on an inode nobody can open again, so the window closes here. The handle is taken by value
+/// only to keep it alive until the unlink has run.
 #[cfg(unix)]
 fn remove_locked_legacy_file(path: &Path, _held: fs::File) -> std::io::Result<bool> {
     remove_legacy_file(path)
