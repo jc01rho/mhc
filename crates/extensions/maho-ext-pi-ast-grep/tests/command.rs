@@ -3,6 +3,8 @@
 //! environment seam instead of the process environment.
 use maho_ext_api::*;
 use maho_ext_pi_ast_grep::{AstGrep, downloader::EnvReader};
+#[cfg(unix)]
+use serde_json::json;
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -198,7 +200,7 @@ impl Fixture {
         }
         Arc::new(move |key: &str| vars.get(key).cloned())
     }
-    async fn run(&self, env: EnvReader, args: &str) -> Vec<UiEvent> {
+    fn register(&self, env: EnvReader) -> ExtensionApi {
         let root = self.root.path();
         let mut api = ExtensionApi::new(
             LoadedExtension::new("pi-ast-grep", root.into(), SourceInfo::default()),
@@ -210,6 +212,11 @@ impl Fixture {
             package_entry: Some(root.join("package/extension.js")),
         }
         .register_with_env(&mut api, env);
+        api
+    }
+    async fn run(&self, env: EnvReader, args: &str) -> Vec<UiEvent> {
+        let root = self.root.path();
+        let api = self.register(env);
         let ui = Arc::new(RecordingUi::default());
         let ctx = context(root, Arc::clone(&ui));
         let command = api
@@ -298,4 +305,91 @@ async fn install_without_offline_env_returns_the_cached_binary() {
             "PI_OFFLINE={offline:?}"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relative_search_paths_resolve_against_the_call_context_cwd() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let target = root.join("nested").join("deep").join("main.rs");
+    std::fs::create_dir_all(target.parent().expect("target parent")).expect("target directory");
+    std::fs::write(&target, "fn main() {}").expect("target file");
+    let expected = target.to_string_lossy().into_owned();
+
+    // The fixture `sg` only answers for the resolved absolute target, so the tool must pass the
+    // relative path via `call.context.cwd()`; an unresolved relative path falls through to `[]`.
+    let match_json = root.join("sg-match.json");
+    std::fs::write(
+        &match_json,
+        json!([{
+            "text": "fn main() {}",
+            "file": expected.clone(),
+            "lines": "fn main() {}",
+            "language": "Rust",
+            "range": {
+                "start": {"line": 0, "column": 0},
+                "end": {"line": 0, "column": 12},
+                "byteOffset": {"start": 0, "end": 12}
+            },
+            "charCount": {"leading": 0, "trailing": 0}
+        }])
+        .to_string(),
+    )
+    .expect("match fixture");
+    let script = format!(
+        r#"#!/bin/sh
+expected='{expected}'
+last=''
+for last; do :; done
+if [ "$last" = "$expected" ] && [ -f "$last" ]; then
+  cat '{match_file}'
+else
+  printf '[]'
+fi
+# {padding}
+"#,
+        expected = expected.as_str(),
+        match_file = match_json.display(),
+        padding = "x".repeat(10_100),
+    );
+    std::fs::write(&fixture.path_sg, script).expect("fixture sg script");
+    std::fs::set_permissions(&fixture.path_sg, std::fs::Permissions::from_mode(0o755))
+        .expect("executable fixture sg");
+
+    let api = fixture.register(fixture.env(Some("1")));
+    let tool = api
+        .registered
+        .tools
+        .iter()
+        .find(|tool| tool.definition.name == "ast_grep_search")
+        .expect("ast_grep_search tool registered");
+    let ctx = context(root, Arc::new(RecordingUi::default()));
+    let relative = "nested/deep/main.rs";
+    let result = (tool.definition.execute)(ToolCall {
+        id: "relative-path",
+        params: json!({"pattern": "fn main() {}", "lang": "rust", "paths": [relative]}),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: Some(&ctx),
+    })
+    .await
+    .expect("tool execution");
+
+    let details = result.details.as_ref().expect("tool details");
+    assert_eq!(
+        details["paths"],
+        json!([expected.clone()]),
+        "the relative path resolves against call.context.cwd before sg runs"
+    );
+    let text = match &result.content[0] {
+        ToolContent::Text { text, .. } => text.as_str(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(
+        text.contains("Found 1 match(es)") && text.contains(&expected),
+        "fixture sg must receive the resolved absolute path, got: {text}"
+    );
 }

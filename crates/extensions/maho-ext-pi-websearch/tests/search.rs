@@ -376,6 +376,81 @@ async fn preaborted_search_propagates_without_network() {
     );
 }
 #[tokio::test]
+async fn oversized_provider_response_is_rejected() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = async {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut request = [0; 4096];
+        let mut received = Vec::new();
+        loop {
+            let read = stream.read(&mut request).await.expect("request");
+            assert_ne!(read, 0);
+            received.extend_from_slice(&request[..read]);
+            if let Some(end) = received.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&received[..end]);
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().expect("content length"))
+                    })
+                    .unwrap_or(0);
+                if received.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        let body = vec![b'x'; 4 * 1024 * 1024 + 1];
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("headers");
+        match stream.write_all(&body).await {
+            Ok(()) => {}
+            Err(error) => assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )),
+        }
+    };
+    let client = async {
+        let config: SearchProviderEntry = serde_json::from_value(
+            serde_json::json!({"provider":"exa","baseUrl":format!("http://{address}")}),
+        )
+        .expect("provider");
+        let request = SearchRequest {
+            query: "q".into(),
+            max_results: 1.0,
+            allowed_domains: None,
+            blocked_domains: None,
+        };
+        let result = perform_provider_search(&reqwest::Client::new(), &config, &request, None)
+            .await
+            .expect("search");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .expect("error")
+                .contains("Search response exceeds")
+        );
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(server, client);
+    })
+    .await
+    .expect("bounded request");
+}
+
+#[tokio::test]
 async fn hanging_provider_times_out_and_falls_through() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");
