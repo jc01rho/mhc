@@ -1,0 +1,278 @@
+use std::error::Error;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::watch;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ItemAttributes {
+    pub cdat: f64,
+    pub mdat: f64,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ApprovalEntry {
+    pub value: String,
+    pub attributes: ItemAttributes,
+    pub read_started_at: f64,
+}
+
+impl fmt::Debug for ApprovalEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalEntry")
+            .field("value", &"[REDACTED]")
+            .field("attributes", &self.attributes)
+            .field("read_started_at", &self.read_started_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ApprovalAnswer {
+    Approved {
+        value: String,
+        attributes: ItemAttributes,
+    },
+    Denied,
+    Missing,
+}
+
+impl fmt::Debug for ApprovalAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Approved { attributes, .. } => f
+                .debug_struct("Approved")
+                .field("value", &"[REDACTED]")
+                .field("attributes", attributes)
+                .finish(),
+            Self::Denied => f.write_str("Denied"),
+            Self::Missing => f.write_str("Missing"),
+        }
+    }
+}
+
+pub type ClockSleep<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+pub trait ApprovalClock: Send + Sync {
+    fn now_seconds(&self) -> f64;
+    fn sleep(&self, duration: Duration) -> ClockSleep<'_>;
+}
+
+pub struct SystemApprovalClock;
+
+impl ApprovalClock for SystemApprovalClock {
+    fn now_seconds(&self) -> f64 {
+        match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_secs_f64(),
+            Err(error) => -error.duration().as_secs_f64(),
+        }
+    }
+
+    fn sleep(&self, duration: Duration) -> ClockSleep<'_> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+pub fn is_entry_valid(entry: &ApprovalEntry, current: ItemAttributes, now_seconds: f64) -> bool {
+    now_seconds >= entry.read_started_at
+        && current.cdat == entry.attributes.cdat
+        && current.mdat == entry.attributes.mdat
+        && current.mdat.floor() < entry.read_started_at.floor()
+}
+
+pub type ApprovalError = Arc<dyn Error + Send + Sync>;
+pub type ApprovalResult = Result<ApprovalAnswer, ApprovalError>;
+
+#[derive(Clone)]
+pub struct ApprovalFlight {
+    receiver: watch::Receiver<Option<ApprovalResult>>,
+}
+
+impl ApprovalFlight {
+    pub async fn wait(mut self) -> ApprovalResult {
+        let guard = self
+            .receiver
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|error| Arc::new(error) as ApprovalError)?;
+        let result = (*guard).clone();
+        match result {
+            Some(result) => result,
+            None => Err(Arc::new(std::io::Error::other(
+                "approval completed without an answer",
+            ))),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CacheState {
+    entry: Option<ApprovalEntry>,
+    denied_for_background: bool,
+    pending: Option<watch::Receiver<Option<ApprovalResult>>>,
+}
+
+pub struct ApprovalCache {
+    state: Mutex<CacheState>,
+    clock: Arc<dyn ApprovalClock>,
+}
+
+impl Default for ApprovalCache {
+    fn default() -> Self {
+        Self::new(Arc::new(SystemApprovalClock))
+    }
+}
+
+impl ApprovalCache {
+    pub fn new(clock: Arc<dyn ApprovalClock>) -> Self {
+        Self {
+            state: Mutex::new(CacheState::default()),
+            clock,
+        }
+    }
+
+    pub fn consume(&self, current: ItemAttributes) -> Option<String> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = state.entry.as_ref()?;
+        if !is_entry_valid(entry, current, self.clock.now_seconds()) {
+            state.entry = None;
+            return None;
+        }
+        Some(entry.value.clone())
+    }
+
+    pub fn denied_for_background(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .denied_for_background
+    }
+
+    pub fn in_flight(&self) -> Option<ApprovalFlight> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+            .as_ref()
+            .map(|receiver| ApprovalFlight {
+                receiver: receiver.clone(),
+            })
+    }
+
+    pub fn approve<F, Fut>(self: &Arc<Self>, run: F) -> ApprovalFlight
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ApprovalResult> + Send + 'static,
+    {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(receiver) = &state.pending {
+            return ApprovalFlight {
+                receiver: receiver.clone(),
+            };
+        }
+        let read_started_at = self.clock.now_seconds();
+        let (sender, receiver) = watch::channel(None);
+        state.pending = Some(receiver.clone());
+        let cache = Arc::clone(self);
+        tokio::spawn(async move {
+            let attempt = tokio::spawn(async move {
+                let approval = run();
+                approval.await
+            });
+            let answer: ApprovalResult = match attempt.await {
+                Ok(answer) => answer,
+                Err(error) => Err(Arc::new(error)),
+            };
+            {
+                let mut state = cache
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &answer {
+                    Ok(ApprovalAnswer::Approved { value, attributes }) => {
+                        state.entry = Some(ApprovalEntry {
+                            value: value.clone(),
+                            attributes: *attributes,
+                            read_started_at,
+                        });
+                        state.denied_for_background = false;
+                    }
+                    Ok(ApprovalAnswer::Denied) => state.denied_for_background = true,
+                    Ok(ApprovalAnswer::Missing) | Err(_) => {}
+                }
+                state.pending = None;
+            }
+            drop(sender.send_replace(Some(answer)));
+        });
+        ApprovalFlight { receiver }
+    }
+
+    /// The caller holds the session lock until the write's second has passed and attributes
+    /// have been read again.
+    pub async fn after_own_write<F, Fut, E>(
+        &self,
+        value: String,
+        mut read_attributes: F,
+    ) -> Result<(), E>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<Option<ItemAttributes>, E>>,
+    {
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry
+            .is_none()
+        {
+            return Ok(());
+        }
+        let Some(written) = read_attributes().await? else {
+            self.discard();
+            return Ok(());
+        };
+        loop {
+            let now = self.clock.now_seconds();
+            if now.floor() > written.mdat.floor() {
+                break;
+            }
+            let millis = ((written.mdat.floor() + 1.0 - now) * 1_000.0)
+                .ceil()
+                .clamp(1.0, 60_000.0);
+            self.clock
+                .sleep(Duration::from_secs_f64(millis / 1_000.0))
+                .await;
+        }
+        let read_started_at = self.clock.now_seconds();
+        let fresh = read_attributes().await?;
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry = fresh.map(|attributes| ApprovalEntry {
+            value,
+            attributes,
+            read_started_at,
+        });
+        Ok(())
+    }
+
+    pub fn discard(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry = None;
+    }
+}
+
+pub fn process_approval_cache() -> Arc<ApprovalCache> {
+    Arc::clone(&super::process_state::keychain_process_state().approval_cache)
+}

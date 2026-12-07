@@ -1,0 +1,161 @@
+use std::future::Future;
+
+use super::client::{HelperCall, HelperError, HelperReply, HelperVerb, OldSlot};
+
+pub const OLD_SLOT_COUNT: u8 = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationNames {
+    pub original: bool,
+    pub staging: bool,
+    pub old: bool,
+    pub old_slots: Vec<OldSlot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryStep {
+    Promote,
+    RemoveStaging,
+    DeleteOld,
+}
+
+pub fn old_slot_name(account: &str, slot: OldSlot) -> String {
+    if slot == OldSlot::ZERO {
+        format!("{account}.old")
+    } else {
+        format!("{account}.old.{}", slot.index())
+    }
+}
+
+pub fn recovery_plan(names: &MigrationNames) -> Vec<RecoveryStep> {
+    match (names.original, names.staging, names.old) {
+        (false, true, true) => vec![RecoveryStep::Promote, RecoveryStep::DeleteOld],
+        (false, true, false) => vec![RecoveryStep::Promote],
+        (true, true, true) => vec![RecoveryStep::RemoveStaging, RecoveryStep::DeleteOld],
+        (true, true, false) => vec![RecoveryStep::RemoveStaging],
+        (_, false, true) => vec![RecoveryStep::DeleteOld],
+        (_, false, false) => Vec::new(),
+    }
+}
+
+pub fn old_slots_of(reply: &HelperReply) -> Vec<OldSlot> {
+    match reply.present.as_ref() {
+        Some(present) => match &present.old_slots {
+            Some(slots) => slots.clone(),
+            None if present.old => vec![OldSlot::ZERO],
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
+pub fn names_from_read(reply: &HelperReply) -> MigrationNames {
+    MigrationNames {
+        original: reply.owned == Some(false)
+            || (reply.owned == Some(true) && reply.recover != Some(true)),
+        staging: reply
+            .present
+            .as_ref()
+            .is_some_and(|present| present.staging),
+        old: reply.present.as_ref().is_some_and(|present| present.old),
+        old_slots: old_slots_of(reply),
+    }
+}
+
+fn call(verb: HelperVerb, account: String) -> HelperCall {
+    HelperCall {
+        verb,
+        account,
+        value: None,
+        store: None,
+    }
+}
+
+pub async fn delete_old<H, HF, D, DF, E>(name: &str, helper: &mut H, delete_own: &mut D) -> bool
+where
+    H: FnMut(HelperCall) -> HF,
+    HF: Future<Output = Result<HelperReply, HelperError>>,
+    D: FnMut(String) -> DF,
+    DF: Future<Output = Result<bool, E>>,
+{
+    if let Ok(reply) = helper(call(HelperVerb::Remove, name.to_owned())).await
+        && reply.ok == Some(true)
+    {
+        return true;
+    }
+    delete_own(name.to_owned()).await.unwrap_or(false)
+}
+
+pub async fn delete_old_slots<H, HF, D, DF, E>(
+    account: &str,
+    slots: &[OldSlot],
+    helper: &mut H,
+    delete_own: &mut D,
+) -> bool
+where
+    H: FnMut(HelperCall) -> HF,
+    HF: Future<Output = Result<HelperReply, HelperError>>,
+    D: FnMut(String) -> DF,
+    DF: Future<Output = Result<bool, E>>,
+{
+    let mut cleared = true;
+    for slot in slots {
+        if !delete_old(&old_slot_name(account, *slot), helper, delete_own).await {
+            cleared = false;
+        }
+    }
+    cleared
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryOutcome {
+    pub applied: Vec<RecoveryStep>,
+    pub failed: Option<RecoveryStep>,
+}
+
+pub async fn run_recovery<H, HF, D, DF, E>(
+    account: &str,
+    names: &MigrationNames,
+    helper: &mut H,
+    delete_own_old: &mut D,
+) -> Result<RecoveryOutcome, HelperError>
+where
+    H: FnMut(HelperCall) -> HF,
+    HF: Future<Output = Result<HelperReply, HelperError>>,
+    D: FnMut(String) -> DF,
+    DF: Future<Output = Result<bool, E>>,
+{
+    let mut applied = Vec::new();
+    for step in recovery_plan(names) {
+        let ok = match step {
+            RecoveryStep::Promote => {
+                helper(call(HelperVerb::Promote, account.to_owned()))
+                    .await?
+                    .ok
+                    == Some(true)
+            }
+            RecoveryStep::RemoveStaging => {
+                helper(call(HelperVerb::Remove, format!("{account}.staging")))
+                    .await?
+                    .ok
+                    == Some(true)
+            }
+            RecoveryStep::DeleteOld => {
+                delete_old_slots(account, &names.old_slots, helper, delete_own_old).await
+            }
+        };
+        if !ok && step != RecoveryStep::DeleteOld {
+            return Ok(RecoveryOutcome {
+                applied,
+                failed: Some(step),
+            });
+        }
+        if ok {
+            applied.push(step);
+        }
+    }
+    Ok(RecoveryOutcome {
+        applied,
+        failed: None,
+    })
+}

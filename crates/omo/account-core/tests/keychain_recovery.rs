@@ -1,0 +1,139 @@
+use std::future::ready;
+use std::sync::{Arc, Mutex};
+
+use account_core::keychain_helper::client::{
+    HelperCall, HelperError, HelperReply, HelperVerb, OldSlot,
+};
+use account_core::keychain_helper::recovery::{
+    MigrationNames, RecoveryStep, names_from_read, old_slot_name, old_slots_of, recovery_plan,
+    run_recovery,
+};
+
+fn names(original: bool, staging: bool, old: bool) -> MigrationNames {
+    MigrationNames {
+        original,
+        staging,
+        old,
+        old_slots: if old { vec![OldSlot::ZERO] } else { Vec::new() },
+    }
+}
+
+#[test]
+fn recovery_plan_never_restores_a_retired_credential() {
+    use RecoveryStep::{DeleteOld, Promote, RemoveStaging};
+
+    let cases = [
+        (names(false, false, false), vec![]),
+        (names(false, false, true), vec![DeleteOld]),
+        (names(false, true, false), vec![Promote]),
+        (names(false, true, true), vec![Promote, DeleteOld]),
+        (names(true, false, false), vec![]),
+        (names(true, false, true), vec![DeleteOld]),
+        (names(true, true, false), vec![RemoveStaging]),
+        (names(true, true, true), vec![RemoveStaging, DeleteOld]),
+    ];
+    for (present, expected) in cases {
+        assert_eq!(recovery_plan(&present), expected);
+    }
+}
+
+#[test]
+fn read_names_support_legacy_and_multiple_retired_slots() {
+    let legacy: HelperReply = serde_json::from_str(
+        r#"{"owned":true,"recover":true,"present":{"staging":true,"old":true}}"#,
+    )
+    .expect("legacy reply");
+    assert_eq!(
+        names_from_read(&legacy),
+        MigrationNames {
+            original: false,
+            staging: true,
+            old: true,
+            old_slots: vec![OldSlot::ZERO],
+        }
+    );
+    let modern: HelperReply = serde_json::from_str(
+        r#"{"owned":false,"present":{"staging":false,"old":true,"oldSlots":[0,3]}}"#,
+    )
+    .expect("modern reply");
+    let slots = old_slots_of(&modern);
+    assert!(names_from_read(&modern).original);
+    assert_eq!(old_slot_name("account", slots[0]), "account.old");
+    assert_eq!(old_slot_name("account", slots[1]), "account.old.3");
+}
+
+#[tokio::test]
+async fn failed_promotion_stops_before_deleting_old_slots() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let helper_calls = Arc::clone(&calls);
+    let mut helper = move |call: HelperCall| {
+        helper_calls.lock().expect("calls").push(call.verb);
+        ready(Ok(HelperReply {
+            ok: Some(false),
+            ..HelperReply::default()
+        }))
+    };
+    let mut delete_own = |_name: String| ready(Ok::<bool, std::io::Error>(true));
+
+    let result = run_recovery(
+        "account",
+        &names(false, true, true),
+        &mut helper,
+        &mut delete_own,
+    )
+    .await
+    .expect("recovery");
+    assert_eq!(result.applied, Vec::<RecoveryStep>::new());
+    assert_eq!(result.failed, Some(RecoveryStep::Promote));
+    assert_eq!(*calls.lock().expect("calls"), [HelperVerb::Promote]);
+}
+
+#[tokio::test]
+async fn retired_slots_try_both_identities_and_continue_after_one_fails() {
+    let helper_calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&helper_calls);
+    let mut helper = move |call: HelperCall| {
+        observed.lock().expect("calls").push(call.account.clone());
+        ready(Ok(HelperReply {
+            ok: Some(call.account.ends_with(".old.3")),
+            ..HelperReply::default()
+        }))
+    };
+    let own_calls = Arc::new(Mutex::new(Vec::new()));
+    let observed_own = Arc::clone(&own_calls);
+    let mut delete_own = move |name: String| {
+        observed_own.lock().expect("own calls").push(name);
+        ready(Ok::<bool, std::io::Error>(false))
+    };
+    let present = MigrationNames {
+        original: true,
+        staging: false,
+        old: true,
+        old_slots: vec![OldSlot::ZERO, OldSlot::try_from(3).expect("slot")],
+    };
+
+    let result = run_recovery("account", &present, &mut helper, &mut delete_own)
+        .await
+        .expect("recovery");
+    assert!(result.applied.is_empty());
+    assert_eq!(result.failed, None);
+    assert_eq!(
+        *helper_calls.lock().expect("calls"),
+        ["account.old", "account.old.3"]
+    );
+    assert_eq!(*own_calls.lock().expect("own calls"), ["account.old"]);
+}
+
+#[tokio::test]
+async fn helper_transport_failure_during_promotion_is_not_hidden() {
+    let mut helper = |_call: HelperCall| ready(Err::<HelperReply, _>(HelperError::NoReply));
+    let mut delete_own = |_name: String| ready(Ok::<bool, std::io::Error>(true));
+    let result = run_recovery(
+        "account",
+        &names(false, true, false),
+        &mut helper,
+        &mut delete_own,
+    )
+    .await;
+    assert!(matches!(result, Err(HelperError::NoReply)));
+}
