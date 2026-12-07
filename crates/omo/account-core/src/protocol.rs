@@ -580,9 +580,10 @@ struct CurrentDeviceList {
 }
 
 /// `currentServiceDevice`: the one unrevoked device the calling token authenticates, or
-/// `None` when the list does not name exactly one. The whole list must satisfy the zod
-/// schema, so a row without `revokedAt`, with an empty id or with a malformed timestamp names
-/// no device even beside a good current row.
+/// `None` when the list does not name exactly one. The whole list must satisfy
+/// `currentDeviceListSchema`, whose rows are `{ id, current, revokedAt }` and do **not** carry the
+/// `name` that `deviceListSchema` requires, so a row without `revokedAt`, with an empty id or
+/// with a malformed timestamp names no device even beside a good current row.
 pub fn current_service_device(body: &serde_json::Value) -> Option<String> {
     let parsed: CurrentDeviceList = serde_json::from_value(body.clone()).ok()?;
     if parsed.devices.iter().any(|d| !nonempty(&d.id)) {
