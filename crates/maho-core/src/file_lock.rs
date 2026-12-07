@@ -1,6 +1,8 @@
 //! Lost-lock reporting and a final write fence. No compromise callback can unwind the owner.
 pub type OnLostCallbackState = Arc<Mutex<Option<Arc<dyn Fn(&FileLockLostError) + Send + Sync>>>>;
 pub type OnLostCallback = Option<Arc<dyn Fn(&FileLockLostError) + Send + Sync>>;
+#[cfg(test)]
+type HeartbeatEvents = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Sender<()>);
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -40,6 +42,9 @@ pub struct HeldFileLock {
     token_path: PathBuf,
     token: String,
     released: Arc<AtomicBool>,
+    heartbeat: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    #[cfg(test)]
+    heartbeat_events: Arc<Mutex<Option<HeartbeatEvents>>>,
     loss: Arc<Mutex<Option<FileLockLostError>>>,
     on_lost: OnLostCallbackState,
 }
@@ -53,14 +58,36 @@ impl HeldFileLock {
             token_path,
             token,
             released: Arc::new(AtomicBool::new(false)),
+            heartbeat: Arc::default(),
+            #[cfg(test)]
+            heartbeat_events: Arc::default(),
             loss: Arc::new(Mutex::new(None)),
             on_lost: Arc::new(Mutex::new(on_lost)),
         })
     }
     pub fn start_heartbeat(&self) {
+        let mut heartbeat = self
+            .heartbeat
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if heartbeat.is_some() || self.released.load(Ordering::SeqCst) || self.lost() {
+            return;
+        }
         let held = self.clone();
-        std::thread::spawn(move || {
+        *heartbeat = Some(std::thread::spawn(move || {
             while !held.released.load(Ordering::SeqCst) && !held.lost() {
+                #[cfg(test)]
+                {
+                    let waiting = held
+                        .heartbeat_events
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .map(|(waiting, _)| waiting.clone());
+                    if let Some(waiting) = waiting {
+                        waiting.send(()).expect("heartbeat observer");
+                    }
+                }
                 std::thread::park_timeout(std::time::Duration::from_millis(
                     crate::lockfile_policy::FILE_STORAGE_LOCK_UPDATE_MS,
                 ));
@@ -77,7 +104,19 @@ impl HeldFileLock {
                     held.report_compromised(error.to_string());
                 }
             }
-        });
+            #[cfg(test)]
+            {
+                let stopped = held
+                    .heartbeat_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(|(_, stopped)| stopped.clone());
+                if let Some(stopped) = stopped {
+                    stopped.send(()).expect("heartbeat observer");
+                }
+            }
+        }));
     }
 
     pub fn report_compromised(&self, cause: String) {
@@ -149,6 +188,14 @@ impl HeldFileLock {
     }
     pub fn release(&self) {
         self.released.store(true, Ordering::SeqCst);
+        if let Some(heartbeat) = self
+            .heartbeat
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            heartbeat.thread().unpark();
+        }
     }
     /// senpi `lockWithLossHandling({ onLost })` for a lock acquired elsewhere: replaces the callback
     /// the next loss reports to.
@@ -181,6 +228,43 @@ pub async fn lock_with_loss_handling(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_heartbeat_stops_after_release() {
+        let root = tempfile::tempdir().expect("temp");
+        let dir = root.path().join("lock");
+        std::fs::create_dir(&dir).expect("lock");
+        let held = HeldFileLock::new(&root.path().join("data"), &dir, None).expect("held");
+        let (waiting, entered) = std::sync::mpsc::channel();
+        let (stopped, exited) = std::sync::mpsc::channel();
+        *held.heartbeat_events.lock().expect("events") = Some((waiting, stopped));
+
+        held.start_heartbeat();
+        entered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("heartbeat entered its wait");
+        held.start_heartbeat();
+        let owners = Arc::strong_count(&held.released);
+        held.release();
+        drop(held);
+
+        assert_eq!(owners, 2, "only one heartbeat may hold the lock");
+        exited
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("heartbeat stopped after release");
+    }
+
+    #[test]
+    fn heartbeat_does_not_start_after_release() {
+        let root = tempfile::tempdir().expect("temp");
+        let dir = root.path().join("lock");
+        std::fs::create_dir(&dir).expect("lock");
+        let held = HeldFileLock::new(&root.path().join("data"), &dir, None).expect("held");
+        held.release();
+        held.start_heartbeat();
+        assert_eq!(Arc::strong_count(&held.released), 1);
+    }
+
     #[test]
     fn release_race_is_ignored_and_live_loss_is_fenced() {
         let root = tempfile::tempdir().expect("temp");

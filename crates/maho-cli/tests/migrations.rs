@@ -282,6 +282,92 @@ fn auth_migration_reads_commented_settings() {
     let settings: serde_json::Value =
         serde_json::from_slice(&fs::read(agent.join("settings.json")).unwrap()).unwrap();
     assert_eq!(settings, serde_json::json!({"theme": "dark"}));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(agent.join("auth.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn auth_migration_without_credentials_clears_a_stale_marker() {
+    let (_root, _home, _cwd, agent) = fixture();
+    fs::write(agent.join(".auth-migration-in-progress"), "").expect("stale marker");
+
+    maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("migration");
+    assert!(!agent.join(".auth-migration-in-progress").exists());
+    assert!(!agent.join("auth.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn auth_migration_archives_beside_a_dangling_archive_link() {
+    let (_root, _home, _cwd, agent) = fixture();
+    let oauth = r#"{"provider":{"access":"synthetic-token"}}"#;
+    fs::write(agent.join("oauth.json"), oauth).expect("oauth fixture");
+    std::os::unix::fs::symlink(agent.join("missing"), agent.join("oauth.json.migrated"))
+        .expect("dangling archive link");
+
+    maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("migration");
+    assert!(
+        fs::symlink_metadata(agent.join("oauth.json.migrated"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(agent.join("oauth.json.migrated.1")).unwrap(),
+        oauth
+    );
+}
+
+#[test]
+fn brand_migration_skips_a_destination_configured_with_settings_jsonc() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let legacy = root.path().join("legacy");
+    let target = root.path().join("target");
+    fs::create_dir_all(&legacy).expect("legacy");
+    fs::create_dir_all(&target).expect("target");
+    fs::write(legacy.join("models.json"), "legacy").expect("legacy models");
+    fs::write(target.join("settings.jsonc"), "{}").expect("jsonc settings");
+
+    let result = maho_cli::brand_dir_migration::migrate_engine_state_to_brand_dir(&legacy, &target)
+        .expect("migration");
+    assert!(!result.migrated);
+    assert!(!target.join("models.json").exists());
+    assert!(!target.join(".migrated-from-senpi").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn brand_migration_preserves_existing_destination_entries() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let legacy = root.path().join("legacy");
+    let target = root.path().join("target");
+    fs::create_dir_all(&legacy).expect("legacy");
+    fs::create_dir_all(&target).expect("target");
+    fs::write(legacy.join("models.json"), "legacy").expect("legacy models");
+    fs::write(legacy.join("linked"), "legacy").expect("legacy linked");
+    fs::write(legacy.join("auth.json"), "{}").expect("legacy auth");
+    fs::write(target.join("models.json"), "kept").expect("existing models");
+    std::os::unix::fs::symlink(root.path().join("missing"), target.join("linked"))
+        .expect("dangling destination link");
+
+    let result = maho_cli::brand_dir_migration::migrate_engine_state_to_brand_dir(&legacy, &target)
+        .expect("migration");
+    assert!(result.migrated);
+    assert_eq!(result.copied, vec!["auth.json"]);
+    assert_eq!(fs::read(target.join("models.json")).unwrap(), b"kept");
+    assert!(
+        fs::symlink_metadata(target.join("linked"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }
 
 #[test]
