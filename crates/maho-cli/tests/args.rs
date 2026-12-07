@@ -335,6 +335,24 @@ fn listen_without_rpc_mode_is_rejected() {
     assert!(value.diagnostics[0].error);
 }
 #[test]
+fn listen_followed_by_an_unknown_flag_reports_a_missing_value() {
+    for args in [
+        &["--listen", "--custom-flag"][..],
+        &["--listen", "--custom-flag", "--mode", "rpc"][..],
+    ] {
+        let value = parse(args);
+        assert!(value.listen.is_none(), "{args:?}");
+        assert!(
+            value
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.error
+                    && diagnostic.message == "--listen requires a value"),
+            "{args:?}"
+        );
+    }
+}
+#[test]
 fn missing_listen_value_keeps_the_following_mode() {
     let value = parse(&["--listen", "--mode", "rpc"]);
     assert!(value.mode == Some(Mode::Rpc));
