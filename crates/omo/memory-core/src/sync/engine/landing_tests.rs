@@ -75,6 +75,36 @@ fn windows_refuses_a_path_git_cannot_stage() {
     assert_eq!(commit_path_problem(root, &long, false), None);
 }
 
+#[test]
+fn interrupted_read_resumes_without_losing_or_repeating_bytes() -> TestResult {
+    struct InterruptedReader {
+        step: u8,
+    }
+
+    impl std::io::Read for InterruptedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let chunk: &[u8] = match self.step {
+                0 => b"before",
+                1 => {
+                    self.step += 1;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                2 => b"after",
+                _ => return Ok(0),
+            };
+            self.step += 1;
+            buffer[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    assert_eq!(
+        read_regular_text(InterruptedReader { step: 0 })?,
+        "beforeafter"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn a_symlinked_leaf_or_directory_is_refused_and_never_followed() -> TestResult {

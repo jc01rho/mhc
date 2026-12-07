@@ -106,7 +106,7 @@ pub fn read_working(root: &Path, path: &str) -> std::io::Result<Option<String>> 
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
     let target = root.join(path);
-    let mut file = match retry_on_eintr(|| options.open(&target)) {
+    let file = match retry_on_eintr(|| options.open(&target)) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -123,18 +123,20 @@ pub fn read_working(root: &Path, path: &str) -> std::io::Result<Option<String>> 
     if !retry_on_eintr(|| file.metadata())?.is_file() {
         return Err(std::io::Error::other(NonRegularLeaf));
     }
+    read_regular_text(file).map(Some)
+}
+
+fn read_regular_text(mut reader: impl Read) -> std::io::Result<String> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
-        let count = retry_on_eintr(|| file.read(&mut chunk))?;
+        let count = retry_on_eintr(|| reader.read(&mut chunk))?;
         if count == 0 {
             break;
         }
         bytes.extend_from_slice(&chunk[..count]);
     }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))
+    String::from_utf8(bytes).map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))
 }
 
 /// Where a received key lands, or why it cannot land on this device.
