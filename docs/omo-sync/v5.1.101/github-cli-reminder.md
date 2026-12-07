@@ -11,7 +11,7 @@ records what was ported and what deliberately was not.
 | `packages/shared-skills/skills/github/**` (188 files) | `assets/omo-latest/skills/github/**` (120 files) |
 | `packages/omo-senpi/src/components/github-cli-reminder/detect.ts` | `crates/omo/components/maho-omo-github-cli-reminder/src/detect.rs` |
 | `packages/omo-senpi/src/components/github-cli-reminder/index.ts` | `crates/omo/components/maho-omo-github-cli-reminder/src/index.rs` |
-| `packages/omo-senpi/src/components/github-cli-reminder/index.test.ts` (13 cases) | `crates/omo/components/maho-omo-github-cli-reminder/tests/index.rs` |
+| `packages/omo-senpi/src/components/github-cli-reminder/index.test.ts` (9 tests, 20 assertions) | `crates/omo/components/maho-omo-github-cli-reminder/tests/index.rs` (12 tests) |
 | `packages/omo-config-core/src/schema/github-cli-reminder.ts` | not in this track, see [Config key](#config-key) |
 
 ## Skill bundle
@@ -41,10 +41,13 @@ imports, so a `gh` inside a commit message, a grep pattern or a print never coun
 run, keyed by session id and cleared on `agent_start` and `session_shutdown`, which is the upstream
 `Set` of session ids.
 
-The 13 upstream cases map one to one: seven `lineRunsGh` positives, six negatives, and the seven
-component cases (bash reminder, eval reminder, eval print, once per run, another session, disabled,
-non-shell). `tests/support/mod.rs` is the git-master harness with a settable session id, so the
-per-session behaviour is exercised rather than assumed.
+Upstream's `index.test.ts` has nine `it` blocks. Two of them are table-driven: seven `lineRunsGh`
+positives, six negatives. The other seven are the component cases (bash reminder, eval reminder, eval
+print, once per run, another session, disabled, non-shell), so upstream counts twenty assertions in
+nine tests. `tests/index.rs` carries the same nine as twelve functions: the component cases plus a
+`session_shutdown` reset, and the two table cases split into a positive and a negative function each
+plus `a_tool_call_that_cannot_carry_a_command_never_counts`. `tests/support/mod.rs` is the git-master
+harness with a settable session id, so the per-session behaviour is exercised rather than assumed.
 
 ## Dependencies
 
@@ -94,7 +97,7 @@ one by one:
 - **Compliance wording (MEDIUM)**: valid in substance, already fixed in `84a6071` — `MIT-SKILLS.md`
   now says "byte-identical apart from one local edit" and names the `SKILL.md` line 3 change, and the
   manifest's `source` for that file records `local edit: line 3 names the git-master skill`.
-- **Tests never run (MEDIUM)**: the crate compiles and its 13 cases run in the `test (1)`-`test (6)`
+- **Tests never run (MEDIUM)**: the crate compiles and its 12 cases run in the `test (1)`-`test (6)`
   shards of CI run 47873346703, which is 15/15 green; the PR body now names the run instead of
   listing only `cargo fmt`.
 - **Config fallback untested (MEDIUM)**: false; the case exists (see above).
