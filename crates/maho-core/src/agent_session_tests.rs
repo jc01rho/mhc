@@ -17766,6 +17766,24 @@ fn lifecycle_record_count(session: &AgentSession) -> usize {
     })
 }
 
+#[test]
+fn current_turn_id_is_available_only_during_the_active_run() {
+    let session = test_session();
+    assert_eq!(session.current_turn_id(), None);
+    let run_id = {
+        let mut lifecycle = lock(&session.lifecycle);
+        lifecycle.start_run("human");
+        lifecycle.run_id.clone().expect("started run has an id")
+    };
+    assert_eq!(session.current_turn_id().as_deref(), Some(run_id.as_str()));
+    lock(&session.lifecycle).run_active = false;
+    assert_eq!(session.current_turn_id(), None);
+    assert_eq!(
+        lock(&session.lifecycle).run_id.as_deref(),
+        Some(run_id.as_str())
+    );
+}
+
 /// Bash operations that report their start and run until the test releases them.
 struct HeldBash {
     started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,

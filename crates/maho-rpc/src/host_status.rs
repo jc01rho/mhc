@@ -77,6 +77,26 @@ pub async fn read_host_status_with(
     prune: bool,
     timeout_ms: u64,
 ) -> std::io::Result<Value> {
+    Ok(
+        probe_host_status(socket, agent_dir, include_workers, prune, timeout_ms)
+            .await?
+            .report,
+    )
+}
+
+pub(crate) struct HostStatusProbe {
+    pub report: Value,
+    pub answered: Option<HostProtocolInfo>,
+    pub listing: Value,
+}
+
+pub(crate) async fn probe_host_status(
+    socket: &str,
+    agent_dir: &std::path::Path,
+    include_workers: bool,
+    prune: bool,
+    timeout_ms: u64,
+) -> std::io::Result<HostStatusProbe> {
     // The host's key record lives under its own agent dir; a looker that names it proves the key from there.
     crate::host_probe::with_rpc_key_root(
         crate::host_probe::rpc_key_root(None, Some(agent_dir)),
@@ -90,7 +110,7 @@ async fn read_host_status_in_key_root(
     include_workers: bool,
     prune: bool,
     timeout_ms: u64,
-) -> std::io::Result<Value> {
+) -> std::io::Result<HostStatusProbe> {
     let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
     // Both reads observe: looking at a host must never be what keeps it from idling out.
     let answered = crate::host_probe::request_on_socket(
@@ -179,7 +199,11 @@ async fn read_host_status_in_key_root(
         report["session_rows"] = serde_json::json!([]);
         report["claims"] = serde_json::json!([]);
     }
-    Ok(report)
+    Ok(HostStatusProbe {
+        report,
+        answered: host,
+        listing,
+    })
 }
 /// The answering host's lifecycle (`ready` / `stopping`); `None` when nothing answers or it predates the field.
 fn host_lifecycle(host: Option<&HostProtocolInfo>) -> Option<&'static str> {

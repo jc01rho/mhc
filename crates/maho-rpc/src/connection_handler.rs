@@ -712,6 +712,9 @@ pub fn build_rpc_session_state_with_dialogs(
     if let Some(abort_source) = last_abort_source {
         state["lastAbortSource"] = abort_source.into();
     }
+    if let Some(turn_id) = session.current_turn_id() {
+        state["currentTurnId"] = turn_id.into();
+    }
     if let Some(context_usage) = session.get_context_usage() {
         state["contextUsage"] = serde_json::json!({"tokens":context_usage.tokens,"contextWindow":context_usage.context_window,"percent":context_usage.percent});
     }

@@ -70,12 +70,7 @@ async fn endpoint_status(
     let (mut report, answered, listing) = match &endpoint.socket {
         Some(socket) => {
             let timeout = endpoint_probe_timeout_ms(endpoint.endpoint_kind, timeout_ms);
-            let key_root = crate::host_probe::rpc_key_root(None, Some(agent_dir));
-            let identity_request = json!({
-                "type":"get_protocol_info",
-                crate::host_observe_request::OBSERVE_REQUEST_FIELD:true,
-            });
-            let report = crate::host_status::read_host_status_with(
+            let probe = crate::host_status::probe_host_status(
                 socket,
                 agent_dir,
                 include_workers,
@@ -83,40 +78,8 @@ async fn endpoint_status(
                 timeout,
             )
             .await?;
-            let answered = if report["reachable"] == true {
-                crate::host_probe::with_rpc_key_root(
-                    key_root.clone(),
-                    crate::host_probe::request_on_socket(socket, &identity_request, timeout),
-                )
-                .await
-            } else {
-                None
-            };
-            let answered = answered
-                .as_ref()
-                .and_then(crate::host_protocol_info::parse_host_protocol_info);
-            let listing = if endpoint.endpoint_kind == EndpointKind::Tui
-                && answered.as_ref().is_some_and(|host| {
-                    host.lifecycle != Some(crate::host_protocol_info::HostLifecycle::Stopping)
-                }) {
-                let mut request = json!({
-                    "type":"list_sessions",
-                    crate::host_observe_request::OBSERVE_REQUEST_FIELD:true,
-                });
-                if include_workers {
-                    request["include_workers"] = true.into();
-                }
-                let reply = crate::host_probe::with_rpc_key_root(
-                    key_root,
-                    crate::host_probe::request_on_socket(socket, &request, timeout),
-                )
-                .await
-                .unwrap_or(Value::Null);
-                crate::host_status_rows::parse_session_rows(&reply)
-            } else {
-                Vec::new()
-            };
-            (report, answered, listing)
+            let listing = crate::host_status_rows::parse_session_rows(&probe.listing);
+            (probe.report, probe.answered, listing)
         }
         None => {
             let generations = crate::host_generations::read_generation_rows_with(
@@ -234,6 +197,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn answering_tui_without_instance_is_not_routable_and_reports_owner() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("t.sock");
@@ -255,6 +222,10 @@ mod tests {
         )
         .unwrap();
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let protocol_reads = Arc::new(AtomicUsize::new(0));
+        let listing_reads = Arc::new(AtomicUsize::new(0));
+        let protocol_reads_server = Arc::clone(&protocol_reads);
+        let listing_reads_server = Arc::clone(&listing_reads);
         let serve = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
@@ -268,9 +239,11 @@ mod tests {
                     assert_eq!(request["observe"], true);
                     let data = match request["type"].as_str() {
                         Some("get_protocol_info") => {
+                            protocol_reads_server.fetch_add(1, Ordering::SeqCst);
                             json!({"protocolVersion":1,"serverVersion":"test","capabilities":[]})
                         }
                         Some("list_sessions") => {
+                            listing_reads_server.fetch_add(1, Ordering::SeqCst);
                             json!({"sessions":[{"sessionId":"mine","sessionPath":"/session.jsonl","name":"Title","cwd":"/project"}]})
                         }
                         command => panic!("unexpected status probe: {command:?}"),
@@ -304,5 +277,7 @@ mod tests {
         );
         stop.send(()).unwrap();
         serve.await.unwrap();
+        assert_eq!(protocol_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(listing_reads.load(Ordering::SeqCst), 1);
     }
 }
