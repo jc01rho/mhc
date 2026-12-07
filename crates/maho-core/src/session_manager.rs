@@ -4022,29 +4022,6 @@ fn collect_orphan_sidecar(sidecar: &Path) {
     }
 }
 
-/// Startup retention: prunes the default sessions root when `sessionRetentionDays` is a valid
-/// whole number of 1..=36500 days. Returns a warning for an invalid value or a failed prune.
-pub fn prune_sessions_at_startup(setting: Option<f64>, keep: Option<&str>) -> Option<String> {
-    let days = match parse_retention_days(setting) {
-        Ok(Some(days)) => days,
-        Ok(None) => return None,
-        Err(message) => return Some(message),
-    };
-    let root = Path::new(&get_agent_dir()).join("sessions");
-    let keep = keep.unwrap_or_default();
-    match prune_sessions(&root, days, Path::new(keep), std::time::SystemTime::now()) {
-        Ok(count) => crate::hidden_stdout_log::append_debug_note(&format!(
-            "session retention pruned {count} session file(s) older than {days} day(s)"
-        )),
-        Err(error) => {
-            let message = format!("Session retention failed for {}: {error}", root.display());
-            crate::hidden_stdout_log::append_debug_note(&message);
-            return Some(message);
-        }
-    }
-    None
-}
-
 pub fn sessions_dir() -> String {
     get_sessions_dir()
 }
