@@ -125,10 +125,12 @@ mod tests {
         .expect("ready timeout")
         .expect("ready");
         assert_eq!(&ready, b"ready");
+        let stdin = child.stdin.take().expect("stdin");
         assert!(matches!(
             collect_process_output_with_timeout(child, 20).await,
             Err(ProcessError::Timeout(_))
         ));
+        drop(stdin);
         assert_eq!(
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None),
             Err(nix::errno::Errno::ESRCH)
