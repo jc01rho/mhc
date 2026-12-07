@@ -4224,6 +4224,49 @@ async fn provider_error_body_keeps_the_prefix_and_surfaces_the_body_for_openai_r
 // test/fetch-option.test.ts (the two OpenAI Responses adapters)
 // =============================================================================
 
+#[tokio::test(start_paused = true)]
+async fn transport_timeout_on_responses_send_is_retryable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let address = listener.local_addr().expect("address");
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.expect("accept");
+        accepted_tx.send(()).expect("receiver");
+        std::future::pending::<()>().await;
+    });
+
+    let mut target = model("openai-responses", "openai", "timeout-test");
+    target.base_url = format!("http://{address}/v1");
+    let mut options = responses_options();
+    options.request.fetch = Some(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .expect("client"),
+    );
+    options.request.max_retries = Some(0);
+    let request = tokio::spawn(async move {
+        openai_responses::stream(&target, &hello_context(), Some(options))
+            .result()
+            .await
+            .expect("result")
+    });
+    tokio::time::timeout(Duration::from_secs(5), accepted_rx)
+        .await
+        .expect("accept deadline")
+        .expect("request accepted");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("request deadline")
+        .expect("request task");
+    server.abort();
+
+    assert_eq!(result.stop_reason, StopReason::Error);
+    assert!(maho_ai::utils::retry::is_retryable_assistant_error(&result));
+    assert!(maho_ai::utils::retry::is_provider_timeout_error(&result));
+}
+
 #[tokio::test]
 async fn fetch_option_passes_fetch_through_to_the_responses_adapters() {
     let mut headers = reqwest::header::HeaderMap::new();

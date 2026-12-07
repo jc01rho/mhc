@@ -399,6 +399,13 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
         return false;
     }
     if message
+        .error_message
+        .as_deref()
+        .is_some_and(|error| classify_error_message(error) == ErrorMessageClass::NonRetryable)
+    {
+        return false;
+    }
+    if message
         .provider_diagnostic
         .as_ref()
         .is_some_and(|diagnostic| {
@@ -573,6 +580,35 @@ pub fn is_provider_timeout_error(message: &AssistantMessage) -> bool {
     if !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
         return false;
     }
+    if message.stop_reason == StopReason::Error
+        && !matches!(
+            message.stop_details,
+            Some(AssistantStopDetails::Refusal { .. } | AssistantStopDetails::Sensitive)
+        )
+        && !matches!(
+            message.error_cause,
+            Some(crate::types::AssistantErrorCause::ModelConfig { .. })
+        )
+        && message
+            .provider_diagnostic
+            .as_ref()
+            .is_some_and(|diagnostic| {
+                diagnostic.evidence == crate::types::ProviderDiagnosticEvidence::StructuredTransport
+                    && crate::types::sanitize_provider_diagnostic(diagnostic).is_some()
+                    && matches!(
+                        diagnostic.code.as_deref(),
+                        Some(
+                            "APIConnectionTimeoutError"
+                                | "ETIMEDOUT"
+                                | "UND_ERR_CONNECT_TIMEOUT"
+                                | "UND_ERR_HEADERS_TIMEOUT"
+                                | "UND_ERR_BODY_TIMEOUT"
+                        )
+                    )
+            })
+    {
+        return true;
+    }
     PROVIDER_TRANSPORT_TIMEOUT_ERROR_PATTERN
         .is_match(message.error_message.as_deref().unwrap_or_default())
 }
@@ -705,20 +741,33 @@ mod tests {
             resets_at: None,
         });
         assert!(is_retryable_assistant_error(&message));
+        assert!(is_provider_timeout_error(&message));
 
         message.stop_reason = StopReason::Aborted;
         assert!(!is_retryable_assistant_error(&message));
+        assert!(!is_provider_timeout_error(&message));
         message.stop_reason = StopReason::Error;
         message.error_cause = Some(crate::types::AssistantErrorCause::ModelConfig {
             model: "faux/faux-1".into(),
         });
         assert!(!is_retryable_assistant_error(&message));
+        assert!(!is_provider_timeout_error(&message));
         message.error_cause = None;
         message
             .provider_diagnostic
             .as_mut()
             .expect("diagnostic")
             .code = Some("unrecognized".into());
+        assert!(!is_retryable_assistant_error(&message));
+        assert!(!is_provider_timeout_error(&message));
+        message
+            .provider_diagnostic
+            .as_mut()
+            .expect("diagnostic")
+            .code = Some("ECONNRESET".into());
+        assert!(is_retryable_assistant_error(&message));
+        assert!(!is_provider_timeout_error(&message));
+        message.error_message = Some("quota exceeded".into());
         assert!(!is_retryable_assistant_error(&message));
     }
 

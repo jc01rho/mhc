@@ -138,6 +138,32 @@ mod tests {
         assert_eq!(plan.options.defer_queued_messages, None);
     }
 
+    #[test]
+    fn a_structured_transport_timeout_defers_messages_and_sets_the_watchdog() {
+        let mut message = assistant(
+            "error",
+            Some("error sending request for url (http://proxy/v1/responses)"),
+        );
+        message.provider_diagnostic = serde_json::from_value(json!({
+            "category": "network",
+            "code": "APIConnectionTimeoutError",
+            "evidence": "structured_transport"
+        }))
+        .expect("diagnostic");
+        let plan = create_provider_timeout_retry_plan(
+            &message,
+            ProviderTimeoutRetryPlanInput {
+                stream_retry_timeout_ms: Some(30000),
+                timeout_ms: Some(120000),
+                stream_start_timeout_ms: Some(90000),
+            },
+        );
+        assert_eq!(plan.options.defer_queued_messages, Some(true));
+        assert_eq!(plan.options.timeout_ms, Some(120000));
+        assert_eq!(plan.options.stream_start_timeout_ms, Some(90000));
+        assert_eq!(plan.watchdog_timeout_ms, Some(99001));
+    }
+
     #[tokio::test]
     async fn the_watchdog_aborts_a_wedged_continuation() {
         let aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
