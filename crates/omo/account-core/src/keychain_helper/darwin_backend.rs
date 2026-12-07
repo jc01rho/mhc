@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::access::{HelperAccess, resolve_helper_access};
-use super::approval_cache::process_approval_cache;
 use super::client::HelperLease;
 use super::darwin_read::{
     ACL_DENIAL_MESSAGE, DarwinReadDeps, HelperReadError, ReadFailure, read_through_helper,
@@ -13,7 +12,7 @@ use super::darwin_read::{
 use super::darwin_store::{DarwinSection, DarwinStoreDeps};
 use super::location::{bundle_candidates, machine_candidates};
 use super::owner_marker::{MarkerVerdict, probe_owner_marker};
-use super::process_state::keychain_process_state;
+use super::process_state::{keychain_process_state, process_approval_cache};
 use super::prompt_lock::{PromptLockGuard, PromptLockHooks, prompt_lock_at};
 use super::secrets_gate::{gated_secrets, silent_secrets};
 use crate::account_home::{account_home, lock_directory_in};
@@ -149,6 +148,19 @@ impl std::fmt::Display for KeychainError {
 }
 
 impl std::error::Error for KeychainError {}
+
+impl From<KeychainError> for HelperReadError {
+    fn from(error: KeychainError) -> Self {
+        let failure = match &error {
+            KeychainError::Locked(_) => ReadFailure::Locked,
+            KeychainError::Pending(_) => ReadFailure::Pending,
+            KeychainError::Acl(_) => ReadFailure::Acl,
+            KeychainError::Dedicated(_) => ReadFailure::Dedicated,
+            KeychainError::Store(_) => ReadFailure::Store,
+        };
+        Self::new(failure, error.to_string())
+    }
+}
 
 impl From<HelperReadError> for KeychainError {
     fn from(error: HelperReadError) -> Self {
@@ -289,6 +301,7 @@ pub fn create_darwin_backend(options: &DarwinBackendOptions) -> DarwinBackend {
     let delete_service = service.clone();
     let delete_account = account.clone();
     let delete_secrets = secrets.clone();
+    let notice = options.notice.clone();
     let deps = DarwinStoreDeps {
         read: DarwinReadDeps {
             account: account.clone(),
@@ -296,7 +309,7 @@ pub fn create_darwin_backend(options: &DarwinBackendOptions) -> DarwinBackend {
             own_silent_get: Box::new(move || {
                 silent_secrets(|| own_secrets.get(&own_service, &own_account))
                     .map_err(|error| HelperReadError::new(ReadFailure::Store, error.to_string()))?
-                    .map_err(|error| HelperReadError::from(error))
+                    .map_err(HelperReadError::from)
             }),
             cache: options
                 .cache
@@ -330,7 +343,7 @@ pub fn create_darwin_backend(options: &DarwinBackendOptions) -> DarwinBackend {
                     .map_err(HelperReadError::from)
             }
         }),
-        notice: options.notice.clone(),
+        notice: Box::new(move |message| notice(message)),
     };
     DarwinBackend {
         deps,

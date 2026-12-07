@@ -265,8 +265,8 @@ impl HelperBinding {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         readers.iter().any(|known| {
-            Arc::ptr_eq(known, &(api.clone() as Arc<dyn Secrets>))
-                || std::ptr::eq(known.as_ref(), api.as_ref())
+            let known: Arc<dyn Secrets> = known.clone();
+            Arc::ptr_eq(&known, api)
         })
     }
 

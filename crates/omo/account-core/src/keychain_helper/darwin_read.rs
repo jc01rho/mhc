@@ -2,11 +2,10 @@
 //! the two product calls of the addendum (rows 8b and 9b).
 
 use super::access::HelperAccess;
-use super::approval_cache::{
-    ApprovalAnswer, ApprovalCache, ItemAttributes, process_approval_cache,
-};
+use super::approval_cache::{ApprovalAnswer, ApprovalCache, ItemAttributes};
 use super::client::{HelperCall, HelperError, HelperReply, HelperVerb};
 use super::dedicated_store::dedicated_store_refusal;
+use super::process_state::process_approval_cache;
 use super::prompt_lock::PromptLockGuard;
 
 /// Which identity the value came from.
@@ -173,10 +172,7 @@ pub fn approval_from_reply(reply: &HelperReply) -> Result<ApprovalAnswer, Helper
     match (reply.error, reply.value.as_ref(), reply.cdat, reply.mdat) {
         (None, Some(value), Some(cdat), Some(mdat)) => Ok(ApprovalAnswer::Approved {
             value: value.clone(),
-            attributes: ItemAttributes {
-                cdat: *cdat,
-                mdat: *mdat,
-            },
+            attributes: ItemAttributes { cdat, mdat },
         }),
         _ => Err(failure(reply)),
     }

@@ -118,7 +118,7 @@ pub fn resolve_helper_access(
     };
     let pinned = match &pin {
         Some(pin) => pin(&source, verify.as_ref(), None),
-        None => pin_verified_copy(&source, |path| verify(path), None),
+        None => pin_verified_copy(&source, &|path| verify(path), None),
     };
     let pinned_path = match pinned {
         PinResult::Pinned { path } => path,

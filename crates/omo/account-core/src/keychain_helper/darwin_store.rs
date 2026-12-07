@@ -31,7 +31,7 @@ pub struct DarwinStoreDeps {
     /// Today's overwrite of an item another identity owns (silent, m5): keeps that item's access list.
     pub own_overwrite: Box<dyn Fn(&str) -> Result<(), HelperReadError> + Send + Sync>,
     /// Today's delete of `<A>` by this process's identity (may prompt, v9 3.1); `<A>.old` silently.
-    pub own_delete: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    pub own_delete: Box<dyn Fn(&str) -> Result<bool, HelperReadError> + Send + Sync>,
     /// One notice per process for a failed migration (v9 3.3: it never fails the section).
     pub notice: Box<dyn Fn(&str) + Send + Sync>,
 }
@@ -132,7 +132,7 @@ fn helper_call(
 }
 
 /// The session-lock view of one store. `deps.read.access` must be `Ready`.
-pub fn locked_darwin_store(deps: &DarwinStoreDeps, lease: &dyn HelperLease) -> LockedDarwinStore {
+pub fn locked_darwin_store(_deps: &DarwinStoreDeps, _lease: &dyn HelperLease) -> LockedDarwinStore {
     LockedDarwinStore { last_read: None }
 }
 
@@ -166,16 +166,20 @@ impl<'a> DarwinSection<'a> {
                 let names = names_from_read(&reply);
                 let delete_own = self.deps.own_delete.as_ref();
                 let account = self.deps.read.account.clone();
-                let call: &dyn Fn(HelperCall) -> Result<HelperReply, String> =
-                    &|request: HelperCall| self.call(request).map_err(|error| error.message);
-                let _ = run_recovery(&account, &names, call, &|name: &str| delete_own(name));
+                let call = |request: HelperCall| self.call(request).map_err(|error| error.message);
+                let _ = run_recovery(&account, &names, &call, &|name: &str| {
+                    delete_own(name).unwrap_or_else(|_| {
+                        (self.deps.notice)("omo: a retired keychain item could not be removed.");
+                        false
+                    })
+                });
             }
         }
     }
 
     /// A read inside the section: it never prompts.
     pub fn read(&mut self) -> Result<Option<String>, HelperReadError> {
-        let result = read_through_helper(self.deps.read(), false)?;
+        let result = read_through_helper(&self.deps.read, false)?;
         let value = result.value().map(str::to_string);
         self.last_read = Some(result);
         Ok(value)
@@ -194,10 +198,12 @@ impl<'a> DarwinSection<'a> {
         };
         let account = self.deps.read.account.clone();
         let delete_own = self.deps.own_delete.as_ref();
-        let call: &dyn Fn(HelperCall) -> Result<HelperReply, String> =
-            &|request: HelperCall| self.call(request).map_err(|error| error.message);
-        let outcome = migrate(&account, &value, migration_source, call, &|name: &str| {
-            delete_own(name)
+        let call = |request: HelperCall| self.call(request).map_err(|error| error.message);
+        let outcome = migrate(&account, &value, migration_source, &call, &|name: &str| {
+            delete_own(name).unwrap_or_else(|_| {
+                (self.deps.notice)("omo: a retired keychain item could not be removed.");
+                false
+            })
         });
         match outcome {
             MigrationOutcome::Skipped {
@@ -250,11 +256,15 @@ impl<'a> DarwinSection<'a> {
             let readable = self.last_read.is_some() || approved || !own_unreadable;
             if readable || intent != WriteIntent::FreshSignIn {
                 (self.deps.own_overwrite)(value).map_err(WriteError::Read)?;
-                if self
-                    .last_read
-                    .as_ref()
-                    .is_some_and(|read| *read == ReadResult::ApprovedMarker)
-                {
+                if self.last_read.as_ref().is_some_and(|read| {
+                    matches!(
+                        read,
+                        ReadResult::Value {
+                            source: super::darwin_read::ReadSource::Approved,
+                            ..
+                        }
+                    )
+                }) {
                     let access = self.deps.read.access.clone();
                     let account = self.deps.read.account.clone();
                     self.deps.read.cache.after_own_write(value, || {
@@ -308,7 +318,7 @@ impl<'a> DarwinSection<'a> {
             .call(HelperCall::new(HelperVerb::Remove, &account))
             .map_err(WriteError::Read)?;
         if removed.error == Some(HelperError::NotOwned) {
-            if !(self.deps.own_delete)(&account) {
+            if !(self.deps.own_delete)(&account).map_err(WriteError::Read)? {
                 return Err(WriteError::NotOwned(HelperItemNotOwned(
                     NOT_OWNED_MESSAGE.to_string(),
                 )));
@@ -329,9 +339,13 @@ impl<'a> DarwinSection<'a> {
             ALL_OLD_SLOTS.to_vec()
         };
         let delete_own = self.deps.own_delete.as_ref();
-        let call: &dyn Fn(HelperCall) -> Result<HelperReply, String> =
-            &|request: HelperCall| self.call(request).map_err(|error| error.message);
-        let _ = delete_old_slots(&account, &slots, call, &|name: &str| delete_own(name));
+        let call = |request: HelperCall| self.call(request).map_err(|error| error.message);
+        let _ = delete_old_slots(&account, &slots, &call, &|name: &str| {
+            delete_own(name).unwrap_or_else(|_| {
+                (self.deps.notice)("omo: a retired keychain item could not be removed.");
+                false
+            })
+        });
         self.last_read = None;
         Ok(())
     }

@@ -57,7 +57,7 @@ impl HelperCall {
         }
     }
 
-    pub const fn with_value(mut self, value: impl Into<String>) -> Self {
+    pub fn with_value(mut self, value: impl Into<String>) -> Self {
         self.value = Some(value.into());
         self
     }
