@@ -178,6 +178,29 @@ fn backup_suffix(now: SystemTime) -> io::Result<String> {
     ))
 }
 
+fn stage_copy(
+    source: &Path,
+    agent: &Path,
+    credential: bool,
+) -> io::Result<tempfile::NamedTempFile> {
+    let mut staged = tempfile::NamedTempFile::new_in(agent)?;
+    #[cfg(unix)]
+    if credential {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    io::copy(&mut fs::File::open(source)?, &mut staged)?;
+    if !credential {
+        staged
+            .as_file()
+            .set_permissions(fs::metadata(source)?.permissions())?;
+    }
+    staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
 fn import_one(file: &str, agent: &Path, pi: &Path, suffix: &str) -> io::Result<LegacyPiImported> {
     if !LEGACY_PI_CONFIG_FILES.contains(&file) {
         return Err(io::Error::new(
@@ -194,14 +217,16 @@ fn import_one(file: &str, agent: &Path, pi: &Path, suffix: &str) -> io::Result<L
         ));
     }
     fs::create_dir_all(agent)?;
+    let credential = file == "auth.json";
+    let staged = stage_copy(&from, agent, credential)?;
     let backup_path = if file_stat(&to)?.is_some() {
         let backup = agent.join(format!("{file}.bak-{suffix}"));
-        fs::copy(&to, &backup)?;
+        stage_copy(&to, agent, credential)?.persist_noclobber(&backup)?;
         Some(backup)
     } else {
         None
     };
-    fs::copy(&from, &to)?;
+    staged.persist(&to)?;
     Ok(LegacyPiImported {
         file: file.to_owned(),
         from,
@@ -238,7 +263,11 @@ pub fn import_legacy_pi_config(
         files.to_vec()
     };
     let suffix = backup_suffix(now)?;
+    let mut seen = std::collections::HashSet::new();
     for file in requested {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
         match import_one(&file, agent, &pi, &suffix) {
             Ok(imported) => result.imported.push(imported),
             Err(error) => result.failures.push(LegacyPiImportFailure {

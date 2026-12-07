@@ -233,3 +233,186 @@ fn upstream_malformed_or_blank_models_json_survives_migrations_byte_identical() 
         );
     }
 }
+
+#[test]
+fn malformed_auth_sources_are_preserved_without_partial_migration() {
+    for (oauth, settings) in [
+        (
+            r#"{"provider":"#,
+            r#"{"apiKeys":{"other":"synthetic-key"}}"#,
+        ),
+        (
+            r#"{"provider":{"access":"synthetic-token"}}"#,
+            r#"{"apiKeys":"#,
+        ),
+        (
+            r#"{"provider":7}"#,
+            r#"{"apiKeys":{"other":"synthetic-key"}}"#,
+        ),
+    ] {
+        let (_root, _home, _cwd, agent) = fixture();
+        fs::write(agent.join("oauth.json"), oauth).expect("oauth fixture");
+        fs::write(agent.join("settings.json"), settings).expect("settings fixture");
+
+        assert!(maho_cli::migrations::migrate_auth_to_auth_json(&agent).is_err());
+        assert_eq!(fs::read_to_string(agent.join("oauth.json")).unwrap(), oauth);
+        assert_eq!(
+            fs::read_to_string(agent.join("settings.json")).unwrap(),
+            settings
+        );
+        assert!(!agent.join("auth.json").exists());
+        assert!(!agent.join("oauth.json.migrated").exists());
+        assert!(!agent.join(".auth-migration-in-progress").exists());
+    }
+}
+
+#[test]
+fn auth_migration_reads_commented_settings() {
+    let (_root, _home, _cwd, agent) = fixture();
+    fs::write(
+        agent.join("settings.json"),
+        "{\n  // user note\n  \"theme\": \"dark\",\n  \"apiKeys\": {\"other\": \"synthetic-key\"},\n}\n",
+    )
+    .expect("settings fixture");
+
+    maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("migration");
+    let auth: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(auth["other"]["key"], "synthetic-key");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings, serde_json::json!({"theme": "dark"}));
+}
+
+#[test]
+fn auth_migration_recovers_after_archive_failure() {
+    let (_root, _home, _cwd, agent) = fixture();
+    let oauth = r#"{"provider":{"access":"synthetic-token"}}"#;
+    fs::write(agent.join("oauth.json"), oauth).expect("oauth fixture");
+    fs::write(
+        agent.join("settings.json"),
+        r#"{"apiKeys":{"other":"synthetic-key","invalid":7}}"#,
+    )
+    .expect("settings fixture");
+    fs::create_dir(agent.join("oauth.json.migrated")).expect("archive obstruction");
+
+    assert!(maho_cli::migrations::migrate_auth_to_auth_json(&agent).is_err());
+    assert_eq!(fs::read_to_string(agent.join("oauth.json")).unwrap(), oauth);
+    assert!(agent.join(".auth-migration-in-progress").is_file());
+
+    fs::remove_dir(agent.join("oauth.json.migrated")).expect("remove obstruction");
+    maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("retry migration");
+    let auth: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(auth["provider"]["access"], "synthetic-token");
+    assert_eq!(auth["other"]["key"], "synthetic-key");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["apiKeys"]["invalid"], 7);
+    assert_eq!(
+        fs::read_to_string(agent.join("oauth.json.migrated")).unwrap(),
+        oauth
+    );
+    assert!(!agent.join("oauth.json").exists());
+    assert!(!agent.join(".auth-migration-in-progress").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(agent.join("auth.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn auth_migration_rejects_changed_sources_on_retry() {
+    let (_root, _home, _cwd, agent) = fixture();
+    let oauth = r#"{"provider":{"access":"new-token"}}"#;
+    let auth = r#"{"provider":{"type":"oauth","access":"old-token"}}"#;
+    fs::write(agent.join("oauth.json"), oauth).expect("oauth fixture");
+    fs::write(agent.join("auth.json"), auth).expect("existing auth");
+    fs::write(agent.join(".auth-migration-in-progress"), "").expect("pending marker");
+
+    assert!(maho_cli::migrations::migrate_auth_to_auth_json(&agent).is_err());
+    assert_eq!(fs::read_to_string(agent.join("oauth.json")).unwrap(), oauth);
+    assert_eq!(fs::read_to_string(agent.join("auth.json")).unwrap(), auth);
+    assert!(agent.join(".auth-migration-in-progress").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn brand_migration_retries_an_incomplete_subtree_without_losing_settings() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let legacy = root.path().join("legacy");
+    let target = root.path().join("target");
+    fs::create_dir_all(legacy.join("nested")).expect("legacy tree");
+    fs::write(legacy.join("settings.json"), "{}").expect("settings");
+    fs::write(legacy.join("nested/complete"), "data").expect("nested file");
+    let socket = legacy.join("nested/socket");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("socket obstruction");
+
+    assert!(
+        maho_cli::brand_dir_migration::migrate_engine_state_to_brand_dir(&legacy, &target).is_err()
+    );
+    assert!(!target.join("nested").exists());
+    assert!(target.join(".migrated-from-senpi.in-progress").is_file());
+
+    drop(listener);
+    fs::remove_file(socket).expect("remove obstruction");
+    maho_cli::brand_dir_migration::migrate_engine_state_to_brand_dir(&legacy, &target)
+        .expect("retry migration");
+    assert_eq!(fs::read(target.join("settings.json")).unwrap(), b"{}");
+    assert_eq!(fs::read(target.join("nested/complete")).unwrap(), b"data");
+    assert!(target.join(".migrated-from-senpi").is_file());
+    assert!(!target.join(".migrated-from-senpi.in-progress").exists());
+    assert!(legacy.join("nested/complete").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn session_migration_skips_dangling_session_links() {
+    let (_root, home, cwd, agent) = fixture();
+    std::os::unix::fs::symlink(agent.join("missing.jsonl"), agent.join("dangling.jsonl"))
+        .expect("dangling link");
+    fs::write(
+        agent.join("planted.jsonl"),
+        "{\"type\":\"session\",\"cwd\":\"/tmp/linked\"}\n",
+    )
+    .expect("session fixture");
+
+    run_migrations(&cwd, &home, &agent).expect("migration");
+    assert!(
+        agent
+            .join("sessions/--tmp-linked--/planted.jsonl")
+            .is_file()
+    );
+    assert!(
+        fs::symlink_metadata(agent.join("dangling.jsonl"))
+            .expect("link kept")
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn failed_session_migration_is_not_marked_complete_and_can_retry() {
+    let (_root, home, cwd, agent) = fixture();
+    let session = agent.join("planted.jsonl");
+    fs::write(&session, "{\"type\":\"session\",\"cwd\":\"/tmp/retry\"}\n")
+        .expect("session fixture");
+    fs::write(agent.join("sessions"), "obstruction").expect("destination obstruction");
+
+    assert!(run_migrations(&cwd, &home, &agent).is_err());
+    assert!(session.exists());
+    assert!(maho_cli::migrations_state::read_completed_scan_migrations(&agent).is_empty());
+
+    fs::remove_file(agent.join("sessions")).expect("remove obstruction");
+    run_migrations(&cwd, &home, &agent).expect("retry migration");
+    assert!(agent.join("sessions/--tmp-retry--/planted.jsonl").is_file());
+    assert!(!session.exists());
+}
