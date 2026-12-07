@@ -150,7 +150,7 @@ fn approve_once(deps: &DarwinReadDeps) -> Result<ApprovalAnswer, HelperReadError
             "Another omo process is waiting for your keychain approval.",
         ));
     };
-    let answer = deps.cache.approve(|| {
+    let answer = deps.cache.approve(&deps.account, || {
         let call = HelperCall::new(HelperVerb::Approve, &deps.account);
         let reply = deps
             .access
@@ -222,7 +222,10 @@ pub fn read_through_helper(
     let (Some(cdat), Some(mdat)) = (reply.cdat, reply.mdat) else {
         return Err(failure(&reply));
     };
-    if let Some(cached) = deps.cache.consume(&ItemAttributes { cdat, mdat }) {
+    if let Some(cached) = deps
+        .cache
+        .consume(&deps.account, &ItemAttributes { cdat, mdat })
+    {
         return Ok(ReadResult::Value {
             value: cached,
             source: ReadSource::Approved,

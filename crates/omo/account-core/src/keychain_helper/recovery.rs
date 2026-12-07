@@ -111,22 +111,27 @@ where
     delete_own(name)
 }
 
-/// Clears every retired slot that is present and that some identity here can delete; true when none
-/// is left. Every slot is attempted, as upstream's accumulating loop does, so one slot this process
-/// may not delete never hides the rest.
-pub fn delete_old_slots<H, D>(account: &str, slots: &[u8], helper: &H, delete_own: &D) -> bool
+/// Clears every retired slot that is present and that some identity here can delete, returning the names that stayed.
+/// Every slot is attempted, as upstream's accumulating loop does, so one slot this process may not delete never hides
+/// the rest.
+pub fn delete_old_slots<H, D>(
+    account: &str,
+    slots: &[u8],
+    helper: &H,
+    delete_own: &D,
+) -> Vec<String>
 where
     H: Fn(HelperCall) -> Result<HelperReply, String>,
     D: Fn(&str) -> bool,
 {
-    let mut cleared = true;
+    let mut uncleared = Vec::new();
     for slot in slots {
         let name = old_slot_name(account, *slot);
         if !delete_old(&name, helper, delete_own) {
-            cleared = false;
+            uncleared.push(name);
         }
     }
-    cleared
+    uncleared
 }
 
 /// What one recovery section did.
@@ -134,6 +139,9 @@ where
 pub struct RecoveryOutcome {
     pub applied: Vec<RecoveryStep>,
     pub failed: Option<RecoveryStep>,
+    /// Retired copies the deletion step could not remove. Upstream records that step as not applied and says nothing
+    /// more, which leaves a caller unable to tell "nothing to clean up" from "an old credential is still there".
+    pub uncleared: Vec<String>,
 }
 
 /// Runs the 3.4 plan. A failed step stops the section except `delete-old`, whose leftovers are
@@ -159,7 +167,9 @@ where
                     .is_ok_and(|reply| reply.is_ok())
             }
             RecoveryStep::DeleteOld => {
-                delete_old_slots(account, &names.old_slots, helper, delete_own_old)
+                outcome.uncleared =
+                    delete_old_slots(account, &names.old_slots, helper, delete_own_old);
+                outcome.uncleared.is_empty()
             }
         };
         if !ok && step != RecoveryStep::DeleteOld {

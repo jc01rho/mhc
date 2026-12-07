@@ -169,6 +169,11 @@ fn a_retired_copy_the_helper_cannot_read_is_deleted_by_this_process() {
     );
     assert_eq!(scripted.calls(), vec!["Remove .old".to_string()]);
     assert_eq!(own_deletes.get(), 1);
+    assert_eq!(
+        outcome.uncleared,
+        Vec::<String>::new(),
+        "the helper removed the copy, so nothing survives"
+    );
     assert_eq!(outcome.applied, vec![RecoveryStep::DeleteOld]);
     assert_eq!(outcome.failed, None);
 }
@@ -401,7 +406,10 @@ fn every_retired_slot_is_attempted_even_when_an_earlier_one_cannot_be_deleted() 
         Err("the helper did not answer".to_string())
     };
     let own = |name: &str| name.ends_with(".old.2");
-    assert!(!delete_old_slots(ACCOUNT, &[0, 1, 2], &helper, &own));
+    assert_eq!(
+        delete_old_slots(ACCOUNT, &[0, 1, 2], &helper, &own),
+        [format!("{ACCOUNT}.old"), format!("{ACCOUNT}.old.1")]
+    );
     assert_eq!(
         attempts.borrow().as_slice(),
         [
@@ -413,8 +421,18 @@ fn every_retired_slot_is_attempted_even_when_an_earlier_one_cannot_be_deleted() 
 }
 
 #[test]
+fn a_slot_that_neither_identity_can_delete_is_reported() {
+    let helper = |_call: HelperCall| Err("the helper did not answer".to_string());
+    let own = |_name: &str| false;
+    assert_eq!(
+        delete_old_slots(ACCOUNT, &[0, 3], &helper, &own),
+        [format!("{ACCOUNT}.old"), format!("{ACCOUNT}.old.3")]
+    );
+}
+
+#[test]
 fn a_slot_deleted_by_this_process_still_lets_the_others_be_cleared() {
     let helper = |_call: HelperCall| Err("the helper did not answer".to_string());
     let own = |_name: &str| true;
-    assert!(delete_old_slots(ACCOUNT, &[0, 1, 2], &helper, &own));
+    assert!(delete_old_slots(ACCOUNT, &[0, 1, 2], &helper, &own).is_empty());
 }

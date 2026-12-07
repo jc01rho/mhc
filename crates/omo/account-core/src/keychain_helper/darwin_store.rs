@@ -265,7 +265,10 @@ impl<'a> DarwinSection<'a> {
                     .deps
                     .read
                     .cache
-                    .consume(&super::approval_cache::ItemAttributes { cdat, mdat })
+                    .consume(
+                        &account,
+                        &super::approval_cache::ItemAttributes { cdat, mdat },
+                    )
                     .is_some(),
                 _ => false,
             };
@@ -292,7 +295,7 @@ impl<'a> DarwinSection<'a> {
                 }) {
                     let access = self.deps.read.access.clone();
                     let account = self.deps.read.account.clone();
-                    self.deps.read.cache.after_own_write(value, || {
+                    self.deps.read.cache.after_own_write(&account, value, || {
                         let read = access
                             .call(&HelperCall::new(HelperVerb::Read, &account), None)
                             .ok()?;
@@ -365,12 +368,19 @@ impl<'a> DarwinSection<'a> {
         };
         let delete_own = self.deps.own_delete.as_ref();
         let call = |request: HelperCall| self.call(request).map_err(|error| error.message);
-        let _ = delete_old_slots(&account, &slots, &call, &|name: &str| {
+        let uncleared = delete_old_slots(&account, &slots, &call, &|name: &str| {
             delete_own(name).unwrap_or_else(|_| {
                 (self.deps.notice)("omo: a retired keychain item could not be removed.");
                 false
             })
         });
+        // A copy that survives holds a single-use token and occupies a rotation slot; the session reports it, since a
+        // silent success here would tell the user every retired credential is gone.
+        for name in &uncleared {
+            (self.deps.notice)(&format!(
+                "omo: the retired keychain item {name} is still present."
+            ));
+        }
         self.last_read = None;
         Ok(())
     }
