@@ -195,3 +195,32 @@ fn a_429_backoff_stops_at_the_absolute_device_expiry_without_another_poll() {
     assert_eq!(clock.delays(), vec![5000, 15000]);
     assert_eq!(polls.load(Ordering::SeqCst), 1);
 }
+// verificationUri is the only display field a service can put text into: userCode and matchingCode
+// must match fixed alphabets and expiresAt must be RFC 3339, so an escape sequence there fails
+// normalized() instead of reaching the terminal.
+#[test]
+fn a_control_sequence_in_the_code_or_the_expiry_is_refused_rather_than_displayed() {
+    for field in ["userCode", "matchingCode", "expiresAt"] {
+        let clock = Clock::new();
+        let api = FakeApi::start(move |request: &Request| {
+            assert!(request.path.ends_with("/code"), "no poll may follow");
+            Response::json(200, &minted_with(field, json!("\u{1b}[31mred\u{7}")))
+        });
+        let shown = Arc::new(AtomicUsize::new(0));
+        let displayed = Arc::clone(&shown);
+        let options = DeviceLoginOptions {
+            show: Arc::new(move |_: &DisplayCode| {
+                displayed.fetch_add(1, Ordering::SeqCst);
+            }),
+            ..device_options(&clock)
+        };
+        let (result, session) = run_device(&api, &options);
+        result.expect_err("a refused device code");
+        assert_eq!(
+            shown.load(Ordering::SeqCst),
+            0,
+            "{field} reached the terminal"
+        );
+        assert!(session.saved().is_empty());
+    }
+}
