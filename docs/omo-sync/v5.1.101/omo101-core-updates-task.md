@@ -35,7 +35,7 @@ fork's counterpart lives in another crate), `n/a` (no fork counterpart is meant 
 | 4 | `src/category/category-routing-policy.test.ts` | `3f81693ce8` | ported | #15919 per-lane Qwen rungs in `crates/omo/senpi-task/src/category/category_tests.rs` (routing policy table) |
 | 5 | `src/category/fallback-chains.test.ts` | `3f81693ce8` | ported | #15919 in `crates/omo/senpi-task/src/category/chains_tests.rs` (mirrored fallback table) |
 | 6 | `src/category/fallback-chains.ts` | `3f81693ce8` | ported | #15919 `crates/omo/senpi-task/src/category/fallback_chains.rs`: the unspecified-low `qwen3.8-max-preview` rung becomes `qwen3.8-max` at xhigh on the Qwen token plan lanes and high on the Alibaba token plan lanes; the engine catalog (`crates/maho-ai/data/models.json`) serves `qwen3.8-max` on both |
-| 7 | `src/category/family-rungs.test.ts` | `0df43d676d` | port | #16240 five resolve-category cases; next PR of this track, after model-core PR #170 |
+| 7 | `src/category/family-rungs.test.ts` | `0df43d676d` | port | #16240 category-resolution integration cases remain open: newer GA family member wins with and without the pinned member, a newer member opens the gate, exact-tier lanes do not cross tiers, and a user-pinned model remains literal. These exercise `category/resolver.rs` through `delegate-core::resolve_model_for_delegate_task`; model-core #170 alone does not implement delegate-core's family selection and `literalRungs` handling. Add and run the cases after the delegate-core dependency lands; its owner and PR are being confirmed. |
 | 8 | `src/category/unspecified-low-chain.test.ts` | `3f81693ce8` | ported | #15919 `crates/omo/senpi-task/src/category/chains_tests.rs` `FULL_UNSPECIFIED_LOW` |
 | 9 | `src/dag/recovery-nonblocking.test.ts` | `6cbc5b3afd` | gap | fixture isolation from a live pid 9001 plus a case for the node-control holder rule (`liveForeignHolder`, v5.1.85 run-lease). The fork's `crates/omo/senpi-task/src/dag/node_control_context.rs` `owned_record` checks only the run id, the open v5.1.90 rows 98-110; the in-range change carries no behaviour of its own |
 | 10 | `src/lifecycle/__fixtures__/real-cold-revive.ts` | `2655969275` | n/a | #9766 keeps a real senpi child's TMPDIR inside the test root; the fork has no real-engine cold-revive fixture |
@@ -98,3 +98,11 @@ fork's counterpart lives in another crate), `n/a` (no fork counterpart is meant 
 
 #16240 newest GA family members (after model-core PR #170 merges), #10879/#11343 model refusal on
 open_session, and the in-crate half of #12349.
+
+For #16240, the category resolution path additionally depends on the upstream
+`delegate-core` `model-selection.ts` changes for newest GA family selection and `literalRungs`.
+The fork's `crates/omo/senpi-task/src/category/resolver.rs` calls
+`delegate-core::resolve_model_for_delegate_task`, so neither the model-core helper nor the
+category gate alone establishes the end-to-end behaviour. The delegate-core owner, PR, and
+landing sequence after #170 are not yet confirmed. Keep the five category-resolution cases above
+open until the delegate-core change is available and the integration tests pass against it.
