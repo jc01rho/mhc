@@ -25,7 +25,7 @@ use super::memory::{
     MemoryToolCommit, MemoryToolLock, MemoryToolProvenance, MemoryToolProvenanceInput,
     MemoryToolResult, MemoryWriteStage, MemoryWriter, memory_commit_message,
 };
-use super::observed_versions::{MemoryReadObservations, check_patch_versions};
+use super::observed_versions::{MemoryReadObservations, check_patch_versions, runs_git_subcommand};
 use super::patch_parser::{PatchOperation, apply_memory_patch_hunk, parse_memory_patch};
 use super::soul::{SOUL_EDIT_RESULT_LINE, touches_soul_path};
 use super::tool_errors::MemoryToolError;
@@ -207,7 +207,7 @@ fn apply_and_commit_with_stage(
             stderr,
             termination,
         }) => {
-            let is_commit = argv.iter().any(|arg| arg == "commit");
+            let is_commit = runs_git_subcommand(&argv, "commit");
             let detail = format!("{stdout}{stderr}");
             let git_error = GitError::Command {
                 argv,
@@ -216,7 +216,7 @@ fn apply_and_commit_with_stage(
                 stderr,
                 termination,
             };
-            let refused = if memory_tool && is_commit {
+            let refused = if is_commit {
                 match repo.head() {
                     Ok(head_after) if head_after == head_before => {
                         MemoryToolError::commit_hook_refused(&detail)

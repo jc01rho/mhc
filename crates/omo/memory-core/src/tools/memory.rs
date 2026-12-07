@@ -22,7 +22,9 @@ use super::memfs::{
     MemoryFrontmatter, ValidateMemoryPathOptions, parse_memory_file, render_memory_file,
     validate_memory_path,
 };
-use super::observed_versions::{MemoryReadObservations, check_directory_versions, stale_read};
+use super::observed_versions::{
+    MemoryReadObservations, check_directory_versions, runs_git_subcommand, stale_read,
+};
 use super::soul::{SOUL_EDIT_RESULT_LINE, touches_soul_path};
 use super::tool_errors::MemoryToolError;
 use crate::memfs::validate_repository_path_with_field;
@@ -396,6 +398,9 @@ fn run_memory_tool_inner(
                 let desc_str = require_str("create", "description", params.description.as_deref())?;
                 let target = validate_path(root, path_str, "file_path")?;
                 let rel = to_relative(root, &target);
+                if let Some(conflict) = stale_read(&target, observations)? {
+                    return Err(conflict);
+                }
                 affected_relative_paths.push(rel.clone());
 
                 if target.exists() {
@@ -478,7 +483,9 @@ fn run_memory_tool_inner(
                 })()
                 .map_err(|error| conflict.clone().unwrap_or(error))?;
                 let (content, parsed) = loaded;
-                if format!("\n{}\n", parsed.body).contains(&format!("\n{insert_text}\n")) {
+                if format!("\n{}\n", parsed.body).contains(&format!("\n{insert_text}\n"))
+                    && writer == MemoryWriter::MemoryTool
+                {
                     no_op_message = Some(format!(
                         "Memory insert: identical block already present in {path_str}; nothing committed."
                     ));
@@ -578,8 +585,10 @@ fn run_memory_tool_inner(
                         "rename: destination already exists at {dst_rel}"
                     )));
                 }
-                if let Some(conflict) = stale_read(&src, observations)? {
-                    return Err(conflict);
+                for observed in [&src, &dst] {
+                    if let Some(conflict) = stale_read(observed, observations)? {
+                        return Err(conflict);
+                    }
                 }
                 affected_relative_paths.push(src_rel.clone());
                 affected_relative_paths.push(dst_rel.clone());
@@ -588,6 +597,14 @@ fn run_memory_tool_inner(
                     return Err(err(format!("rename: source does not exist at {src_rel}")));
                 }
                 if src.is_dir() {
+                    let mut entries = Vec::new();
+                    collect_delete_entries(&src, &mut entries)?;
+                    let regular_files: BTreeSet<PathBuf> = entries
+                        .iter()
+                        .filter(|(_, is_file)| *is_file)
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    check_directory_versions(root, &src, &regular_files, observations)?;
                     assert_dir_not_readonly(&src, root)?;
                 } else {
                     let content = read_existing_file(&src, &src_rel)?;
@@ -717,7 +734,7 @@ fn run_memory_tool_inner(
             stderr,
             termination,
         }) => {
-            let is_commit = argv.iter().any(|arg| arg == "commit");
+            let is_commit = runs_git_subcommand(&argv, "commit");
             let detail = format!("{stdout}{stderr}");
             let git_error = GitError::Command {
                 argv,

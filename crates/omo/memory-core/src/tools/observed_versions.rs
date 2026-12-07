@@ -21,6 +21,81 @@ pub fn memory_content_version(bytes: &[u8]) -> String {
     crate::support::sha256::sha256_hex(bytes)
 }
 
+fn missing_target(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory
+    )
+}
+
+/// Resolves `path` even when its tail no longer exists: the deepest readable ancestor is
+/// canonicalized and the remaining components are re-appended.
+fn resolved_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = path.canonicalize() {
+        return Some(canonical);
+    }
+    let mut pending: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(name) = path.file_name() {
+        pending.push(name.to_os_string());
+    }
+    let mut ancestor = path.parent();
+    while let Some(directory) = ancestor {
+        if let Ok(canonical) = directory.canonicalize() {
+            let mut resolved = canonical;
+            for component in pending.iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        if let Some(name) = directory.file_name() {
+            pending.push(name.to_os_string());
+        }
+        ancestor = directory.parent();
+    }
+    None
+}
+
+fn observed_version<'a>(
+    observations: &'a MemoryReadObservations,
+    path: &Path,
+) -> Option<(&'a String, Option<&'a PathBuf>)> {
+    if let Some(expected) = observations.versions.get(path) {
+        return Some((expected, observations.aliases.get(path)));
+    }
+    if let Some(canonical) = observations.aliases.get(path)
+        && let Some(expected) = observations.versions.get(canonical)
+    {
+        return Some((expected, Some(canonical)));
+    }
+    let resolved = resolved_path(path)?;
+    let expected = observations.versions.get(&resolved)?;
+    Some((expected, observations.aliases.get(path)))
+}
+
+fn alias_conflict(path: &Path, canonical: &Path) -> Result<bool, MemoryToolError> {
+    let current = match path.canonicalize() {
+        Ok(current) => current,
+        Err(error) if missing_target(&error) => return Ok(true),
+        Err(error) => {
+            return Err(MemoryToolError::new(format!(
+                "memory: failed to resolve {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if current != canonical {
+        return Ok(true);
+    }
+    match fs::metadata(canonical) {
+        Ok(metadata) => Ok(!metadata.is_file()),
+        Err(error) if missing_target(&error) => Ok(true),
+        Err(error) => Err(MemoryToolError::new(format!(
+            "memory: failed to inspect {}: {error}",
+            canonical.display()
+        ))),
+    }
+}
+
 pub(crate) fn stale_read(
     path: &Path,
     observations: &MemoryReadObservations,
@@ -28,32 +103,21 @@ pub(crate) fn stale_read(
     if observations.versions.is_empty() {
         return Ok(None);
     }
-    let expected = if let Some(expected) = observations.versions.get(path) {
-        Some(expected)
-    } else {
-        match path.canonicalize() {
-            Ok(canonical) => observations.versions.get(&canonical),
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-            {
-                None
-            }
-            Err(error) => {
-                return Err(MemoryToolError::new(format!(
-                    "memory: failed to resolve {}: {error}",
-                    path.display()
-                )));
-            }
-        }
-    };
-    let Some(expected) = expected else {
+    let Some((expected, alias)) = observed_version(observations, path) else {
         return Ok(None);
     };
+    if let Some(canonical) = alias
+        && alias_conflict(path, canonical)?
+    {
+        return Ok(Some(MemoryToolError::stale_read(
+            path.to_path_buf(),
+            expected.clone(),
+            None,
+        )));
+    }
     let actual = match fs::read(path) {
         Ok(bytes) => Some(memory_content_version(&bytes)),
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            None
-        }
+        Err(error) if missing_target(&error) => None,
         Err(error) => {
             return Err(MemoryToolError::new(format!(
                 "memory: failed to read {}: {error}",
@@ -135,51 +199,28 @@ pub(crate) fn check_directory_versions(
         .canonicalize()
         .map_err(|error| MemoryToolError::new(format!("memory: {error}")))?;
     for (path, expected) in &observations.versions {
+        let alias = observations.aliases.get(path);
         let relative = path
             .strip_prefix(directory)
-            .or_else(|_| path.strip_prefix(&canonical_directory));
-        let Ok(relative) = relative else {
+            .or_else(|_| path.strip_prefix(&canonical_directory))
+            .ok();
+        let inside = relative.is_some()
+            || alias.is_some_and(|canonical| {
+                canonical.starts_with(directory) || canonical.starts_with(&canonical_directory)
+            });
+        if !inside {
             continue;
-        };
-        let matches = if let Some(canonical) = observations.aliases.get(path) {
-            match path.canonicalize() {
-                Ok(actual) => {
-                    if actual != *canonical || !actual.starts_with(&canonical_root) {
-                        false
-                    } else {
-                        match fs::metadata(&actual) {
-                            Ok(metadata) => metadata.is_file(),
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    ErrorKind::NotFound | ErrorKind::NotADirectory
-                                ) =>
-                            {
-                                false
-                            }
-                            Err(error) => {
-                                return Err(MemoryToolError::new(format!(
-                                    "memory: failed to inspect {}: {error}",
-                                    actual.display()
-                                )));
-                            }
-                        }
-                    }
-                }
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-                {
-                    false
-                }
-                Err(error) => {
-                    return Err(MemoryToolError::new(format!(
-                        "memory: failed to resolve {}: {error}",
-                        path.display()
-                    )));
-                }
+        }
+        let matches = match alias {
+            Some(canonical) => {
+                let within_root = canonical.starts_with(&canonical_root);
+                !within_root || alias_conflict(path, canonical)?
             }
-        } else {
-            regular_files.contains(&directory.join(relative))
+            None => match relative {
+                Some(relative) => regular_files.contains(&directory.join(relative)),
+                None => resolved_path(path)
+                    .is_some_and(|resolved| resolved.starts_with(&canonical_directory)),
+            },
         };
         if !matches {
             return Err(MemoryToolError::stale_read(
@@ -193,4 +234,30 @@ pub(crate) fn check_directory_versions(
         }
     }
     Ok(())
+}
+
+/// The git subcommand an argv actually runs, ignoring global options and their values.
+pub(crate) fn git_subcommand(argv: &[String]) -> Option<&str> {
+    let mut args = argv.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return None;
+        }
+        if matches!(
+            arg,
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            args.next();
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+pub(crate) fn runs_git_subcommand(argv: &[String], subcommand: &str) -> bool {
+    git_subcommand(argv) == Some(subcommand)
 }

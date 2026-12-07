@@ -44,6 +44,10 @@ mod memory_cas_tests;
 mod memory_cas_directory_tests;
 
 #[cfg(test)]
+#[path = "memory_review_fix_tests.rs"]
+mod memory_review_fix_tests;
+
+#[cfg(test)]
 #[path = "leaked_arguments_tests.rs"]
 mod leaked_arguments_tests;
 
