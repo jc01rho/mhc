@@ -410,11 +410,9 @@ async fn run_user_bash(
     };
     let update_failure = match drained {
         Some(failure) => failure,
-        None => match tokio::time::timeout(std::time::Duration::from_millis(250), &mut drain).await
-        {
-            Ok(failure) => failure,
-            Err(_) => None,
-        },
+        None => tokio::time::timeout(std::time::Duration::from_millis(250), &mut drain)
+            .await
+            .unwrap_or_default(),
     };
     if job.signal.is_aborted() {
         return Err(ToolChildJobError::new("user_bash_aborted", "aborted"));
@@ -452,6 +450,10 @@ pub fn create_user_bash_job_handler() -> ToolChildJobHandler {
         .boxed()
     })
 }
+
+#[cfg(all(test, unix))]
+#[path = "user_bash_job_cancellation_tests.rs"]
+mod cancellation_tests;
 
 #[cfg(test)]
 mod tests {
@@ -569,7 +571,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(all(test, unix))]
-#[path = "user_bash_job_cancellation_tests.rs"]
-mod cancellation_tests;
