@@ -1615,18 +1615,33 @@ pub mod win32_pipe {
         if let Some(secret) = &options.public_secret {
             crate::socket_transport::authenticate_socket(&mut client, secret).await?;
         }
-        let internal = if options.admission.stopping() {
-            None
-        } else {
+        let internal = internal_hop(&options.admission, async {
             let mut pipe =
                 connect(&options.internal_address, std::time::Duration::from_secs(5)).await?;
             if let Some(secret) = &options.internal_secret {
                 crate::socket_transport::send_socket_handshake(&mut pipe, secret).await?;
             }
-            Some(pipe)
-        };
+            Ok::<_, std::io::Error>(pipe)
+        })
+        .await?;
         crate::host_admission_proxy::proxy_named_pipe(client, internal, options.admission).await;
         Ok(())
+    }
+    /// The internal hop of one client. A host that is stopping (or begins to stop while the hop connects or
+    /// handshakes) has no hop to give: `None` lets the proxy answer `stopping` / `host_stopping` locally instead of
+    /// dropping the connection with an error.
+    async fn internal_hop<T>(
+        admission: &HostAdmission,
+        connect_hop: impl std::future::Future<Output = std::io::Result<T>>,
+    ) -> std::io::Result<Option<T>> {
+        if admission.stopping() {
+            return Ok(None);
+        }
+        match connect_hop.await {
+            Ok(hop) => Ok(Some(hop)),
+            Err(_) if admission.stopping() => Ok(None),
+            Err(error) => Err(error),
+        }
     }
     /// `run_socket_proxy` over a named pipe: serves `public_address` until `draining` turns true, keeps every
     /// attached connection alive through the drain, and returns once they have all ended.
@@ -1683,7 +1698,7 @@ pub mod win32_pipe {
             let backend = create_first_instance(&internal).unwrap();
             let listener = create_first_instance(&public).unwrap();
             let (drain, draining) = tokio::sync::watch::channel(false);
-            let (count, _counts) = tokio::sync::watch::channel(0usize);
+            let (count, mut counts) = tokio::sync::watch::channel(0usize);
             let admission = Arc::new(HostAdmission::new(serde_json::Map::new()));
             let proxy = tokio::spawn(run_pipe_proxy(
                 listener,
@@ -1755,7 +1770,9 @@ pub mod win32_pipe {
                 let refusal: serde_json::Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(refusal["errorCode"], "host_stopping");
                 assert_eq!(refusal["id"], "open");
+                // The client leaves while the host stays attached: its proxied connection still ends.
                 drop(client);
+                counts.wait_for(|open| *open == 0).await.unwrap();
                 drop(host);
                 drain.send(true).unwrap();
                 proxy.await.unwrap().unwrap();
@@ -1763,6 +1780,79 @@ pub mod win32_pipe {
             tokio::time::timeout(std::time::Duration::from_secs(10), scenario)
                 .await
                 .unwrap();
+        }
+        #[tokio::test]
+        async fn a_client_connecting_after_stop_is_answered_locally_once_authenticated() {
+            let public = pipe_address("stopped-public");
+            let listener = create_first_instance(&public).unwrap();
+            let (drain, draining) = tokio::sync::watch::channel(false);
+            let (count, mut counts) = tokio::sync::watch::channel(0usize);
+            let admission = Arc::new(HostAdmission::new(serde_json::Map::new()));
+            let proxy = tokio::spawn(run_pipe_proxy(
+                listener,
+                public.clone(),
+                PipeProxyOptions {
+                    internal_address: pipe_address("stopped-internal"),
+                    public_secret: Some(vec![1; 32]),
+                    internal_secret: Some(vec![2; 32]),
+                    admission: admission.clone(),
+                },
+                draining,
+                count,
+            ));
+            admission.stop();
+            let scenario = async {
+                let mut client = connect(&public, std::time::Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                crate::socket_transport::send_socket_handshake(&mut client, &[1; 32])
+                    .await
+                    .unwrap();
+                let mut client = BufReader::new(client);
+                client
+                    .get_mut()
+                    .write_all(b"{\"id\":\"probe\",\"type\":\"get_protocol_info\"}\n")
+                    .await
+                    .unwrap();
+                let mut line = String::new();
+                client.read_line(&mut line).await.unwrap();
+                let stopping: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(stopping["data"]["lifecycle"], "stopping");
+                client
+                    .get_mut()
+                    .write_all(b"{\"id\":\"open\",\"type\":\"open_session\"}\n")
+                    .await
+                    .unwrap();
+                line.clear();
+                client.read_line(&mut line).await.unwrap();
+                let refusal: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(refusal["errorCode"], "host_stopping");
+                assert_eq!(refusal["id"], "open");
+                drop(client);
+                counts.wait_for(|open| *open == 0).await.unwrap();
+                drain.send(true).unwrap();
+                proxy.await.unwrap().unwrap();
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), scenario)
+                .await
+                .unwrap();
+        }
+        #[tokio::test]
+        async fn a_failed_hop_is_no_hop_only_when_the_host_is_stopping() {
+            let admission = HostAdmission::new(serde_json::Map::new());
+            let failed = internal_hop(&admission, async {
+                Err::<(), _>(std::io::Error::other("connect"))
+            })
+            .await;
+            assert!(failed.is_err());
+            let raced = internal_hop(&admission, async {
+                admission.stop();
+                Err::<(), _>(std::io::Error::other("connect"))
+            })
+            .await;
+            assert!(matches!(raced, Ok(None)));
+            let skipped = internal_hop(&admission, async { Ok::<(), std::io::Error>(()) }).await;
+            assert!(matches!(skipped, Ok(None)));
         }
     }
 }
