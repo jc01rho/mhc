@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use account_core::credential_owner::CredentialOwner;
@@ -33,6 +34,7 @@ type AccountFn = dyn Fn(String) -> TextFuture + Send + Sync;
 enum BindAnswer {
     Bound,
     MachineExists,
+    Unavailable,
 }
 
 #[derive(Clone)]
@@ -129,8 +131,10 @@ impl DeviceService {
             (Method::Put, "/v1/devices/current/machine") => {
                 let verified = bind_is_signed(&body);
                 state.binds.push(Bind { body, verified });
-                if state.answer == BindAnswer::MachineExists {
-                    return Err(refusal("machine_exists", 409));
+                match state.answer {
+                    BindAnswer::MachineExists => return Err(refusal("machine_exists", 409)),
+                    BindAnswer::Unavailable => return Err(refusal("unavailable", 503)),
+                    BindAnswer::Bound => {}
                 }
                 state.bound = Some(true);
                 Ok(json!({ "deviceId": DEVICE_ID }))
@@ -463,6 +467,21 @@ mod binds_once {
     }
 
     #[test]
+    fn a_bind_refused_for_another_reason_is_logged_for_a_retry_and_not_remembered() {
+        let service = DeviceService::new("build-box", Some(false), BindAnswer::Unavailable);
+        let fixup = Fixup::new(&service, "build-box");
+
+        fixup.run();
+        assert_eq!(fixup.lines().len(), 1);
+        assert!(fixup.lines()[0].starts_with("omo: could not bind this device to this computer ("));
+        assert!(fixup.lines()[0].ends_with("; the next sign-in refresh retries."));
+        assert!(!fixup.refusal_path.exists());
+
+        fixup.run();
+        assert_eq!(service.binds().len(), 2);
+    }
+
+    #[test]
     fn the_requests_carry_the_sync_contract_headers_and_the_bearer() {
         let service = DeviceService::new("omo CLI on build-box", Some(false), BindAnswer::Bound);
         let fixup = Fixup::new(&service, "omo CLI on build-box");
@@ -507,13 +526,62 @@ mod the_budget {
     }
 
     #[test]
+    fn a_budget_that_ran_out_before_the_fixup_started_sends_nothing() {
+        let service = DeviceService::new("build-box", Some(false), BindAnswer::Bound);
+        let fixup = Fixup::new(&service, "build-box");
+        fixup.signal.cancel();
+
+        fixup.run();
+        assert!(service.requests().is_empty());
+        assert!(fixup.lines().is_empty());
+    }
+
+    #[test]
+    fn a_budget_that_runs_out_as_the_device_list_is_answered_sends_nothing_more() {
+        let service = DeviceService::new("omo CLI on build-box", Some(false), BindAnswer::Bound);
+        let fixup = Fixup::new(&service, "omo CLI on build-box");
+        let signal = fixup.signal.clone();
+        let backing = Arc::clone(&service);
+        let request = move |request: ServiceRequest| -> ServiceFuture {
+            let answer = backing.handle(&request);
+            signal.cancel();
+            Box::pin(async move { answer })
+        };
+
+        block_on(fixup.run_with(&request));
+        assert_eq!(summary(&service.requests()), ["GET /v1/devices"]);
+        assert!(service.binds().is_empty() && service.renames().is_empty());
+        assert!(fixup.lines().is_empty());
+    }
+
+    #[test]
+    fn a_budget_that_runs_out_as_the_account_is_read_sends_no_bind() {
+        let service = DeviceService::new("build-box", Some(false), BindAnswer::Bound);
+        let mut fixup = Fixup::new(&service, "build-box");
+        fixup.credentials.account_id = None;
+        let signal = fixup.signal.clone();
+        fixup.account_of = Box::new(move |_token: String| -> TextFuture {
+            signal.cancel();
+            Box::pin(async { Ok(Some(ACCOUNT_ID.to_owned())) })
+        });
+
+        fixup.run();
+        assert_eq!(summary(&service.requests()), ["GET /v1/devices"]);
+        assert!(service.binds().is_empty());
+        assert!(fixup.lines().is_empty());
+    }
+
+    #[test]
     fn a_stalled_device_list_settles_once_the_budget_aborts_and_sends_nothing() {
         let service = DeviceService::new("build-box", Some(false), BindAnswer::Bound);
         let fixup = Fixup::new(&service, "build-box");
         let (asked_tx, asked) = oneshot::channel::<()>();
         let asked_tx = Mutex::new(Some(asked_tx));
         let signal = fixup.signal.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
         let stalled = move |_request: ServiceRequest| -> ServiceFuture {
+            counted.fetch_add(1, Ordering::SeqCst);
             if let Some(asked) = locked(&asked_tx).take() {
                 let _ = asked.send(());
             }
@@ -525,7 +593,7 @@ mod the_budget {
         };
 
         run_until_asked(&fixup, &stalled, asked);
-        assert!(service.requests().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(fixup.lines().is_empty());
     }
 
@@ -697,6 +765,31 @@ mod renames_once {
     }
 
     #[test]
+    fn a_rename_the_service_refuses_is_logged_and_not_recorded() {
+        let fixup = Fixup::new(
+            &DeviceService::new("unused", None, BindAnswer::Bound),
+            "omo CLI on box",
+        );
+        let listed = json!({ "devices": [generated_row(json!({ "machineBound": true }))] });
+        let request = move |request: ServiceRequest| -> ServiceFuture {
+            if request.method == Method::Get {
+                let listed = listed.clone();
+                Box::pin(async move { Ok(listed) })
+            } else {
+                Box::pin(async { Err(refusal("unavailable", 503)) })
+            }
+        };
+
+        block_on(fixup.run_with(&request));
+        assert!(fixup.renamed().is_empty());
+        assert_eq!(fixup.lines().len(), 1);
+        assert!(
+            fixup.lines()[0]
+                .starts_with("omo: could not rename this device to this computer's name (")
+        );
+    }
+
+    #[test]
     fn the_rename_path_percent_encodes_the_device_id() {
         let id = "dev/ice 1";
         let mut fixup = Fixup::new(
@@ -732,6 +825,32 @@ mod reads_the_list {
         assert_eq!(summary(&service.requests()), ["GET /v1/devices"]);
         assert_eq!(fixup.lines().len(), 1);
         assert!(fixup.lines()[0].contains("this device's entry in the account's device list"));
+    }
+
+    #[test]
+    fn a_row_that_breaks_the_schema_is_unreadable_and_never_guessed_at() {
+        let rows = [
+            json!({ "id": DEVICE_ID, "name": "box", "current": null, "revokedAt": null }),
+            json!({
+                "id": DEVICE_ID,
+                "name": "box",
+                "current": true,
+                "revokedAt": null,
+                "machineBound": null,
+            }),
+            json!({ "id": DEVICE_ID, "name": "box", "current": true }),
+            json!({ "id": DEVICE_ID, "name": "box", "current": true, "revokedAt": 7 }),
+        ];
+        for row in rows {
+            let service = DeviceService::new("unused", None, BindAnswer::Bound);
+            let fixup = Fixup::new(&service, "omo CLI on box");
+            let (request, seen) = scripted(row);
+
+            block_on(fixup.run_with(request.as_ref()));
+            assert_eq!(summary(&locked(&seen)), ["GET /v1/devices"]);
+            assert_eq!(fixup.lines().len(), 1);
+            assert!(fixup.lines()[0].contains("this device's entry in the account's device list"));
+        }
     }
 
     #[test]
@@ -827,6 +946,35 @@ mod remembers_a_refusal {
         fixup.machine = machine(Some(OTHER_DIGEST));
         fixup.run();
         assert_eq!(service.binds().len(), 2);
+    }
+
+    #[test]
+    fn a_budget_that_runs_out_as_the_digest_is_read_sends_no_bind_the_note_no_longer_holds_back() {
+        let service = DeviceService::new("build-box", Some(false), BindAnswer::MachineExists);
+        let mut fixup = refused(&service);
+        let signal = fixup.signal.clone();
+        fixup.machine.digest = Box::new(move || -> TextFuture {
+            signal.cancel();
+            Box::pin(async { Ok(Some(DIGEST.to_owned())) })
+        });
+
+        fixup.now_ms = NOW_MS + 7 * DAY_MS;
+        fixup.run();
+        assert_eq!(service.binds().len(), 1);
+    }
+
+    #[test]
+    fn a_note_that_is_not_a_refusal_note_holds_nothing_back() {
+        for note in ["{not json", r#"{"key":5,"at":"yesterday"}"#, r#"{"at":1}"#] {
+            let service = DeviceService::new("build-box", Some(false), BindAnswer::Bound);
+            let fixup = Fixup::new(&service, "build-box");
+            fs::create_dir_all(fixup.refusal_path.parent().expect("a directory"))
+                .expect("the directory");
+            fs::write(&fixup.refusal_path, note).expect("the note");
+
+            fixup.run();
+            assert_eq!(service.binds().len(), 1, "{note}");
+        }
     }
 
     #[test]
