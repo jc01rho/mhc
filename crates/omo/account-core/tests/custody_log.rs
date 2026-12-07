@@ -8,7 +8,8 @@ use account_core::calls::custody_log::{
 };
 use account_core::calls::custody_owner_only::{
     CustodyOwnerOnly, OWNER_ONLY_MARKER, OWNER_ONLY_MARKER_MAX_AGE_MS, OwnerOnlyEntry,
-    OwnerOnlyError, OwnerOnlyKind, OwnerOnlyPass, OwnerOnlyVerified,
+    OwnerOnlyError, OwnerOnlyKind, OwnerOnlyPass, OwnerOnlyVerified, UnprotectedWarning,
+    once_per_directory_to,
 };
 use account_core::calls::outcome::{CallOutcome, Refusal};
 use serde_json::{Value, json};
@@ -670,4 +671,34 @@ fn a_failing_pass_still_lets_the_record_be_written_and_is_recorded_once() {
             .exists()
     );
     assert_eq!(passes.count(), 1);
+}
+
+#[test]
+fn no_verified_pass_still_writes_the_record_and_names_the_directory_once() {
+    let fixture = Fixture::new();
+    let messages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: UnprotectedWarning = once_per_directory_to(Arc::new({
+        let messages = Arc::clone(&messages);
+        move |line: &str| messages.lock().expect("messages").push(line.to_owned())
+    }));
+    for _ in 0..2 {
+        let log = CustodyLogBuilder::new(fixture.home.clone(), person())
+            .now(now_at(1_700_000_000_000))
+            .verified_pass_required(true, Arc::clone(&sink))
+            .build();
+        assert!(log.refused(CustodyCapability::SignOut, "sender_not_allowed"));
+    }
+    assert_eq!(fixture.records().len(), 2);
+    let directory = custody_log_path(&fixture.home)
+        .parent()
+        .expect("dir")
+        .to_path_buf();
+    assert!(!directory.join(OWNER_ONLY_MARKER).exists());
+    let messages = messages.lock().expect("messages");
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].contains(&directory.display().to_string()),
+        "{}",
+        messages[0]
+    );
 }

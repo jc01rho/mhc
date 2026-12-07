@@ -2,6 +2,7 @@
 //! provably gone, and dropping only records whose operation is closed and past retention.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::Path;
 
 use super::custody_lock::random_id;
@@ -40,14 +41,16 @@ fn parse(line: &str) -> Option<CustodyRecord> {
 
 fn age(record: &CustodyRecord, now: i64) -> Option<i64> {
     let at = chrono::DateTime::parse_from_rfc3339(&record.at).ok()?;
-    Some(now - at.timestamp_millis())
+    Some(now.saturating_sub(at.timestamp_millis()))
 }
 
 /// Whether a started record's starter is provably gone, and under which code.
 pub fn interruption(record: &CustodyRecord, now: i64, own: Option<&str>) -> Option<Interruption> {
-    let age = age(record, now)?;
+    let age = age(record, now);
     let Some(pid) = record.pid else {
-        return (age >= OPERATION_DEADLINE_MS).then_some(Interruption::DeadlinePassed);
+        return age
+            .is_some_and(|age| age >= OPERATION_DEADLINE_MS)
+            .then_some(Interruption::DeadlinePassed);
     };
     let start = match &record.starter_start {
         NamedScope::Known(value) => Some(value.clone()),
@@ -64,7 +67,7 @@ pub fn interruption(record: &CustodyRecord, now: i64, own: Option<&str>) -> Opti
         ProcessState::Alive => {}
         ProcessState::Elsewhere | ProcessState::Unknown => {}
     }
-    if age < RETENTION_MS {
+    if !age.is_some_and(|age| age >= RETENTION_MS) {
         return None;
     }
     match state {
@@ -82,11 +85,23 @@ fn expired(record: &CustodyRecord, now: i64, closed: &HashSet<String>) -> bool {
     closed.contains(&record.operation_id) && age(record, now).is_some_and(|age| age >= RETENTION_MS)
 }
 
-/// Closes provably interrupted operations and prunes closed records past retention. Every other
-/// line, including one that does not parse, is kept byte for byte.
+/// Closes provably interrupted operations and prunes closed records past retention.
+///
+/// The caller must hold the custody lock and have verified owner-only access to the log.
+/// Every other line, including one that does not parse, is kept byte for byte.
 pub fn recover_custody_log(path: &Path, now: i64) -> std::io::Result<Vec<CustodyRecord>> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let lines: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
+    if chrono::DateTime::from_timestamp_millis(now).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid recovery time",
+        ));
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let closed: HashSet<String> = lines
         .iter()
         .filter_map(|line| parse(line))
@@ -105,45 +120,74 @@ pub fn recover_custody_log(path: &Path, now: i64) -> std::io::Result<Vec<Custody
         write_records(path, kept.iter().copied())?;
     }
     let records: Vec<CustodyRecord> = kept.iter().filter_map(|line| parse(line)).collect();
-    let ended: HashSet<String> = records
+    let mut ended: HashSet<String> = records
         .iter()
         .filter(|record| record.is_terminal())
         .map(|record| record.operation_id.clone())
         .collect();
     let own = process_scope();
     let mut closings = Vec::new();
-    for record in records
-        .iter()
-        .filter(|record| record.is_started() && !ended.contains(&record.operation_id))
-    {
+    for record in records.iter().filter(|record| record.is_started()) {
+        if ended.contains(&record.operation_id) {
+            continue;
+        }
         if let Some(cause) = interruption(record, now, own.as_deref()) {
             closings.push(record.closing(random_id()?, now, cause));
+            ended.insert(record.operation_id.clone());
         }
     }
     if !closings.is_empty() {
-        append_records(path, &closings)?;
+        let needs_newline = kept.last().is_some_and(|line| !line.ends_with('\n'));
+        append_records(path, &closings, needs_newline)?;
     }
     Ok(closings)
 }
 
 fn write_records<'a>(path: &Path, lines: impl Iterator<Item = &'a str>) -> std::io::Result<()> {
-    let body: String = lines.map(|line| format!("{line}\n")).collect();
+    let body: String = lines.collect();
     let staging = super::custody_log::staged_path(path, &random_id()?)?;
-    super::custody_log::write_private(&staging, body.as_bytes())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&staging)?;
+    if let Err(error) = file.write_all(body.as_bytes()) {
+        drop(file);
+        return Err(cleanup_staging(&staging, error));
+    }
+    drop(file);
     match std::fs::rename(&staging, path) {
         Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = std::fs::remove_file(&staging);
-            Err(error)
+        Err(error) => Err(cleanup_staging(&staging, error)),
+    }
+}
+
+fn cleanup_staging(path: &Path, error: std::io::Error) -> std::io::Error {
+    match std::fs::remove_file(path) {
+        Ok(()) => error,
+        Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => error,
+        Err(cleanup) => {
+            std::io::Error::other(format!("{error}; staging cleanup failed: {cleanup}"))
         }
     }
 }
 
-fn append_records(path: &Path, records: &[CustodyRecord]) -> std::io::Result<()> {
-    let body: String = records
-        .iter()
-        .map(|record| format!("{}\n", record.to_line()))
-        .collect();
+fn append_records(
+    path: &Path,
+    records: &[CustodyRecord],
+    needs_newline: bool,
+) -> std::io::Result<()> {
+    let mut body = String::new();
+    if needs_newline {
+        body.push('\n');
+    }
+    for record in records {
+        body.push_str(&serde_json::to_string(record).map_err(std::io::Error::other)?);
+        body.push('\n');
+    }
     super::custody_log::append_private(path, body.as_bytes())
 }
 
