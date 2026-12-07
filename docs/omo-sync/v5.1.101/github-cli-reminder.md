@@ -16,7 +16,7 @@ records what was ported and what deliberately was not.
 
 ## Skill bundle
 
-`assets/omo-latest/skills/github/manifest.json` carries the 120 entries with bytes and sha256, and
+`assets/omo-latest/manifest.json` carries the 120 entries with bytes and sha256, and
 `selection`, `skills`, `targetNames` and `contentBinding` move from 28/28/28/848 to 29/29/29/968.
 `README.md` states 29 skills and `MIT-SKILLS.md` gains the SUL-1.0 paragraph.
 
