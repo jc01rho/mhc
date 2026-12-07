@@ -61,6 +61,8 @@ pub struct McpTokenStore {
     legacy_hash: String,
     pub lock_retries: usize,
     pub disable_lock: bool,
+    /// The lock `with_lock` holds for the store it hands to its operation; writes check it first.
+    held_lock: Option<std::sync::Arc<crate::directory_lock::DirectoryLock>>,
 }
 impl McpTokenStore {
     pub fn new(agent_dir: &Path, server_name: &str, server_url: &str) -> Self {
@@ -70,8 +72,9 @@ impl McpTokenStore {
             agent_dir: agent_dir.into(),
             hash: hash_server_key(server_name, server_url),
             legacy_hash: hash_server_url(server_url),
-            lock_retries: 50,
+            lock_retries: crate::directory_lock::DirectoryLockOptions::TOKENS.retries as usize,
             disable_lock: false,
+            held_lock: None,
         }
     }
     pub fn root_dir(&self) -> PathBuf {
@@ -106,8 +109,9 @@ impl McpTokenStore {
             disable_lock: self.disable_lock,
             read: Box::new(|path: &Path| read_json(path).ok().flatten()),
             write: Box::new(move |record: &McpStoredAuth| {
+                // The claim itself holds the legacy migration lock, so it writes without ours.
                 store
-                    .write_unlocked(Some(record))
+                    .write_record(Some(record))
                     .map_err(std::io::Error::other)
             }),
             lock_error: Box::new(move |cause: std::io::Error| {
@@ -149,38 +153,22 @@ impl McpTokenStore {
         if self.disable_lock {
             return operation(self);
         }
-        let mut opts = fs::OpenOptions::new();
-        opts.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let lock = opts.open(self.lock_path())?;
-        let mut delay = 20u64;
-        for attempt in 0..=self.lock_retries {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) if attempt < self.lock_retries => {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                    delay = (delay * 6 / 5).min(200);
-                }
-                Err(error) => {
-                    return Err(TokenStoreError::Lock {
-                        path: self.lock_path(),
-                        cause: match error {
-                            std::fs::TryLockError::WouldBlock => std::io::Error::new(
-                                std::io::ErrorKind::WouldBlock,
-                                "Lock file is already being held",
-                            ),
-                            std::fs::TryLockError::Error(error) => error,
-                        },
-                    });
-                }
-            }
-        }
-        let result = operation(self);
-        lock.unlock()?;
+        // refresh-lock.ts: the proper-lockfile directory lock omo takes around read-refresh-write.
+        let options = crate::directory_lock::DirectoryLockOptions {
+            retries: u32::try_from(self.lock_retries).unwrap_or(u32::MAX),
+            ..crate::directory_lock::DirectoryLockOptions::TOKENS
+        };
+        let lock = crate::directory_lock::DirectoryLock::acquire(&self.lock_path(), &options)
+            .map_err(|cause| TokenStoreError::Lock {
+                path: self.lock_path(),
+                cause,
+            })?;
+        let guarded = Self {
+            held_lock: Some(std::sync::Arc::new(lock)),
+            ..self.clone()
+        };
+        let result = operation(&guarded);
+        drop(guarded);
         result
     }
     pub fn update(
@@ -197,7 +185,31 @@ impl McpTokenStore {
         self.update(|_| Some(record))?;
         Ok(())
     }
+    /// A lock broken by another process (after this one stalled past the stale window) must not
+    /// be followed by a write: the other holder may already have rotated the refresh token.
+    fn ensure_lock_owned(&self) -> Result<(), TokenStoreError> {
+        match &self.held_lock {
+            Some(lock) => lock.ensure_owned().map_err(|cause| TokenStoreError::Lock {
+                path: self.lock_path(),
+                cause,
+            }),
+            // `disable_lock` is the explicit single-process escape hatch; writing through
+            // `write_unlocked` without a held lock is otherwise a bug, not a silent success.
+            None if self.disable_lock => Ok(()),
+            None => Err(TokenStoreError::Lock {
+                path: self.lock_path(),
+                cause: std::io::Error::other("writing requires the MCP auth lock"),
+            }),
+        }
+    }
+    /// Writes `record` while the caller holds the auth lock; ownership is re-checked first.
     pub fn write_unlocked(&self, record: Option<&McpStoredAuth>) -> Result<(), TokenStoreError> {
+        self.ensure_lock_owned()?;
+        self.write_record(record)
+    }
+    /// The raw write. The caller holds a lock: this store's directory lock, the legacy claim lock,
+    /// or locking was disabled on purpose.
+    fn write_record(&self, record: Option<&McpStoredAuth>) -> Result<(), TokenStoreError> {
         if let Some(record) = record {
             self.ensure_dir()?;
             atomic_json(&self.tokens_path(), record)?;
@@ -210,11 +222,10 @@ impl McpTokenStore {
     }
     pub fn clear(&self) -> Result<(), TokenStoreError> {
         self.with_lock(|store| {
-            match fs::remove_dir_all(store.dir()) {
-                Ok(()) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            };
+            store.ensure_lock_owned()?;
+            // Remove the records, not the directory: it holds the lock this write is holding, and
+            // deleting it would let another process take the lock mid-clear and recreate the file.
+            remove_file(&store.tokens_path())?;
             // Signing out also removes the URL-keyed record this server would otherwise take over.
             remove_file(&store.legacy_dir().join("tokens.json"))?;
             Ok(())

@@ -1,32 +1,122 @@
 //! omo `packages/account-core/src/protocol-request.ts`: the service's one HTTP entry point
-//! (`requestApi`), kept apart from the credential schemas so a module that only reads or
-//! validates credentials never reaches the network.
+//! (`fetch`), kept apart from the credential schemas in `protocol.rs` so a module that only
+//! reads or validates credentials never reaches the network.
 //!
-//! The connection is injected ([`ApiTransport`]) because the TS function awaits `fetch`: this
-//! module owns the envelope, the refusal assembly and the failure classes, and the caller owns
-//! the socket and the cancellations its session adds to the 30 s bound.
+//! Every failure the transport can produce is mapped to the types the rest of the package
+//! already speaks: a connection that never produced an HTTP answer is a [`RequestFailure`]
+//! (naming whether the connection phase was proven), a non-2xx JSON body that is not the
+//! service's refusal envelope is an [`InvalidApiResponse`], and an envelope becomes the
+//! [`ApiRefusal`] the caller's route reads its own answers from. A non-2xx body that is not
+//! JSON at all (a gateway's HTML page) is a [`RequestFailure`] with the status, which is what
+//! upstream's `response.json()` rejection produces before the envelope is ever considered.
 
-use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
+use std::error::Error as _;
+use std::time::Duration;
 
+use maho_service_endpoints::refuse_if_local_only;
+use reqwest::header::RETRY_AFTER;
 use serde_json::Value;
 
 use crate::protocol::{
-    ApiRefusal, JsonRequest, Limit, MachineDevice, RefusalContext, ReplaceMismatch, RequestFailure,
-    ServiceResource, WireRefusal, json_request, parse_reply,
+    ApiRefusal, Limit, MachineDevice, RefusalContext, RequestFailure, ServiceResource, SignInError,
+    WireRefusal,
 };
 
-/// The bound every call carries (`AbortSignal.timeout(30_000)`).
+/// The 30 s bound every request carries besides the caller's own cancel or deadline.
 pub const REQUEST_TIMEOUT_MS: u64 = 30_000;
 
-/// The call site the local-only mark names.
+/// The call site the local-only mark names in its refusal.
 const LOCAL_ONLY_SITE: &str = "service-auth/protocol-request.ts requestApi";
 
-/// A transport code proving the request never reached the service: certificate checks and
-/// explicit connect or handshake-phase failures precede HTTP. A generic reset or timeout does not
-/// prove which phase failed, so it stays a request that may have arrived.
-const NOT_SENT_CODES: [&str; 22] = [
+/// The service answered with something that is not its refusal envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidApiResponse {
+    pub status: u16,
+}
+
+impl InvalidApiResponse {
+    pub fn new(status: u16) -> Self {
+        Self { status }
+    }
+
+    pub fn message(&self) -> &'static str {
+        "The service returned an invalid error response."
+    }
+}
+
+impl std::fmt::Display for InvalidApiResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl std::error::Error for InvalidApiResponse {}
+
+/// The refusal envelope's own fields, after the shape check the service's contract requires.
+struct Envelope {
+    code: String,
+    detail: Option<Value>,
+}
+
+/// What a call site asks for: the method, the body, and the headers it needs.
+///
+/// There is no `Default`: an empty method would only fail at send time, so a call site names
+/// its method through `get`/`post` or the field itself.
+#[derive(Debug, Clone)]
+pub struct ApiRequest {
+    pub method: String,
+    pub body: Option<Value>,
+    pub headers: Vec<(String, String)>,
+}
+
+impl ApiRequest {
+    pub fn get() -> Self {
+        Self {
+            method: "GET".to_string(),
+            body: None,
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn post(body: &Value) -> Self {
+        Self {
+            method: "POST".to_string(),
+            body: Some(body.clone()),
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
+    }
+}
+
+/// `resourceOf`: which resource a refused path named, so a 404 can say what was not found
+/// (#14523).
+pub fn resource_of(path: &str) -> Option<ServiceResource> {
+    // Upstream's own expression (`startsWith("/v1/devices")`), kept as written: it also
+    // classifies a sibling route such as `/v1/devices-archive` as the device resource, and a
+    // port that quietly narrowed it would answer a different 404 message than the original.
+    if path == "/v1/me" {
+        Some(ServiceResource::Account)
+    } else if path.starts_with("/v1/devices") {
+        Some(ServiceResource::Device)
+    } else {
+        None
+    }
+}
+
+/// The transport errors that prove the connection phase failed before any HTTP answer.
+///
+/// Certificate checks and explicitly connect/handshake-phase failures precede HTTP; generic
+/// resets and timeouts do not prove which phase failed, so they stay "no answer, phase unknown".
+/// The list is upstream's, verbatim, so the two can be read side by side. Every entry is a Node
+/// `code` string this client never produces; [`connection_failed_before_http`] reads the native
+/// error's typed kinds instead, and the list is only matched against the `source()` chain — never
+/// the error's `Display`, which carries the request URL. A path that happened to spell
+/// `ECONNREFUSED` would otherwise make a non-idempotent request look safe to retry.
+const CONNECT_PHASE_FAILURES: &[&str] = &[
     "ENOTFOUND",
     "ECONNREFUSED",
     "ENETUNREACH",
@@ -51,224 +141,232 @@ const NOT_SENT_CODES: [&str; 22] = [
     "CERT_REJECTED",
 ];
 
-/// Whether a transport code proves the request never reached the service.
-pub fn not_sent_code(code: &str) -> bool {
-    NOT_SENT_CODES.contains(&code)
-}
-
-/// `RequestInit` minus the signal: the body is already serialized, as `fetch` receives it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RequestInit {
-    /// The `fetch` default is `GET`, so `None` means `GET`.
-    pub method: Option<String>,
-    pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
-}
-
-impl RequestInit {
-    pub fn json(value: &Value) -> Self {
-        Self::from(json_request(value))
+/// Whether the transport error proves nothing reached HTTP.
+///
+/// The native client reports these as typed error kinds (a refused or unresolvable host, an
+/// unbuilt TLS session) instead of Node's `code` strings, so the typed kinds decide. A connect
+/// phase timeout is a connect failure that ran out of time: upstream keeps
+/// `UND_ERR_CONNECT_TIMEOUT` and `ERR_TLS_HANDSHAKE_TIMEOUT` in its "nothing was sent" set, so
+/// the connect check precedes the timeout check here too.
+pub fn connection_failed_before_http(error: &reqwest::Error) -> bool {
+    if error.is_connect() {
+        return true;
     }
-}
-
-impl From<JsonRequest> for RequestInit {
-    fn from(request: JsonRequest) -> Self {
-        Self {
-            method: Some(request.method.to_string()),
-            headers: request.headers,
-            body: Some(request.body),
-        }
+    if error.is_timeout() || error.is_body() || error.is_decode() {
+        return false;
     }
-}
-
-/// One call as the transport sees it, with the two bounds every call carries: a redirect is an
-/// error rather than something to follow (`redirect: "error"`), and the call is bounded by
-/// [`REQUEST_TIMEOUT_MS`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApiRequest {
-    pub method: String,
-    pub url: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
-    /// Always `false`.
-    pub follow_redirects: bool,
-    /// Always [`REQUEST_TIMEOUT_MS`].
-    pub timeout_ms: u64,
-}
-
-/// A reply as it arrived; the body stays bytes because reading it as JSON can fail.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApiResponse {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-}
-
-impl ApiResponse {
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
+    // The list stays readable beside upstream's, matched only against the `source()` chain: the
+    // error's own `Display` repeats the request URL, and a path that spelled a code would turn a
+    // proven-nothing-sent answer into a retry of a request that may already have been handled.
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if CONNECT_PHASE_FAILURES
             .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
-}
-
-/// A transport failure as the platform named it. The message is not kept: a transport error can
-/// carry the URL, the request or a credential, and `RequestFailure` never echoes any of it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TransportFailure {
-    /// The platform's error code (`cause.code` in TS), when it gave one.
-    pub code: Option<String>,
-}
-
-impl TransportFailure {
-    pub fn new(code: impl Into<String>) -> Self {
-        Self {
-            code: Some(code.into()),
+            .any(|code| text.contains(*code))
+        {
+            return true;
         }
+        source = cause.source();
     }
-
-    /// A failure the platform gave no code for.
-    pub fn unclassified() -> Self {
-        Self::default()
-    }
+    false
 }
 
-pub type ApiFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<ApiResponse, TransportFailure>> + Send + 'a>>;
-
-/// `fetch` behind the mapping: `Err` is a call that produced no reply.
-pub trait ApiTransport {
-    fn send(&self, request: ApiRequest) -> ApiFuture<'_>;
-}
-
-/// `InvalidApiResponse`: an error reply whose envelope the service did not shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidApiResponse {
-    pub status: u16,
-}
-
-impl fmt::Display for InvalidApiResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("The service returned an invalid error response.")
-    }
-}
-
-impl std::error::Error for InvalidApiResponse {}
-
-/// `envelopeSchema` without a typed reader: every field the schema requires is checked on the
-/// `Value`, so the envelope's own text, flag and id never land in a struct that has to be kept
-/// alive only for serde to fill it.
-struct Envelope {
-    code: String,
-    detail: Option<Value>,
-}
-
-impl Envelope {
-    /// `envelopeSchema.safeParse`: an `error` object whose `code` is `nonempty`, `message` and
-    /// `requestId` strings and `retryable` a boolean. `detail` is `unknown` and optional.
-    fn parse(body: &Value) -> Option<Self> {
-        let error = body.get("error")?.as_object()?;
-        let code = error.get("code")?.as_str()?;
-        if code.is_empty() {
-            return None;
-        }
-        error.get("message")?.as_str()?;
-        if !error.get("retryable")?.is_boolean() {
-            return None;
-        }
-        error.get("requestId")?.as_str()?;
-        Some(Self {
-            code: code.to_string(),
-            detail: error.get("detail").cloned(),
+/// The one client every request shares, so the pool and the caches outlive a single call.
+///
+/// A client that cannot be built has no TLS backend, which no request in this process could use
+/// either; the failure is cached and reported as a `SignInError` instead of panicking a library
+/// caller.
+fn client() -> Result<reqwest::Client, SignInError> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| format!("Cannot build the HTTP client: {error}"))
         })
+        .clone()
+        .map_err(|message| SignInError::new(message, false))
+}
+
+/// The statuses `fetch` treats as a redirect under `redirect: "error"`: 301, 302, 303, 307 and
+/// 308. `304 Not Modified` is a normal answer to a conditional request and is not one of them,
+/// so it keeps its status instead of becoming a request that got no answer.
+fn is_redirected(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+fn nonempty_text(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// `machineDeviceSchema.safeParse(detail)`: both fields are optional, but a field that is
+/// present with the wrong shape fails the whole parse instead of being dropped.
+fn machine_device_of(detail: Option<&Value>) -> Option<MachineDevice> {
+    let detail = detail?.as_object()?;
+    fn read(detail: &serde_json::Map<String, Value>, key: &str) -> Option<Option<String>> {
+        match detail.get(key) {
+            None => Some(None),
+            Some(value) => nonempty_text(value).map(Some),
+        }
     }
+    let device_id = read(detail, "deviceId")?;
+    let device_name = read(detail, "deviceName")?;
+    Some(MachineDevice {
+        device_id,
+        device_name,
+    })
 }
 
-/// `resourceOf`: the resource a path names, so a 404 can say what was not found.
-pub fn resource_of(path: &str) -> Option<ServiceResource> {
-    if path == "/v1/me" {
-        Some(ServiceResource::Account)
-    } else if path.starts_with("/v1/devices") {
-        Some(ServiceResource::Device)
-    } else {
-        None
+/// `replaceMismatch: code === "invalid_grant" && replaceMismatchSchema.safeParse(detail).success`:
+/// upstream always sets the field, so a grant refusal that is not a mismatch carries `false`.
+fn replace_mismatch_of(code: &str, detail: Option<&Value>) -> bool {
+    code == "invalid_grant"
+        && detail
+            .and_then(|detail| detail.get("reason"))
+            .and_then(Value::as_str)
+            == Some("replace_mismatch")
+}
+
+/// `limitSchema.safeParse` on the envelope's detail, read only for `entitlement_required`:
+/// the device-limit refusal is the one route that answers with a management token.
+fn limit_of(code: &str, detail: Option<&Value>) -> Option<Limit> {
+    if code != "entitlement_required" {
+        return None;
     }
+    let detail = detail?.as_object()?;
+    let limit = Limit {
+        reason: detail.get("reason")?.as_str()?.to_owned(),
+        management_token: detail.get("managementToken").and_then(nonempty_text)?,
+        used: detail.get("used")?.as_u64()?,
+        limit: detail.get("limit")?.as_u64()?,
+    };
+    limit.validate().ok()?;
+    Some(limit)
 }
 
-fn refusal(status: u16, response: &ApiResponse, path: &str, envelope: &Envelope) -> ApiRefusal {
-    let detail = envelope.detail.as_ref();
-    let limit = detail
-        .filter(|_| envelope.code == "entitlement_required")
-        .and_then(|value| parse_reply::<Limit>(value).ok());
-    let machine_device = detail
-        .filter(|_| envelope.code == "machine_exists")
-        .and_then(|value| parse_reply::<MachineDevice>(value).ok());
-    let replace_mismatch = envelope.code == "invalid_grant"
-        && detail.is_some_and(|value| parse_reply::<ReplaceMismatch>(value).is_ok());
-    ApiRefusal::new(
-        &envelope.code,
-        status,
-        limit,
-        response.header("retry-after").map(str::to_string),
-        RefusalContext {
-            machine_device,
-            replace_mismatch: Some(replace_mismatch),
-            resource: resource_of(path),
-            wire: Some(WireRefusal {
-                code: envelope.code.clone(),
-                detail: envelope.detail.clone(),
-            }),
-        },
-    )
+/// `envelopeSchema.safeParse`: the service's refusal envelope, or `None` when the body is not
+/// one. Every field the schema marks required is required here too.
+fn envelope_of(body: &Value) -> Option<Envelope> {
+    let error = body.get("error")?.as_object()?;
+    let code = error.get("code").and_then(nonempty_text)?;
+    error.get("message")?.as_str()?;
+    error.get("retryable")?.as_bool()?;
+    error.get("requestId")?.as_str()?;
+    Some(Envelope {
+        code,
+        detail: error.get("detail").cloned(),
+    })
 }
 
-/// `requestApi`: the service's one HTTP entry point. A 204 is `null`; a success is its body; and a
-/// `!ok` reply whose envelope the service did not shape is an [`InvalidApiResponse`]. `Err` is one of
-/// `RequestFailure`, `InvalidApiResponse` or `ApiRefusal`, so [`crate::protocol::service_refusal`]
-/// reads it exactly as the TS `instanceof` chain does.
+/// The service's one HTTP entry point: `requestApi`.
+///
+/// Upstream joins three signals: the session's, the caller's (`init.signal`, its cancel or
+/// deadline), and the request's own 30 s bound. The port carries the 30 s bound itself and
+/// leaves the other two to the caller, which wraps this future in its own `timeout` or
+/// `select!`; dropping the future cancels the request the same way an abort does.
 pub async fn request_api(
-    transport: &dyn ApiTransport,
     api: &str,
     path: &str,
-    init: &RequestInit,
+    request: &ApiRequest,
 ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-    maho_service_endpoints::refuse_if_local_only(LOCAL_ONLY_SITE)?;
-    let response = transport
-        .send(ApiRequest {
-            method: init.method.clone().unwrap_or_else(|| "GET".to_string()),
-            url: format!("{api}{path}"),
-            headers: init.headers.clone(),
-            body: init.body.clone(),
-            follow_redirects: false,
-            timeout_ms: REQUEST_TIMEOUT_MS,
-        })
-        .await
-        .map_err(|failure| {
-            Box::new(RequestFailure::new(
-                failure.code.as_deref().is_some_and(not_sent_code),
-                None,
-            )) as Box<dyn std::error::Error + Send + Sync>
-        })?;
-    if response.status == 204 {
+    refuse_if_local_only(LOCAL_ONLY_SITE)?;
+    let url = format!("{}{}", api.trim_end_matches('/'), path);
+    let method = reqwest::Method::from_bytes(request.method.as_bytes())
+        .map_err(|_| SignInError::new("Invalid HTTP method.", false))?;
+    // `redirect: "error"`: a redirect is not a reply, so the policy never follows one and the
+    // status check below turns the redirect statuses into the same no-answer failure `fetch`
+    // produces. One client per process, so the connection pool, the TLS session cache and the
+    // DNS cache are reused the way `fetch`'s shared agent reuses them.
+    let mut builder = client()?
+        .request(method, &url)
+        .timeout(Duration::from_millis(REQUEST_TIMEOUT_MS));
+    for (name, value) in &request.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    if let Some(body) = &request.body {
+        builder = builder.json(body);
+    }
+    let response = match builder.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            // A build failure (an unusable header, a URL this client cannot dial) is the
+            // caller's bug, not a transport answer: reporting it as `RequestFailure` would
+            // invite a retry loop that can never succeed. Upstream never sees this branch,
+            // because `fetch` refuses those requests synchronously and the rejection carries a
+            // `TypeError` no code list matches.
+            if error.is_builder() {
+                // `without_url` keeps the request's path and query out of the message: a caller
+                // that logs this must not log whatever the path carried.
+                return Err(Box::new(SignInError::new(
+                    format!("Invalid service request: {}", error.without_url()),
+                    false,
+                )));
+            }
+            return Err(Box::new(RequestFailure {
+                not_sent: connection_failed_before_http(&error),
+                response_status: None,
+            }));
+        }
+    };
+    let status = response.status();
+    if is_redirected(status) {
+        // `fetch` rejects the request before it hands back a `Response`, so a redirect is a
+        // request that never got an answer, not a reply with an unexpected status.
+        return Err(Box::new(RequestFailure {
+            not_sent: false,
+            response_status: None,
+        }));
+    }
+    let retry_after = response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    if status.as_u16() == 204 {
         return Ok(Value::Null);
     }
-    let Ok(body) = serde_json::from_slice::<Value>(&response.body) else {
-        return Err(Box::new(RequestFailure::new(false, Some(response.status))));
+    let body: Value = match response.json().await {
+        Ok(body) => body,
+        Err(_) => {
+            return Err(Box::new(RequestFailure {
+                not_sent: false,
+                response_status: Some(status.as_u16()),
+            }));
+        }
     };
-    if (200..300).contains(&response.status) {
+    if status.is_success() {
         return Ok(body);
     }
-    let envelope = Envelope::parse(&body);
-    let Some(envelope) = envelope else {
-        return Err(Box::new(InvalidApiResponse {
-            status: response.status,
-        }));
+    let Some(envelope) = envelope_of(&body) else {
+        return Err(Box::new(InvalidApiResponse::new(status.as_u16())));
     };
-    Err(Box::new(refusal(
-        response.status,
-        &response,
-        path,
-        &envelope,
+    let detail = envelope.detail;
+    let machine_device = if envelope.code == "machine_exists" {
+        machine_device_of(detail.as_ref())
+    } else {
+        None
+    };
+    let limit = limit_of(&envelope.code, detail.as_ref());
+    let context = RefusalContext {
+        machine_device,
+        replace_mismatch: Some(replace_mismatch_of(&envelope.code, detail.as_ref())),
+        resource: resource_of(path),
+        wire: Some(WireRefusal {
+            code: envelope.code.clone(),
+            detail,
+        }),
+    };
+    Err(Box::new(ApiRefusal::new(
+        &envelope.code,
+        status.as_u16(),
+        limit,
+        retry_after,
+        context,
     )))
 }

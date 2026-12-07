@@ -15,6 +15,7 @@ pub mod device_invite;
 pub mod device_invite_refusal;
 pub mod device_keys;
 pub mod device_name;
+pub mod keychain_helper;
 pub mod listed_device;
 pub mod live_device;
 pub mod machine_digest;
@@ -41,8 +42,5 @@ pub use protocol::{
     ServiceRefusal, SignInError, Token, WireRefusal, current_service_device, json_request,
     refusal_guidance, refusal_message, service_origin, service_refusal,
 };
-pub use protocol_request::{
-    ApiFuture, ApiRequest, ApiResponse, ApiTransport, InvalidApiResponse, REQUEST_TIMEOUT_MS,
-    RequestInit, TransportFailure, not_sent_code, request_api, resource_of,
-};
+pub use protocol_request::{ApiRequest, InvalidApiResponse, request_api, resource_of};
 pub use terminal_text::terminal_text;

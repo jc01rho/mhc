@@ -1,526 +1,460 @@
-//! `protocol-review.test.ts`: the five error scenarios never expose a credential or raw response
-//! content, the six insecure overrides are refused, and `protocol-request.ts`'s own mapping.
+//! omo `packages/account-core/src/protocol-request.ts`: the service's one HTTP entry point, run
+//! against a loopback listener that answers with the exact bytes each case needs.
+//!
+//! The local-only mark is process-wide and sticky, so its case lives in
+//! `tests/protocol_request_local_only.rs` and cannot colour the cases here.
 
-use std::cell::RefCell;
+use std::error::Error;
+use std::time::Duration;
 
-use account_core::protocol::{
-    ApiRefusal, Limit, MachineDevice, RefusalGuidance, RequestFailure, ServiceResource,
-    json_request, refusal_guidance, service_origin, service_refusal,
-};
-use account_core::protocol_request::{
-    ApiFuture, ApiRequest, ApiResponse, ApiTransport, InvalidApiResponse, REQUEST_TIMEOUT_MS,
-    RequestInit, TransportFailure, not_sent_code, request_api, resource_of,
-};
+use account_core::protocol::{ApiRefusal, Limit, MachineDevice, RequestFailure, ServiceResource};
+use account_core::protocol_request::{ApiRequest, InvalidApiResponse, request_api, resource_of};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const API: &str = "https://accounts.example.com";
-
-/// A transport that answers with one canned reply and keeps the calls it saw.
-struct FakeTransport {
-    reply: Result<ApiResponse, TransportFailure>,
-    seen: RefCell<Vec<ApiRequest>>,
+/// An HTTP/1.1 reply the client's own framing can end: the length is the body's own.
+fn http_response(status_line: &str, extra: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut head = format!(
+        "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in extra {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut reply = head.into_bytes();
+    reply.extend_from_slice(body);
+    reply
 }
 
-impl FakeTransport {
-    fn answering(reply: Result<ApiResponse, TransportFailure>) -> Self {
-        Self {
-            reply,
-            seen: RefCell::new(vec![]),
+fn content_length(head: &str) -> usize {
+    head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+/// Reads one whole request: its head, then exactly the body its own length announces.
+async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let read = socket.read(&mut chunk).await.expect("request body");
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..end]).into_owned();
+            if buffer.len() >= end + 4 + content_length(&head) {
+                break;
+            }
         }
     }
+    String::from_utf8_lossy(&buffer).into_owned()
+}
 
-    fn calls(&self) -> usize {
-        self.seen.borrow().len()
+/// Binds one loopback listener, answers the first connection with `reply`, and hands back the
+/// request it read. The listener is bound before the reply is built so the port is known first.
+async fn serve_once(reply: Vec<u8>) -> (String, tokio::task::JoinHandle<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener");
+    let address = listener.local_addr().expect("listener address");
+    let server = tokio::spawn(async move {
+        // Bounded, so a client that never dials fails this case instead of hanging the binary.
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+            .await
+            .expect("the client dials the listener")
+            .expect("connection");
+        let request = read_request(&mut socket).await;
+        socket.write_all(&reply).await.expect("reply");
+        socket.flush().await.expect("reply flush");
+        request
+    });
+    (format!("http://{address}"), server)
+}
+
+fn refusal_of(error: &(dyn Error + Send + Sync + 'static)) -> ApiRefusal {
+    error
+        .downcast_ref::<ApiRefusal>()
+        .cloned()
+        .expect("an ApiRefusal")
+}
+
+fn failure_of(error: &(dyn Error + Send + Sync + 'static)) -> RequestFailure {
+    error
+        .downcast_ref::<RequestFailure>()
+        .cloned()
+        .expect("a RequestFailure")
+}
+
+fn envelope(code: &str, detail: Option<Value>) -> Value {
+    let mut error = json!({
+        "code": code,
+        "message": "the service refused this request",
+        "retryable": false,
+        "requestId": "req-7f1c",
+    });
+    if let Some(detail) = detail {
+        error["detail"] = detail;
     }
-}
-
-impl ApiTransport for FakeTransport {
-    fn send(&self, request: ApiRequest) -> ApiFuture<'_> {
-        self.seen.borrow_mut().push(request);
-        let reply = self.reply.clone();
-        Box::pin(async move { reply })
-    }
-}
-
-fn reply(status: u16, body: &str) -> Result<ApiResponse, TransportFailure> {
-    Ok(ApiResponse {
-        status,
-        headers: vec![],
-        body: body.as_bytes().to_vec(),
-    })
-}
-
-fn envelope(code: &str, message: &str, detail: serde_json::Value) -> String {
-    serde_json::json!({
-        "error": {
-            "code": code,
-            "message": message,
-            "retryable": false,
-            "requestId": "test",
-            "detail": detail,
-        }
-    })
-    .to_string()
-}
-
-fn secrets() -> Vec<String> {
-    vec![
-        "access-secret".to_string(),
-        "refresh-secret".to_string(),
-        "management-secret".to_string(),
-        "dc.device-code-secret".to_string(),
-    ]
-}
-
-fn limit_detail() -> serde_json::Value {
-    serde_json::json!({
-        "reason": "device_limit",
-        "managementToken": "management-secret",
-        "used": 3,
-        "limit": 3,
-    })
-}
-
-async fn error_of<F>(future: F) -> Box<dyn std::error::Error + Send + Sync>
-where
-    F: std::future::Future<
-            Output = Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>>,
-        >,
-{
-    match future.await {
-        Ok(value) => panic!("expected a failure, got {value}"),
-        Err(error) => error,
-    }
+    json!({ "error": error })
 }
 
 #[tokio::test]
-async fn every_error_scenario_shows_no_secret_and_no_response_content() {
-    let secrets = secrets();
-    for scenario in ["terminal", "network", "body", "management", "unknown-code"] {
-        let code = match scenario {
-            "terminal" => "reauth_required".to_string(),
-            "management" => "entitlement_required".to_string(),
-            _ => secrets.join(":"),
-        };
-        let payload = envelope(&code, &secrets.join(" "), limit_detail());
-        let transport = match scenario {
-            "network" => FakeTransport::answering(Err(TransportFailure::new("ECONNREFUSED"))),
-            "body" => FakeTransport::answering(reply(401, &secrets.join(" "))),
-            "management" => FakeTransport::answering(reply(403, &payload)),
-            _ => FakeTransport::answering(reply(401, &payload)),
-        };
-        let error = error_of(request_api(
-            &transport,
-            API,
-            "/v1/device/token",
-            &RequestInit::json(&serde_json::json!({"deviceCode": "dc.device-code-secret"})),
-        ))
-        .await;
-        assert_eq!(transport.calls(), 1, "{scenario}");
-        let shown = format!("{error} {error:?}");
-        for secret in &secrets {
-            assert!(
-                !shown.contains(secret.as_str()),
-                "{scenario} shows {secret}: {shown}"
-            );
-        }
-        assert!(
-            error.downcast_ref::<ApiRefusal>().is_some()
-                || error.downcast_ref::<RequestFailure>().is_some(),
-            "{scenario} is not a readable refusal"
-        );
-    }
+async fn a_json_answer_comes_back_as_the_service_sent_it() {
+    let (api, server) = serve_once(http_response("200 OK", &[], br#"{"status":"ok"}"#)).await;
+    let body = request_api(&api, "/v1/health", &ApiRequest::get())
+        .await
+        .expect("a reply");
+    assert_eq!(body, json!({ "status": "ok" }));
+    let request = server.await.expect("served");
+    assert!(request.starts_with("GET /v1/health HTTP/1.1"), "{request}");
 }
 
 #[tokio::test]
-async fn a_management_refusal_carries_the_limit_only_for_entitlement_required() {
-    let payload = envelope("entitlement_required", "no", limit_detail());
-    let transport = FakeTransport::answering(reply(403, &payload));
-    let error = error_of(request_api(
-        &transport,
-        API,
-        "/v1/devices",
-        &RequestInit::default(),
+async fn an_empty_reply_is_null() {
+    // A 204 carries no body fields at all: a content-length header would be a framing the
+    // HTTP/1.1 spec forbids for this status.
+    let (api, server) =
+        serve_once(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_vec()).await;
+    let body = request_api(&api, "/v1/devices/dev-1", &ApiRequest::get())
+        .await
+        .expect("a reply");
+    assert_eq!(body, Value::Null);
+    server.await.expect("served");
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_the_refusal_envelope_is_an_invalid_api_response() {
+    let (api, server) =
+        serve_once(http_response("502 Bad Gateway", &[], br#"{"oops":true}"#)).await;
+    let error = request_api(&api, "/v1/me", &ApiRequest::get())
+        .await
+        .expect_err("an invalid answer");
+    let invalid = error
+        .downcast_ref::<InvalidApiResponse>()
+        .expect("an InvalidApiResponse");
+    assert_eq!(invalid.status, 502);
+    assert_eq!(
+        invalid.to_string(),
+        "The service returned an invalid error response."
+    );
+    server.await.expect("served");
+}
+
+#[tokio::test]
+async fn a_machine_exists_refusal_names_the_earlier_device() {
+    let body = envelope(
+        "machine_exists",
+        Some(json!({ "deviceId": "dev-9", "deviceName": "old-laptop" })),
+    );
+    let (api, server) = serve_once(http_response(
+        "409 Conflict",
+        &[],
+        body.to_string().as_bytes(),
     ))
     .await;
-    let refusal = error
-        .downcast_ref::<ApiRefusal>()
-        .expect("entitlement_required is an ApiRefusal");
+    let error = request_api(
+        &api,
+        "/v1/devices",
+        &ApiRequest::post(&json!({ "name": "this-one" })),
+    )
+    .await
+    .expect_err("a refusal");
+    let refusal = refusal_of(&*error);
+    assert_eq!(refusal.code.as_str(), "machine_exists");
+    assert_eq!(refusal.status, 409);
+    assert_eq!(
+        refusal.machine_device(),
+        MachineDevice {
+            device_id: Some("dev-9".to_string()),
+            device_name: Some("old-laptop".to_string()),
+        }
+    );
+    assert_eq!(refusal.context.resource, Some(ServiceResource::Device));
+    assert_eq!(
+        refusal.wire().map(|wire| wire.code.clone()),
+        Some("machine_exists".to_string())
+    );
+    let request = server.await.expect("served");
+    assert!(
+        request.starts_with("POST /v1/devices HTTP/1.1"),
+        "{request}"
+    );
+    assert!(request.contains("this-one"), "{request}");
+}
+
+#[tokio::test]
+async fn a_device_limit_refusal_keeps_its_management_token() {
+    let body = envelope(
+        "entitlement_required",
+        Some(json!({
+            "reason": "device_limit",
+            "managementToken": "mt-2b",
+            "used": 3,
+            "limit": 3,
+        })),
+    );
+    let (api, server) = serve_once(http_response(
+        "403 Forbidden",
+        &[],
+        body.to_string().as_bytes(),
+    ))
+    .await;
+    let error = request_api(&api, "/v1/devices", &ApiRequest::post(&json!({})))
+        .await
+        .expect_err("a refusal");
+    let refusal = refusal_of(&*error);
     assert_eq!(
         refusal.detail,
         Some(Limit {
             reason: "device_limit".to_string(),
-            management_token: "management-secret".to_string(),
+            management_token: "mt-2b".to_string(),
             used: 3,
             limit: 3,
         })
     );
-    assert_eq!(refusal.status, 403);
-    assert_eq!(
-        refusal_guidance(refusal.code, refusal.status),
-        RefusalGuidance::AccountRefused
-    );
-    assert_eq!(refusal.context.resource, Some(ServiceResource::Device));
-
-    let other = envelope("forbidden", "no", limit_detail());
-    let transport = FakeTransport::answering(reply(403, &other));
-    let error = error_of(request_api(
-        &transport,
-        API,
-        "/v1/me",
-        &RequestInit::default(),
-    ))
-    .await;
-    let refusal = error.downcast_ref::<ApiRefusal>().expect("an ApiRefusal");
-    assert_eq!(refusal.detail, None);
-    assert_eq!(refusal.context.resource, Some(ServiceResource::Account));
+    assert!(!refusal.retryable);
+    server.await.expect("served");
 }
 
 #[tokio::test]
-async fn a_machine_exists_refusal_names_the_earlier_device_and_an_invalid_grant_a_replace_mismatch()
-{
-    let payload = envelope(
-        "machine_exists",
-        "taken",
-        serde_json::json!({"deviceId": "d0", "deviceName": "old box"}),
-    );
-    let transport = FakeTransport::answering(reply(409, &payload));
-    let error = error_of(request_api(
-        &transport,
-        API,
-        "/v1/devices",
-        &RequestInit::default(),
+async fn a_detail_field_of_the_wrong_shape_fails_that_detail_not_the_refusal() {
+    // `machineDeviceSchema.safeParse`: both fields are optional, but a present field of the
+    // wrong type fails the whole parse, so the refusal keeps its code and drops the device.
+    let body = envelope("machine_exists", Some(json!({ "deviceId": 123 })));
+    let (api, server) = serve_once(http_response(
+        "409 Conflict",
+        &[],
+        body.to_string().as_bytes(),
     ))
     .await;
-    let refusal = error.downcast_ref::<ApiRefusal>().expect("an ApiRefusal");
-    assert_eq!(
-        refusal.machine_device(),
-        MachineDevice {
-            device_id: Some("d0".to_string()),
-            device_name: Some("old box".to_string()),
-        }
-    );
-    assert!(!refusal.replace_mismatch());
-
-    let mismatch = envelope(
-        "invalid_grant",
-        "no",
-        serde_json::json!({"reason": "replace_mismatch"}),
-    );
-    let transport = FakeTransport::answering(reply(401, &mismatch));
-    let error = error_of(request_api(
-        &transport,
-        API,
-        "/v1/device/token",
-        &RequestInit::default(),
-    ))
-    .await;
-    let refusal = error.downcast_ref::<ApiRefusal>().expect("an ApiRefusal");
-    assert!(refusal.replace_mismatch());
+    let error = request_api(&api, "/v1/devices", &ApiRequest::post(&json!({})))
+        .await
+        .expect_err("a refusal");
+    let refusal = refusal_of(&*error);
+    assert_eq!(refusal.code.as_str(), "machine_exists");
     assert_eq!(refusal.machine_device(), MachineDevice::default());
-    assert_eq!(refusal.context.resource, None);
-
-    let plain = envelope(
-        "invalid_grant",
-        "no",
-        serde_json::json!({"reason": "other"}),
+    // The wire detail is kept as sent: only the typed parse failed.
+    assert_eq!(
+        refusal.wire().and_then(|wire| wire.detail.clone()),
+        Some(json!({ "deviceId": 123 }))
     );
-    let transport = FakeTransport::answering(reply(401, &plain));
-    let error = error_of(request_api(
-        &transport,
-        API,
-        "/v1/device/token",
-        &RequestInit::default(),
-    ))
-    .await;
-    let refusal = error.downcast_ref::<ApiRefusal>().expect("an ApiRefusal");
-    assert!(!refusal.replace_mismatch());
+    server.await.expect("served");
 }
 
 #[tokio::test]
-async fn a_refusal_reads_the_wire_code_and_detail_and_the_retry_after_header() {
-    let payload = envelope("no_such_code", "no", serde_json::json!({"limit": 3}));
-    let transport = FakeTransport::answering(Ok(ApiResponse {
-        status: 429,
-        headers: vec![("Retry-After".to_string(), "7".to_string())],
-        body: payload.into_bytes(),
-    }));
-    let error = error_of(request_api(
-        &transport,
-        API,
-        "/v1/me",
-        &RequestInit::default(),
+async fn a_device_limit_whose_numbers_are_not_numbers_keeps_no_typed_limit() {
+    // `limitSchema.safeParse` fails on the first wrong field, so a `used` that is a string is
+    // not a limit the caller may act on.
+    let body = envelope(
+        "entitlement_required",
+        Some(json!({
+            "reason": "device_limit",
+            "managementToken": "mt-2b",
+            "used": "3",
+            "limit": 3,
+        })),
+    );
+    let (api, server) = serve_once(http_response(
+        "403 Forbidden",
+        &[],
+        body.to_string().as_bytes(),
     ))
     .await;
-    let refusal = error.downcast_ref::<ApiRefusal>().expect("an ApiRefusal");
-    assert_eq!(refusal.code.as_str(), "unknown");
-    assert_eq!(
-        refusal.wire().map(|wire| wire.code.as_str()),
-        Some("no_such_code")
-    );
-    assert_eq!(refusal.retry_after.as_deref(), Some("7"));
+    let error = request_api(&api, "/v1/devices", &ApiRequest::post(&json!({})))
+        .await
+        .expect_err("a refusal");
+    let refusal = refusal_of(&*error);
+    assert_eq!(refusal.code.as_str(), "entitlement_required");
+    assert_eq!(refusal.detail, None);
+    server.await.expect("served");
+}
+
+#[tokio::test]
+async fn a_server_error_refusal_is_retryable_whatever_the_envelope_says() {
+    // The envelope's own `retryable` is shape-checked and then ignored: the status decides, and
+    // a 5xx is retryable even with an envelope that says it is not.
+    let body = envelope("unavailable", None);
+    let (api, server) = serve_once(http_response(
+        "503 Service Unavailable",
+        &[],
+        body.to_string().as_bytes(),
+    ))
+    .await;
+    let error = request_api(&api, "/v1/health", &ApiRequest::get())
+        .await
+        .expect_err("a refusal");
+    let refusal = refusal_of(&*error);
     assert!(refusal.retryable);
-    let plain = service_refusal(refusal).expect("plain data");
-    assert_eq!(plain.code.as_deref(), Some("no_such_code"));
-    assert_eq!(plain.retry_after_seconds, Some(7));
-    assert_eq!(plain.detail, Some(serde_json::json!({"limit": 3})));
+    assert_eq!(refusal.status, 503);
+    server.await.expect("served");
 }
 
 #[tokio::test]
-async fn a_204_reply_is_null_and_a_plain_success_is_the_body() {
-    let transport = FakeTransport::answering(reply(204, ""));
-    assert_eq!(
-        request_api(&transport, API, "/v1/me", &RequestInit::default())
-            .await
-            .expect("204"),
-        serde_json::Value::Null
+async fn a_replace_mismatch_grant_is_flagged_and_keeps_no_limit() {
+    let body = envelope(
+        "invalid_grant",
+        Some(json!({ "reason": "replace_mismatch" })),
     );
-    let transport = FakeTransport::answering(reply(200, r#"{"accountId":"a1"}"#));
-    assert_eq!(
-        request_api(&transport, API, "/v1/me", &RequestInit::default())
-            .await
-            .expect("body"),
-        serde_json::json!({"accountId": "a1"})
-    );
-}
-
-#[tokio::test]
-async fn a_body_that_is_not_json_is_a_request_failure_that_names_its_status() {
-    let transport = FakeTransport::answering(reply(502, "not json at all"));
-    let error = error_of(request_api(
-        &transport,
-        API,
-        "/v1/me",
-        &RequestInit::default(),
+    let (api, server) = serve_once(http_response(
+        "400 Bad Request",
+        &[],
+        body.to_string().as_bytes(),
     ))
     .await;
-    let failure = error
-        .downcast_ref::<RequestFailure>()
-        .expect("a RequestFailure");
+    let error = request_api(&api, "/v1/device/token", &ApiRequest::post(&json!({})))
+        .await
+        .expect_err("a refusal");
+    let refusal = refusal_of(&*error);
+    assert!(refusal.replace_mismatch());
+    // Only `entitlement_required` carries the device limit, whatever the detail's shape.
+    assert_eq!(refusal.detail, None);
+    assert_eq!(refusal.context.resource, None);
+    assert_eq!(refusal.context.machine_device, None);
+    assert_eq!(refusal.context.replace_mismatch, Some(true));
+    server.await.expect("served");
+}
+
+#[tokio::test]
+async fn the_callers_headers_reach_the_wire() {
+    let (api, server) = serve_once(http_response("200 OK", &[], br#"{"status":"ok"}"#)).await;
+    let request = ApiRequest::get().with_headers(vec![
+        ("authorization".to_string(), "Bearer t-1".to_string()),
+        ("x-omo-device".to_string(), "dev-1".to_string()),
+    ]);
+    request_api(&api, "/v1/me", &request)
+        .await
+        .expect("a reply");
+    let sent = server.await.expect("served");
+    assert!(sent.contains("authorization: Bearer t-1"), "{sent}");
+    assert!(sent.contains("x-omo-device: dev-1"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_non_json_body_is_a_failure_carrying_the_status() {
+    // A gateway answers 502 with its own HTML page; upstream's `response.json()` rejects there,
+    // so the envelope is never examined and the answer is a `RequestFailure` with its status.
+    let (api, server) = serve_once(http_response(
+        "502 Bad Gateway",
+        &[],
+        b"<html><body>bad gateway</body></html>",
+    ))
+    .await;
+    let error = request_api(&api, "/v1/me", &ApiRequest::get())
+        .await
+        .expect_err("no typed answer");
+    let failure = failure_of(&*error);
     assert!(!failure.not_sent);
     assert_eq!(failure.response_status, Some(502));
-    assert!(failure.retryable);
-    assert_eq!(error.to_string(), failure.to_string());
+    assert!(error.downcast_ref::<InvalidApiResponse>().is_none());
+    server.await.expect("served");
 }
 
 #[tokio::test]
-async fn an_error_reply_without_the_envelope_is_an_invalid_api_response() {
-    let transport = FakeTransport::answering(reply(500, r#"{"unexpected":true}"#));
-    let error = error_of(request_api(
-        &transport,
-        API,
-        "/v1/me",
-        &RequestInit::default(),
-    ))
-    .await;
-    let invalid = error
-        .downcast_ref::<InvalidApiResponse>()
-        .expect("InvalidApiResponse");
-    assert_eq!(invalid.status, 500);
-    assert_eq!(
-        error.to_string(),
-        "The service returned an invalid error response."
-    );
-    assert!(error.downcast_ref::<ApiRefusal>().is_none());
-    assert!(error.downcast_ref::<RequestFailure>().is_none());
-
-    let empty_code = r#"{"error":{"code":"","message":"","retryable":false,"requestId":""}}"#;
-    let transport = FakeTransport::answering(reply(400, empty_code));
-    assert!(
-        error_of(request_api(
-            &transport,
-            API,
-            "/v1/me",
-            &RequestInit::default()
-        ))
+async fn not_modified_keeps_its_status_instead_of_becoming_a_redirect() {
+    // 304 is a normal answer to a conditional request, so `fetch` does not reject it: upstream
+    // reaches `response.json()`, which fails on the empty body and reports the status.
+    let (api, server) = serve_once(http_response("304 Not Modified", &[], b"")).await;
+    let error = request_api(&api, "/v1/me", &ApiRequest::get())
         .await
-        .downcast_ref::<InvalidApiResponse>()
-        .is_some()
-    );
+        .expect_err("no JSON body");
+    let failure = failure_of(&*error);
+    assert!(!failure.not_sent);
+    assert_eq!(failure.response_status, Some(304));
+    server.await.expect("served");
 }
 
 #[tokio::test]
-async fn a_transport_code_outside_the_allowlist_could_have_reached_the_service() {
-    for code in [
-        "ENOTFOUND",
-        "ECONNREFUSED",
-        "CERT_HAS_EXPIRED",
-        "ERR_TLS_HANDSHAKE_TIMEOUT",
-    ] {
-        assert!(not_sent_code(code), "{code}");
-        let transport = FakeTransport::answering(Err(TransportFailure::new(code)));
-        let error = error_of(request_api(
-            &transport,
-            API,
-            "/v1/me",
-            &RequestInit::default(),
-        ))
-        .await;
-        let failure = error
-            .downcast_ref::<RequestFailure>()
-            .expect("a RequestFailure");
-        assert!(failure.not_sent, "{code}");
-        assert_eq!(failure.response_status, None);
-    }
-    for code in ["ECONNRESET", "ETIMEDOUT", "something", ""] {
-        assert!(!not_sent_code(code), "{code}");
-        let transport = FakeTransport::answering(Err(TransportFailure::new(code)));
-        let error = error_of(request_api(
-            &transport,
-            API,
-            "/v1/me",
-            &RequestInit::default(),
-        ))
-        .await;
-        let failure = error
-            .downcast_ref::<RequestFailure>()
-            .expect("a RequestFailure");
-        assert!(!failure.not_sent, "{code}");
-    }
-    let transport = FakeTransport::answering(Err(TransportFailure::unclassified()));
-    let error = error_of(request_api(
-        &transport,
-        API,
-        "/v1/me",
-        &RequestInit::default(),
+async fn an_unusable_header_is_the_callers_bug_not_a_transport_failure() {
+    // Port 1 on loopback has no listener, so anything that reached the wire would answer with a
+    // transport failure instead: the error below can only come from building the request.
+    let request =
+        ApiRequest::get().with_headers(vec![("bad header".to_string(), "value".to_string())]);
+    let error = request_api("http://127.0.0.1:1", "/v1/me", &request)
+        .await
+        .expect_err("refused before sending");
+    // Not a `RequestFailure`: a caller that retried on one would retry its own bug forever.
+    assert!(error.downcast_ref::<RequestFailure>().is_none());
+    assert!(error.to_string().starts_with("Invalid service request:"));
+    // The builder error repeats the request URL, and the URL carries the caller's path: a
+    // message that kept it would put whatever the path held into a log.
+    assert!(!error.to_string().contains("127.0.0.1"), "{error}");
+}
+
+#[tokio::test]
+async fn a_rate_limited_refusal_keeps_its_retry_after() {
+    let body = envelope("rate_limited", None);
+    let (api, server) = serve_once(http_response(
+        "429 Too Many Requests",
+        &[("retry-after", "12")],
+        body.to_string().as_bytes(),
     ))
     .await;
-    assert!(
-        !error
-            .downcast_ref::<RequestFailure>()
-            .expect("a RequestFailure")
-            .not_sent
-    );
+    let error = request_api(&api, "/v1/health", &ApiRequest::get())
+        .await
+        .expect_err("a refusal");
+    let refusal = refusal_of(&*error);
+    assert_eq!(refusal.retry_after.as_deref(), Some("12"));
+    // `retryable` is the status's own answer, not the envelope's `retryable` field: upstream's
+    // constructor passes `status === 429 || status >= 500` and the envelope field is only shape-checked.
+    assert!(refusal.retryable);
+    server.await.expect("served");
 }
 
 #[tokio::test]
-async fn a_call_carries_the_url_the_init_and_the_two_bounds_every_call_has() {
-    let transport = FakeTransport::answering(reply(204, ""));
-    request_api(
-        &transport,
-        API,
-        "/v1/device/token",
-        &RequestInit::json(&serde_json::json!({"deviceCode": "dc.abc"})),
+async fn a_redirected_request_got_no_answer() {
+    let (api, server) = serve_once(http_response(
+        "302 Found",
+        &[("location", "https://example.invalid/elsewhere")],
+        b"",
+    ))
+    .await;
+    let error = request_api(&api, "/v1/me", &ApiRequest::get())
+        .await
+        .expect_err("no answer");
+    let failure = failure_of(&*error);
+    assert!(!failure.not_sent);
+    assert_eq!(failure.response_status, None);
+    server.await.expect("served");
+}
+
+#[tokio::test]
+async fn a_refused_connection_never_reached_http() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener");
+    let address = listener.local_addr().expect("listener address");
+    drop(listener);
+    let error = request_api(
+        &format!("http://{address}"),
+        "/v1/health",
+        &ApiRequest::get(),
     )
     .await
-    .expect("204");
-    {
-        let seen = transport.seen.borrow();
-        let request = seen.first().expect("one call");
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.url, "https://accounts.example.com/v1/device/token");
-        assert_eq!(
-            request.headers,
-            [("content-type".to_string(), "application/json".to_string())]
-        );
-        assert_eq!(request.body.as_deref(), Some(r#"{"deviceCode":"dc.abc"}"#));
-        assert!(!request.follow_redirects);
-        assert_eq!(request.timeout_ms, REQUEST_TIMEOUT_MS);
-    }
-
-    let transport = FakeTransport::answering(reply(204, ""));
-    request_api(&transport, API, "/v1/me", &RequestInit::default())
-        .await
-        .expect("204");
-    let seen = transport.seen.borrow();
-    let request = seen.first().expect("one call");
-    assert_eq!(request.method, "GET");
-    assert_eq!(request.body, None);
-}
-
-#[tokio::test]
-async fn the_envelope_requires_every_field_the_schema_names_in_its_own_case() {
-    // A `retryable` renamed to `Retryable`, a missing `requestId` or a non-string `message` is not
-    // the envelope, so the reply is an invalid response rather than a refusal with a stray code.
-    let cases = [
-        r#"{"error":{"code":"rate_limited","message":"no","retryable":false}}"#,
-        r#"{"error":{"code":"rate_limited","message":"no","Retryable":false,"requestId":"r"}}"#,
-        r#"{"error":{"code":"rate_limited","message":7,"retryable":false,"requestId":"r"}}"#,
-        r#"{"error":{"code":"rate_limited","message":"no","retryable":"false","requestId":"r"}}"#,
-    ];
-    for body in cases {
-        let transport = FakeTransport::answering(reply(429, body));
-        let error = error_of(request_api(
-            &transport,
-            API,
-            "/v1/me",
-            &RequestInit::default(),
-        ))
-        .await;
-        assert!(
-            error.downcast_ref::<InvalidApiResponse>().is_some(),
-            "{body}: {error}"
-        );
-    }
-    // `detail` is optional, so its absence still reads as a refusal.
-    let bare =
-        r#"{"error":{"code":"rate_limited","message":"no","retryable":true,"requestId":"r"}}"#;
-    let transport = FakeTransport::answering(reply(429, bare));
-    let error = error_of(request_api(
-        &transport,
-        API,
-        "/v1/me",
-        &RequestInit::default(),
-    ))
-    .await;
-    assert!(error.downcast_ref::<ApiRefusal>().is_some(), "{error}");
+    .expect_err("no connection");
+    let failure = failure_of(&*error);
+    assert!(failure.not_sent);
+    assert_eq!(failure.response_status, None);
 }
 
 #[test]
-fn a_request_init_from_a_json_request_is_the_post_the_credential_calls_send() {
-    let init = RequestInit::from(json_request(&serde_json::json!({"a": 1})));
-    assert_eq!(init.method.as_deref(), Some("POST"));
-    assert_eq!(init.body.as_deref(), Some(r#"{"a":1}"#));
-    assert_eq!(
-        init.headers,
-        [("content-type".to_string(), "application/json".to_string())]
-    );
-}
-
-#[test]
-fn the_resource_a_path_names_is_the_account_or_the_device() {
+fn only_the_account_and_device_paths_name_a_resource() {
     assert_eq!(resource_of("/v1/me"), Some(ServiceResource::Account));
     assert_eq!(resource_of("/v1/devices"), Some(ServiceResource::Device));
-    assert_eq!(resource_of("/v1/devices/d1"), Some(ServiceResource::Device));
+    assert_eq!(
+        resource_of("/v1/devices/dev-1"),
+        Some(ServiceResource::Device)
+    );
+    assert_eq!(resource_of("/v1/health"), None);
     assert_eq!(resource_of("/v1/device/token"), None);
-    assert_eq!(resource_of("/v1/me/extra"), None);
-}
-
-const INSECURE_ORIGINS: [&str; 6] = [
-    "http://example.com",
-    "http://localhost:8080",
-    "http://127.0.0.1",
-    "http://[::1]:8080",
-    "file:///tmp/test",
-    "javascript:alert(1)",
-];
-
-/// TS refuses an override where the session builds the origin (`serviceOrigin`), not in
-/// `requestApi`, so that is where the port refuses it too.
-#[test]
-fn an_insecure_api_origin_is_refused_where_the_session_builds_the_origin() {
-    for origin in INSECURE_ORIGINS {
-        assert!(service_origin(origin).is_err(), "{origin}");
-    }
+    // Upstream's `startsWith` also claims a sibling route; the port keeps that reading rather
+    // than answering a different 404 message than the original.
     assert_eq!(
-        service_origin(API).as_deref(),
-        Ok("https://accounts.example.com")
-    );
-    assert_eq!(
-        service_origin("http://127.0.0.1:32145").as_deref(),
-        Ok("http://127.0.0.1:32145")
-    );
-}
-
-#[test]
-fn the_local_only_mark_refuses_a_call_at_the_ts_site_name() {
-    let site = "service-auth/protocol-request.ts requestApi";
-    let guard = maho_service_endpoints::LocalOnlyGuard::new();
-    assert!(guard.refuse(site).is_ok());
-    guard.mark();
-    let refused = guard.refuse(site).expect_err("marked");
-    assert_eq!(refused.site(), site);
-    assert_eq!(
-        refused.code(),
-        maho_service_endpoints::LocalOnlyNetworkRefused::CODE
+        resource_of("/v1/devices-archive"),
+        Some(ServiceResource::Device)
     );
 }

@@ -8,6 +8,37 @@ fn document() -> Value {
     omo_config_json_schema()
 }
 
+#[test]
+fn shipped_schema_matches_generated_document() {
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&document()).expect("serialize generated schema")
+    );
+    let shipped = include_str!("../../../../assets/omo.schema.json");
+    if shipped == generated {
+        return;
+    }
+    let first_mismatch = shipped
+        .lines()
+        .zip(generated.lines())
+        .position(|(shipped_line, generated_line)| shipped_line != generated_line)
+        .map_or_else(
+            || {
+                format!(
+                    "line count {} vs {}",
+                    shipped.lines().count(),
+                    generated.lines().count()
+                )
+            },
+            |line| format!("first differing line {}", line + 1),
+        );
+    panic!(
+        "assets/omo.schema.json is stale: {first_mismatch} (shipped {} bytes, generated {} bytes)",
+        shipped.len(),
+        generated.len()
+    );
+}
+
 fn property_schema<'a>(document: &'a Value, path: &[&str]) -> &'a Value {
     let mut current = document;
     for segment in path {
