@@ -1,3 +1,5 @@
+//! Source: packages/memory-core/src/sync/recovery/ports.ts.
+
 use super::RecoveryError;
 use crate::sync::crypto::{
     entry::{KeyringBody, VerifiedWrap, WrapEntry},
@@ -163,6 +165,9 @@ pub enum RecoverRefusal {
     WrapRefused,
     WrapUnbound,
     RecoveryExpired,
+    Unavailable,
+    RpMismatch,
+    TooManyAttempts,
 }
 pub struct SignedJoin {
     pub body: KeyringBody,
