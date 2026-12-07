@@ -958,6 +958,7 @@ mod tests {
         for width in [40, 60, 80, 120, 200] {
             let mut snapshot = FooterSnapshot::default();
             let empty = plain(&snapshot, width);
+            assert!(empty.last().is_some_and(|line| line.trim().is_empty()));
             for (key, value) in [
                 ("memory", "mem:agent reflecting"),
                 ("goal", "Pursuing goal"),
@@ -965,6 +966,7 @@ mod tests {
                 snapshot.extension_statuses.insert(key.into(), value.into());
                 let active = plain(&snapshot, width);
                 assert_eq!(empty.len(), active.len(), "{key} at {width}");
+                assert_ne!(active, empty, "{key} at {width}");
                 assert!(active.iter().all(|line| visible_width(line) <= width));
                 snapshot.extension_statuses.remove(key);
                 assert_eq!(plain(&snapshot, width), empty, "{key} at {width}");

@@ -808,12 +808,14 @@ async fn native_footer_reflects_session_name_and_selected_model() {
     assert_eq!(snapshot.session_name.as_deref(), Some("footer-name"));
     assert_eq!(snapshot.model_id.as_deref(), Some("faux-1"));
     let lines = mode.render(120);
+    let footer = &lines[lines.len() - 2];
+    let status = lines.last().expect("status row");
+    assert!(footer.contains("faux-1"), "{footer:?}");
     assert!(
-        lines
-            .iter()
-            .rev()
-            .take(2)
-            .any(|line| line.contains("faux-1"))
+        maho_tui::utils::strip_terminal_sequences(status)
+            .trim()
+            .is_empty(),
+        "{status:?}"
     );
 }
 
@@ -3253,6 +3255,9 @@ enum TranscriptAnchor {
     Top,
     Bottom,
 }
+/// Every row matches the pinned senpi screen except the footer, which diverges by design
+/// (docs/divergences.md UX-2) and is checked for the v7 layout instead. Its reserved status row
+/// moves the transcript and editor rows up by one.
 fn assert_footer_divergent_screen_matches(
     actual: &maho_test_support::vterm::Screen,
     expected: &maho_test_support::vterm::Screen,
