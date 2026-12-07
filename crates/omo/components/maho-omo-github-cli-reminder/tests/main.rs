@@ -3,5 +3,3 @@
 
 #[path = "index.rs"]
 mod index;
-#[path = "support/mod.rs"]
-mod support;
