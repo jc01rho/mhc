@@ -110,69 +110,180 @@ fn write_json(path: &Path, value: &Value, newline: bool) -> std::io::Result<()> 
     }
     fs::write(path, text)
 }
+fn invalid(path: &Path, error: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "cannot migrate credentials from {}: {error}",
+            path.display()
+        ),
+    )
+}
 pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
     let auth = agent.join("auth.json");
-    if auth.exists() {
+    let pending = agent.join(".auth-migration-in-progress");
+    let persisted = auth.try_exists()?;
+    if persisted && !pending.try_exists()? {
         return Ok(Vec::new());
     }
     let mut migrated = Map::new();
     let mut providers = Vec::new();
     let oauth = agent.join("oauth.json");
     let settings = agent.join("settings.json");
-    if let Some(Value::Object(data)) = read_json(&oauth) {
+    let read_text = |path: &Path| -> std::io::Result<Option<String>> {
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
+    let read_source = |path: &Path| -> std::io::Result<Option<Value>> {
+        read_text(path)?
+            .map(|text| {
+                serde_json::from_str(maho_core::text::strip_bom(&text))
+                    .map_err(|error| invalid(path, error))
+            })
+            .transpose()
+    };
+    let oauth_data = read_source(&oauth)?;
+    let settings_data = read_text(&settings)?
+        .map(|text| {
+            maho_core::settings_manager::parse_settings_json(&text)
+                .map_err(|error| invalid(&settings, error))
+        })
+        .transpose()?;
+    let archive_oauth = oauth_data.is_some();
+    if let Some(data) = oauth_data {
+        let Value::Object(data) = data else {
+            return Err(invalid(&oauth, "expected a JSON object"));
+        };
         for (provider, credential) in data {
+            let Value::Object(credential) = credential else {
+                return Err(invalid(&oauth, "each credential must be a JSON object"));
+            };
             let mut entry = Map::new();
             entry.insert("type".to_owned(), Value::String("oauth".to_owned()));
-            if let Value::Object(credential) = credential {
-                entry.extend(credential);
-            }
+            entry.extend(credential);
             providers.push(provider.clone());
             migrated.insert(provider, Value::Object(entry));
         }
-        if let Err(error) = fs::rename(&oauth, agent.join("oauth.json.migrated")) {
-            eprintln!("Migration could not rename oauth storage: {error}");
-        }
     }
-    if let Some(mut value) = read_json(&settings)
-        && let Some(keys) = value.get("apiKeys").and_then(Value::as_object)
+    let mut cleaned_settings = None;
+    if let Some(mut settings_object) = settings_data
+        && let Some(keys) = settings_object
+            .get_mut("apiKeys")
+            .and_then(Value::as_object_mut)
     {
-        for (provider, key) in keys {
-            if !migrated.contains_key(provider) && key.is_string() {
+        let before = keys.len();
+        keys.retain(|provider, key| {
+            if !key.is_string() {
+                return true;
+            }
+            if !migrated.contains_key(provider) {
                 providers.push(provider.clone());
                 migrated.insert(
                     provider.clone(),
                     serde_json::json!({"type":"api_key", "key":key}),
                 );
             }
+            false
+        });
+        let empty = keys.is_empty();
+        let changed = keys.len() != before;
+        if empty {
+            settings_object.remove("apiKeys");
         }
-        if let Some(object) = value.as_object_mut() {
-            object.remove("apiKeys");
+        if empty || changed {
+            cleaned_settings = Some(Value::Object(settings_object));
         }
-        let _ = write_json(&settings, &value, false);
     }
-    if !migrated.is_empty() {
-        fs::create_dir_all(agent)?;
-        maho_core::auth_storage::write_auth_file(
-            &auth.to_string_lossy(),
-            &serde_json::to_string_pretty(&migrated)?,
-        )
-        .map_err(std::io::Error::other)?;
+    if !persisted && migrated.is_empty() {
+        match fs::remove_file(&pending) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        return Ok(providers);
     }
+    if persisted {
+        let existing = read_source(&auth)?;
+        if !existing
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|data| {
+                migrated
+                    .iter()
+                    .all(|(provider, value)| data.get(provider) == Some(value))
+            })
+        {
+            return Err(std::io::Error::other(format!(
+                "auth migration sources no longer match {}; resolve the credentials and remove {}",
+                auth.display(),
+                pending.display()
+            )));
+        }
+    } else {
+        if !pending.try_exists()? {
+            fs::File::create_new(&pending)?;
+        }
+        let mut staged = tempfile::NamedTempFile::new_in(agent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staged
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        serde_json::to_writer_pretty(&mut staged, &migrated)?;
+        staged.as_file().sync_all()?;
+        staged.persist_noclobber(&auth)?;
+    }
+    if let Some(value) = cleaned_settings {
+        let mut staged = tempfile::NamedTempFile::new_in(agent)?;
+        serde_json::to_writer_pretty(&mut staged, &value)?;
+        staged
+            .as_file()
+            .set_permissions(fs::metadata(&settings)?.permissions())?;
+        staged.as_file().sync_all()?;
+        staged.persist(&settings)?;
+    }
+    if archive_oauth {
+        let mut archive = agent.join("oauth.json.migrated");
+        let mut suffix = 1u32;
+        while match fs::symlink_metadata(&archive) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        } {
+            archive = agent.join(format!("oauth.json.migrated.{suffix}"));
+            suffix += 1;
+        }
+        fs::rename(oauth, archive)?;
+    }
+    fs::remove_file(pending)?;
     Ok(providers)
 }
 pub fn migrate_sessions_from_agent_root(agent: &Path) -> std::io::Result<()> {
-    let Ok(entries) = fs::read_dir(agent) else {
-        return Ok(());
+    let entries = match fs::read_dir(agent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
     for entry in entries {
-        let Ok(entry) = entry else {
-            continue;
-        };
+        let entry = entry?;
         if entry.path().extension().is_none_or(|ext| ext != "jsonl") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(entry.path()) else {
-            continue;
+        match fs::metadata(entry.path()) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        let text = match fs::read_to_string(entry.path()) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(error) => return Err(error),
         };
         let Some(first) = text.lines().next() else {
             continue;
@@ -206,15 +317,11 @@ pub fn migrate_sessions_from_agent_root(agent: &Path) -> std::io::Result<()> {
             .collect();
         let directory = agent.join("sessions").join(format!("--{safe}--"));
         let target = directory.join(entry.file_name());
-        if target.exists() {
+        if target.try_exists()? {
             continue;
         }
-        if fs::create_dir_all(directory).is_err() {
-            continue;
-        }
-        if let Err(error) = fs::rename(entry.path(), target) {
-            eprintln!("Session migration could not move file: {error}");
-        }
+        fs::create_dir_all(directory)?;
+        fs::rename(entry.path(), target)?;
     }
     Ok(())
 }

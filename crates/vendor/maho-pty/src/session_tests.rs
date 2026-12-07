@@ -117,6 +117,40 @@ fn pty_session_times_out_hung_command() {
     assert!(exit.timed_out);
 }
 
+#[cfg(unix)]
+#[test]
+fn background_wait_retains_deadline_after_session_drop() {
+    let mut session = PtySession::start(
+        PtySessionOptions::new("sh")
+            .arg("-c")
+            .arg("exec cat")
+            .timeout(Duration::from_secs(2)),
+        |_| {},
+    )
+    .unwrap();
+    let pid = session.pid().unwrap();
+    let waiter = session.wait_in_background().unwrap();
+    drop(session);
+
+    let (tx, rx) = mpsc::channel();
+    let observer = std::thread::spawn(move || tx.send(waiter.join()).unwrap());
+    let result = rx.recv_timeout(Duration::from_secs(20));
+    if result.is_err() {
+        let _ = std::process::Command::new("kill")
+            .arg("-KILL")
+            .arg(pid.to_string())
+            .status();
+        if rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+            observer.join().unwrap();
+        }
+        panic!("background waiter did not finish");
+    }
+    let exit = result.unwrap().unwrap().unwrap();
+    observer.join().unwrap();
+    assert!(exit.timed_out);
+    assert!(exit.cancelled);
+}
+
 /// A kill ends the whole tree, not just the direct child: a grandchild still attached to the
 /// pseudoconsole keeps the ConPTY output pipe open, which blocks the reader and the exit wait until
 /// it ends on its own. The session stays open here, so ConPTY's close event cannot end it instead.

@@ -2134,6 +2134,73 @@ fn retained_context_actions_cannot_bypass_runtime_invalidation() {
     assert!(host.aborted.lock().unwrap().is_none());
 }
 
+#[tokio::test]
+async fn shutdown_starts_other_extensions_while_preserving_each_extensions_order() {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (same_tx, mut same_rx) = tokio::sync::oneshot::channel();
+    let (other_tx, other_rx) = tokio::sync::oneshot::channel();
+    let started = Arc::new(Mutex::new(Some(started_tx)));
+    let release = Arc::new(Mutex::new(Some(release_rx)));
+    let first: ExtensionHandler = Arc::new(move |_, _| {
+        let started = started.lock().unwrap().take().unwrap();
+        let release = release.lock().unwrap().take().unwrap();
+        Box::pin(async move {
+            started.send(()).unwrap();
+            release.await.unwrap();
+            Ok(EventResult::None)
+        })
+    });
+    let same = Arc::new(Mutex::new(Some(same_tx)));
+    let second: ExtensionHandler = Arc::new(move |_, _| {
+        let same = same.lock().unwrap().take().unwrap();
+        Box::pin(async move {
+            same.send(()).unwrap();
+            Ok(EventResult::None)
+        })
+    });
+    let other = Arc::new(Mutex::new(Some(other_tx)));
+    let other_handler: ExtensionHandler = Arc::new(move |_, _| {
+        let other = other.lock().unwrap().take().unwrap();
+        Box::pin(async move {
+            other.send(()).unwrap();
+            Ok(EventResult::None)
+        })
+    });
+    let mut slow = extension("slow", EventKind::SessionShutdown, first);
+    slow.handlers
+        .get_mut(&EventKind::SessionShutdown)
+        .unwrap()
+        .push(second);
+    let mut runner = runner(vec![
+        slow,
+        extension("other", EventKind::SessionShutdown, other_handler),
+    ]);
+    let emission = runner.emit(ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+        closed: false,
+        reason: SessionReason::Quit,
+        target_session_file: None,
+        signal: None,
+    }));
+    let observer = async move {
+        started_rx.await.unwrap();
+        other_rx.await.unwrap();
+        assert!(matches!(
+            same_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        release_tx.send(()).unwrap();
+        same_rx.await.unwrap();
+    };
+    let (emitted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(emission, observer)
+    })
+    .await
+    .expect("a blocked extension must not keep another extension from shutting down");
+    emitted.unwrap();
+    assert!(runner.errors.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn shutdown_hard_cap_aborts_and_runs_next_handler() {
     let signal = Arc::new(Mutex::new(None));

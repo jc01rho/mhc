@@ -178,6 +178,29 @@ fn backup_suffix(now: SystemTime) -> io::Result<String> {
     ))
 }
 
+fn stage_copy(
+    source: &Path,
+    agent: &Path,
+    credential: bool,
+) -> io::Result<tempfile::NamedTempFile> {
+    let mut staged = tempfile::NamedTempFile::new_in(agent)?;
+    #[cfg(unix)]
+    if credential {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    io::copy(&mut fs::File::open(source)?, &mut staged)?;
+    if !credential {
+        staged
+            .as_file()
+            .set_permissions(fs::metadata(source)?.permissions())?;
+    }
+    staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
 fn import_one(file: &str, agent: &Path, pi: &Path, suffix: &str) -> io::Result<LegacyPiImported> {
     if !LEGACY_PI_CONFIG_FILES.contains(&file) {
         return Err(io::Error::new(
@@ -194,14 +217,16 @@ fn import_one(file: &str, agent: &Path, pi: &Path, suffix: &str) -> io::Result<L
         ));
     }
     fs::create_dir_all(agent)?;
+    let credential = file == "auth.json";
+    let staged = stage_copy(&from, agent, credential)?;
     let backup_path = if file_stat(&to)?.is_some() {
         let backup = agent.join(format!("{file}.bak-{suffix}"));
-        fs::copy(&to, &backup)?;
+        stage_copy(&to, agent, credential)?.persist_noclobber(&backup)?;
         Some(backup)
     } else {
         None
     };
-    fs::copy(&from, &to)?;
+    staged.persist(&to)?;
     Ok(LegacyPiImported {
         file: file.to_owned(),
         from,
@@ -238,7 +263,11 @@ pub fn import_legacy_pi_config(
         files.to_vec()
     };
     let suffix = backup_suffix(now)?;
+    let mut seen = std::collections::HashSet::new();
     for file in requested {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
         match import_one(&file, agent, &pi, &suffix) {
             Ok(imported) => result.imported.push(imported),
             Err(error) => result.failures.push(LegacyPiImportFailure {
@@ -341,6 +370,34 @@ mod tests {
             fs::read(pi.join("settings.json")).expect("source"),
             b"changed"
         );
+    }
+
+    #[test]
+    fn credential_import_replaces_and_backs_up_privately_once() {
+        // Given: readable auth files on both sides.
+        let (_root, home, pi, agent) = fixture();
+        fs::write(pi.join("auth.json"), "new").expect("pi auth");
+        fs::write(agent.join("auth.json"), "old").expect("agent auth");
+        #[cfg(unix)]
+        for path in [pi.join("auth.json"), agent.join("auth.json")] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("mode");
+        }
+        let files = ["auth.json", "auth.json"].map(str::to_owned);
+        // When
+        let result = import_legacy_pi_config(&files, &agent, &home, UNIX_EPOCH).expect("import");
+        // Then: one import, the new credential and the backup of the old one are owner-only.
+        assert!(result.failures.is_empty());
+        assert_eq!(result.imported.len(), 1);
+        let backup = agent.join("auth.json.bak-19700101T000000000Z");
+        assert_eq!(fs::read(agent.join("auth.json")).expect("auth"), b"new");
+        assert_eq!(fs::read(&backup).expect("backup"), b"old");
+        #[cfg(unix)]
+        for path in [agent.join("auth.json"), backup] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        }
     }
 
     #[test]

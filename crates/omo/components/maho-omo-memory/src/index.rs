@@ -127,6 +127,9 @@ impl MemoryComponent {
         hooks: MemoryComponentHooks,
         register_static: impl FnOnce(&mut ExtensionApi),
     ) -> Result<bool, String> {
+        if let Some(root) = crate::reflection_fork_guard::fork_root(&self.options.env) {
+            crate::reflection_fork_guard::register_reflection_fork_guard(api, root);
+        }
         let boot = self.settings()?;
         if !self.enabled(&boot) {
             return Ok(false);

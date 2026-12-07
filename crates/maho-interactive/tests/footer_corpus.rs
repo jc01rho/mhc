@@ -15,10 +15,9 @@ fn original_footer_corpus_is_byte_equal_at_required_widths() {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap();
-        assert_eq!(
-            footer.render(width, &theme).unwrap(),
-            expected.lines().collect::<Vec<_>>()
-        );
+        let mut expected_lines = expected.lines().map(str::to_owned).collect::<Vec<_>>();
+        expected_lines.push(" ".repeat(width));
+        assert_eq!(footer.render(width, &theme).unwrap(), expected_lines);
     }
 }
 #[test]

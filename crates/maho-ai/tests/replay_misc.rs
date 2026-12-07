@@ -415,6 +415,57 @@ async fn mistral_conversations_replays_the_recorded_stream() {
 }
 
 #[tokio::test]
+async fn mistral_cancel_keeps_partial_output_when_response_stalls() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).await.expect("request headers");
+            headers.push(byte[0]);
+        }
+        let body = b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+        socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 10000\r\n\r\n").await.expect("headers");
+        socket.write_all(body).await.expect("partial event");
+        let _ = held.await;
+    });
+    let mut model = replay_model(
+        "mistral-conversations",
+        "test-replay",
+        "mistral-replay-model",
+    );
+    model.base_url = format!("http://{addr}");
+    let mut options = StreamOptions::default();
+    options.request.api_key = Some("test".into());
+    let stream = mistral_conversations::stream(&model, &hello_context(), Some(options));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match stream.next().await.expect("event") {
+                Some(AssistantMessageEvent::TextDelta { delta, .. }) => {
+                    assert_eq!(delta, "partial");
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("stream ended before text"),
+            }
+        }
+        stream.cancel().await.expect("cancel");
+        let output = stream.result().await.expect("result");
+        assert_eq!(output.stop_reason, maho_ai::types::StopReason::Aborted);
+        assert!(
+            matches!(&output.content[..], [ContentBlock::Text(text)] if text.text == "partial")
+        );
+    })
+    .await
+    .expect("cancellation deadline");
+    release.send(()).expect("server active");
+    server.await.expect("server exit");
+}
+
+#[tokio::test]
 async fn bedrock_converse_stream_replays_the_recorded_stream() {
     let spec = load_case("ai-replay-bedrock-basic");
     let encoded = spec["fixture"]["bodyBase64"]

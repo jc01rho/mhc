@@ -361,11 +361,21 @@ async fn fetch_page(
         } else if let Some(form) = &built.form {
             outgoing = outgoing.body(form.clone());
         }
-        let response = outgoing.send().await.map_err(|error| error.to_string())?;
+        let mut response = outgoing.send().await.map_err(|error| error.to_string())?;
         let status = response.status();
         let url = response.url().to_string();
         let headers = response.headers().clone();
-        let text = response.text().await.map_err(|error| error.to_string())?;
+        const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+            if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                return Err(format!(
+                    "Search response exceeds {MAX_RESPONSE_BYTES} bytes"
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok::<_, String>((status, url, headers, text))
     };
     let fetched = tokio::select! {
@@ -995,6 +1005,85 @@ mod tests {
                 fallback_model: None,
             })
             .collect()
+    }
+    #[tokio::test]
+    async fn oversized_provider_response_is_rejected() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let mut received = Vec::new();
+            loop {
+                let read = socket.read(&mut request).await.unwrap();
+                assert_ne!(read, 0);
+                received.extend_from_slice(&request[..read]);
+                if let Some(end) = received.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&received[..end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if received.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let body = vec![b'x'; 4 * 1024 * 1024 + 1];
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            match socket.write_all(&body).await {
+                Ok(()) => {}
+                // The client aborts as soon as the cap is exceeded, so a closed peer here is expected.
+                Err(error) => assert!(
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    ),
+                    "unexpected write error: {error}"
+                ),
+            }
+        };
+        let mut provider = providers().remove(0);
+        provider.config.base_url = Some(format!("http://{address}/search"));
+        let request = SearchRequest {
+            query: "q".into(),
+            max_results: 1.,
+            allowed_domains: None,
+            blocked_domains: None,
+        };
+        let client = async {
+            let result = perform_provider_search(&provider, &request, None)
+                .await
+                .unwrap();
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("Search response exceeds")
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .unwrap();
     }
     #[test]
     fn priority_is_stable_with_default_index() {
