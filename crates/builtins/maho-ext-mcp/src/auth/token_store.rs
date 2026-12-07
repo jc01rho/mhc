@@ -70,7 +70,7 @@ impl McpTokenStore {
             agent_dir: agent_dir.into(),
             hash: hash_server_key(server_name, server_url),
             legacy_hash: hash_server_url(server_url),
-            lock_retries: 50,
+            lock_retries: crate::directory_lock::DirectoryLockOptions::TOKENS.retries as usize,
             disable_lock: false,
         }
     }
@@ -149,38 +149,18 @@ impl McpTokenStore {
         if self.disable_lock {
             return operation(self);
         }
-        let mut opts = fs::OpenOptions::new();
-        opts.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let lock = opts.open(self.lock_path())?;
-        let mut delay = 20u64;
-        for attempt in 0..=self.lock_retries {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) if attempt < self.lock_retries => {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                    delay = (delay * 6 / 5).min(200);
-                }
-                Err(error) => {
-                    return Err(TokenStoreError::Lock {
-                        path: self.lock_path(),
-                        cause: match error {
-                            std::fs::TryLockError::WouldBlock => std::io::Error::new(
-                                std::io::ErrorKind::WouldBlock,
-                                "Lock file is already being held",
-                            ),
-                            std::fs::TryLockError::Error(error) => error,
-                        },
-                    });
-                }
-            }
-        }
+        // refresh-lock.ts: the proper-lockfile directory lock omo takes around read-refresh-write.
+        let options = crate::directory_lock::DirectoryLockOptions {
+            retries: u32::try_from(self.lock_retries).unwrap_or(u32::MAX),
+            ..crate::directory_lock::DirectoryLockOptions::TOKENS
+        };
+        let lock = crate::directory_lock::DirectoryLock::acquire(&self.lock_path(), &options)
+            .map_err(|cause| TokenStoreError::Lock {
+                path: self.lock_path(),
+                cause,
+            })?;
         let result = operation(self);
-        lock.unlock()?;
+        drop(lock);
         result
     }
     pub fn update(

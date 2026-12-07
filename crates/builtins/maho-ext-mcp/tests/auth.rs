@@ -326,9 +326,12 @@ fn held_auth_lock_reports_its_path_without_mutating_tokens() {
             ..Default::default()
         })
         .unwrap();
+    // An older mhc held this path as an OS-locked regular file; it must still exclude writers.
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .create(true)
+        .truncate(false)
         .open(store.lock_path())
         .unwrap();
     lock.lock().unwrap();
@@ -346,6 +349,44 @@ fn held_auth_lock_reports_its_path_without_mutating_tokens() {
         Some("seed")
     );
     lock.unlock().unwrap();
+}
+#[test]
+fn an_unheld_legacy_file_lock_is_replaced_by_the_directory_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "legacy", "https://fixture.test");
+    std::fs::create_dir_all(store.dir()).unwrap();
+    std::fs::write(store.lock_path(), b"").unwrap();
+    store
+        .write(McpStoredAuth {
+            code_verifier: Some("after".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!store.lock_path().exists());
+    assert_eq!(
+        store.read().unwrap().unwrap().code_verifier.as_deref(),
+        Some("after")
+    );
+}
+#[test]
+fn the_token_lock_is_the_shared_directory_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "shared", "https://fixture.test");
+    let no_wait = maho_ext_mcp::directory_lock::DirectoryLockOptions {
+        retries: 0,
+        ..maho_ext_mcp::directory_lock::DirectoryLockOptions::TOKENS
+    };
+    store
+        .with_lock(|store| {
+            assert!(store.lock_path().is_dir());
+            assert!(
+                maho_ext_mcp::directory_lock::DirectoryLock::acquire(&store.lock_path(), &no_wait)
+                    .is_err()
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert!(!store.lock_path().exists());
 }
 #[test]
 fn disabling_lock_allows_explicit_single_process_access() {

@@ -1,0 +1,242 @@
+//! Directory lock compatible with `proper-lockfile`, the lock omo and senpi take around shared
+//! state files: the lock is the directory `<file>.lock`, its mtime is refreshed while held, and a
+//! lock whose mtime is older than the stale window belongs to a dead holder and may be broken.
+//!
+//! Older mhc builds locked the same path as a regular file with an OS lock. Such a leftover file is
+//! removed only after an OS lock on it proves that no older process still holds it.
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, SystemTime},
+};
+
+/// Retry and staleness policy, mirroring the `proper-lockfile` options of each upstream lock.
+#[derive(Clone, Copy, Debug)]
+pub struct DirectoryLockOptions {
+    pub stale: Duration,
+    pub retries: u32,
+    pub factor: f64,
+    pub min_timeout: Duration,
+    pub max_timeout: Duration,
+}
+
+impl DirectoryLockOptions {
+    /// `env-grants-store.ts`: stale 30 s, 100 retries backing off from 20 ms to 200 ms.
+    pub const GRANTS: Self = Self {
+        stale: Duration::from_secs(30),
+        retries: 100,
+        factor: 1.2,
+        min_timeout: Duration::from_millis(20),
+        max_timeout: Duration::from_millis(200),
+    };
+    /// `refresh-lock.ts`: stale 60 s, 200 retries every 50 ms (about 10 s).
+    pub const TOKENS: Self = Self {
+        stale: Duration::from_secs(60),
+        retries: 200,
+        factor: 1.0,
+        min_timeout: Duration::from_millis(50),
+        max_timeout: Duration::from_millis(50),
+    };
+
+    fn delay(&self, attempt: u32) -> Duration {
+        let millis = self.min_timeout.as_secs_f64() * 1000.0 * self.factor.powi(attempt as i32);
+        Duration::from_secs_f64(millis / 1000.0).min(self.max_timeout)
+    }
+}
+
+/// A held lock. Dropping it stops the heartbeat and removes the directory if it is still ours.
+pub struct DirectoryLock {
+    path: PathBuf,
+    mtime: Arc<Mutex<SystemTime>>,
+    lost: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    heartbeat: Option<JoinHandle<()>>,
+}
+
+fn open_directory(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, sharing read/write/delete, and
+        // FILE_FLAG_BACKUP_SEMANTICS, which Windows requires to open a directory handle.
+        options
+            .access_mode(0x0080 | 0x0100)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options.open(path)
+}
+
+fn modified(path: &Path) -> std::io::Result<SystemTime> {
+    fs::metadata(path)?.modified()
+}
+
+/// Refreshes the lock's mtime and returns the value the filesystem recorded.
+fn touch(path: &Path) -> std::io::Result<SystemTime> {
+    open_directory(path)?.set_times(fs::FileTimes::new().set_modified(SystemTime::now()))?;
+    modified(path)
+}
+
+fn is_stale(path: &Path, stale: Duration) -> bool {
+    modified(path)
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age > stale)
+}
+
+/// A regular file at the lock path is an older mhc's OS file lock. It is deleted only when an OS
+/// lock on it succeeds; `Ok(false)` means an older process still holds it.
+fn clear_legacy_file_lock(path: &Path) -> std::io::Result<bool> {
+    let file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(error)) => return Err(error),
+    }
+    file.unlock()?;
+    drop(file);
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn held_error(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!("Lock {} is already being held", path.display()),
+    )
+}
+
+impl DirectoryLock {
+    /// Takes the lock at `path` (conventionally `<file>.lock`), retrying per `options`.
+    pub fn acquire(path: &Path, options: &DirectoryLockOptions) -> std::io::Result<Self> {
+        for attempt in 0..=options.retries {
+            match fs::create_dir(path) {
+                Ok(()) => return Self::held(path, options),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let is_file = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+                    if is_file {
+                        if clear_legacy_file_lock(path)? {
+                            continue;
+                        }
+                    } else if is_stale(path, options.stale) {
+                        match fs::remove_dir(path) {
+                            Ok(()) => continue,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            if attempt < options.retries {
+                std::thread::sleep(options.delay(attempt));
+            }
+        }
+        Err(held_error(path))
+    }
+
+    fn held(path: &Path, options: &DirectoryLockOptions) -> std::io::Result<Self> {
+        let mtime = Arc::new(Mutex::new(touch(path)?));
+        let lost = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let heartbeat = std::thread::spawn({
+            let (path, mtime, lost, stop) = (
+                path.to_path_buf(),
+                mtime.clone(),
+                lost.clone(),
+                stop.clone(),
+            );
+            let interval = options.stale / 2;
+            move || {
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::park_timeout(interval);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut expected = mtime
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // Another process broke the lock and took it: the directory is no longer ours.
+                    let refreshed = match modified(&path) {
+                        Ok(current) if current == *expected => touch(&path),
+                        Ok(_) => Err(std::io::Error::other("lock was taken over")),
+                        Err(error) => Err(error),
+                    };
+                    match refreshed {
+                        Ok(next) => *expected = next,
+                        Err(_) => {
+                            lost.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            path: path.to_path_buf(),
+            mtime,
+            lost,
+            stop,
+            heartbeat: Some(heartbeat),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Fails once the lock was broken or replaced; callers check this right before committing.
+    pub fn ensure_owned(&self) -> std::io::Result<()> {
+        let expected = *self
+            .mtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owned = !self.lost.load(Ordering::Acquire)
+            && fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_dir())
+            && modified(&self.path).is_ok_and(|current| current == expected);
+        if owned {
+            Ok(())
+        } else {
+            self.lost.store(true, Ordering::Release);
+            Err(std::io::Error::other(format!(
+                "Lock {} was lost before the write committed",
+                self.path.display()
+            )))
+        }
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(heartbeat) = self.heartbeat.take() {
+            heartbeat.thread().unpark();
+            let _joined = heartbeat.join();
+        }
+        if self.ensure_owned().is_ok()
+            && let Err(error) = fs::remove_dir(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("lock release {}: {error}", self.path.display());
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "directory_lock_tests.rs"]
+mod tests;
