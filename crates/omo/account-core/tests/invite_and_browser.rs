@@ -357,6 +357,14 @@ fn refusal_counts_are_nonnegative_safe_integers() {
     let detail = invite_refusal_detail(&serde_json::json!({"used": 3.5, "limit": 0}));
     assert_eq!(detail.used, None);
     assert_eq!(detail.limit, Some(0));
+    let max = 9_007_199_254_740_991_u64;
+    let integers = invite_refusal_detail(&serde_json::json!({"used": max, "limit": max + 1}));
+    assert_eq!(integers.used, Some(max));
+    assert_eq!(integers.limit, None);
+    let floats =
+        invite_refusal_detail(&serde_json::json!({"used": max as f64, "limit": (max + 1) as f64}));
+    assert_eq!(floats.used, Some(max));
+    assert_eq!(floats.limit, None);
     let huge = invite_refusal_detail(&serde_json::json!({"used": 18446744073709551616.0_f64}));
     assert_eq!(huge.used, None);
 }
