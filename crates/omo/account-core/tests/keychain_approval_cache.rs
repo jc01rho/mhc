@@ -35,6 +35,9 @@ impl ApprovalClock for FakeClock {
     }
 }
 
+/// Every case here uses this one item name; the cross-item case below names a second one.
+const ITEM: &str = "account";
+
 fn approved(value: &str, attributes: ItemAttributes) -> ApprovalAnswer {
     ApprovalAnswer::Approved {
         value: value.to_owned(),
@@ -60,6 +63,7 @@ async fn wait(
 #[test]
 fn validity_rejects_changed_items_same_second_writes_and_backwards_clock() {
     let entry = ApprovalEntry {
+        item: ITEM.to_owned(),
         value: "token".to_owned(),
         attributes: ItemAttributes {
             cdat: 100.0,
@@ -118,6 +122,7 @@ fn validity_rejects_changed_items_same_second_writes_and_backwards_clock() {
 #[test]
 fn validity_holds_at_epoch_magnitudes() {
     let entry = ApprovalEntry {
+        item: ITEM.to_owned(),
         value: "token".to_owned(),
         attributes: ItemAttributes {
             cdat: 1_760_000_000.0,
@@ -153,13 +158,13 @@ async fn concurrent_callers_share_one_approval_and_its_cached_value() {
         cdat: 10.0,
         mdat: 20.0,
     };
-    let first = cache.approve(move || async move {
+    let first = cache.approve(ITEM.to_owned(), move || async move {
         first_runs.fetch_add(1, Ordering::SeqCst);
         started_tx.send(()).expect("started receiver");
         answer_rx.await.expect("answer sender");
         Ok::<_, ApprovalError>(approved("token", attributes))
     });
-    let second = cache.approve(move || async move {
+    let second = cache.approve(ITEM.to_owned(), move || async move {
         second_runs.fetch_add(1, Ordering::SeqCst);
         Ok::<_, ApprovalError>(approved("wrong", attributes))
     });
@@ -173,7 +178,7 @@ async fn concurrent_callers_share_one_approval_and_its_cached_value() {
     assert_eq!(first_answer, approved("token", attributes));
     assert_eq!(second_answer, first_answer);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert_eq!(cache.consume(attributes).as_deref(), Some("token"));
+    assert_eq!(cache.consume(ITEM, attributes).as_deref(), Some("token"));
 }
 
 #[tokio::test]
@@ -185,7 +190,7 @@ async fn abandoned_wait_does_not_cancel_a_late_approval() {
         cdat: 10.0,
         mdat: 20.0,
     };
-    let abandoned = cache.approve(move || async move {
+    let abandoned = cache.approve(ITEM.to_owned(), move || async move {
         started_tx.send(()).expect("started receiver");
         answer_rx.await.expect("answer sender");
         Ok::<_, ApprovalError>(approved("late", attributes))
@@ -199,7 +204,7 @@ async fn abandoned_wait_does_not_cancel_a_late_approval() {
     answer_tx.send(()).expect("answer receiver");
 
     assert_eq!(wait(pending).await, approved("late", attributes));
-    assert_eq!(cache.consume(attributes).as_deref(), Some("late"));
+    assert_eq!(cache.consume(ITEM, attributes).as_deref(), Some("late"));
     assert!(cache.in_flight().is_none());
 }
 
@@ -207,7 +212,7 @@ async fn abandoned_wait_does_not_cancel_a_late_approval() {
 async fn denial_is_remembered_until_a_later_approval() {
     let (cache, _) = cache_at(1_000.0);
     assert_eq!(
-        wait(cache.approve(|| async { Ok(ApprovalAnswer::Denied) })).await,
+        wait(cache.approve(ITEM.to_owned(), || async { Ok(ApprovalAnswer::Denied) })).await,
         ApprovalAnswer::Denied
     );
     assert!(cache.denied_for_background());
@@ -216,7 +221,10 @@ async fn denial_is_remembered_until_a_later_approval() {
         mdat: 2.0,
     };
     assert_eq!(
-        wait(cache.approve(move || async move { Ok(approved("ok", attributes)) })).await,
+        wait(cache.approve(ITEM.to_owned(), move || async move {
+            Ok(approved("ok", attributes))
+        }))
+        .await,
         approved("ok", attributes)
     );
     assert!(!cache.denied_for_background());
@@ -225,7 +233,7 @@ async fn denial_is_remembered_until_a_later_approval() {
 #[tokio::test]
 async fn failed_approval_clears_in_flight_so_a_later_caller_can_retry() {
     let (cache, _) = cache_at(1_000.0);
-    let failed = cache.approve(|| async {
+    let failed = cache.approve(ITEM.to_owned(), || async {
         let error: ApprovalError = Arc::new(std::io::Error::other("approval failed"));
         Err(error)
     });
@@ -239,9 +247,42 @@ async fn failed_approval_clears_in_flight_so_a_later_caller_can_retry() {
         mdat: 2.0,
     };
     assert_eq!(
-        wait(cache.approve(move || async move { Ok(approved("retry", attributes)) })).await,
+        wait(cache.approve(ITEM.to_owned(), move || async move {
+            Ok(approved("retry", attributes))
+        }))
+        .await,
         approved("retry", attributes)
     );
+}
+
+/// Two items created and modified in the same second are indistinguishable by attributes alone, so the cached answer
+/// must also be bound to the item name it was read from.
+#[tokio::test]
+async fn an_answer_does_not_serve_a_different_item_with_equal_attributes() {
+    let (cache, _) = cache_at(1_000.0);
+    let attributes = ItemAttributes {
+        cdat: 10.0,
+        mdat: 20.0,
+    };
+    wait(cache.approve(ITEM.to_owned(), move || async move {
+        Ok(approved("first-item", attributes))
+    }))
+    .await;
+    assert_eq!(
+        cache.consume(ITEM, attributes).as_deref(),
+        Some("first-item")
+    );
+
+    let (cache, _) = cache_at(1_000.0);
+    let attributes = ItemAttributes {
+        cdat: 10.0,
+        mdat: 20.0,
+    };
+    wait(cache.approve(ITEM.to_owned(), move || async move {
+        Ok(approved("first-item", attributes))
+    }))
+    .await;
+    assert_eq!(cache.consume("another-account", attributes), None);
 }
 
 #[tokio::test]
@@ -251,12 +292,17 @@ async fn missing_attributes_after_own_write_discards_the_cached_value() {
         cdat: 1.0,
         mdat: 2.0,
     };
-    wait(cache.approve(move || async move { Ok(approved("old", attributes)) })).await;
+    wait(cache.approve(ITEM.to_owned(), move || async move {
+        Ok(approved("old", attributes))
+    }))
+    .await;
     cache
-        .after_own_write("new".to_owned(), || async { Ok::<_, std::io::Error>(None) })
+        .after_own_write(ITEM.to_owned(), "new".to_owned(), || async {
+            Ok::<_, std::io::Error>(None)
+        })
         .await
         .expect("attribute read");
-    assert_eq!(cache.consume(attributes), None);
+    assert_eq!(cache.consume(ITEM, attributes), None);
     assert!(clock.sleeps.lock().expect("sleeps").is_empty());
 }
 
@@ -267,13 +313,17 @@ async fn own_write_is_restamped_after_its_second_and_foreign_write_invalidates_i
         cdat: 10.0,
         mdat: 20.0,
     };
-    wait(cache.approve(move || async move { Ok(approved("old", old)) })).await;
+    wait(cache.approve(
+        ITEM.to_owned(),
+        move || async move { Ok(approved("old", old)) },
+    ))
+    .await;
     let written = ItemAttributes {
         cdat: 10.0,
         mdat: 1_000.0,
     };
     cache
-        .after_own_write("refreshed".to_owned(), || async {
+        .after_own_write(ITEM.to_owned(), "refreshed".to_owned(), || async {
             Ok::<_, std::io::Error>(Some(written))
         })
         .await
@@ -284,13 +334,13 @@ async fn own_write_is_restamped_after_its_second_and_foreign_write_invalidates_i
     let slept = sleeps[0].as_millis();
     assert!((700..=900).contains(&slept), "slept {slept}ms");
     assert!(clock.now_seconds() >= 1_001.0);
-    assert_eq!(cache.consume(written).as_deref(), Some("refreshed"));
+    assert_eq!(cache.consume(ITEM, written).as_deref(), Some("refreshed"));
     let foreign = ItemAttributes {
         cdat: 10.0,
         mdat: 1_001.0,
     };
-    assert_eq!(cache.consume(foreign), None);
-    assert_eq!(cache.consume(written), None);
+    assert_eq!(cache.consume(ITEM, foreign), None);
+    assert_eq!(cache.consume(ITEM, written), None);
 }
 
 /// The approval task lives in the runtime that started it; a runtime dropped mid-approval takes that task with it.
@@ -307,8 +357,9 @@ async fn an_approval_lost_with_its_runtime_is_replaced_by_the_next_caller() {
             .expect("thread runtime");
         {
             let _entered = runtime.enter();
-            let _flight =
-                abandoned.approve(|| async { std::future::pending::<ApprovalResult>().await });
+            let _flight = abandoned.approve(ITEM.to_owned(), || async {
+                std::future::pending::<ApprovalResult>().await
+            });
             started_tx.send(()).expect("started receiver");
         }
         drop(runtime);
@@ -326,7 +377,10 @@ async fn an_approval_lost_with_its_runtime_is_replaced_by_the_next_caller() {
         mdat: 2.0,
     };
     assert_eq!(
-        wait(cache.approve(move || async move { Ok(approved("retry", attributes)) })).await,
+        wait(cache.approve(ITEM.to_owned(), move || async move {
+            Ok(approved("retry", attributes))
+        }))
+        .await,
         approved("retry", attributes)
     );
 }

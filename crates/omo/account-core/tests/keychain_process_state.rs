@@ -17,7 +17,7 @@ async fn process_callers_share_the_approval_cache() {
         cdat: 1.0,
         mdat: 2.0,
     };
-    let flight = first.approve(move || async move {
+    let flight = first.approve("shared".to_owned(), move || async move {
         Ok(ApprovalAnswer::Approved {
             value: "shared".to_owned(),
             attributes,
@@ -27,9 +27,12 @@ async fn process_callers_share_the_approval_cache() {
         .await
         .expect("approval timed out")
         .expect("approval");
-    assert_eq!(second.consume(attributes).as_deref(), Some("shared"));
+    assert_eq!(
+        second.consume("shared", attributes).as_deref(),
+        Some("shared")
+    );
     second.discard();
-    assert_eq!(first.consume(attributes), None);
+    assert_eq!(first.consume("shared", attributes), None);
 }
 
 #[tokio::test]

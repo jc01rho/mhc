@@ -21,6 +21,9 @@ pub struct ItemAttributes {
 
 #[derive(Clone, PartialEq)]
 pub struct ApprovalEntry {
+    /// The item this answer was read from. The source keys its cache on attributes alone, which cannot tell two items
+    /// created and modified in the same second apart, so this port also requires the name to match.
+    pub item: String,
     pub value: String,
     pub attributes: ItemAttributes,
     pub read_started_at: f64,
@@ -29,6 +32,7 @@ pub struct ApprovalEntry {
 impl fmt::Debug for ApprovalEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApprovalEntry")
+            .field("item", &self.item)
             .field("value", &"[REDACTED]")
             .field("attributes", &self.attributes)
             .field("read_started_at", &self.read_started_at)
@@ -159,13 +163,13 @@ impl ApprovalCache {
         }
     }
 
-    pub fn consume(&self, current: ItemAttributes) -> Option<String> {
+    pub fn consume(&self, item: &str, current: ItemAttributes) -> Option<String> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = state.entry.as_ref()?;
-        if !is_entry_valid(entry, current, self.clock.now_seconds()) {
+        if entry.item != item || !is_entry_valid(entry, current, self.clock.now_seconds()) {
             state.entry = None;
             return None;
         }
@@ -192,7 +196,7 @@ impl ApprovalCache {
     /// Must be called inside a Tokio runtime: the approval runs as a spawned task so a panic in it becomes a
     /// `JoinError` answer instead of taking down the coordinator. `after_own_write` needs the runtime too, for its
     /// clock sleep.
-    pub fn approve<F, Fut>(self: &Arc<Self>, run: F) -> ApprovalFlight
+    pub fn approve<F, Fut>(self: &Arc<Self>, item: String, run: F) -> ApprovalFlight
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ApprovalResult> + Send + 'static,
@@ -211,6 +215,7 @@ impl ApprovalCache {
         tokio::spawn(async move {
             // The approval runs as its own task so a panic in it becomes a `JoinError` the cache can answer with,
             // instead of taking down the coordinator that publishes the answer and clears `pending`.
+            let approved_item = item;
             let attempt = tokio::spawn(async move {
                 let approval = run();
                 approval.await
@@ -227,6 +232,7 @@ impl ApprovalCache {
                 match &answer {
                     Ok(ApprovalAnswer::Approved { value, attributes }) => {
                         state.entry = Some(ApprovalEntry {
+                            item: approved_item.clone(),
                             value: value.clone(),
                             attributes: *attributes,
                             read_started_at,
@@ -247,6 +253,7 @@ impl ApprovalCache {
     /// have been read again.
     pub async fn after_own_write<F, Fut, E>(
         &self,
+        item: String,
         value: String,
         mut read_attributes: F,
     ) -> Result<(), E>
@@ -295,6 +302,7 @@ impl ApprovalCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry = fresh.map(|attributes| ApprovalEntry {
+            item,
             value,
             attributes,
             read_started_at,
