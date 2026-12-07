@@ -62,6 +62,7 @@ pub fn read_reflection_park_file(
     parse_reflection_park_state(&value).map_err(ReflectionParkFileError::InvalidState)
 }
 
+/// Writers must hold the reflection scheduler lock; atomic reads need no lock.
 pub struct ReflectionParkFile {
     reflection_dir: PathBuf,
 }
@@ -151,7 +152,7 @@ fn outcome_name(outcome: ReflectionOutcome) -> &'static str {
     }
 }
 
-fn unlink_if_present(path: &Path) -> io::Result<()> {
+pub(super) fn unlink_if_present(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),

@@ -142,6 +142,12 @@ fn filesystem_errors_are_not_treated_as_corrupt_state() {
 }
 
 #[test]
+fn removing_an_absent_park_file_is_idempotent() {
+    let root = tempfile::tempdir().unwrap();
+    super::unlink_if_present(&root.path().join("missing")).unwrap();
+}
+
+#[test]
 fn failed_atomic_publish_does_not_leave_a_temporary_file() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join(PARK_FILENAME)).unwrap();

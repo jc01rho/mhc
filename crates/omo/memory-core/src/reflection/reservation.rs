@@ -30,7 +30,9 @@ use super::park::{
     ReflectionFailureSignal, ReflectionParkGate, ReflectionParkState, gate_reflection_request,
     is_automatic_reflection_request, mark_reflection_probe,
 };
-use super::park_file::{ReflectionParkFile, ReflectionParkTransition};
+use super::park_file::{
+    PARK_FILENAME, ReflectionParkFile, ReflectionParkTransition, unlink_if_present,
+};
 
 /// Resolves the transcript journal for a session id.
 pub type GetJournal =
@@ -94,7 +96,6 @@ pub enum ReservationError {
     TransitionFailed(String),
     Journal(String),
     Aborted,
-    Parked { next_probe_at: String },
 }
 
 impl fmt::Display for ReservationError {
@@ -107,9 +108,6 @@ impl fmt::Display for ReservationError {
             Self::TransitionFailed(msg) => write!(formatter, "transition failed: {msg}"),
             Self::Journal(msg) => write!(formatter, "journal error: {msg}"),
             Self::Aborted => write!(formatter, "The operation was aborted"),
-            Self::Parked { next_probe_at } => {
-                write!(formatter, "Reflection is parked until {next_probe_at}")
-            }
         }
     }
 }
@@ -241,6 +239,9 @@ impl ReflectionReservationStore {
 
     /// Attempts to reserve an active slot or merges into the pending queue.
     ///
+    /// This compatibility path cannot represent a parked result; callers needing the park gate
+    /// must use `try_reserve_with_park`.
+    ///
     /// `cancellation` is the pinned `AbortSignal` seam: a probe that returns true once the caller
     /// aborted. It is checked before the lock record, before reading state, before writing state,
     /// and while waiting for the scheduler lock, matching the pinned `throwIfAborted()` order.
@@ -249,12 +250,10 @@ impl ReflectionReservationStore {
         request: ReflectionRequest,
         cancellation: Option<&dyn Fn() -> bool>,
     ) -> Result<ReservationResult, ReservationError> {
-        match self.try_reserve_with_park(request, cancellation)? {
-            ReservationDecision::Reserved(result) => Ok(result),
-            ReservationDecision::Parked { next_probe_at, .. } => {
-                Err(ReservationError::Parked { next_probe_at })
-            }
-        }
+        self.locked(None, cancellation, || {
+            throw_if_aborted(cancellation)?;
+            self.reserve_unlocked(request, cancellation, None)
+        })
     }
 
     pub fn try_reserve_with_park(
@@ -275,39 +274,51 @@ impl ReflectionReservationStore {
                     next_probe_at: next_probe_at.clone(),
                 });
             }
-            let run_id = (self.create_run_id)();
-            throw_if_aborted(cancellation)?;
-            let current = self.read_state_unlocked()?;
-            throw_if_aborted(cancellation)?;
-            let (mut transition_state, result_kind) =
-                reserve_transition(current, request, run_id.clone());
+            let probe =
+                (gate == ReflectionParkGate::Probe).then_some((&park_file, &park, now.as_str()));
+            self.reserve_unlocked(request, cancellation, probe)
+                .map(ReservationDecision::Reserved)
+        })
+    }
 
-            if result_kind == "active"
-                && let Some(active) = &mut transition_state.active
-            {
-                self.stamp_launch_owner(active);
-            }
+    fn reserve_unlocked(
+        &self,
+        request: ReflectionRequest,
+        cancellation: Option<&dyn Fn() -> bool>,
+        probe: Option<(&ReflectionParkFile, &ReflectionParkState, &str)>,
+    ) -> Result<ReservationResult, ReservationError> {
+        let run_id = (self.create_run_id)();
+        throw_if_aborted(cancellation)?;
+        let current = self.read_state_unlocked()?;
+        throw_if_aborted(cancellation)?;
+        let (mut transition_state, result_kind) = reserve_transition(current, request, run_id);
 
-            throw_if_aborted(cancellation)?;
-            if gate == ReflectionParkGate::Probe && result_kind == "active" {
-                park_file.write(&mark_reflection_probe(&park, &now))?;
-            }
-            self.write_state_unlocked(&transition_state)?;
+        if result_kind == "active"
+            && let Some(active) = &mut transition_state.active
+        {
+            self.stamp_launch_owner(active);
+        }
 
-            let run = if result_kind == "active" {
-                transition_state.active.ok_or_else(|| {
-                    ReservationError::TransitionFailed("No active run".to_string())
-                })?
-            } else {
-                transition_state.pending.ok_or_else(|| {
-                    ReservationError::TransitionFailed("No pending run".to_string())
-                })?
-            };
+        throw_if_aborted(cancellation)?;
+        if result_kind == "active"
+            && let Some((park_file, park, now)) = probe
+        {
+            park_file.write(&mark_reflection_probe(park, now))?;
+        }
+        self.write_state_unlocked(&transition_state)?;
 
-            Ok(ReservationDecision::Reserved(ReservationResult {
-                status: result_kind.to_string(),
-                run,
-            }))
+        let run = if result_kind == "active" {
+            transition_state
+                .active
+                .ok_or_else(|| ReservationError::TransitionFailed("No active run".to_string()))?
+        } else {
+            transition_state
+                .pending
+                .ok_or_else(|| ReservationError::TransitionFailed("No pending run".to_string()))?
+        };
+        Ok(ReservationResult {
+            status: result_kind.to_string(),
+            run,
         })
     }
 
@@ -320,7 +331,7 @@ impl ReflectionReservationStore {
         self.complete_with_options(run_id, outcome, CompleteOptions::default())
     }
 
-    /// Completes an active reflection run, or releases it without journal changes when deferred.
+    /// Completes an active run, optionally leaving pending work unpromoted.
     pub fn complete_with_options(
         &self,
         run_id: &str,
@@ -344,24 +355,6 @@ impl ReflectionReservationStore {
         self.locked(Some(run_id), None, || {
             let current = self.read_state_unlocked()?;
             let park_file = ReflectionParkFile::new(&self.identity.paths.reflection);
-            if !options.promote_pending {
-                if current.active.as_ref().map(|run| run.run_id.as_str()) != Some(run_id) {
-                    return Err(ReservationError::TransitionFailed(format!(
-                        "Reflection run is not active: {run_id}"
-                    )));
-                }
-                let state = park_file.read()?;
-                write_optional_run(&self.active_path, None)?;
-                return Ok(CompletionWithPark {
-                    outcome,
-                    launch: None,
-                    park: ReflectionParkTransition {
-                        parked: state.parked_at.is_some(),
-                        just_parked: false,
-                        state,
-                    },
-                });
-            }
             let mut conversation_ids = BTreeSet::new();
             if let Some(a) = &current.active {
                 conversation_ids.extend(a.request.conversation_ids.iter().cloned());
@@ -403,6 +396,8 @@ impl ReflectionReservationStore {
                 outcome,
                 ReflectionOutcome::Merged | ReflectionOutcome::NoChanges
             );
+            // Upstream journals non-success step and compaction runs, including parent_dirty;
+            // the separate park policy excludes parent_dirty and includes automatic dreams.
             if !succeeded
                 && let Some(active) = &active_run
                 && !matches!(
@@ -467,6 +462,33 @@ impl ReflectionReservationStore {
                 outcome,
                 launch,
                 park,
+            })
+        })
+    }
+
+    /// Releases an unlaunched run without changing its journals, pending work, or park state.
+    pub fn defer_completion(
+        &self,
+        run_id: &str,
+        outcome: ReflectionOutcome,
+    ) -> Result<CompletionWithPark, ReservationError> {
+        self.locked(Some(run_id), None, || {
+            let current = self.read_state_unlocked()?;
+            if current.active.as_ref().map(|run| run.run_id.as_str()) != Some(run_id) {
+                return Err(ReservationError::TransitionFailed(format!(
+                    "Reflection run is not active: {run_id}"
+                )));
+            }
+            let state = ReflectionParkFile::new(&self.identity.paths.reflection).read()?;
+            write_optional_run(&self.active_path, None)?;
+            Ok(CompletionWithPark {
+                outcome,
+                launch: None,
+                park: ReflectionParkTransition {
+                    parked: state.parked_at.is_some(),
+                    just_parked: false,
+                    state,
+                },
             })
         })
     }
@@ -644,15 +666,19 @@ fn sweep_park_temporaries(reflection_dir: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    let prefix = format!("{PARK_FILENAME}.tmp-");
     for entry in entries {
         let entry = entry?;
-        if entry.file_type()?.is_file()
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("park.json.tmp-")
-        {
-            std::fs::remove_file(entry.path())?;
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if file_type.is_file() {
+            unlink_if_present(&entry.path())?;
         }
     }
     Ok(())

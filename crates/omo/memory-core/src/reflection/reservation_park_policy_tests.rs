@@ -3,7 +3,7 @@
 use std::sync::Barrier;
 
 use super::*;
-use crate::reflection::{ReflectionEvent, ReservationDecision};
+use crate::reflection::{CompleteOptions, ReflectionEvent, ReservationDecision};
 
 #[test]
 fn parking_drops_automatic_pending_and_manual_success_clears_it() {
@@ -110,7 +110,13 @@ fn one_due_probe_is_admitted_and_another_automatic_request_waits() {
         .unwrap();
     item.now.fetch_add(6 * 60 * 60_000, Ordering::SeqCst);
 
-    let probe = item.store.try_reserve(automatic.clone(), None).unwrap();
+    let ReservationDecision::Reserved(probe) = item
+        .store
+        .try_reserve_with_park(automatic.clone(), None)
+        .unwrap()
+    else {
+        panic!("expected an admitted probe");
+    };
     assert_eq!(probe.status, "active");
     let failed_probe = item
         .store
@@ -223,13 +229,7 @@ fn promoting_deferred_automatic_work_obeys_the_park_gate() {
     let active = item.store.try_reserve(automatic.clone(), None).unwrap();
     item.store.try_reserve(automatic, None).unwrap();
     item.store
-        .complete_with_options(
-            &active.run.run_id,
-            ReflectionOutcome::Failed,
-            CompleteOptions {
-                promote_pending: false,
-            },
-        )
+        .defer_completion(&active.run.run_id, ReflectionOutcome::Failed)
         .unwrap();
     let parked = apply_reflection_park_failure(
         &ReflectionParkState::default(),
@@ -254,9 +254,11 @@ fn reading_under_lock_removes_only_abandoned_park_temporary_files() {
     std::fs::create_dir_all(&item.reflection_dir).unwrap();
     std::fs::write(item.reflection_dir.join("park.json.tmp-old"), "partial").unwrap();
     std::fs::write(item.reflection_dir.join("other.tmp-keep"), "keep").unwrap();
+    std::fs::create_dir(item.reflection_dir.join("park.json.tmp-directory")).unwrap();
 
     item.store.read_state().unwrap();
 
     assert!(!item.reflection_dir.join("park.json.tmp-old").exists());
     assert!(item.reflection_dir.join("other.tmp-keep").exists());
+    assert!(item.reflection_dir.join("park.json.tmp-directory").is_dir());
 }

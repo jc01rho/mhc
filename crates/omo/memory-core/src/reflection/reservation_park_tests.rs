@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use tempfile::TempDir;
 
 use super::{
-    CompleteOptions, ReflectionLauncherIdentity, ReflectionOutcome, ReflectionRequest,
-    ReflectionReservationStore, ReflectionReservationStoreOptions, ReflectionTrigger,
-    ReservationError,
+    ReflectionLauncherIdentity, ReflectionOutcome, ReflectionRequest, ReflectionReservationStore,
+    ReflectionReservationStoreOptions, ReflectionTrigger, ReservationError,
 };
 use crate::identity::layout::build_identity_paths;
 use crate::identity::resolve::MemoryIdentity;
@@ -153,14 +152,7 @@ fn deferred_success_preserves_journal_pending_and_existing_park() {
 
     let result = item
         .store
-        .complete_with_park(
-            &active.run.run_id,
-            ReflectionOutcome::Merged,
-            CompleteOptions {
-                promote_pending: false,
-            },
-            None,
-        )
+        .defer_completion(&active.run.run_id, ReflectionOutcome::Merged)
         .unwrap();
 
     assert_eq!(result.outcome, ReflectionOutcome::Merged);
@@ -194,14 +186,7 @@ fn deferred_completion_rejects_the_wrong_run_without_touching_state() {
 
     let error = item
         .store
-        .complete_with_park(
-            "wrong-run",
-            ReflectionOutcome::NoChanges,
-            CompleteOptions {
-                promote_pending: false,
-            },
-            None,
-        )
+        .defer_completion("wrong-run", ReflectionOutcome::NoChanges)
         .unwrap_err();
 
     assert!(matches!(error, ReservationError::TransitionFailed(_)));
@@ -220,14 +205,7 @@ fn deferred_dream_no_changes_does_not_advance_dream_or_journal_state() {
 
     let result = item
         .store
-        .complete_with_park(
-            &active.run.run_id,
-            ReflectionOutcome::NoChanges,
-            CompleteOptions {
-                promote_pending: false,
-            },
-            None,
-        )
+        .defer_completion(&active.run.run_id, ReflectionOutcome::NoChanges)
         .unwrap();
 
     assert_eq!(result.park.state, ReflectionParkState::default());
@@ -237,3 +215,9 @@ fn deferred_dream_no_changes_does_not_advance_dream_or_journal_state() {
 
 #[path = "reservation_park_policy_tests.rs"]
 mod policy_tests;
+
+#[path = "reservation_options_tests.rs"]
+mod options_tests;
+
+#[path = "reservation_park_edge_tests.rs"]
+mod edge_tests;
