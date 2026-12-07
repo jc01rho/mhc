@@ -1,8 +1,7 @@
-//! omo `packages/account-core/src/device-invite.ts` (partial): the device invite's wire rules
+//! omo `packages/account-core/src/device-invite.ts`: the device invite's wire rules
 //! (#14368) — the transcripts a device signs, the hashes they name, the jti, and the access
 //! token claims. Each transcript is fixed lines of printable ASCII joined by one `\n`, with no
 //! trailing newline.
-//!
 use std::sync::LazyLock;
 
 use aws_lc_rs::signature::Ed25519KeyPair;
