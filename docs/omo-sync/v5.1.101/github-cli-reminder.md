@@ -81,4 +81,34 @@ and `bun tools/check-pins.mjs`. Compilation and the 13 integration cases run in 
 typed schema key lands with the config-core track (PR #204), and until the loader knows the key it
 drops it from the merged config. `default_load_enabled` therefore reads the merged config first and
 the raw layers second, so `enabled: false` already works in both worlds; nothing in this track
-duplicates the schema.
+duplicates the schema. That fallback is covered by `the_default_settings_loader_reads_the_project_
+config`, which writes `{ "github_cli_reminder": { "enabled": false } }` into a temporary project's
+`.omo/omo.jsonc` and asserts the reminder stays silent.
+
+## Merge-gate review, first pass
+
+The cross-model review of `84a6071` returned BLOCK after its diff view truncated inside a
+`references/workflows.md` code block, so it could not see the crate at all. Eight findings, checked
+one by one:
+
+- **Compliance wording (MEDIUM)**: valid in substance, already fixed in `84a6071` — `MIT-SKILLS.md`
+  now says "byte-identical apart from one local edit" and names the `SKILL.md` line 3 change, and the
+  manifest's `source` for that file records `local edit: line 3 names the git-master skill`.
+- **Tests never run (MEDIUM)**: the crate compiles and its 13 cases run in the `test (1)`-`test (6)`
+  shards of CI run 47873346703, which is 15/15 green; the PR body now names the run instead of
+  listing only `cargo fmt`.
+- **Config fallback untested (MEDIUM)**: false; the case exists (see above).
+- **TypeScript might break the repo's JS checks (LOW)**: false; this repository has no `package.json`,
+  `tsconfig.json`, `bunfig.toml` or lint config at the root, so `assets/**` is outside any JS check.
+  The only JS-side gates are `tools/*.mjs` scripts, and all of them pass.
+- **File arithmetic (LOW)**: valid; upstream has 188 files, of which 62 are `*.test.ts`, 5 live under
+  `scripts/tests/` and 1 is `.npmignore`, leaving 120. The PR body now writes that subtraction
+  instead of "tests 68 plus .npmignore".
+- **Hand-written crypto shipped (LOW)**: true and already stated in `MIT-SKILLS.md`; the ledger's
+  "Carried upstream scripts" section repeats that no review happened here.
+- **Shell interpolation in `references/waiting.md` (LOW)**: real, but the file is upstream's and the
+  subtree claims byte identity apart from `SKILL.md`; editing it would make that claim false, so it
+  is carried and recorded here instead.
+- **`fancy-regex` and `tempfile` (LOW)**: `fancy-regex` is needed for exactly one pattern whose
+  trailing negative lookahead `regex` cannot express, and `tempfile` is a dev-dependency only; see
+  "Dependencies" above.
