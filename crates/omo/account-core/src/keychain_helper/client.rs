@@ -17,6 +17,9 @@ pub type LeaseFuture<'a> = Pin<Box<dyn Future<Output = Result<(), LeaseError>> +
 /// `<A>.old` is slot 0; retired copies rotate through `<A>.old.1` ... `<A>.old.7` (upstream RULING-73).
 pub const OLD_SLOT_COUNT: u8 = 8;
 
+/// The single message both slot parsers use, so the accepted range and the text that names it cannot drift apart.
+const OLD_SLOT_RANGE: &str = "old slot must be an integer from 0 to 7";
+
 pub trait HelperLease: Send + Sync {
     fn hand_over(&self, pid: u32) -> LeaseFuture<'_>;
     fn restore(&self) -> LeaseFuture<'_>;
@@ -129,7 +132,7 @@ impl TryFrom<u8> for OldSlot {
         if value < OLD_SLOT_COUNT {
             Ok(Self(value))
         } else {
-            Err("old slot must be between 0 and 7")
+            Err(OLD_SLOT_RANGE)
         }
     }
 }
@@ -140,7 +143,7 @@ impl<'de> Deserialize<'de> for OldSlot {
         (0_u8..OLD_SLOT_COUNT)
             .find(|slot| f64::from(*slot) == value)
             .map(Self)
-            .ok_or_else(|| serde::de::Error::custom("old slot must be an integer from 0 to 7"))
+            .ok_or_else(|| serde::de::Error::custom(OLD_SLOT_RANGE))
     }
 }
 
@@ -248,7 +251,7 @@ impl fmt::Debug for HelperReply {
 pub enum HelperError {
     #[error("the {0} helper call needs the session lock")]
     LeaseRequired(HelperVerb),
-    #[error("the keychain helper could not start")]
+    #[error("the keychain helper could not start ({0})")]
     Spawn(#[source] std::io::Error),
     #[error("the keychain helper did not provide its {0}")]
     MissingPipe(&'static str),
@@ -268,7 +271,11 @@ pub enum HelperError {
     Handover(#[source] LeaseError),
     #[error("the session lock could not be restored")]
     Restore(#[source] LeaseError),
-    #[error("the helper call failed and the session lock could not be restored")]
+    // `thiserror` carries one source per variant, so the helper's own failure is the chain and the restore failure is
+    // named in the message above; both stay readable instead of one silently winning.
+    #[error(
+        "the helper call failed ({call}) and the session lock could not be restored ({restore})"
+    )]
     CallAndRestore {
         #[source]
         call: Box<HelperError>,
@@ -298,7 +305,17 @@ impl fmt::Debug for HelperError {
     }
 }
 
+/// The helper keeps its own session and reports on its own; waiting here would let a helper that never exits hold the
+/// caller forever, so the child is reaped by its own task instead of being dropped unreaped.
+fn reap(mut child: Box<dyn ChildWrapper>) {
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+}
+
 fn spawn_detached(path: &Path) -> Result<Box<dyn ChildWrapper>, HelperError> {
+    // The helper is given a clean environment plus `HOME` only, matching the source exactly: a sidecar that carried
+    // this process's whole environment could hand the helper credentials it must not see.
     let mut command = CommandWrap::with_new(path, |command| {
         command
             .env_clear()
@@ -367,17 +384,36 @@ async fn run_helper(
     lease: Option<&dyn HelperLease>,
 ) -> Result<HelperReply, HelperError> {
     let mut child = spawn_detached(path)?;
-    let pid = child.id().ok_or(HelperError::MissingPid)?;
-    let mut stdin = child
-        .stdin()
-        .take()
-        .ok_or(HelperError::MissingPipe("stdin"))?;
-    let stdout = child
-        .stdout()
-        .take()
-        .ok_or(HelperError::MissingPipe("stdout"))?;
+    // A child that cannot supply its pid or pipes never receives the request, so it is reaped here instead of being
+    // dropped unreaped; the same holds when the lock cannot be handed over, which aborts the call before the request.
+    let pid = match child.id() {
+        Some(pid) => pid,
+        None => {
+            reap(child);
+            return Err(HelperError::MissingPid);
+        }
+    };
+    let (mut stdin, stdout) = match child.stdin().take() {
+        Some(stdin) => stdin,
+        None => {
+            reap(child);
+            return Err(HelperError::MissingPipe("stdin"));
+        }
+    };
+    let stdout = match child.stdout().take() {
+        Some(stdout) => stdout,
+        None => {
+            drop(stdin);
+            reap(child);
+            return Err(HelperError::MissingPipe("stdout"));
+        }
+    };
     if let Some(lease) = lease {
-        lease.hand_over(pid).await.map_err(HelperError::Handover)?;
+        if let Err(error) = lease.hand_over(pid).await {
+            drop(stdin);
+            reap(child);
+            return Err(HelperError::Handover(error));
+        }
     }
 
     let request = HelperRequest {
@@ -412,13 +448,10 @@ async fn run_helper(
         Some(lease) => lease.restore().await,
         None => Ok(()),
     };
+    // The stdin pipe closes only after the lock is back, so the helper cannot read end-of-input and start its next
+    // action while this process still believes the lock is someone else's.
     drop(stdin);
-    // The helper keeps its own session and reports on its own; waiting here would let a helper that never exits hold
-    // the caller forever, so the child is reaped by its own task instead of being dropped unreaped.
-    tokio::spawn(async move {
-        let mut child = child;
-        let _ = child.wait().await;
-    });
+    reap(child);
     let line = match (result, restored) {
         (Ok(line), Ok(())) => line,
         (Err(error), Ok(())) => return Err(error),

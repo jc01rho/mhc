@@ -5,8 +5,8 @@ use account_core::keychain_helper::client::{
     HelperCall, HelperError, HelperReply, HelperVerb, OldSlot,
 };
 use account_core::keychain_helper::recovery::{
-    MigrationNames, RecoveryStep, delete_old_slots, names_from_read, old_slot_name, old_slots_of,
-    recovery_plan, run_recovery,
+    MigrationNames, RecoveryStep, UnclearedCopy, delete_old_slots, names_from_read, old_slot_name,
+    old_slots_of, recovery_plan, run_recovery,
 };
 
 fn names(original: bool, staging: bool, old: bool) -> MigrationNames {
@@ -122,6 +122,13 @@ async fn retired_slots_try_both_identities_and_continue_after_one_fails() {
         ["account.old", "account.old.3"]
     );
     assert_eq!(*own_calls.lock().expect("own calls"), ["account.old"]);
+    assert_eq!(
+        result.uncleared,
+        [UnclearedCopy {
+            name: "account.old.3".to_owned(),
+            own_error: None,
+        }]
+    );
 }
 
 #[tokio::test]
@@ -206,7 +213,7 @@ async fn alternate_deletion_runs_only_where_the_lock_is_still_ours() {
         let cleared = delete_old_slots("account", &[OldSlot::ZERO], &mut helper, &mut delete_own)
             .await
             .expect("alternate deletion");
-        assert!(cleared);
+        assert!(cleared.is_empty());
         assert_eq!(*own_calls.lock().expect("own calls"), 1);
     }
 }
@@ -245,6 +252,40 @@ async fn unexplained_lock_failures_never_reach_the_alternate_deletion() {
         ));
         assert_eq!(*own_calls.lock().expect("own calls"), 0);
     }
+}
+
+/// A copy that survives the alternate deletion is reported with the reason it could not go, so a caller learns that
+/// an old credential is still present instead of reading a bare "false".
+#[tokio::test]
+async fn an_uncleared_copy_reports_why_the_alternate_deletion_failed() {
+    let mut helper = |_call: HelperCall| {
+        ready(Ok(HelperReply {
+            ok: Some(false),
+            ..HelperReply::default()
+        }))
+    };
+    let mut delete_own = |_name: String| {
+        ready(Err::<bool, std::io::Error>(std::io::Error::other(
+            "the item is not in this identity's keychain",
+        )))
+    };
+    let outcome = run_recovery(
+        "account",
+        &names(true, false, true),
+        &mut helper,
+        &mut delete_own,
+    )
+    .await
+    .expect("recovery");
+    assert!(outcome.applied.is_empty());
+    assert_eq!(outcome.failed, None);
+    assert_eq!(
+        outcome.uncleared,
+        [UnclearedCopy {
+            name: "account.old".to_owned(),
+            own_error: Some("the item is not in this identity's keychain".to_owned()),
+        }]
+    );
 }
 
 /// A reply that reports `old` with no slot list deletes nothing, so the deletion step is not reported as applied.

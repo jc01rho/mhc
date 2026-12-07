@@ -1,5 +1,6 @@
 //! omo `packages/account-core/src/keychain-helper/recovery.ts`.
 
+use std::fmt::{self, Formatter};
 use std::future::Future;
 
 use super::client::{HelperCall, HelperError, HelperReply, HelperVerb, OldSlot};
@@ -80,19 +81,20 @@ pub async fn delete_old<H, HF, D, DF, E>(
     name: &str,
     helper: &mut H,
     delete_own: &mut D,
-) -> Result<bool, HelperError>
+) -> Result<Option<UnclearedCopy>, HelperError>
 where
     H: FnMut(HelperCall) -> HF,
     HF: Future<Output = Result<HelperReply, HelperError>>,
     D: FnMut(String) -> DF,
     DF: Future<Output = Result<bool, E>>,
+    E: fmt::Display,
 {
     // The alternate deletion runs only where this process is known to hold the lock: the request never reached a
     // helper that could take it, or the helper gave the lock back before answering. Every other failure leaves lock
     // ownership unproven (a lease that was never held, a task dropped between handover and restore), so the copy stays
     // and the failure reaches the caller.
     match helper(call(HelperVerb::Remove, name.to_owned())).await {
-        Ok(reply) if reply.ok == Some(true) => return Ok(true),
+        Ok(reply) if reply.ok == Some(true) => return Ok(None),
         Ok(_) => {}
         Err(
             HelperError::Spawn(_)
@@ -106,7 +108,20 @@ where
         ) => {}
         Err(error) => return Err(error),
     }
-    Ok(delete_own(name.to_owned()).await.unwrap_or(false))
+    // The source also keeps the copy when neither identity can delete it; what it does not record is why. A copy that
+    // survives holds a single-use token and occupies a rotation slot, so the caller is told which copy stayed and what
+    // the alternate deletion said, instead of this function silently answering "false".
+    match delete_own(name.to_owned()).await {
+        Ok(true) => Ok(None),
+        Ok(false) => Ok(Some(UnclearedCopy {
+            name: name.to_owned(),
+            own_error: None,
+        })),
+        Err(error) => Ok(Some(UnclearedCopy {
+            name: name.to_owned(),
+            own_error: Some(error.to_string()),
+        })),
+    }
 }
 
 pub async fn delete_old_slots<H, HF, D, DF, E>(
@@ -114,26 +129,38 @@ pub async fn delete_old_slots<H, HF, D, DF, E>(
     slots: &[OldSlot],
     helper: &mut H,
     delete_own: &mut D,
-) -> Result<bool, HelperError>
+) -> Result<Vec<UnclearedCopy>, HelperError>
 where
     H: FnMut(HelperCall) -> HF,
     HF: Future<Output = Result<HelperReply, HelperError>>,
     D: FnMut(String) -> DF,
     DF: Future<Output = Result<bool, E>>,
+    E: fmt::Display,
 {
-    let mut cleared = true;
+    let mut uncleared = Vec::new();
     for slot in slots {
-        if !delete_old(&old_slot_name(account, *slot), helper, delete_own).await? {
-            cleared = false;
+        if let Some(copy) = delete_old(&old_slot_name(account, *slot), helper, delete_own).await? {
+            uncleared.push(copy);
         }
     }
-    Ok(cleared)
+    Ok(uncleared)
+}
+
+/// A retired copy that neither the helper nor this process's own identity removed, and what the alternate deletion said
+/// when it tried. `own_error` is `None` when that deletion simply answered that it could not remove the copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnclearedCopy {
+    pub name: String,
+    pub own_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryOutcome {
     pub applied: Vec<RecoveryStep>,
     pub failed: Option<RecoveryStep>,
+    /// Retired copies the deletion step could not remove. The source reports the deletion step as not applied and says
+    /// nothing more; naming the copies here is what lets a caller see that an old credential is still present.
+    pub uncleared: Vec<UnclearedCopy>,
 }
 
 pub async fn run_recovery<H, HF, D, DF, E>(
@@ -147,8 +174,10 @@ where
     HF: Future<Output = Result<HelperReply, HelperError>>,
     D: FnMut(String) -> DF,
     DF: Future<Output = Result<bool, E>>,
+    E: fmt::Display,
 {
     let mut applied = Vec::new();
+    let mut uncleared = Vec::new();
     for step in recovery_plan(names) {
         let ok = match step {
             RecoveryStep::Promote => {
@@ -164,13 +193,16 @@ where
                     == Some(true)
             }
             RecoveryStep::DeleteOld => {
-                delete_old_slots(account, &names.old_slots, helper, delete_own_old).await?
+                uncleared =
+                    delete_old_slots(account, &names.old_slots, helper, delete_own_old).await?;
+                uncleared.is_empty()
             }
         };
         if !ok && step != RecoveryStep::DeleteOld {
             return Ok(RecoveryOutcome {
                 applied,
                 failed: Some(step),
+                uncleared,
             });
         }
         if ok {
@@ -180,5 +212,6 @@ where
     Ok(RecoveryOutcome {
         applied,
         failed: None,
+        uncleared,
     })
 }

@@ -34,6 +34,8 @@ async fn process_callers_share_the_approval_cache() {
 
 #[tokio::test]
 async fn process_secrets_queue_serializes_callers() {
+    // This pins that both call sites resolve the same process-wide record, so one owner of the queue blocks the other;
+    // a per-copy state (one per loaded extension) would let both hold it at once and this would fail.
     let state = keychain_process_state();
     let first = state.secrets_queue.lock().await;
     let acquired = Arc::new(AtomicBool::new(false));

@@ -197,6 +197,8 @@ impl ApprovalCache {
         state.pending = Some(receiver.clone());
         let cache = Arc::clone(self);
         tokio::spawn(async move {
+            // The approval runs as its own task so a panic in it becomes a `JoinError` the cache can answer with,
+            // instead of taking down the coordinator that publishes the answer and clears `pending`.
             let attempt = tokio::spawn(async move {
                 let approval = run();
                 approval.await
@@ -249,6 +251,9 @@ impl ApprovalCache {
         {
             return Ok(());
         }
+        // Waiting out the write's own second here is what keeps `is_entry_valid` from discarding this entry right
+        // away: it requires `floor(mdat) < floor(read_started_at)`, and the stamp below is taken only after this loop
+        // has seen a later second than the write.
         let Some(written) = read_attributes().await? else {
             self.discard();
             return Ok(());
