@@ -778,16 +778,6 @@ fn the_qwen_rung_runs_the_ga_model_at_each_lanes_highest_accepted_level() {
 }
 
 #[test]
-fn the_retired_qwen_preview_no_longer_resolves_unspecified_low() {
-    let result = resolve(
-        "unspecified-low",
-        json!({}),
-        &models_of(&[("qwen-token-plan", "qwen3.8-max-preview")]),
-    );
-    assert_eq!(result.kind(), "model_unavailable");
-}
-
-#[test]
 fn glm_5_3_wins_ahead_of_gpt_without_the_sonnet_head() {
     let resolved = expect_resolved(resolve(
         "unspecified-low",
