@@ -682,7 +682,6 @@ fn is_builtin_command_submission(text: &str) -> bool {
             | "/logout"
             | "/new"
             | "/reload"
-            | "/doctor-config"
             | "/debug"
             | "/arminsayshi"
             | "/dementedelves"
@@ -4581,19 +4580,6 @@ impl InteractiveMode {
                 }
             })
             .collect();
-        if !session
-            .command_groups()
-            .0
-            .iter()
-            .any(|command| command.name == "doctor")
-        {
-            commands.push(CommandSpec::Command {
-                name: "doctor".into(),
-                description: Some("Run read-only configuration and model diagnostics".into()),
-                argument_hint: None,
-                get_argument_completions: None,
-            });
-        }
         let builtin_command_names: std::collections::BTreeSet<String> = commands
             .iter()
             .map(|command| command.name().to_owned())
@@ -9694,33 +9680,6 @@ impl InteractiveMode {
                     )),
                 ),
             );
-            return Ok(true);
-        }
-        if text == "/doctor-config" || (text == "/doctor" && !self.is_extension_command(text)) {
-            if self.session_host.is_some() {
-                self.show_warning(
-                    "Configuration and model diagnostics are not available while attached to a shared host.",
-                );
-                return Ok(true);
-            }
-            let available = self
-                .session
-                .model_registry()
-                .get_available()
-                .into_iter()
-                .map(|model| format!("{}/{}", model.provider, model.id))
-                .collect::<Vec<_>>();
-            let report = maho_doctor::build_report(
-                std::path::Path::new(&self.session.cwd()),
-                &maho_config::process_env(),
-                Some(&available),
-            );
-            self.chat.add_component(Rc::new(RefCell::new(
-                maho_tui::components::spacer::Spacer::new(1),
-            )));
-            self.chat.add_component(Rc::new(RefCell::new(
-                maho_tui::components::text::Text::with_padding(report.lines.join("\n"), 1, 0),
-            )));
             return Ok(true);
         }
         if text == "/resume" {

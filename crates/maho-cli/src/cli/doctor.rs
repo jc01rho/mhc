@@ -573,12 +573,18 @@ pub fn run_doctor(args: &[String]) -> Result<i32, String> {
             .parent()
             .ok_or("Executable directory unavailable")?,
     ));
+    // The exit code comes from the lines above only; the shared report below is informational.
+    let failed = lines.iter().any(|line| severity(line));
     println!("{}", lines.join("\n"));
-    Ok(if lines.iter().any(|line| severity(line)) {
-        1
-    } else {
-        0
-    })
+    println!("\n{}", shared_report_lines(&cwd).join("\n"));
+    Ok(i32::from(failed))
+}
+
+/// The configuration and model-profile report that `maho-doctor` shares with the MIT build.
+/// A model list that cannot be read is reported inside the report, not as a doctor error.
+fn shared_report_lines(cwd: &Path) -> Vec<String> {
+    let available = maho_doctor::available_models().unwrap_or(None);
+    maho_doctor::build_report(cwd, &maho_config::process_env(), available.as_deref()).lines
 }
 
 #[cfg(test)]
