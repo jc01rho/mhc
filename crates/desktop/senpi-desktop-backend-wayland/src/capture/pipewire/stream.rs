@@ -6,19 +6,107 @@
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::ptr;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use image::RgbaImage;
 
 use super::ffi::{
-    PwBuffer, PwMainLoop, PwStream, PwStreamEvents, SpaHook, SpaPod, PW_STREAM_FLAG_AUTOCONNECT,
-    PW_STREAM_FLAG_MAP_BUFFERS, PW_STREAM_STATE_ERROR, PW_VERSION_STREAM_EVENTS,
-    SPA_DIRECTION_INPUT, SPA_PARAM_FORMAT,
+    PwBuffer, PwMainLoop, PwStream, PwStreamEvents, SpaCallbacks, SpaHook, SpaPod,
+    PW_STREAM_FLAG_AUTOCONNECT, PW_STREAM_FLAG_MAP_BUFFERS, PW_STREAM_STATE_ERROR,
+    PW_VERSION_STREAM_EVENTS, SPA_DIRECTION_INPUT, SPA_PARAM_FORMAT,
 };
 use super::lib::PipeWire;
 use super::pixels::to_rgba;
 use super::pod::{enum_format, parse_format, Negotiated};
 
 const STREAM_PROPERTIES: &CStr = c"media.type=Video media.category=Capture media.role=Screen";
+
+// Public pw_loop and SPA loop-control ABI from PipeWire 1.x.
+#[repr(C)]
+struct LoopLayout {
+    system: *mut c_void,
+    loop_: *mut c_void,
+    control: *mut LoopControl,
+}
+
+#[repr(C)]
+struct LoopControl {
+    type_: *const c_char,
+    version: u32,
+    callbacks: SpaCallbacks,
+}
+
+#[repr(C)]
+struct LoopControlMethods {
+    version: u32,
+    get_fd: Option<unsafe extern "C" fn()>,
+    add_hook: Option<unsafe extern "C" fn()>,
+    enter: Option<unsafe extern "C" fn(*mut c_void)>,
+    leave: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+struct LoopEntry {
+    data: *mut c_void,
+    leave: unsafe extern "C" fn(*mut c_void),
+}
+
+impl Drop for LoopEntry {
+    fn drop(&mut self) {
+        // SAFETY: entry and leave run on the capture thread while the loop is alive.
+        unsafe { (self.leave)(self.data) };
+    }
+}
+
+unsafe fn enter_loop(loop_: *mut super::ffi::PwLoop) -> Result<LoopEntry, String> {
+    // SAFETY: the caller provides PipeWire's live loop; these repr(C) prefixes
+    // match pw_loop and spa_loop_control in the PipeWire 1.x headers.
+    unsafe {
+        let control = (*loop_.cast::<LoopLayout>()).control;
+        if control.is_null() || (*control).callbacks.funcs.is_null() {
+            return Err("PipeWire loop control is unavailable".to_owned());
+        }
+        let callbacks = &(*control).callbacks;
+        let methods = &*callbacks.funcs.cast::<LoopControlMethods>();
+        let (Some(enter), Some(leave)) = (methods.enter, methods.leave) else {
+            return Err("PipeWire loop control is unavailable".to_owned());
+        };
+        enter(callbacks.data);
+        Ok(LoopEntry {
+            data: callbacks.data,
+            leave,
+        })
+    }
+}
+
+struct WatchDeadline {
+    timeout: Duration,
+    retry: Duration,
+}
+
+impl WatchDeadline {
+    const FIRST_FRAME: Self = Self {
+        timeout: Duration::from_secs(5),
+        retry: Duration::from_millis(10),
+    };
+}
+
+fn watch_first_frame(
+    deadline: WatchDeadline,
+    waiting: &mpsc::Receiver<()>,
+    quit: impl Fn(),
+) -> bool {
+    match waiting.recv_timeout(deadline.timeout) {
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => false,
+        Err(RecvTimeoutError::Timeout) => loop {
+            quit();
+            match waiting.recv_timeout(deadline.retry) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => return true,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        },
+    }
+}
 
 struct Grab {
     pipewire: &'static PipeWire,
@@ -212,11 +300,140 @@ unsafe fn run_stream(
             (pipewire.stream_destroy)(stream);
             return Err(format!("pw_stream_connect failed ({connected})"));
         }
+        if let Some(outcome) = grab.result.take() {
+            (pipewire.stream_destroy)(stream);
+            return outcome;
+        }
+        let entered = match enter_loop((pipewire.main_loop_get_loop)(main_loop)) {
+            Ok(entered) => entered,
+            Err(error) => {
+                (pipewire.stream_destroy)(stream);
+                return Err(error);
+            }
+        };
+        let (stop, waiting) = mpsc::channel::<()>();
+        let quit = pipewire.main_loop_quit;
+        let loop_address = main_loop as usize;
+        let watchdog = match std::thread::Builder::new()
+            .name("pw-first-frame".into())
+            .spawn(move || {
+                watch_first_frame(WatchDeadline::FIRST_FRAME, &waiting, || {
+                    // SAFETY: this thread is joined before `pw_main_loop_destroy`
+                    // runs, and pipewire queues the stop onto its own loop.
+                    unsafe { quit(loop_address as *mut PwMainLoop) };
+                })
+            }) {
+            Ok(watchdog) => watchdog,
+            Err(error) => {
+                drop(entered);
+                (pipewire.stream_destroy)(stream);
+                return Err(format!("PipeWire first-frame watchdog: {error}"));
+            }
+        };
         (pipewire.main_loop_run)(main_loop);
+        drop(stop);
+        let joined = watchdog.join();
+        drop(entered);
         (pipewire.stream_destroy)(stream);
         drop(hook);
-        grab.result
-            .take()
-            .unwrap_or_else(|| Err("PipeWire stream ended before producing a frame".to_owned()))
+        let timed_out = joined.map_err(|_| "PipeWire first-frame watchdog panicked".to_owned())?;
+        grab.result.take().unwrap_or_else(|| {
+            if timed_out {
+                Err(format!(
+                    "PipeWire produced no frame within {}s (capture timeout)",
+                    WatchDeadline::FIRST_FRAME.timeout.as_secs()
+                ))
+            } else {
+                Err("PipeWire stream ended before producing a frame".to_owned())
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "stream_fake_tests.rs"]
+mod stream_fake_tests;
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::{watch_first_frame, WatchDeadline};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    #[test]
+    fn a_stream_that_finishes_before_the_deadline_never_quits_the_loop() {
+        let (stop, waiting) = mpsc::channel::<()>();
+        drop(stop);
+        let quits = AtomicUsize::new(0);
+
+        let deadline = WatchDeadline {
+            timeout: Duration::from_secs(5),
+            retry: Duration::from_millis(5),
+        };
+        let timed_out = watch_first_frame(deadline, &waiting, || {
+            quits.fetch_add(1, Ordering::SeqCst);
+        });
+
+        assert!(!timed_out, "a finished stream is not a timeout");
+        assert_eq!(quits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_quit_lost_before_the_loop_runs_is_retried_until_the_loop_stops() {
+        let (stop, waiting) = mpsc::channel::<()>();
+        let stop = Mutex::new(Some(stop));
+        let quits = AtomicUsize::new(0);
+
+        let deadline = WatchDeadline {
+            timeout: Duration::from_millis(20),
+            retry: Duration::from_millis(5),
+        };
+        let timed_out = watch_first_frame(deadline, &waiting, || {
+            // The first two quits are the ones libpipewire drops when the main
+            // loop has not marked itself running yet.
+            if quits.fetch_add(1, Ordering::SeqCst) == 2 {
+                drop(stop.lock().expect("test holds the sender").take());
+            }
+        });
+
+        assert!(timed_out, "no frame means a reported timeout");
+        assert_eq!(
+            quits.load(Ordering::SeqCst),
+            3,
+            "quits are retried until the loop actually stops"
+        );
+    }
+
+    #[test]
+    fn timeout_quit_finishes_when_loop_signals_stop() {
+        let (stop, waiting) = mpsc::channel::<()>();
+        let (quit, quit_seen) = mpsc::channel::<()>();
+        let (finished, result) = mpsc::channel::<bool>();
+        let watchdog = std::thread::spawn(move || {
+            let deadline = WatchDeadline {
+                timeout: Duration::from_millis(20),
+                retry: Duration::from_secs(5),
+            };
+            let timed_out = watch_first_frame(deadline, &waiting, || {
+                quit.send(()).expect("test receives the quit event");
+            });
+            finished
+                .send(timed_out)
+                .expect("test receives the watchdog result");
+        });
+
+        quit_seen
+            .recv_timeout(Duration::from_secs(2))
+            .expect("deadline must trigger loop termination");
+        drop(stop);
+        assert!(result
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watchdog must stop after loop termination"));
+        watchdog.join().expect("watchdog thread must join");
+        assert!(matches!(
+            quit_seen.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 }
