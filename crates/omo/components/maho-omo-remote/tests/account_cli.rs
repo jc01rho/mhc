@@ -986,14 +986,41 @@ async fn devices_exit_codes_are_the_integers_the_desktop_reads() {
         dir.path(),
         &dir.path().join("pins"),
     );
-    h.answer(
-        200,
-        json!({ "devices": [device_row("dev_this", json!({ "current": true }))] }),
-    );
+    let listing = || json!({ "devices": [device_row("dev_this", json!({ "current": true }))] });
+    h.answer(200, listing());
     assert_eq!(
         h.run(&["devices", "revoke", "dev_missing"], None).await.0,
         1
     );
+    h.answer(200, listing());
     assert_eq!(h.run(&["devices", "revoke", "dev_this"], None).await.0, 2);
-    assert_eq!(h.run(&["devices", "revoke"], None).await.0, 2);
+    assert_eq!(
+        h.run(&["devices", "revoke"], None).await.0,
+        2,
+        "an invalid shape answers without a request"
+    );
+}
+#[tokio::test]
+async fn devices_answers_a_rate_limited_refresh_without_sending_a_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(Some(credential("dev_this", 1_000, "rt-stale")));
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    h.deps.refresh_token = Arc::new(|_, _| Box::pin(async { RefreshOutcome::RateLimited }));
+    let (code, out, err) = h.run(&["devices"], None).await;
+    assert_eq!(
+        code, 1,
+        "a rate-limited refresh leaves the sign-in in place"
+    );
+    assert!(out.is_empty());
+    assert!(!err.is_empty(), "the failure is reported: {err:?}");
+    assert!(h.requests().is_empty(), "no token means no request");
+    assert_eq!(
+        store.current().and_then(|c| c.refresh_state),
+        None,
+        "a rate-limited refresh restores the credential it journaled"
+    );
 }

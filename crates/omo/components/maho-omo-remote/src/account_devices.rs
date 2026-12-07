@@ -48,6 +48,12 @@ impl std::fmt::Debug for AccountRequest {
 pub type AccountRequestFn =
     Arc<dyn Fn(AccountRequest) -> BoxFuture<'static, Result<(u16, Value), String>> + Send + Sync>;
 
+/// The account API's base plus one route. The base is trimmed once when the helper is built, so a
+/// configured `https://host/` and a route `/v1/devices` never meet as `https://host//v1/devices`.
+fn account_url(api: &str, path: &str) -> String {
+    format!("{}{path}", api.trim_end_matches('/'))
+}
+
 /// The account API over HTTPS: redirects refused (the bearer token must not follow one), a 30 s
 /// bound per request, and no I/O at all in a local-only process. The client is built once per
 /// helper, so one `devices revoke` (GET, DELETE, GET) reuses its pool and TLS session.
@@ -76,7 +82,7 @@ pub fn reqwest_account_request(api: impl Into<String>) -> AccountRequestFn {
             let client = client.as_ref().map_err(|error| error.clone())?;
             let method = reqwest::Method::from_bytes(request.method.as_bytes())
                 .map_err(|error| error.to_string())?;
-            let mut builder = client.request(method, format!("{api}{}", request.path));
+            let mut builder = client.request(method, account_url(&api, &request.path));
             for (name, value) in sync_request_headers(&request.access_token) {
                 builder = builder.header(name, value);
             }
@@ -173,10 +179,11 @@ fn optional_bool(object: &Map<String, Value>, field: &str) -> Result<Option<bool
 impl ListedDevice {
     fn parse(row: &Value) -> Result<Self, DevicesFailure> {
         let object = row.as_object().ok_or_else(unexpected)?;
-        // `revokedAt` is required but nullable: a row that omits it is not this schema.
+        // `revokedAt` is required but nullable, as in upstream's `timestamp.nullable()`: an empty
+        // string is a value zod accepts, so it reads as a revoked row rather than failing the list.
         let revoked_at = match object.get("revokedAt") {
             Some(Value::Null) => None,
-            Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+            Some(Value::String(text)) => Some(text.clone()),
             _ => return Err(unexpected()),
         };
         Ok(Self {
@@ -245,7 +252,10 @@ async fn access(deps: &AccountCommandDependencies) -> Result<Credentials, Device
 
 fn refusal(what: &str, status: u16, body: &Value) -> String {
     match body["error"]["code"].as_str() {
-        Some(code) => format!("omo account devices: {what} was refused ({code}, {status})"),
+        Some(code) => format!(
+            "omo account devices: {what} was refused ({}, {status})",
+            display_safe(code)
+        ),
         None => format!("omo account devices: {what} was refused ({status})"),
     }
 }
@@ -263,7 +273,7 @@ async fn live_devices(
         access_token: current.access_token,
     })
     .await
-    .map_err(DevicesFailure::Message)?;
+    .map_err(|error| DevicesFailure::Message(display_safe(&error)))?;
     if !(200..300).contains(&status) {
         return Err(DevicesFailure::Message(refusal(
             "the device list",
@@ -323,7 +333,7 @@ async fn revoke(deps: &AccountCommandDependencies, id: &str) -> Result<i32, Devi
         access_token: current.access_token,
     })
     .await
-    .map_err(DevicesFailure::Message)?;
+    .map_err(|error| DevicesFailure::Message(display_safe(&error)))?;
     // Another caller revoked it between the list and the delete: the account answers 404 for a
     // device it no longer has.
     if !(200..300).contains(&status) && status != 404 {
@@ -386,5 +396,105 @@ pub async fn run_devices_verb(
             AccountExit::Uncertain,
         )),
         Err(DevicesFailure::Message(message)) => session_failure(deps, &message).await,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_url_joins_a_trailing_slash_base_once() {
+        assert_eq!(
+            account_url("https://api.omo.dev", "/v1/devices"),
+            "https://api.omo.dev/v1/devices"
+        );
+        assert_eq!(
+            account_url("https://api.omo.dev/", "/v1/devices"),
+            "https://api.omo.dev/v1/devices"
+        );
+        assert_eq!(
+            account_url("https://api.omo.dev", "/v1/devices/a%2Fb"),
+            "https://api.omo.dev/v1/devices/a%2Fb"
+        );
+    }
+
+    #[test]
+    fn encode_uri_component_keeps_an_id_on_its_own_route() {
+        assert_eq!(encode_uri_component("dev-1_A.b~c"), "dev-1_A.b~c");
+        assert_eq!(encode_uri_component("a/b?c#d"), "a%2Fb%3Fc%23d");
+        assert_eq!(encode_uri_component("dev 1"), "dev%201");
+    }
+
+    #[test]
+    fn the_view_keeps_upstream_field_order_and_defaults_current_false() {
+        let device = ListedDevice::parse(&json!({
+            "id": "dev_1",
+            "name": "device dev_1",
+            "revokedAt": Value::Null,
+        }))
+        .expect("a minimal row");
+        assert_eq!(
+            device.view(),
+            json!({ "id": "dev_1", "name": "device dev_1", "current": false })
+        );
+    }
+
+    #[test]
+    fn an_empty_revoked_at_is_a_revoked_row_not_a_broken_list() {
+        let device = ListedDevice::parse(&json!({
+            "id": "dev_1",
+            "name": "device dev_1",
+            "revokedAt": "",
+        }))
+        .expect("upstream's nullable timestamp accepts an empty string");
+        assert_eq!(device.revoked_at.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_row_missing_revoked_at_is_not_this_schema() {
+        let parsed = ListedDevice::parse(&json!({ "id": "dev_1", "name": "device dev_1" }));
+        assert!(matches!(parsed, Err(DevicesFailure::Message(_))));
+    }
+
+    #[test]
+    fn an_empty_optional_label_reads_as_absent() {
+        let device = ListedDevice::parse(&json!({
+            "id": "dev_1",
+            "name": "device dev_1",
+            "kind": "",
+            "platform": "",
+            "lastSeenAt": "",
+            "revokedAt": Value::Null,
+        }))
+        .expect("an empty label is not a row failure");
+        assert_eq!(device.kind, None);
+        assert_eq!(device.platform, None);
+        assert_eq!(device.last_seen_at, None);
+    }
+
+    #[test]
+    fn the_refusal_escapes_the_code_the_service_sent() {
+        let line = refusal(
+            "the revoke",
+            403,
+            &json!({ "error": { "code": "bad\u{1b}[2J" } }),
+        );
+        assert!(line.contains("bad"), "{line}");
+        assert!(
+            !line.contains('\u{1b}'),
+            "a control character never reaches a terminal: {line}"
+        );
+    }
+
+    #[test]
+    fn the_request_debug_redacts_the_bearer_token() {
+        let request = AccountRequest {
+            method: "GET",
+            path: "/v1/devices".into(),
+            access_token: "at-secret".into(),
+        };
+        let printed = format!("{request:?}");
+        assert!(!printed.contains("at-secret"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
     }
 }
