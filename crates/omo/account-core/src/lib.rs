@@ -14,6 +14,7 @@ pub mod credential_owner;
 pub mod device_invite;
 pub mod device_invite_refusal;
 pub mod device_name;
+pub mod keychain_helper;
 pub mod listed_device;
 pub mod live_device;
 pub mod machine_digest;
