@@ -1582,6 +1582,157 @@ async fn session_info_does_not_replace_the_previous_status_line() {
     assert!(rendered.contains("Session Info"));
 }
 
+struct DoctorCommandProbe(tokio::sync::mpsc::UnboundedSender<String>);
+
+impl maho_ext_api::Extension for DoctorCommandProbe {
+    fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
+        let events = self.0.clone();
+        api.register_command(
+            "doctor",
+            None,
+            None,
+            std::sync::Arc::new(move |args, _| {
+                let events = events.clone();
+                let args = args.to_owned();
+                Box::pin(async move {
+                    events.send(args).expect("doctor event receiver");
+                    Ok(())
+                })
+            }),
+        );
+    }
+}
+
+#[tokio::test]
+async fn doctor_delivers_existing_extension_commands_and_arguments() {
+    use maho_tui::tui::Component;
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::from_static(
+            vec![Box::new(DoctorCommandProbe(events))],
+            session.extension_context(mode.extension_ui.clone()),
+        ))
+        .await;
+    let (invocations, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.subscribe(std::sync::Arc::new(move |event| {
+        if let maho_ext_api::AgentSessionEvent::CommandInvocation { command } = event {
+            invocations
+                .send(command.clone())
+                .expect("invocation receiver");
+        }
+    }));
+    for (command, expected) in [
+        ("/doctor", ""),
+        ("/doctor --json", "--json"),
+        ("/doctor --fix", "--fix"),
+    ] {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mode.submit(command, Default::default()),
+        )
+        .await
+        .expect("doctor command deadline")
+        .expect("doctor command");
+        let args = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
+            .await
+            .expect("doctor event deadline")
+            .expect("doctor event");
+        assert_eq!(args, expected);
+        let invocation = tokio::time::timeout(std::time::Duration::from_secs(5), observed.recv())
+            .await
+            .expect("invocation deadline")
+            .expect("command invocation");
+        assert_eq!(invocation["name"], "doctor");
+        assert_eq!(invocation["source"], "extension");
+    }
+    let available = session
+        .model_registry()
+        .get_available()
+        .into_iter()
+        .map(|model| format!("{}/{}", model.provider, model.id))
+        .collect::<Vec<_>>();
+    let report = maho_doctor::build_report(
+        std::path::Path::new(&session.cwd()),
+        &maho_config::process_env(),
+        Some(&available),
+    );
+    mode.submit("/doctor-config", Default::default())
+        .await
+        .expect("configuration doctor");
+    let rendered = mode.render(240).join("\n");
+    for line in report.lines.iter().filter(|line| !line.trim().is_empty()) {
+        assert!(rendered.contains(line.trim()), "{rendered}");
+    }
+    assert!(matches!(
+        received.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn doctor_and_doctor_config_render_the_shared_report_without_an_extension() {
+    use maho_tui::tui::Component;
+    for command in ["/doctor", "/doctor-config"] {
+        let (mut mode, _directory, session) =
+            native_mode_with_session_and_provider_retaining_session(
+                None,
+                |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+                "faux",
+                "faux-1",
+                false,
+            );
+        let available = session
+            .model_registry()
+            .get_available()
+            .into_iter()
+            .map(|model| format!("{}/{}", model.provider, model.id))
+            .collect::<Vec<_>>();
+        let report = maho_doctor::build_report(
+            std::path::Path::new(&session.cwd()),
+            &maho_config::process_env(),
+            Some(&available),
+        );
+        assert_eq!(
+            mode.submit(command, Default::default())
+                .await
+                .expect("doctor"),
+            maho_core::agent_session::PromptDisposition::Handled
+        );
+        let rendered = mode.render(240).join("\n");
+        for line in report.lines.iter().filter(|line| !line.trim().is_empty()) {
+            assert!(rendered.contains(line.trim()), "{command}: {rendered}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_host_refuses_local_doctor_reports() {
+    use maho_tui::tui::Component;
+    let (mut mode, entered, _polls, _directory) = never_ready_mode();
+    let report =
+        maho_doctor::build_report(std::path::Path::new("."), &maho_config::process_env(), None);
+    for command in ["/doctor", "/doctor-config"] {
+        let before = mode.render(160).join("\n");
+        assert_eq!(
+            mode.submit(command, Default::default())
+                .await
+                .expect("doctor refusal"),
+            maho_core::agent_session::PromptDisposition::Handled
+        );
+        let after = mode.render(160).join("\n");
+        assert_ne!(after, before);
+        assert!(!after.contains(report.lines.last().expect("model diagnostic").as_str()));
+        assert!(!entered.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
 #[tokio::test]
 async fn reload_reports_the_upstream_resource_message() {
     use maho_tui::tui::Component;
