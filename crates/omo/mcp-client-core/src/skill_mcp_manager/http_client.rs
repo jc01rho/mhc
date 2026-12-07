@@ -34,12 +34,6 @@ pub async fn create_http_client(
     .map_err(|e| e.to_string())?;
     let logger = Arc::new(Mutex::new(logger));
     let skill_sse = config["type"] == "sse";
-    let client = if skill_sse {
-        McpClient::materialize_sse(&info.server_name, &spec, logger.clone()).await
-    } else {
-        McpClient::materialize(&info.server_name, &spec, logger.clone()).await
-    }
-    .map_err(|e| e.to_string())?;
     let mut auth = None;
     if config.get("oauth").is_some() {
         use maho_ext_mcp::auth::{
@@ -91,17 +85,27 @@ pub async fn create_http_client(
             }
         };
         if authorized {
-            client.set_auth(refresh.clone()).await;
             auth = Some(refresh);
         }
     }
-    let spawn = || async { Ok::<_, maho_ext_mcp::errors::McpError>(client.clone()) };
+    // Only the legacy fallback needs this client; a modern negotiation builds its own transport.
+    let spawn = || async {
+        let client = if skill_sse {
+            McpClient::materialize_sse(&info.server_name, &spec, logger.clone()).await
+        } else {
+            McpClient::materialize(&info.server_name, &spec, logger.clone()).await
+        }?;
+        if let Some(refresh) = &auth {
+            client.set_auth(refresh.clone()).await;
+        }
+        Ok::<_, maho_ext_mcp::errors::McpError>(client)
+    };
     super::protocol_transport::materialize(
         maho_ext_mcp::modern::dispatch::NegotiationInputs {
             spec: &spec,
             skill_sse,
-            logger,
-            auth,
+            logger: logger.clone(),
+            auth: auth.clone(),
             ui: None,
             readiness: None,
             elicitation_enabled: false,

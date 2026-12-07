@@ -54,8 +54,24 @@ pub async fn disconnect_all(state: &SharedState, policy: &EnvironmentGrantPolicy
     state.lock().await.disposed = false;
 }
 pub async fn force_reconnect(state: &SharedState, client_key: &str) -> bool {
+    force_reconnect_when(state, client_key, |_| true)
+        .await
+        .unwrap_or(false)
+}
+
+/// Like [`force_reconnect`], but only while `still_current` holds for the locked state; the check
+/// and the removal share one critical section so a stale caller cannot evict a newer client.
+/// Returns `None` when the check failed and nothing was removed.
+pub async fn force_reconnect_when(
+    state: &SharedState,
+    client_key: &str,
+    still_current: impl FnOnce(&super::types::SkillMcpManagerState) -> bool,
+) -> Option<bool> {
     let clients = {
         let mut state = state.lock().await;
+        if !still_current(&state) {
+            return None;
+        }
         let keys: Vec<_> = state
             .clients
             .keys()
@@ -72,7 +88,7 @@ pub async fn force_reconnect(state: &SharedState, client_key: &str) -> bool {
     for managed in clients {
         close(managed.client).await;
     }
-    closed
+    Some(closed)
 }
 pub fn start_cleanup_timer(state: &SharedState) -> tokio::task::JoinHandle<()> {
     let weak = Arc::downgrade(state);

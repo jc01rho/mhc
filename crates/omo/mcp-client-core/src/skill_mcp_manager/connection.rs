@@ -417,7 +417,22 @@ impl maho_ext_mcp::auth::challenge::McpAuthChallengeHandler for SkillStepUp {
                     "MCP policy disposed",
                 )
             })?;
-            super::cleanup::force_reconnect(&state, &key).await;
+            let session = info.session_id.clone();
+            let generation = (reconnect.shutdown, reconnect.disconnect);
+            let current = super::cleanup::force_reconnect_when(&state, &key, |locked| {
+                !locked.disposed
+                    && (
+                        locked.shutdown_generation,
+                        *locked.disconnected_sessions.get(&session).unwrap_or(&0),
+                    ) == generation
+            })
+            .await;
+            if current.is_none() {
+                return Err(maho_ext_mcp::errors::McpError::new(
+                    maho_ext_mcp::errors::McpErrorKind::Connect,
+                    "Session disconnected before MCP reauthorization completed.",
+                ));
+            }
             let reconnect: futures::future::BoxFuture<'_, super::Result<Arc<McpClient>>> =
                 Box::pin(get_or_create_client_inner(
                     &state,
