@@ -15,6 +15,7 @@ aws-lc-rs = "=1.18.1"
 base64.workspace = true
 chrono = { workspace = true, features = ["default"] }
 dirs.workspace = true
+futures.workspace = true
 getrandom = "=0.4.2"
 maho-service-endpoints = { path = "../../maho-service-endpoints" }
 maho-team-core.workspace = true
