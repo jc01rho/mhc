@@ -8,7 +8,7 @@ use crate::types::TextEdit;
 use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Outcome of [`apply_workspace_edit`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -29,6 +29,12 @@ const MAX_SYMLINK_DEPTH: usize = 32;
 /// can actually name is refused; a longer one names nothing anywhere and is rejected before its
 /// components are walked, which also bounds that walk.
 const MAX_TARGET_PATH_BYTES: usize = 32 * 1024;
+
+/// Deepest directory nesting [`moved_links_stay_inside`] walks below a moved directory.
+const MAX_MOVE_SCAN_DEPTH: usize = 64;
+
+/// Most entries (files, directories and links together) it visits in one moved directory.
+const MAX_MOVE_SCAN_ENTRIES: usize = 20_000;
 
 /// Byte index of UTF-16 column `column` in `line` (clamped to the line end).
 fn utf16_byte_index(line: &str, column: u32) -> usize {
@@ -234,6 +240,36 @@ fn within_roots(path: &Path, roots: &[PathBuf]) -> bool {
     entry.is_some() && canonical_target(path).is_some_and(|target| inside_any(&target, roots))
 }
 
+/// Where the relative symlink text `link` leads when it is read from `dir`, a path without symlinks
+/// (a canonical path plus names that do not exist yet).
+///
+/// Leading `..` components are applied to `dir` as text. That is exact because `dir` has no symlink
+/// to step through, and it works while the directories a move is about to create are still missing.
+/// The rest is resolved against the filesystem by [`canonical_target`], which fails closed on a `..`
+/// that follows a missing component.
+fn resolve_link_from(dir: &Path, link: &Path) -> Option<PathBuf> {
+    let mut base = dir.to_path_buf();
+    let mut rest = PathBuf::new();
+    let mut leading = true;
+    for component in link.components() {
+        if leading && component == Component::CurDir {
+            continue;
+        }
+        if leading && component == Component::ParentDir {
+            if !base.pop() {
+                return None;
+            }
+            continue;
+        }
+        leading = false;
+        rest.push(component.as_os_str());
+    }
+    if rest.as_os_str().is_empty() {
+        return canonical_target(&base);
+    }
+    canonical_target(&base.join(rest))
+}
+
 /// Where `new` resolves once `old` has been moved onto it.
 ///
 /// A relative symlink is resolved against the directory that contains it, so moving the link
@@ -247,19 +283,149 @@ fn resolution_after_rename(old: &Path, new: &Path) -> Option<PathBuf> {
     if link.is_absolute() {
         return canonical_target(&link);
     }
-    canonical_target(&canonical_target(new.parent()?)?.join(link))
+    resolve_link_from(&canonical_target(new.parent()?)?, &link)
 }
 
-/// Whether a rename keeps every resolution inside `roots` (no roots = no restriction).
+/// Whether every relative symlink under the directory `old` still resolves inside `roots` once the
+/// directory has been moved to `new`.
+///
+/// A relative link is read from the directory that holds it, so moving a directory re-resolves each
+/// link inside it that climbs out of the directory; a link that stays inside keeps its meaning, and
+/// an absolute link never depended on where the directory was. The walk does not follow symlinks,
+/// and a tree deeper or larger than the limits is refused rather than trusted.
+fn moved_links_stay_inside(
+    old: &Path,
+    new: &Path,
+    roots: &[PathBuf],
+    max_depth: usize,
+    max_entries: usize,
+) -> bool {
+    let Some(moved_root) = entry_location(new) else {
+        return false;
+    };
+    // Each directory below `old`, the same directory once moved, and its depth.
+    let mut pending = vec![(old.to_path_buf(), moved_root, 0usize)];
+    let mut visited = 0usize;
+    while let Some((dir, moved_dir, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries {
+            visited += 1;
+            if visited > max_entries {
+                return false;
+            }
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Ok(kind) = entry.file_type() else {
+                return false;
+            };
+            if kind.is_symlink() {
+                let Ok(link) = std::fs::read_link(entry.path()) else {
+                    return false;
+                };
+                if link.is_absolute() {
+                    continue;
+                }
+                let stays = resolve_link_from(&moved_dir, &link)
+                    .is_some_and(|target| inside_any(&target, roots));
+                if !stays {
+                    return false;
+                }
+            } else if kind.is_dir() {
+                if depth >= max_depth {
+                    return false;
+                }
+                pending.push((entry.path(), moved_dir.join(entry.file_name()), depth + 1));
+            }
+        }
+    }
+    true
+}
+
+/// Whether a rename keeps everything it can re-resolve inside `roots` (no roots = no restriction):
+/// the destination entry itself, where a moved symlink leads, and every relative link inside a
+/// moved directory.
 fn rename_stays_inside(old: &Path, new: &Path, roots: &[PathBuf]) -> bool {
     if roots.is_empty() {
         return true;
     }
-    resolution_after_rename(old, new).is_some_and(|target| inside_any(&target, roots))
+    let lands_inside = entry_location(new).is_some_and(|entry| inside_any(&entry, roots));
+    if !lands_inside {
+        return false;
+    }
+    let leads_inside =
+        resolution_after_rename(old, new).is_some_and(|target| inside_any(&target, roots));
+    if !leads_inside {
+        return false;
+    }
+    let moves_directory =
+        std::fs::symlink_metadata(old).is_ok_and(|meta| meta.file_type().is_dir());
+    !moves_directory
+        || moved_links_stay_inside(old, new, roots, MAX_MOVE_SCAN_DEPTH, MAX_MOVE_SCAN_ENTRIES)
 }
 
 fn outside_workspace(path: &Path) -> String {
     format!("{}: outside the authorized workspace", path.display())
+}
+
+/// The refusal for a rename that [`rename_stays_inside`] rejected.
+fn rename_escape(new: &Path) -> String {
+    format!(
+        "{}: outside the authorized workspace once renamed (a symlink would leave it, or the directory is too large to check)",
+        new.display()
+    )
+}
+
+/// The entries of `documentChanges`; none when it is absent or not an array.
+fn document_changes(edit: &Value) -> impl Iterator<Item = &Value> {
+    edit.get("documentChanges")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+fn change_uri<'a>(change: &'a Value, key: &str) -> Option<&'a str> {
+    change.get(key).and_then(Value::as_str)
+}
+
+fn text_document_uri(change: &Value) -> Option<&str> {
+    change
+        .get("textDocument")
+        .and_then(|doc| change_uri(doc, "uri"))
+}
+
+/// The URI string a create, delete or rename entry carries under `key`; empty when it has none.
+/// The containment pass and the mutation pass both read URIs through this, so they cannot disagree
+/// about an entry.
+fn uri_field(change: &Value, key: &str) -> String {
+    change_uri(change, key).unwrap_or_default().to_owned()
+}
+
+/// One error per `documentChanges` entry that lacks a URI string its kind needs. A missing URI reads
+/// as an empty one, which is not a path either pass can reason about, so such an entry is rejected
+/// before either pass acts on it.
+fn missing_uris(edit: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (index, change) in document_changes(edit).enumerate() {
+        let missing = match change.get("kind").and_then(Value::as_str) {
+            None => text_document_uri(change)
+                .is_none()
+                .then_some("textDocument.uri"),
+            Some("create") | Some("delete") => change_uri(change, "uri").is_none().then_some("uri"),
+            Some("rename") => ["oldUri", "newUri"]
+                .into_iter()
+                .find(|key| change_uri(change, key).is_none()),
+            Some(_) => None,
+        };
+        if let Some(field) = missing {
+            errors.push(format!(
+                "documentChanges[{index}]: missing the string field `{field}`"
+            ));
+        }
+    }
+    errors
 }
 
 /// Every path a `WorkspaceEdit` would touch that does not stay inside `roots`, so containment is
@@ -273,29 +439,18 @@ fn unauthorized(edit: &Value, roots: &[PathBuf]) -> Vec<String> {
     if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
         touched.extend(changes.keys().map(|uri| uri_to_path(uri)));
     }
-    for change in edit
-        .get("documentChanges")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let field = |key: &str| change.get(key).and_then(Value::as_str).map(uri_to_path);
+    for change in document_changes(edit) {
         match change.get("kind").and_then(Value::as_str) {
-            None => {
-                let uri = change
-                    .get("textDocument")
-                    .and_then(|doc| doc.get("uri"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                touched.push(uri_to_path(uri));
+            None => touched.push(uri_to_path(text_document_uri(change).unwrap_or_default())),
+            Some("create") | Some("delete") => {
+                touched.push(uri_to_path(&uri_field(change, "uri")));
             }
-            Some("create") | Some("delete") => touched.extend(field("uri")),
             Some("rename") => {
-                if let (Some(old), Some(new)) = (field("oldUri"), field("newUri")) {
-                    touched.push(old.clone());
-                    touched.push(new.clone());
-                    renames.push((old, new));
-                }
+                let old = uri_to_path(&uri_field(change, "oldUri"));
+                let new = uri_to_path(&uri_field(change, "newUri"));
+                touched.push(old.clone());
+                touched.push(new.clone());
+                renames.push((old, new));
             }
             Some(_) => {}
         }
@@ -308,7 +463,7 @@ fn unauthorized(edit: &Value, roots: &[PathBuf]) -> Vec<String> {
     }
     for (old, new) in &renames {
         if !rename_stays_inside(old, new, roots) {
-            outside.push(outside_workspace(new));
+            outside.push(rename_escape(new));
         }
     }
     outside.dedup();
@@ -317,11 +472,14 @@ fn unauthorized(edit: &Value, roots: &[PathBuf]) -> Vec<String> {
 
 /// Applies `changes` and `documentChanges` (text edits, create, rename, delete).
 ///
-/// When `roots` is non-empty every touched path must resolve inside one of them, so a
-/// server-supplied edit cannot reach outside the authorized workspace. Containment is checked for
-/// the whole edit first (a rejected edit mutates nothing) and again immediately before each
-/// mutation, because an earlier operation in the same edit can move a symlink that a later one
-/// writes through.
+/// An entry that lacks a URI its kind needs is refused before anything on disk changes. When
+/// `roots` is non-empty every touched path must also resolve inside one of them, so a
+/// server-supplied edit cannot reach outside the authorized workspace, and a rename must keep the
+/// relative symlinks of a moved directory inside them. That first pass covers the whole edit as the
+/// disk is before it runs, which is what makes a refusal change nothing. Containment is checked
+/// again immediately before each mutation, because an earlier operation in the same edit can move
+/// a symlink that a later one writes through; that second check is a backstop and cannot undo
+/// operations that already ran.
 pub fn apply_workspace_edit(edit: &Value, roots: &[PathBuf]) -> ApplyResult {
     if edit.is_null() {
         return ApplyResult {
@@ -334,10 +492,13 @@ pub fn apply_workspace_edit(edit: &Value, roots: &[PathBuf]) -> ApplyResult {
         success: true,
         ..ApplyResult::default()
     };
-    let outside = unauthorized(edit, roots);
-    if !outside.is_empty() {
+    let mut rejected = missing_uris(edit);
+    if rejected.is_empty() {
+        rejected = unauthorized(edit, roots);
+    }
+    if !rejected.is_empty() {
         result.success = false;
-        result.errors = outside;
+        result.errors = rejected;
         return result;
     }
     let record =
@@ -369,27 +530,11 @@ pub fn apply_workspace_edit(edit: &Value, roots: &[PathBuf]) -> ApplyResult {
             record(path, outcome, &mut result);
         }
     }
-    for change in edit
-        .get("documentChanges")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let uri_of = |key: &str| {
-            change
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
+    for change in document_changes(edit) {
+        let uri_of = |key: &str| uri_field(change, key);
         match change.get("kind").and_then(Value::as_str) {
             None => {
-                let uri = change
-                    .get("textDocument")
-                    .and_then(|doc| doc.get("uri"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let path = uri_to_path(uri);
+                let path = uri_to_path(text_document_uri(change).unwrap_or_default());
                 if refuse_outside(&path, &mut result) {
                     continue;
                 }
@@ -429,12 +574,12 @@ pub fn apply_workspace_edit(edit: &Value, roots: &[PathBuf]) -> ApplyResult {
                     uri_to_path(&uri_of("oldUri")),
                     uri_to_path(&uri_of("newUri")),
                 );
-                if refuse_outside(&old, &mut result) {
+                if refuse_outside(&old, &mut result) || refuse_outside(&new, &mut result) {
                     continue;
                 }
                 if !rename_stays_inside(&old, &new, roots) {
                     result.success = false;
-                    result.errors.push(outside_workspace(&new));
+                    result.errors.push(rename_escape(&new));
                     continue;
                 }
                 let options = change.get("options");
@@ -954,5 +1099,246 @@ mod tests {
             std::fs::read_to_string(root.path().join("a/shared.txt")).expect("a"),
             "a-side"
         );
+    }
+
+    /// `<sandbox>/work` is the authorized root; `<sandbox>` itself is not.
+    #[cfg(unix)]
+    fn sandbox_with_root() -> (tempfile::TempDir, PathBuf) {
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let root = sandbox.path().join("work");
+        std::fs::create_dir_all(&root).expect("root");
+        (sandbox, root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_symlink_must_land_inside_the_roots_whatever_it_points_at() {
+        let (sandbox, root) = sandbox_with_root();
+        let elsewhere = sandbox.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        let target = root.join("target.txt");
+        std::fs::write(&target, "t").expect("target");
+        let absolute = root.join("absolute");
+        std::os::unix::fs::symlink(&target, &absolute).expect("absolute link");
+        // Read from `work/` or from `elsewhere/`, this reaches `work/target.txt`.
+        let relative = root.join("relative");
+        std::os::unix::fs::symlink("../work/target.txt", &relative).expect("relative link");
+        let roots = vec![root.clone()];
+        for link in [&absolute, &relative] {
+            assert!(
+                !rename_stays_inside(link, &elsewhere.join("moved"), &roots),
+                "{} must not leave the roots although its target stays inside",
+                link.display()
+            );
+            assert!(
+                rename_stays_inside(link, &root.join("moved"), &roots),
+                "{} may move within the roots",
+                link.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moving_a_directory_must_not_redirect_its_relative_symlinks_outside_the_roots() {
+        let (sandbox, root) = sandbox_with_root();
+        // `work/x` is inside the roots, `<sandbox>/x` is not.
+        std::fs::create_dir_all(root.join("x")).expect("inside x");
+        std::fs::create_dir_all(sandbox.path().join("x")).expect("outside x");
+        let top = root.join("deep/sub");
+        std::fs::create_dir_all(&top).expect("top tree");
+        std::os::unix::fs::symlink("../../x", top.join("esc")).expect("top link");
+        let nested = root.join("deep2/sub");
+        std::fs::create_dir_all(nested.join("inner")).expect("nested tree");
+        std::os::unix::fs::symlink("../../../x", nested.join("inner/esc")).expect("nested link");
+        let roots = vec![root.clone()];
+        for (tree, moved_up, renamed) in [
+            (&top, root.join("sub"), root.join("deep/renamed")),
+            (&nested, root.join("sub2"), root.join("deep2/renamed")),
+        ] {
+            // One level up the link climbs past `work/` and reaches `<sandbox>/x`.
+            assert!(!rename_stays_inside(tree, &moved_up, &roots));
+            // Renamed in place it keeps reaching `work/x`.
+            assert!(rename_stays_inside(tree, &renamed, &roots));
+            let edit_value = json!({"documentChanges": [
+                {"kind": "rename", "oldUri": path_to_uri(tree), "newUri": path_to_uri(&moved_up)},
+            ]});
+            let result = apply_workspace_edit(&edit_value, &roots);
+            assert!(!result.success, "{result:?}");
+            assert!(
+                result
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("outside the authorized workspace")),
+                "{result:?}"
+            );
+            assert!(
+                tree.is_dir(),
+                "a refused move leaves the directory where it is"
+            );
+            assert!(!moved_up.exists());
+        }
+    }
+
+    #[test]
+    fn the_scan_of_a_moved_directory_is_bounded_by_depth_and_entry_count() {
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let tree = sandbox.path().join("tree");
+        std::fs::create_dir_all(tree.join("a/b")).expect("tree");
+        for file in ["f1", "a/f2", "a/b/f3"] {
+            std::fs::write(tree.join(file), "").expect("file");
+        }
+        let moved = sandbox.path().join("moved");
+        let roots = vec![sandbox.path().to_path_buf()];
+        // Five entries (f1, a, a/f2, a/b, a/b/f3) and two directory levels below the top one.
+        assert!(moved_links_stay_inside(&tree, &moved, &roots, 2, 5));
+        assert!(
+            !moved_links_stay_inside(&tree, &moved, &roots, 1, 5),
+            "deeper than the limit"
+        );
+        assert!(
+            !moved_links_stay_inside(&tree, &moved, &roots, 2, 4),
+            "more entries than the limit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_multi_step_edit_leaves_the_disk_as_it_was() {
+        let (sandbox, root) = sandbox_with_root();
+        std::fs::create_dir_all(root.join("x")).expect("inside x");
+        let outside_x = sandbox.path().join("x");
+        std::fs::create_dir_all(&outside_x).expect("outside x");
+        let sub = root.join("deep/sub");
+        std::fs::create_dir_all(&sub).expect("sub");
+        // `esc` reaches `work/x` now and `<sandbox>/x` once `sub` has moved up a level.
+        std::os::unix::fs::symlink("../../x", sub.join("esc")).expect("esc");
+        let target = root.join("target.txt");
+        std::fs::write(&target, "t").expect("target");
+        let absolute = root.join("absolute");
+        std::os::unix::fs::symlink(&target, &absolute).expect("absolute link");
+        let note = root.join("note.txt");
+        std::fs::write(&note, "keep").expect("note");
+        // Before the directory moves `sub/esc/landed` does not exist and reads as inside the roots.
+        let landing = root.join("sub/esc/landed");
+        let edit_value = json!({"documentChanges": [
+            text_document_change(&note, (0, 0), (0, 4), "lost"),
+            {"kind": "rename", "oldUri": path_to_uri(&sub), "newUri": path_to_uri(&root.join("sub"))},
+            {"kind": "rename", "oldUri": path_to_uri(&absolute), "newUri": path_to_uri(&landing)},
+        ]});
+        let result = apply_workspace_edit(&edit_value, &[root.clone()]);
+        assert!(!result.success, "{result:?}");
+        assert!(result.files_modified.is_empty(), "{result:?}");
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|error| error.contains("outside the authorized workspace")),
+            "{result:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&note).expect("note"),
+            "keep",
+            "no step may run when a later one is refused"
+        );
+        assert!(
+            std::fs::symlink_metadata(sub.join("esc")).is_ok(),
+            "the directory must not move"
+        );
+        assert!(!root.join("sub").exists());
+        assert!(std::fs::symlink_metadata(&absolute).is_ok());
+        assert!(
+            !outside_x.join("landed").exists(),
+            "nothing may land outside the roots"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_whose_relative_symlinks_stay_inside_can_move_into_a_new_directory() {
+        let (_sandbox, root) = sandbox_with_root();
+        let pkg = root.join("a/pkg");
+        std::fs::create_dir_all(&pkg).expect("pkg");
+        std::fs::write(pkg.join("lib.txt"), "old").expect("lib");
+        // One link stays inside the directory, the other is read one level above it.
+        std::os::unix::fs::symlink("lib.txt", pkg.join("inner")).expect("inner link");
+        std::os::unix::fs::symlink("../shared.txt", pkg.join("outer")).expect("outer link");
+        let moved = root.join("b/pkg");
+        let edit_value = json!({"documentChanges": [
+            {"kind": "rename", "oldUri": path_to_uri(&pkg), "newUri": path_to_uri(&moved)},
+            text_document_change(&moved.join("lib.txt"), (0, 0), (0, 3), "new"),
+        ]});
+        let result = apply_workspace_edit(&edit_value, &[root.clone()]);
+        assert!(result.success, "{result:?}");
+        assert!(!pkg.exists());
+        assert_eq!(
+            std::fs::read_to_string(moved.join("lib.txt")).expect("lib"),
+            "new"
+        );
+        assert_eq!(
+            std::fs::read_link(moved.join("outer")).expect("outer"),
+            PathBuf::from("../shared.txt")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_symlink_can_move_into_a_directory_the_rename_will_create() {
+        let (_sandbox, root) = sandbox_with_root();
+        std::fs::create_dir_all(root.join("a")).expect("a");
+        let link = root.join("a/link");
+        std::os::unix::fs::symlink("../shared.txt", &link).expect("link");
+        let moved = root.join("b/c/link");
+        let roots = vec![root.clone()];
+        // Read from the not yet existing `work/b/c`, `../shared.txt` is `work/b/shared.txt`.
+        assert!(rename_stays_inside(&link, &moved, &roots));
+        let edit_value = json!({"documentChanges": [
+            {"kind": "rename", "oldUri": path_to_uri(&link), "newUri": path_to_uri(&moved)},
+        ]});
+        let result = apply_workspace_edit(&edit_value, &roots);
+        assert!(result.success, "{result:?}");
+        assert!(
+            std::fs::symlink_metadata(&moved)
+                .expect("moved")
+                .is_symlink()
+        );
+        assert!(std::fs::symlink_metadata(&link).is_err());
+    }
+
+    #[test]
+    fn a_document_change_without_its_uri_rejects_the_whole_edit_before_anything_runs() {
+        let dir = tempfile::tempdir().expect("dir");
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "keep").expect("note");
+        let other = path_to_uri(&dir.path().join("other.txt"));
+        let malformed = [
+            json!({"kind": "create"}),
+            json!({"kind": "create", "uri": 7}),
+            json!({"kind": "delete"}),
+            json!({"kind": "rename", "newUri": other}),
+            json!({"kind": "rename", "oldUri": other}),
+            json!({"textDocument": {"version": 1}, "edits": []}),
+        ];
+        for roots in [Vec::new(), vec![dir.path().to_path_buf()]] {
+            for entry in &malformed {
+                let edit_value = json!({"documentChanges": [
+                    text_document_change(&note, (0, 0), (0, 4), "lost"),
+                    entry,
+                ]});
+                let result = apply_workspace_edit(&edit_value, &roots);
+                assert!(!result.success, "{entry}: {result:?}");
+                assert!(result.files_modified.is_empty(), "{entry}: {result:?}");
+                assert_eq!(result.errors.len(), 1, "{entry}: {result:?}");
+                assert!(
+                    result.errors[0].contains("documentChanges[1]"),
+                    "{entry}: {result:?}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&note).expect("note"),
+                    "keep",
+                    "{entry}"
+                );
+            }
+        }
     }
 }
