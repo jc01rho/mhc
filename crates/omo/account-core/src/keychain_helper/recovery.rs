@@ -118,11 +118,9 @@ where
     H: Fn(HelperCall) -> Result<HelperReply, String>,
     D: Fn(&str) -> bool,
 {
-    slots.iter().all(|slot| {
-        let name = old_slot_name(account, *slot);
-        let deleted = delete_old(&name, helper, delete_own);
-        deleted || false
-    })
+    slots
+        .iter()
+        .all(|slot| delete_old(&old_slot_name(account, *slot), helper, delete_own))
 }
 
 /// What one recovery section did.
