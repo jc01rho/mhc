@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use account_core::protocol::{
     ApiRefusal, Limit, MachineDevice, RefusalGuidance, RequestFailure, ServiceResource,
-    json_request, refusal_guidance, service_refusal,
+    json_request, refusal_guidance, service_origin, service_refusal,
 };
 use account_core::protocol_request::{
     ApiFuture, ApiRequest, ApiResponse, ApiTransport, InvalidApiResponse, REQUEST_TIMEOUT_MS,
@@ -456,19 +456,20 @@ const INSECURE_ORIGINS: [&str; 6] = [
     "javascript:alert(1)",
 ];
 
-#[tokio::test]
-async fn an_insecure_api_origin_is_refused_before_any_call() {
+/// TS refuses an override where the session builds the origin (`serviceOrigin`), not in
+/// `requestApi`, so that is where the port refuses it too.
+#[test]
+fn an_insecure_api_origin_is_refused_where_the_session_builds_the_origin() {
     for origin in INSECURE_ORIGINS {
-        let transport = FakeTransport::answering(reply(204, ""));
-        let _ = request_api(&transport, origin, "/v1/me", &RequestInit::default()).await;
-        assert_eq!(transport.calls(), 0, "{origin}");
+        assert!(service_origin(origin).is_err(), "{origin}");
     }
-    let transport = FakeTransport::answering(reply(204, ""));
-    assert!(
-        request_api(&transport, API, "/v1/me", &RequestInit::default())
-            .await
-            .is_ok(),
-        "an HTTPS origin is the one the service uses"
+    assert_eq!(
+        service_origin(API).as_deref(),
+        Ok("https://accounts.example.com")
+    );
+    assert_eq!(
+        service_origin("http://127.0.0.1:32145").as_deref(),
+        Ok("http://127.0.0.1:32145")
     );
 }
 
