@@ -52,8 +52,7 @@ async fn rename_edit_reaching_outside_the_workspace_changes_nothing() {
     std::fs::write(&source, "let foo = 1;\n").expect("source");
     let victim = outside.path().join("victim.txt");
     std::fs::write(&victim, "safe").expect("victim");
-    // Windows `canonicalize` returns a `\\?\` path, which Python's `Path.as_uri()` cannot turn into a
-    // usable file URI; the plain temp path is already absolute there.
+    // Python's `Path.as_uri()` cannot use the `\\?\` path Windows `canonicalize` returns.
     #[cfg(not(windows))]
     let victim = victim.canonicalize().expect("canonical victim");
 
