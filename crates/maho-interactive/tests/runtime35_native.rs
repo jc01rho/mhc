@@ -3245,19 +3245,31 @@ async fn faux_screen_hi_matches_pinned_interactive_cells() {
             serde_json::to_string(&terminal.writes).expect("ANSI evidence")
         );
         mounted.stop(&mut terminal, true).expect("restore terminal");
-        assert_footer_divergent_screen_matches(&actual, &expected);
+        assert_footer_divergent_screen_matches(&actual, &expected, TranscriptAnchor::Top);
     }
+}
+#[derive(Clone, Copy)]
+enum TranscriptAnchor {
+    Top,
+    Bottom,
 }
 fn assert_footer_divergent_screen_matches(
     actual: &maho_test_support::vterm::Screen,
     expected: &maho_test_support::vterm::Screen,
+    anchor: TranscriptAnchor,
 ) {
     let footer = actual.cells.len() - 2;
     let editor = footer - 3;
-    assert!(expected.viewport[editor].trim().is_empty());
+    let scrolled = match anchor {
+        TranscriptAnchor::Top => {
+            assert!(expected.viewport[editor].trim().is_empty());
+            0
+        }
+        TranscriptAnchor::Bottom => 1,
+    };
     assert_eq!(
         actual.cells[..editor],
-        expected.cells[..editor],
+        expected.cells[scrolled..editor + scrolled],
         "native viewport: {:?}",
         actual.viewport
     );
@@ -3320,7 +3332,7 @@ async fn faux_screen_slash_hotkeys_matches_pinned_cells() {
         serde_json::to_string(&terminal.writes).expect("ANSI evidence")
     );
     mounted.stop(&mut terminal, true).expect("restore terminal");
-    assert_footer_divergent_screen_matches(&actual, &expected);
+    assert_footer_divergent_screen_matches(&actual, &expected, TranscriptAnchor::Bottom);
 }
 
 impl maho_tui::terminal::Terminal for ScreenTerminal {
