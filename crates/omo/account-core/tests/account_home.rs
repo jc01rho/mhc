@@ -271,8 +271,21 @@ impl AccountFacts for CountingAccount {
     fn warn(&self, _message: &str) {}
 }
 
-/// `account_home` keeps one process-wide choice, so the tests that move it take turns.
+/// `account_home` keeps one process-wide choice and one test-secrets marker, so the tests that
+/// move either take turns.
 static CHOSEN_TURNS: Mutex<()> = Mutex::new(());
+
+fn with_chosen_home(facts: Arc<dyn AccountFacts>) -> impl Drop {
+    struct Restore(Option<Arc<dyn AccountFacts>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            account_core::account_home::set_test_secrets_marked(false);
+            account_core::account_home::use_account_facts(self.0.take());
+        }
+    }
+    account_core::account_home::set_test_secrets_marked(false);
+    Restore(account_core::account_home::use_account_facts(Some(facts)))
+}
 
 #[test]
 fn account_home_chooses_once_and_reuses_the_choice() {
@@ -280,8 +293,7 @@ fn account_home_chooses_once_and_reuses_the_choice() {
     let facts = Arc::new(CountingAccount {
         homedir_calls: std::sync::atomic::AtomicUsize::new(0),
     });
-    let previous =
-        account_core::account_home::use_account_facts(Some(facts.clone() as Arc<dyn AccountFacts>));
+    let _restore = with_chosen_home(facts.clone() as Arc<dyn AccountFacts>);
     let first = account_core::account_home::account_home();
     let second = account_core::account_home::account_home();
     assert_eq!(first, "/env/home-0");
@@ -292,7 +304,6 @@ fn account_home_chooses_once_and_reuses_the_choice() {
             .load(std::sync::atomic::Ordering::SeqCst),
         1
     );
-    account_core::account_home::use_account_facts(previous);
 }
 
 #[test]
@@ -307,8 +318,7 @@ fn repeated_lock_use_warns_once_and_keeps_the_fallback_path() {
         fail_prepare: true,
         warnings: Mutex::new(vec![]),
     });
-    let previous =
-        account_core::account_home::use_account_facts(Some(facts.clone() as Arc<dyn AccountFacts>));
+    let _restore = with_chosen_home(facts.clone() as Arc<dyn AccountFacts>);
     assert_eq!(account_core::account_home::account_home(), "/env/home");
     let first = credential_lock_paths("https://accounts.example.com").expect("a lock path");
     assert_eq!(
@@ -319,7 +329,6 @@ fn repeated_lock_use_warns_once_and_keeps_the_fallback_path() {
     let second = credential_lock_paths("https://accounts.example.com").expect("a lock path");
     assert_eq!(second, first, "a repeated lock use keeps one path");
     assert_eq!(facts.warnings.lock().unwrap().len(), 1);
-    account_core::account_home::use_account_facts(previous);
 }
 
 #[test]
