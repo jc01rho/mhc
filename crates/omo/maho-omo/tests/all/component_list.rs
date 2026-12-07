@@ -36,7 +36,7 @@ fn the_registration_order_is_the_full_upstream_list() {
         let components = omo_components(slot("task"), slot("memory"), &options);
         let names: Vec<&str> = components.iter().map(|component| component.name).collect();
         assert_eq!(names, omo_component_names());
-        assert_eq!(names.len(), 34);
+        assert_eq!(names.len(), 35);
         assert!(!names.contains(&"native-badge"));
         assert_eq!(names[6], "onboarding-scan");
         assert_eq!(names[7], "side-panel");
@@ -44,19 +44,22 @@ fn the_registration_order_is_the_full_upstream_list() {
         assert_eq!(names[13], "js-kernel-guard");
         assert_eq!(names[14], "question-gates");
         assert_eq!(names[15], "claim-receipt");
-        assert_eq!(names[21], "x-search");
-        assert_eq!(names[22], "computer-use");
-        assert_eq!(names[23], "feedback");
-        assert_eq!(names[24], "browser-bridge");
-        assert_eq!(names[25], "desktop-toolkit");
-        assert_eq!(names[26], "claude-code");
-        assert_eq!(names[27], "lsp");
-        assert_eq!(names[28], "task");
-        assert_eq!(names[29], "thread");
-        assert_eq!(names[30], "memory");
-        assert_eq!(names[31], "gateway");
-        assert_eq!(names[32], "config-watch");
-        assert_eq!(names[33], "remote");
+        assert_eq!(names[16], "git-master");
+        assert_eq!(names[17], "github-cli-reminder");
+        assert_eq!(names[21], "builtin-mcps");
+        assert_eq!(names[22], "x-search");
+        assert_eq!(names[23], "computer-use");
+        assert_eq!(names[24], "feedback");
+        assert_eq!(names[25], "browser-bridge");
+        assert_eq!(names[26], "desktop-toolkit");
+        assert_eq!(names[27], "claude-code");
+        assert_eq!(names[28], "lsp");
+        assert_eq!(names[29], "task");
+        assert_eq!(names[30], "thread");
+        assert_eq!(names[31], "memory");
+        assert_eq!(names[32], "gateway");
+        assert_eq!(names[33], "config-watch");
+        assert_eq!(names[34], "remote");
         // index.test.ts: the production list registers the guard once (#14023).
         assert_eq!(
             names
@@ -92,7 +95,7 @@ fn every_registered_component_has_a_distinct_name() {
     let mut names: Vec<&str> = components.iter().map(|component| component.name).collect();
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 34);
+    assert_eq!(names.len(), 35);
 }
 
 /// `documented-commands.test.ts` case 3: bare skills must be rewritten before other input handlers.

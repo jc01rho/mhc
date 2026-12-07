@@ -5419,6 +5419,7 @@ dependencies = [
  "maho-omo-feedback",
  "maho-omo-gateway",
  "maho-omo-git-master",
+ "maho-omo-github-cli-reminder",
  "maho-omo-idle-injection",
  "maho-omo-init-deep-advisor",
  "maho-omo-js-kernel-guard",
@@ -5861,6 +5862,21 @@ dependencies = [
  "maho-ext-api",
  "maho-omo-config-core",
  "maho-omo-config-resolution",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "maho-omo-github-cli-reminder"
+version = "0.0.0"
+dependencies = [
+ "fancy-regex",
+ "maho-ext-api",
+ "maho-omo-claim-receipt",
+ "maho-omo-config-core",
+ "maho-omo-config-resolution",
+ "regex",
  "serde_json",
  "tempfile",
  "tokio",
