@@ -3418,11 +3418,13 @@ dependencies = [
  "chrono",
  "dirs",
  "getrandom 0.4.2",
+ "maho-service-endpoints",
  "regex",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "url",
 ]
 

@@ -29,6 +29,17 @@ impl Platform {
             Platform::Windows => "windows",
         }
     }
+
+    /// `platformSchema`: the enum's members, and nothing else; a value outside them is not a
+    /// platform, so there is no fallback member to widen to.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "macos" => Some(Platform::Macos),
+            "linux" => Some(Platform::Linux),
+            "windows" => Some(Platform::Windows),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Platform {
@@ -61,11 +72,24 @@ impl fmt::Display for SignInError {
 
 impl std::error::Error for SignInError {}
 
-/// `RequestFailure`: a request that never got a typed answer.
+/// `RequestFailure`: a request that never got a typed answer. It is a `SignInError` subclass in
+/// TS with `retryable = true`, so a transport failure always counts as worth retrying.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestFailure {
     pub not_sent: bool,
     pub response_status: Option<u16>,
+    /// Always `true`: the TS subclass passes it to `SignInError` at construction.
+    pub retryable: bool,
+}
+
+impl RequestFailure {
+    pub fn new(not_sent: bool, response_status: Option<u16>) -> Self {
+        Self {
+            not_sent,
+            response_status,
+            retryable: true,
+        }
+    }
 }
 
 impl fmt::Display for RequestFailure {
@@ -102,12 +126,23 @@ fn require_timestamp(field: &str, value: &str) -> Result<(), String> {
 }
 
 /// `tokenSchema`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Token {
     pub access_token: String,
     pub access_token_expires_at: String,
     pub refresh_token: String,
+}
+
+/// Never shows either token: a `Token` reaches logs and error reports through `{:?}`.
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Token")
+            .field("access_token", &"<redacted>")
+            .field("access_token_expires_at", &self.access_token_expires_at)
+            .field("refresh_token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Token {
@@ -136,7 +171,7 @@ impl DeviceRef {
 }
 
 /// `grantSchema`: a token plus the device it was minted for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Grant {
     #[serde(flatten)]
@@ -150,6 +185,29 @@ pub struct Grant {
     pub writer_floor: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_authorization_proof: Option<String>,
+}
+
+/// The token, the offline grant and the fresh-authorization proof stay hidden.
+impl fmt::Debug for Grant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Grant")
+            .field("token", &self.token)
+            .field("device", &self.device)
+            .field(
+                "offline_grant",
+                &self.offline_grant.as_ref().map(|_| "<redacted>"),
+            )
+            .field("owner", &self.owner)
+            .field("writer_floor", &self.writer_floor)
+            .field(
+                "fresh_authorization_proof",
+                &self
+                    .fresh_authorization_proof
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Grant {
@@ -174,13 +232,22 @@ impl Grant {
 
 /// `deviceTokenGrantSchema` (#14032): also names the earlier device a replace sign-in signed
 /// out. Never stored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceTokenGrant {
     #[serde(flatten)]
     pub grant: Grant,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_device_id: Option<String>,
+}
+
+impl fmt::Debug for DeviceTokenGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceTokenGrant")
+            .field("grant", &self.grant)
+            .field("replaced_device_id", &self.replaced_device_id)
+            .finish()
+    }
 }
 
 impl DeviceTokenGrant {
@@ -203,7 +270,7 @@ where
 }
 
 /// `credentialSchema`: a grant plus the device's private keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Credentials {
     #[serde(flatten)]
@@ -225,6 +292,21 @@ pub struct Credentials {
         skip_serializing_if = "Option::is_none"
     )]
     pub refresh_attempt: Option<serde_json::Value>,
+}
+
+/// Both private keys stay hidden; the grant redacts its own secrets.
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("grant", &self.grant)
+            .field("signing_private_key", &"<redacted>")
+            .field("sealing_private_key", &"<redacted>")
+            .field("refresh_state", &self.refresh_state)
+            .field("credential_generation", &self.credential_generation)
+            .field("account_id", &self.account_id)
+            .field("refresh_attempt", &self.refresh_attempt)
+            .finish()
+    }
 }
 
 impl Credentials {
@@ -345,11 +427,35 @@ pub struct MachineDevice {
     pub device_name: Option<String>,
 }
 
+impl MachineDevice {
+    /// Each field is `nonempty.optional()`: present means nonempty, absent means unnamed.
+    pub fn validate(&self) -> Result<(), String> {
+        for (field, value) in [
+            ("deviceId", &self.device_id),
+            ("deviceName", &self.device_name),
+        ] {
+            if let Some(value) = value {
+                require_nonempty(field, value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `replaceMismatchSchema` (#14032).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceMismatch {
     pub reason: String,
+}
+
+impl ReplaceMismatch {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.reason != "replace_mismatch" {
+            return Err("reason must be \"replace_mismatch\"".to_string());
+        }
+        Ok(())
+    }
 }
 
 /// The service resource a refused request named, so a 404 can say what was not found (#14523).
@@ -754,6 +860,20 @@ impl ReplySchema for DeviceList {
 impl ReplySchema for DeviceCode {
     fn checked(self) -> Result<Self, String> {
         self.normalized()
+    }
+}
+
+impl ReplySchema for MachineDevice {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for ReplaceMismatch {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
     }
 }
 

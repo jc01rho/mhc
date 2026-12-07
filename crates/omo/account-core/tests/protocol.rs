@@ -1,8 +1,8 @@
 use account_core::protocol::{
     ApiRefusal, Credentials, DeviceCode, DeviceList, DeviceRef, DeviceTokenGrant, Grant, Limit,
-    REFUSAL_CODES, RefusalCode, RefusalContext, RefusalGuidance, RequestFailure, ServiceRefusal,
-    Token, WireRefusal, current_service_device, json_request, parse_reply, refusal_guidance,
-    refusal_message, service_origin, service_refusal,
+    MachineDevice, Platform, REFUSAL_CODES, RefusalCode, RefusalContext, RefusalGuidance,
+    ReplaceMismatch, RequestFailure, ServiceRefusal, Token, WireRefusal, current_service_device,
+    json_request, parse_reply, refusal_guidance, refusal_message, service_origin, service_refusal,
 };
 
 fn token() -> Token {
@@ -321,10 +321,7 @@ fn api_refusal_never_echoes_server_text_and_clamps_retry_delay() {
 
 #[test]
 fn service_refusal_reads_typed_errors_as_plain_data() {
-    let failure = RequestFailure {
-        not_sent: false,
-        response_status: Some(502),
-    };
+    let failure = RequestFailure::new(false, Some(502));
     let sr: ServiceRefusal = service_refusal(&failure).expect("request failure");
     assert_eq!(sr.status, Some(502));
     assert_eq!(sr.code, None);
@@ -576,6 +573,120 @@ fn an_insecure_service_origin_is_rejected() {
     ] {
         assert!(service_origin(origin).is_err(), "{origin}");
     }
+}
+
+#[test]
+fn platform_parse_takes_only_the_three_members() {
+    assert_eq!(Platform::parse("macos"), Some(Platform::Macos));
+    assert_eq!(Platform::parse("linux"), Some(Platform::Linux));
+    assert_eq!(Platform::parse("windows"), Some(Platform::Windows));
+    for other in ["Macos", "darwin", "win32", "", "linux "] {
+        assert_eq!(Platform::parse(other), None, "{other}");
+    }
+    for platform in [Platform::Macos, Platform::Linux, Platform::Windows] {
+        assert_eq!(Platform::parse(platform.as_str()), Some(platform));
+    }
+}
+
+#[test]
+fn a_machine_device_is_valid_only_when_every_named_field_is_nonempty() {
+    assert!(MachineDevice::default().validate().is_ok());
+    let named = MachineDevice {
+        device_id: Some("d0".to_string()),
+        device_name: Some("old box".to_string()),
+    };
+    assert!(named.validate().is_ok());
+    let empty_id = MachineDevice {
+        device_id: Some(String::new()),
+        ..named.clone()
+    };
+    assert!(empty_id.validate().is_err());
+    let empty_name = MachineDevice {
+        device_name: Some(String::new()),
+        ..named
+    };
+    assert!(empty_name.validate().is_err());
+}
+
+#[test]
+fn a_replace_mismatch_is_valid_only_with_its_one_reason() {
+    assert!(
+        ReplaceMismatch {
+            reason: "replace_mismatch".to_string()
+        }
+        .validate()
+        .is_ok()
+    );
+    for reason in ["machine_exists", "", "REPLACE_MISMATCH"] {
+        assert!(
+            ReplaceMismatch {
+                reason: reason.to_string()
+            }
+            .validate()
+            .is_err(),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn a_request_failure_is_always_retryable_like_the_sign_in_error_subclass() {
+    for failure in [
+        RequestFailure::new(true, None),
+        RequestFailure::new(false, Some(502)),
+    ] {
+        assert!(failure.retryable, "{failure:?}");
+    }
+    assert_eq!(
+        RequestFailure::new(false, Some(502)).to_string(),
+        "Unable to complete the service request. Check the connection and retry."
+    );
+}
+
+#[test]
+fn a_credential_shows_no_secret_through_debug() {
+    let credentials = Credentials {
+        grant: Grant {
+            token: token(),
+            device: DeviceRef {
+                id: "d1".to_string(),
+                name: "box".to_string(),
+            },
+            offline_grant: Some("offline-secret".to_string()),
+            owner: None,
+            writer_floor: None,
+            fresh_authorization_proof: Some("proof-secret".to_string()),
+        },
+        signing_private_key: "signing-secret".to_string(),
+        sealing_private_key: "sealing-secret".to_string(),
+        refresh_state: None,
+        credential_generation: Some("generation-a".to_string()),
+        account_id: Some("account-a".to_string()),
+        refresh_attempt: None,
+    };
+    let shown = format!("{:?}", credentials);
+    assert!(shown.contains("<redacted>"), "{shown}");
+    for secret in [
+        "at",
+        "rt",
+        "offline-secret",
+        "proof-secret",
+        "signing-secret",
+        "sealing-secret",
+    ] {
+        assert!(!shown.contains(secret), "shows {secret}: {shown}");
+    }
+    for kept in ["d1", "box", "generation-a", "account-a"] {
+        assert!(shown.contains(kept), "{kept}: {shown}");
+    }
+    let grant = DeviceTokenGrant {
+        grant: credentials.grant.clone(),
+        replaced_device_id: Some("d0".to_string()),
+    };
+    let shown = format!("{grant:?}");
+    assert!(!shown.contains("offline-secret"), "{shown}");
+    assert!(!shown.contains("proof-secret"), "{shown}");
+    assert!(shown.contains("d0"), "{shown}");
 }
 
 #[test]
