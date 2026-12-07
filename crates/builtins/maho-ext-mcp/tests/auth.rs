@@ -476,8 +476,7 @@ fn a_broken_token_lock_stops_the_write() {
             filetime_dir(&store.lock_path(), past);
             store.write_unlocked(Some(&McpStoredAuth::default()))
         })
-        .err()
-        .expect("lost lock refuses the write");
+        .expect_err("lost lock refuses the write");
     assert!(
         error
             .to_string()
@@ -501,8 +500,7 @@ fn writing_without_a_held_lock_is_refused() {
             code_verifier: Some("unguarded".into()),
             ..Default::default()
         }))
-        .err()
-        .expect("an unheld store refuses the write");
+        .expect_err("an unheld store refuses the write");
     assert!(
         error
             .to_string()
@@ -524,20 +522,21 @@ fn an_update_on_a_broken_lock_refuses_the_commit() {
         })
         .unwrap();
     let breaker = store.clone();
-    let error = store
-        .update(|current| {
-            // Another process broke this lock and took it with its own directory.
-            std::fs::remove_dir(breaker.lock_path()).unwrap();
-            std::fs::create_dir(breaker.lock_path()).unwrap();
-            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
-            filetime_dir(&breaker.lock_path(), past);
-            Some(McpStoredAuth {
-                code_verifier: Some("lost".into()),
-                ..current.unwrap_or_default()
-            })
+    // `expect_err` needs `Debug` on the committed record, which the stored auth deliberately does
+    // not implement, so the refusal is taken by pattern instead.
+    let Err(error) = store.update(|current| {
+        // Another process broke this lock and took it with its own directory.
+        std::fs::remove_dir(breaker.lock_path()).unwrap();
+        std::fs::create_dir(breaker.lock_path()).unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        filetime_dir(&breaker.lock_path(), past);
+        Some(McpStoredAuth {
+            code_verifier: Some("lost".into()),
+            ..current.unwrap_or_default()
         })
-        .err()
-        .expect("an update on a lost lock refuses the commit");
+    }) else {
+        panic!("an update on a lost lock refuses the commit");
+    };
     assert!(
         error
             .to_string()
