@@ -71,6 +71,9 @@ pub trait GitExec: Send + Sync {
         index_file: &Path,
     ) -> std::io::Result<GitExecResult> {
         let mut options = options.clone();
+        options
+            .env
+            .retain(|name, _| !name.eq_ignore_ascii_case("GIT_INDEX_FILE"));
         options.env.insert(
             "GIT_INDEX_FILE".to_string(),
             index_file.to_string_lossy().into_owned(),
