@@ -589,6 +589,10 @@ pub fn is_provider_timeout_error(message: &AssistantMessage) -> bool {
             message.error_cause,
             Some(crate::types::AssistantErrorCause::ModelConfig { .. })
         )
+        && !message
+            .error_message
+            .as_deref()
+            .is_some_and(|error| classify_error_message(error) == ErrorMessageClass::NonRetryable)
         && message
             .provider_diagnostic
             .as_ref()
@@ -767,8 +771,14 @@ mod tests {
             .code = Some("ECONNRESET".into());
         assert!(is_retryable_assistant_error(&message));
         assert!(!is_provider_timeout_error(&message));
+        message
+            .provider_diagnostic
+            .as_mut()
+            .expect("diagnostic")
+            .code = Some("APIConnectionTimeoutError".into());
         message.error_message = Some("quota exceeded".into());
         assert!(!is_retryable_assistant_error(&message));
+        assert!(!is_provider_timeout_error(&message));
     }
 
     /// `fauxAssistantMessage("ok")` / `fauxAssistantMessage("recovered")`
