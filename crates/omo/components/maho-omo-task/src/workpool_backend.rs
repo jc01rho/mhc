@@ -64,6 +64,18 @@ impl WorkpoolToolBackend for NativeWorkpoolBackend {
                             .map_err(|_| invalid())?,
                     )
                     .map_err(|_| invalid())?;
+                    let agent = match engine.admission.spawn_policy() {
+                        Some(policy) => crate::workpool_admission::enforce_spawn_policy(
+                            policy.as_ref(),
+                            &agent,
+                            &caller.session_id,
+                            &caller.cwd,
+                        )
+                        .map_err(|error| {
+                            WorkpoolError::new(WorkpoolErrorCode::PolicyDenied, error.0)
+                        })?,
+                        None => agent,
+                    };
                     let spec = engine.admission.resolve(caller, &agent).map_err(|error| {
                         WorkpoolError::new(WorkpoolErrorCode::AdmissionRefused, error.0)
                     })?;
