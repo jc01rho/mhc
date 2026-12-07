@@ -115,6 +115,7 @@ members = [
     "crates/extensions/maho-ext-herdr-agent-state",
     "crates/extensions/maho-ext-ferryx-agent-state",
     "crates/omo/mcp-stdio-core",
+    "crates/omo/mcp-client-core",
     "crates/omo/account-core",
     "crates/omo/boulder-state",
     "crates/omo/model-core",
@@ -221,6 +222,7 @@ publish = false
 [workspace.dependencies]
 # Imported omo core crates (todo 2); package names are maho-<dir>, lib names unchanged.
 maho-mcp-stdio-core = { path = "crates/omo/mcp-stdio-core" }
+maho-mcp-client-core = { path = "crates/omo/mcp-client-core" }
 maho-boulder-state = { path = "crates/omo/boulder-state" }
 maho-model-core = { path = "crates/omo/model-core" }
 maho-prompts-core = { path = "crates/omo/prompts-core" }
