@@ -277,7 +277,17 @@ async fn drive(
         ));
     }
 
-    decode_devin_frames::<GetChatMessageResponse, _, _>(response.bytes_stream(), |frame| {
+    let event_sink = events.clone();
+    use futures::StreamExt;
+    // Any transport bytes prove the provider is still answering: a Connect keepalive carries no
+    // frame, so without this count the agent's idle bound would cancel a live stream.
+    let body = response.bytes_stream().map(move |chunk| {
+        if chunk.is_ok() {
+            event_sink.note_provider_chunk();
+        }
+        chunk
+    });
+    decode_devin_frames::<GetChatMessageResponse, _, _>(body, |frame| {
         match frame {
             DevinFrame::Message(message) => apply_devin_response(&message, output, events, state),
             // senpi throws out of the frame loop on a rejection trailer, so the turn terminates as

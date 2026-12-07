@@ -395,6 +395,28 @@ async fn cancellation_drops_pending_response_hook_without_consuming_stream() {
     }
 }
 
+/// A keepalive frame produces no event, so the wire counter is the only proof the provider is
+/// still answering; the agent loop's idle bound re-arms from it alone. Dropping any adapter's
+/// `note_provider_chunk` call reads zero here and cancels a healthy long turn at that bound.
+#[tokio::test]
+async fn every_streaming_adapter_counts_a_transport_chunk_that_becomes_no_event() {
+    for api in STREAM_APIS
+        .iter()
+        .copied()
+        .chain(["google-generative-ai", "google-vertex"])
+    {
+        let server = WireServer::with_body("text/event-stream", ": keepalive\n\n").await;
+        let model = model(api, &server.url);
+        let stream = start(&model, options(ProviderRequestOptions::default()));
+        let _ = bounded(stream.result()).await;
+        assert!(
+            stream.provider_chunk_count() >= 1,
+            "{api}: read transport bytes without recording activity"
+        );
+        server.close().await;
+    }
+}
+
 fn image_model(api: &str, url: &str) -> maho_ai::types::ImagesModel {
     maho_ai::types::ImagesModel {
         input_limits: None,

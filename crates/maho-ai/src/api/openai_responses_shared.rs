@@ -1267,6 +1267,9 @@ pub async fn process_responses_stream(
         else {
             break;
         };
+        // Any transport bytes prove the provider is still answering: a keepalive frame parses to no
+        // event, so without this count the agent's idle bound would cancel a live stream.
+        stream.note_provider_chunk();
         // DIVERGENCE(senpi openai-responses-shared.ts): a multibyte character split across two network chunks is carried to the next chunk instead of becoming two U+FFFD; Node's TextDecoder in stream mode keeps split characters, so this matches upstream behavior. A truncated tail at stream end is never framed (the buffer tail is dropped), so no flush is needed.
         utf8.push(&chunk, &mut buffer);
         while let Some((index, length)) = find_sse_boundary(&buffer, search_from) {
