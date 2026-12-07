@@ -252,7 +252,13 @@ impl<'a> DarwinSection<'a> {
                     .is_some(),
                 _ => false,
             };
-            let own_unreadable = (self.deps.read.own_silent_get)().is_err();
+            let own_unreadable = match (self.deps.read.own_silent_get)() {
+                Err(error) if error.failure == ReadFailure::InteractionUnavailable => {
+                    return Err(WriteError::Read(error));
+                }
+                Err(_) => true,
+                Ok(_) => false,
+            };
             let readable = self.last_read.is_some() || approved || !own_unreadable;
             if readable || intent != WriteIntent::FreshSignIn {
                 (self.deps.own_overwrite)(value).map_err(WriteError::Read)?;

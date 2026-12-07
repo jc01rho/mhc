@@ -176,7 +176,9 @@ pub fn as_keystore_error(error: &HelperReadError) -> KeychainError {
         ReadFailure::Locked => KeychainError::Locked(error.message.clone()),
         ReadFailure::Acl => KeychainError::Acl(ACL_DENIAL_MESSAGE.to_string()),
         ReadFailure::Dedicated => KeychainError::Dedicated(error.message.clone()),
-        ReadFailure::Store | ReadFailure::Denied => KeychainError::Store(error.message.clone()),
+        ReadFailure::Store | ReadFailure::Denied | ReadFailure::InteractionUnavailable => {
+            KeychainError::Store(error.message.clone())
+        }
     }
 }
 
@@ -308,7 +310,9 @@ pub fn create_darwin_backend(options: &DarwinBackendOptions) -> DarwinBackend {
             access: options.access.clone(),
             own_silent_get: Box::new(move || {
                 silent_secrets(|| own_secrets.get(&own_service, &own_account))
-                    .map_err(|error| HelperReadError::new(ReadFailure::Store, error.to_string()))?
+                    .map_err(|error| {
+                        HelperReadError::new(ReadFailure::InteractionUnavailable, error.to_string())
+                    })?
                     .map_err(HelperReadError::from)
             }),
             cache: options

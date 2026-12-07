@@ -60,6 +60,7 @@ pub enum ReadFailure {
     Denied,
     Acl,
     Dedicated,
+    InteractionUnavailable,
 }
 
 /// Shown when the keychain is unlocked but this program is not on the item's access list.
