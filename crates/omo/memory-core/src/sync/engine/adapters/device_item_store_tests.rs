@@ -57,6 +57,7 @@ fn capture_materialize_persist_and_reload_round_trip() -> Result<(), Box<dyn std
     Ok(())
 }
 
+// Upstream: packages/memory-core/src/sync/engine/engine-oversized-item.test.ts.
 #[test]
 fn a_deleted_working_file_captures_a_tombstone_and_recreation_revives_it()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -66,7 +67,10 @@ fn a_deleted_working_file_captures_a_tombstone_and_recreation_revives_it()
     let ops = s.capture("n.md", Some("body\n"))?.ok_or("create ops")?;
     s.apply("n.md", &ops)?;
     s.mark_materialized("n.md", Some("body\n"))?;
+    let before = s.version("n.md")?;
     let tomb = s.capture("n.md", None)?.ok_or("tombstone ops")?;
+    assert_eq!(s.version("n.md")?, before);
+    assert_eq!(s.render("n.md", None)?.as_deref(), Some("body\n"));
     s.apply("n.md", &tomb)?;
     s.mark_materialized("n.md", None)?;
     assert_eq!(s.render("n.md", None)?, None);

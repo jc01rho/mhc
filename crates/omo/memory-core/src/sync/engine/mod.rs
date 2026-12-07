@@ -10,6 +10,7 @@ pub mod engine;
 pub mod engine_deps;
 pub mod error;
 pub mod failure;
+pub mod held;
 pub mod journal;
 pub mod landing;
 pub mod legacy_cycle;
@@ -22,6 +23,7 @@ pub mod receive;
 pub use crate::sync::item::case_fold;
 pub use adapters::http_transport::{HttpTransportOptions, SyncHttpError, create_http_transport};
 pub use engine::{EngineStatus, SyncEngine};
+pub use held::{HeldShown, OversizedItemFailure};
 pub use open::{DeviceSync, OpenDeviceSyncOptions, SyncSession, open_device_sync};
 pub use ports::{RefusalCode, Sealer, Transport, Verifier};
 

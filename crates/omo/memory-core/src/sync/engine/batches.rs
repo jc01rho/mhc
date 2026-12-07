@@ -1,5 +1,7 @@
 //! Upstream: packages/memory-core/src/sync/engine/batches.ts (omo v5.1.101).
 
+use std::collections::BTreeSet;
+
 use super::journal::WireItem;
 
 /// sync-design §6: at most 8 MiB of plaintext per batch, a hard bound.
@@ -64,6 +66,42 @@ pub fn split_batches_with_budget(
         batches.push(current);
     }
     Ok(batches)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PushPlan {
+    pub batches: Vec<Vec<WireItem>>,
+    pub held: Vec<WireItem>,
+}
+
+pub fn plan_batches(
+    items: &[WireItem],
+    limit: usize,
+    withheld: &BTreeSet<String>,
+    cost: impl Fn(&str, usize) -> usize,
+) -> PushPlan {
+    let mut plan = PushPlan::default();
+    let mut held_keys = withheld.clone();
+    let mut current = Vec::new();
+    let mut size = 0usize;
+    for item in items {
+        let bytes = cost(&item.key, plaintext_bytes(item));
+        if held_keys.contains(&item.key) || bytes > limit {
+            held_keys.insert(item.key.clone());
+            plan.held.push(item.clone());
+            continue;
+        }
+        if !current.is_empty() && bytes > limit.saturating_sub(size) {
+            plan.batches.push(std::mem::take(&mut current));
+            size = 0;
+        }
+        current.push(item.clone());
+        size += bytes;
+    }
+    if !current.is_empty() {
+        plan.batches.push(current);
+    }
+    plan
 }
 
 #[cfg(test)]

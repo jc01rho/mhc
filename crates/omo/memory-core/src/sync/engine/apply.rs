@@ -22,10 +22,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::atomic::{TEMP_MARK, remove_atomic, write_atomic};
+use super::batches::plan_batches;
 use super::engine_deps::EngineDeps;
 use super::error::{EngineError, EngineResult};
 use super::journal::{
-    CycleRecord, CycleStage, RenderRecord, SyncJournal, WireItem, from_base64, to_base64,
+    CycleRecord, CycleStage, OwedRender, RenderRecord, SyncJournal, WireItem, from_base64,
+    to_base64,
 };
 use super::landing::{Landing, fs_refusal, prepare_landing, read_working, through_symlink};
 use super::legacy_cycle::adopt_legacy_renders;
@@ -132,6 +134,31 @@ pub fn capture(
     journal: &SyncJournal,
     resuming: Option<&CycleRecord>,
 ) -> EngineResult<usize> {
+    Ok(capture_with_holds(deps, journal, resuming)?.captured)
+}
+
+#[derive(Default)]
+pub struct CaptureOutcome {
+    pub captured: usize,
+    pub held: BTreeMap<String, String>,
+    pub withheld: BTreeSet<String>,
+}
+
+impl CaptureOutcome {
+    pub fn blocked_keys(&self) -> BTreeSet<String> {
+        self.held
+            .keys()
+            .cloned()
+            .chain(self.withheld.iter().cloned())
+            .collect()
+    }
+}
+
+pub fn capture_with_holds(
+    deps: &EngineDeps,
+    journal: &SyncJournal,
+    resuming: Option<&CycleRecord>,
+) -> EngineResult<CaptureOutcome> {
     // Resuming a cycle at merged: every render that landed is the base of any edit made since.
     if let Some(cycle) = resuming {
         adopt_landed_renders(deps, journal, cycle)?;
@@ -141,7 +168,27 @@ pub fn capture(
     keys.extend(working_keys(root)?);
     let mut captured: Vec<WireItem> = Vec::new();
     let mut texts: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut held = BTreeMap::new();
+    let previous = journal
+        .state()?
+        .held
+        .map_or_else(BTreeMap::new, |h| h.prints);
+    let limit = deps
+        .batch_bytes
+        .unwrap_or_else(|| deps.sealer.limit_bytes());
+    let pending = journal.pending()?;
+    let withheld: BTreeSet<String> =
+        plan_batches(&pending.items, limit, &BTreeSet::new(), |key, bytes| {
+            deps.sealer.record_bytes(key, bytes)
+        })
+        .held
+        .into_iter()
+        .map(|item| item.key)
+        .collect();
     for key in keys {
+        if withheld.contains(&key) {
+            continue;
+        }
         let can_capture = match capturable(root, &key) {
             Ok(can_capture) => can_capture,
             Err(EngineError::Io(error)) => match fs_refusal(&error) {
@@ -176,9 +223,33 @@ pub fn capture(
                 None => return Err(error.into()),
             },
         };
+        if let Some(prior) = previous.get(&key) {
+            let fingerprint = format!(
+                "{}@{}",
+                text_hash(text.as_deref()),
+                deps.store.version(&key)?
+            );
+            if &fingerprint == prior {
+                held.insert(key, fingerprint);
+                continue;
+            }
+        }
         let Some(ops) = deps.store.capture(&key, text.as_deref())? else {
             continue;
         };
+        if deps.sealer.record_bytes(&key, ops.len()) > limit {
+            let fingerprint = format!(
+                "{}@{}",
+                text_hash(text.as_deref()),
+                deps.store.version(&key)?
+            );
+            deps.log_line(&format!(
+                "sync.item.rejected side=capture len={} rule=oversized",
+                key.len()
+            ));
+            held.insert(key, fingerprint);
+            continue;
+        }
         captured.push(WireItem {
             key: key.clone(),
             ops: to_base64(&ops),
@@ -186,7 +257,11 @@ pub fn capture(
         texts.insert(key, text);
     }
     if captured.is_empty() {
-        return Ok(0);
+        return Ok(CaptureOutcome {
+            captured: 0,
+            held,
+            withheld,
+        });
     }
     let mut pending = journal.pending()?;
     // PERF-DIVERGENCE(omo sync engine): upstream scans pending linearly per captured item (O(captured x pending)); this port probes a hash set of (key, ops) pairs. The selected items are identical.
@@ -214,12 +289,24 @@ pub fn capture(
     }
     deps.store.persist()?;
     deps.fault_at("persisted")?;
-    Ok(captured.len())
+    Ok(CaptureOutcome {
+        captured: captured.len(),
+        held,
+        withheld,
+    })
 }
 
 pub fn apply_verified(deps: &EngineDeps, journal: &SyncJournal) -> EngineResult<Applied> {
+    apply_verified_with_holds(deps, journal, &BTreeSet::new())
+}
+
+pub fn apply_verified_with_holds(
+    deps: &EngineDeps,
+    journal: &SyncJournal,
+    held: &BTreeSet<String>,
+) -> EngineResult<Applied> {
     if let Some(resumed) = journal.state()?.cycle {
-        advance(deps, journal, resumed.clone())?;
+        advance_with_holds(deps, journal, resumed.clone(), held)?;
         return Ok(Applied {
             batches: 0,
             memories: resumed.keys.len(),
@@ -230,7 +317,14 @@ pub fn apply_verified(deps: &EngineDeps, journal: &SyncJournal) -> EngineResult<
         .into_iter()
         .filter(|r| r.stage == super::journal::IncomingStage::Verified)
         .collect();
-    if records.is_empty() {
+    let state = journal.state()?;
+    let owed: Vec<String> = state
+        .owed
+        .iter()
+        .filter(|item| !held.contains(&item.key))
+        .map(|item| item.key.clone())
+        .collect();
+    if records.is_empty() && owed.is_empty() {
         return Ok(Applied {
             batches: 0,
             memories: 0,
@@ -262,13 +356,18 @@ pub fn apply_verified(deps: &EngineDeps, journal: &SyncJournal) -> EngineResult<
             keys.extend(items.into_iter().map(|i| i.key));
         }
     }
+    let memories = keys.len();
+    keys.extend(owed);
     deps.store.persist()?;
-    let state = journal.state()?;
     let last = records.last().map_or(state.applied, |r| r.entry.seq);
     let cycle = CycleRecord {
         id: random_id().chars().take(16).collect(),
         stage: CycleStage::Merged,
-        first: state.applied + 1,
+        first: if records.is_empty() {
+            state.applied
+        } else {
+            state.applied + 1
+        },
         last,
         batches: records.iter().map(|r| r.entry.clone()).collect(),
         keys: keys.iter().cloned().collect(),
@@ -278,11 +377,55 @@ pub fn apply_verified(deps: &EngineDeps, journal: &SyncJournal) -> EngineResult<
     };
     journal.update_state(|s| s.cycle = Some(cycle.clone()))?;
     deps.fault_at("merged")?;
-    advance(deps, journal, cycle)?;
+    advance_with_holds(deps, journal, cycle, held)?;
     Ok(Applied {
         batches: records.iter().filter(|r| !r.snapshot).count(),
-        memories: keys.len(),
+        memories,
     })
+}
+
+fn defer_held(
+    journal: &SyncJournal,
+    cycle: &mut CycleRecord,
+    held: &BTreeSet<String>,
+) -> EngineResult<()> {
+    let blocked: Vec<String> = cycle
+        .keys
+        .iter()
+        .filter(|key| held.contains(*key))
+        .cloned()
+        .collect();
+    if blocked.is_empty() {
+        return Ok(());
+    }
+    let principals: Vec<String> = cycle
+        .batches
+        .iter()
+        .map(|batch| batch.author.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    journal.update_state(|state| {
+        for key in &blocked {
+            if let Some(owed) = state.owed.iter_mut().find(|owed| &owed.key == key) {
+                for principal in &principals {
+                    if !owed.principals.contains(principal) {
+                        owed.principals.push(principal.clone());
+                    }
+                }
+            } else {
+                state.owed.push(OwedRender {
+                    key: key.clone(),
+                    principals: principals.clone(),
+                });
+            }
+        }
+        if let Some(saved) = state.cycle.as_mut() {
+            saved.keys.retain(|key| !held.contains(key));
+        }
+    })?;
+    cycle.keys.retain(|key| !held.contains(key));
+    Ok(())
 }
 
 /// Move a staged render into place (or the working file aside, for a delete), durably.
@@ -325,13 +468,26 @@ enum SavePoint {
 }
 
 pub fn advance(deps: &EngineDeps, journal: &SyncJournal, start: CycleRecord) -> EngineResult<()> {
+    advance_with_holds(deps, journal, start, &BTreeSet::new())
+}
+
+pub fn advance_with_holds(
+    deps: &EngineDeps,
+    journal: &SyncJournal,
+    start: CycleRecord,
+    held: &BTreeSet<String>,
+) -> EngineResult<()> {
     let mut cycle = start;
+    if cycle.stage == CycleStage::Merged {
+        defer_held(journal, &mut cycle, held)?;
+    }
     let root = deps.repo.root().to_path_buf();
     let save = |cycle: &CycleRecord, point: SavePoint| -> EngineResult<()> {
         journal.update_state(|s| {
             s.cycle = Some(cycle.clone());
             if matches!(point, SavePoint::Checkpointed) {
                 s.applied = cycle.last;
+                s.owed.retain(|owed| !cycle.keys.contains(&owed.key));
             }
         })?;
         deps.fault_at(match point {
@@ -400,11 +556,26 @@ pub fn advance(deps: &EngineDeps, journal: &SyncJournal, start: CycleRecord) -> 
         save(&cycle, SavePoint::Rendered)?;
     }
     if cycle.stage == CycleStage::Rendered {
-        let range = format!("{}-{}", cycle.first, cycle.last);
+        let range = if cycle.batches.is_empty() {
+            format!("render-{}", cycle.id)
+        } else {
+            format!("{}-{}", cycle.first, cycle.last)
+        };
         let changed = deps.repo.stage_tree(&cycle.keys)? != deps.repo.head_tree()?;
         if changed && !deps.repo.has_sync_commit(&range)? {
-            let principals: BTreeSet<&str> =
-                cycle.batches.iter().map(|b| b.author.as_str()).collect();
+            let state = journal.state()?;
+            let principals: BTreeSet<&str> = cycle
+                .batches
+                .iter()
+                .map(|batch| batch.author.as_str())
+                .chain(
+                    state
+                        .owed
+                        .iter()
+                        .filter(|owed| cycle.keys.contains(&owed.key))
+                        .flat_map(|owed| owed.principals.iter().map(String::as_str)),
+                )
+                .collect();
             let principals = principals.into_iter().collect::<Vec<_>>().join(", ");
             let message = format!(
                 "sync: {} memories updated\n\nSync-Seq: {range}\nSync-Principals: {principals}",

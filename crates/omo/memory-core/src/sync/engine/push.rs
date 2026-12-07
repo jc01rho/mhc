@@ -7,8 +7,9 @@
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use std::collections::BTreeSet;
 
-use super::batches::split_batches_with_budget;
+use super::batches::plan_batches;
 use super::engine_deps::EngineDeps;
 use super::error::{EngineError, EngineResult};
 use super::journal::{
@@ -98,12 +99,20 @@ async fn seal(
 }
 
 pub async fn push(deps: &EngineDeps, journal: &SyncJournal) -> EngineResult<PushOutcome> {
+    push_withheld(deps, journal, &BTreeSet::new()).await
+}
+
+pub async fn push_withheld(
+    deps: &EngineDeps,
+    journal: &SyncJournal,
+    withheld: &BTreeSet<String>,
+) -> EngineResult<PushOutcome> {
     let batch_bytes = deps
         .batch_bytes
         .unwrap_or_else(|| deps.sealer.limit_bytes());
     let mut outcome = PushOutcome::Idle;
     loop {
-        match push_one(deps, journal, batch_bytes).await? {
+        match push_one(deps, journal, batch_bytes, withheld).await? {
             PushOutcome::Idle => return Ok(outcome),
             PushOutcome::Stale => return Ok(PushOutcome::Stale),
             PushOutcome::Pushed => outcome = PushOutcome::Pushed,
@@ -115,18 +124,18 @@ async fn push_one(
     deps: &EngineDeps,
     journal: &SyncJournal,
     batch_bytes: usize,
+    withheld: &BTreeSet<String>,
 ) -> EngineResult<PushOutcome> {
     let pending = journal.pending()?;
     let mut out = match pending.outgoing.clone() {
         Some(out) => out,
         None => {
-            let Some(first) =
-                split_batches_with_budget(&pending.items, batch_bytes, |key, bytes| {
-                    deps.sealer.record_bytes(key, bytes)
-                })?
-                .into_iter()
-                .next()
-            else {
+            let Some(first) = plan_batches(&pending.items, batch_bytes, withheld, |key, bytes| {
+                deps.sealer.record_bytes(key, bytes)
+            })
+            .batches
+            .into_iter()
+            .next() else {
                 return Ok(PushOutcome::Idle);
             };
             let mut id = [0u8; 16];

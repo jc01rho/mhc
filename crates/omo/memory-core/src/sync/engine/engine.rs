@@ -12,14 +12,17 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 
-use super::apply::{advance, apply_verified, capture};
+use super::apply::{
+    CaptureOutcome, advance_with_holds, apply_verified_with_holds, capture_with_holds,
+};
 use super::engine_deps::EngineDeps;
 use super::error::{EngineError, EngineResult};
-use super::failure::{SyncFailure, describe_sync_failure, is_failure_shown};
+use super::failure::{SyncFailure, SyncFailureKind, describe_sync_failure, is_failure_shown};
+use super::held::{CycleEnd, HeldShown, held_shown, record_held};
 use super::journal::{CycleStage, EngineState, SyncJournal};
 use super::local_signal::{Generation, Signal};
 use super::ports::{Cancel, FreezeOutcome, FreezeReason, RefusalCode, StreamHandlers, Unsubscribe};
-use super::push::{PushOutcome, push, stale_backoff_ms, system_random};
+use super::push::{PushOutcome, push_withheld, stale_backoff_ms, system_random};
 use super::receive::receive;
 
 pub use super::engine_deps::{CrashInjected, EngineFault, INBOUND_POINTS, OUTBOUND_POINTS};
@@ -38,11 +41,16 @@ pub enum EngineStatus {
     NeverSynced,
     Synced {
         at: i64,
-        updated_while_offline: u64,
+        updated_while_offline: Option<u64>,
     },
     Paused {
         seq: u64,
         code: RefusalCode,
+        held: Option<HeldShown>,
+    },
+    Held {
+        at: Option<i64>,
+        held: HeldShown,
     },
     /// The service froze pushes for a key rotation this device could not finish (#12280): sync is
     /// blocked, not synced, until a rotation lands.
@@ -58,7 +66,23 @@ pub struct CycleReport {
     pub refused: u64,
     pub pushed: bool,
     pub snapshot: Option<u64>,
+    pub held: Vec<String>,
     pub waiting: bool,
+}
+
+#[derive(Default)]
+struct CycleProgress {
+    applied: usize,
+    refused: u64,
+    snapshot: Option<u64>,
+    memories: usize,
+    holds: CaptureOutcome,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ShownKey {
+    Failure(SyncFailureKind, String),
+    Held(Vec<String>, Vec<String>, usize),
 }
 
 #[derive(Clone)]
@@ -87,6 +111,9 @@ struct Inner {
     applied_mirror: Cell<u64>,
     captured_head: RefCell<Option<String>>,
     next_captured_head: RefCell<Option<String>>,
+    offline_gap: Cell<Option<u64>>,
+    held_key: RefCell<Option<ShownKey>>,
+    next_held_key: RefCell<Option<ShownKey>>,
     /// The open service freeze and when this device first saw it.
     frozen: Cell<Option<(FreezeReason, i64)>>,
     /// Bumped whenever a cycle settles (successfully or not).
@@ -149,6 +176,9 @@ impl SyncEngine {
                 applied_mirror: Cell::new(0),
                 captured_head: RefCell::new(None),
                 next_captured_head: RefCell::new(None),
+                offline_gap: Cell::new(None),
+                held_key: RefCell::new(None),
+                next_held_key: RefCell::new(None),
                 frozen: Cell::new(None),
                 settled: Generation::default(),
                 reports: Generation::default(),
@@ -182,14 +212,27 @@ impl SyncEngine {
             });
         }
         let s = self.inner.journal.state()?;
+        let limit = self
+            .inner
+            .deps
+            .batch_bytes
+            .unwrap_or_else(|| self.inner.deps.sealer.limit_bytes());
+        let held = s.held.as_ref().map(|items| held_shown(items, limit));
         if let Some(p) = s.paused {
             return Ok(EngineStatus::Paused {
                 seq: p.seq,
                 code: p.code,
+                held,
             });
         }
         if let Some((reason, since)) = self.inner.frozen.get() {
             return Ok(EngineStatus::Frozen { reason, since });
+        }
+        if let Some(held) = held {
+            return Ok(EngineStatus::Held {
+                at: s.last_synced_at,
+                held,
+            });
         }
         Ok(match s.last_synced_at {
             None => EngineStatus::NeverSynced,
@@ -347,8 +390,8 @@ impl Inner {
             let seen = this.settled.current();
             this.settled.changed(seen).await;
         }
-        let outcome = this.cycle().await;
         let before = this.shown_key();
+        let outcome = this.cycle().await;
         match &outcome {
             Ok(report) => {
                 *this.failing.borrow_mut() = None;
@@ -356,6 +399,7 @@ impl Inner {
                 *this.last_error.borrow_mut() = None;
                 *this.last_report.borrow_mut() = Some(report.clone());
                 *this.captured_head.borrow_mut() = this.next_captured_head.borrow().clone();
+                *this.held_key.borrow_mut() = this.next_held_key.borrow().clone();
             }
             Err(error) => {
                 let failure = describe_sync_failure(error);
@@ -393,11 +437,14 @@ impl Inner {
         outcome
     }
 
-    fn shown_key(&self) -> Option<(super::failure::SyncFailureKind, String)> {
-        self.shown
-            .borrow()
-            .as_ref()
-            .map(|f| (f.failure.kind, f.failure.action.clone()))
+    fn shown_key(&self) -> Option<ShownKey> {
+        if let Some(failing) = self.shown.borrow().as_ref() {
+            return Some(ShownKey::Failure(
+                failing.failure.kind,
+                failing.failure.action.clone(),
+            ));
+        }
+        self.held_key.borrow().clone()
     }
 
     fn request(this: &Rc<Self>) {
@@ -480,30 +527,38 @@ impl Inner {
         }
     }
 
-    async fn inbound(
-        &self,
-        refused: &mut u64,
-        snapshot: &mut Option<u64>,
-        applied: &mut usize,
-        memories: &mut usize,
-    ) -> EngineResult<()> {
+    async fn inbound(&self, progress: &mut CycleProgress) -> EngineResult<()> {
         let deps = &self.deps;
         let journal = &self.journal;
         let got = receive(deps, journal).await?;
-        *refused += got.refused;
-        *snapshot = got.snapshot.or(*snapshot);
+        progress.refused += got.refused;
+        progress.snapshot = got.snapshot.or(progress.snapshot);
         let mut done = None;
+        let mut holds = None;
         let mut captured_head = None;
         deps.lock.with_lock(&mut || {
-            capture(deps, journal, None)?;
-            done = Some(apply_verified(deps, journal)?);
+            let captured = capture_with_holds(deps, journal, None)?;
+            done = Some(apply_verified_with_holds(
+                deps,
+                journal,
+                &captured.blocked_keys(),
+            )?);
+            holds = Some(captured);
             captured_head = deps.repo.head()?;
             Ok(())
         })?;
         *self.next_captured_head.borrow_mut() = captured_head;
+        if let Some(holds) = holds {
+            progress.holds = holds;
+        }
         if let Some(done) = done {
-            *applied += done.batches;
-            *memories += done.memories;
+            progress.applied += done.batches;
+            progress.memories += done.memories;
+            if let Some(count) = self.offline_gap.get() {
+                let updated = u64::try_from(done.memories)
+                    .map_err(|_| EngineError::Other("offline count overflow".into()))?;
+                self.offline_gap.set(Some(count.saturating_add(updated)));
+            }
         }
         Ok(())
     }
@@ -533,31 +588,53 @@ impl Inner {
         if !self.loaded.get() {
             deps.store.load()?;
             self.claim_journal()?;
+            if journal.state()?.last_synced_at.is_some() {
+                self.offline_gap.set(Some(0));
+            }
             self.loaded.set(true);
         }
-        let head = self.event_head.get().max(journal.state()?.event_head);
-        let before = journal.update_state(|s| s.event_head = head)?;
+        if self.offline_gap.get().is_none()
+            && self
+                .shown
+                .borrow()
+                .as_ref()
+                .is_some_and(|failure| failure.failure.kind == SyncFailureKind::Offline)
+        {
+            self.offline_gap.set(Some(0));
+        }
+        let current = journal.state()?;
+        let head = self.event_head.get().max(current.event_head);
+        let before = if head == current.event_head {
+            current
+        } else {
+            journal.update_state(|s| s.event_head = head)?
+        };
+        let mut progress = CycleProgress::default();
         if let Some(resumed) = before.cycle {
             deps.lock.with_lock(&mut || {
                 // A cycle resumed at merged re-renders its keys over the working files: capture any
                 // edit made since the crash first, so it merges into the doc instead of being
                 // overwritten.
                 if resumed.stage == CycleStage::Merged {
-                    capture(deps, journal, Some(&resumed))?;
+                    progress.holds = capture_with_holds(deps, journal, Some(&resumed))?;
                 }
-                advance(deps, journal, resumed.clone())
+                advance_with_holds(
+                    deps,
+                    journal,
+                    resumed.clone(),
+                    &progress.holds.blocked_keys(),
+                )
             })?;
         }
-        let (mut applied, mut memories, mut refused, mut snapshot) = (0usize, 0usize, 0u64, None);
-        self.inbound(&mut refused, &mut snapshot, &mut applied, &mut memories)
-            .await?;
+        self.inbound(&mut progress).await?;
         let mut pushed = false;
         let random: Rc<dyn Fn() -> f64> = deps
             .random
             .clone()
             .unwrap_or_else(|| Rc::new(system_random));
         for attempt in 0..PUSH_ATTEMPTS {
-            let outcome = push(deps, journal).await?;
+            let withheld = progress.holds.blocked_keys();
+            let outcome = push_withheld(deps, journal, &withheld).await?;
             if outcome != PushOutcome::Stale {
                 pushed = outcome == PushOutcome::Pushed;
                 if pushed {
@@ -580,28 +657,45 @@ impl Inner {
             if !settled.is_some_and(FreezeOutcome::ended) {
                 self.sleep(stale_backoff_ms(attempt, random.as_ref())).await;
             }
-            self.inbound(&mut refused, &mut snapshot, &mut applied, &mut memories)
-                .await?;
+            self.inbound(&mut progress).await?;
         }
-        if refused == 0 {
-            let now = deps.clock.now();
-            let offline = memories as u64;
-            journal.update_state(|s| {
-                s.last_synced_at = Some(now);
-                s.updated_while_offline = offline;
-            })?;
+        let held = record_held(
+            deps,
+            journal,
+            CycleEnd {
+                captured: &progress.holds.held,
+                refused: progress.refused,
+                offline: self.offline_gap.get(),
+                memories: progress.memories,
+            },
+        )?;
+        if progress.refused == 0 {
+            self.offline_gap.set(None);
         }
-        self.applied_mirror.set(journal.state()?.applied);
+        let state = journal.state()?;
+        let limit = deps
+            .batch_bytes
+            .unwrap_or_else(|| deps.sealer.limit_bytes());
+        *self.next_held_key.borrow_mut() = state
+            .held
+            .as_ref()
+            .map(|items| ShownKey::Held(items.keys.clone(), items.stuck.clone(), limit));
+        self.applied_mirror.set(state.applied);
         self.cycles_run.set(self.cycles_run.get() + 1);
         Ok(CycleReport {
-            applied,
-            refused,
+            applied: progress.applied,
+            refused: progress.refused,
             pushed,
-            snapshot,
+            snapshot: progress.snapshot,
+            held,
             waiting: false,
         })
     }
 }
+
+#[cfg(test)]
+#[path = "engine_fake_server.rs"]
+mod fake_server;
 
 #[cfg(test)]
 #[path = "engine_test_support.rs"]
@@ -614,3 +708,11 @@ mod stop_tests;
 #[cfg(test)]
 #[path = "engine_push_shape_tests.rs"]
 mod push_shape_tests;
+
+#[cfg(test)]
+#[path = "engine_offline_tests.rs"]
+mod offline_tests;
+
+#[cfg(test)]
+#[path = "engine_oversized_tests.rs"]
+mod oversized_tests;

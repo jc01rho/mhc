@@ -87,3 +87,20 @@ fn record_budget_splits_instead_of_overflowing() -> Result<(), OversizedItemErro
     );
     Ok(())
 }
+
+#[test]
+fn oversized_or_withheld_keys_do_not_block_other_items() {
+    let items = [
+        item("large", 40),
+        item("other", 4),
+        item("large", 4),
+        item("withheld", 4),
+    ];
+    let withheld = BTreeSet::from(["withheld".to_string()]);
+    let plan = plan_batches(&items, 6, &withheld, |_, bytes| bytes);
+    assert_eq!(plan.batches, vec![vec![items[1].clone()]]);
+    assert_eq!(
+        plan.held,
+        vec![items[0].clone(), items[2].clone(), items[3].clone()]
+    );
+}

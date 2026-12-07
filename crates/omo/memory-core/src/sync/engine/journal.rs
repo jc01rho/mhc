@@ -4,6 +4,7 @@
 //! The applied cursor moves only at `checkpointed`; the event cursor (newest advertised head) is
 //! kept apart and never decides what is pulled. Outgoing ops are journaled as `pending` the moment
 //! they are captured, before anything is rendered.
+//! Upstream: packages/memory-core/src/sync/engine/journal.ts (omo v5.1.101).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -87,6 +88,24 @@ pub struct Paused {
     pub code: RefusalCode,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldItems {
+    pub keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck: Vec<String>,
+    pub since: i64,
+    pub cycles: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prints: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedRender {
+    pub key: String,
+    pub principals: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EngineState {
@@ -95,14 +114,26 @@ pub struct EngineState {
     /// The newest head the event stream advertised; a trigger only.
     pub event_head: u64,
     pub refused: u64,
+    pub held: Option<HeldItems>,
+    pub owed: Vec<OwedRender>,
     pub cycle: Option<CycleRecord>,
     /// The entry the pull stopped at; cleared once a later pull verifies past it.
     pub paused: Option<Paused>,
     pub last_synced_at: Option<i64>,
-    /// Memories the last refusal-free cycle updated on this device.
-    pub updated_while_offline: u64,
+    /// Memories updated during the most recent offline gap, when one was recorded.
+    pub updated_while_offline: Option<u64>,
     /// The device peer this journal was created under.
     pub peer: Option<String>,
+}
+
+const OFFLINE_COUNT_VERSION: u64 = 2;
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct StoredState {
+    #[serde(flatten)]
+    state: EngineState,
+    offline_count_version: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,13 +194,24 @@ impl SyncJournal {
     }
 
     pub fn state(&self) -> EngineResult<EngineState> {
-        read_json(&self.dir.join("state.json"), EngineState::default())
+        let stored: StoredState = read_json(&self.dir.join("state.json"), StoredState::default())?;
+        let mut state = stored.state;
+        if stored.offline_count_version != Some(OFFLINE_COUNT_VERSION) {
+            state.updated_while_offline = None;
+        }
+        Ok(state)
     }
 
     pub fn update_state(&self, patch: impl FnOnce(&mut EngineState)) -> EngineResult<EngineState> {
         let mut next = self.state()?;
         patch(&mut next);
-        write_json(&self.dir.join("state.json"), &next)?;
+        write_json(
+            &self.dir.join("state.json"),
+            &StoredState {
+                state: next.clone(),
+                offline_count_version: Some(OFFLINE_COUNT_VERSION),
+            },
+        )?;
         Ok(next)
     }
 

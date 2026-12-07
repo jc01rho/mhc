@@ -1,6 +1,7 @@
 use super::*;
 use crate::sync::engine::ports::EntryKind;
 
+// Upstream: packages/memory-core/src/sync/engine/engine-offline-count.test.ts.
 fn entry(seq: u64) -> PulledEntry {
     PulledEntry {
         seq,
@@ -33,6 +34,29 @@ fn state_defaults_then_round_trips_a_patch() -> Result<(), Box<dyn std::error::E
             code: RefusalCode::SequenceGap
         })
     );
+    Ok(())
+}
+
+#[test]
+fn old_offline_counts_are_dropped_and_new_counts_keep_their_version()
+-> Result<(), Box<dyn std::error::Error>> {
+    let git = tempfile::tempdir()?;
+    let journal = SyncJournal::new(git.path());
+    let path = journal.dir.join("state.json");
+    for (version, expected) in [(None, None), (Some(1), None), (Some(2), Some(5))] {
+        let mut stored = serde_json::json!({"lastSyncedAt": 42, "updatedWhileOffline": 5});
+        if let Some(version) = version {
+            stored["offlineCountVersion"] = serde_json::json!(version);
+        }
+        write_json(&path, &stored)?;
+        let state = journal.state()?;
+        assert_eq!(state.last_synced_at, Some(42));
+        assert_eq!(state.updated_while_offline, expected);
+    }
+    journal.update_state(|state| state.updated_while_offline = Some(0))?;
+    assert_eq!(journal.state()?.updated_while_offline, Some(0));
+    let stored: serde_json::Value = read_json(&path, serde_json::Value::Null)?;
+    assert_eq!(stored["offlineCountVersion"], 2);
     Ok(())
 }
 

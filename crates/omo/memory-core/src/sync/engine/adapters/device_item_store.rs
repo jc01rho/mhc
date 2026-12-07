@@ -4,6 +4,7 @@
 //! written by temp file + rename. Capture is the device API's `capture_on_device` against that
 //! baseline; a deleted working file captures as the item's tombstone; render is `render_for_disk`,
 //! so a file whose model did not change keeps its own frontmatter style byte for byte.
+//! Upstream: packages/memory-core/src/sync/engine/local-capture.ts (omo v5.1.101).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -200,10 +201,14 @@ impl ItemStore for DeviceItemStore {
             if !is_live(&doc) {
                 return Ok(None);
             }
-            let from = doc.oplog_vv();
-            delete_item(&doc)?;
-            let update = doc.export(ExportMode::updates(&from)).map_err(crdt_error)?;
-            state.dirty.insert(key.to_string());
+            let target = doc.fork();
+            target.set_peer_id(doc.peer_id()).map_err(crdt_error)?;
+            target.set_record_timestamp(false);
+            let from = target.oplog_vv();
+            delete_item(&target)?;
+            let update = target
+                .export(ExportMode::updates(&from))
+                .map_err(crdt_error)?;
             return Ok(Some(update));
         };
         if !is_live(&doc) && doc.oplog_vv().iter().next().is_some() {
