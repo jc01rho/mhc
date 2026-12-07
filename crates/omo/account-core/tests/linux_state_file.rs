@@ -256,7 +256,7 @@ fn the_lock_probe_reads_gdbus_answers_and_never_mistakes_a_refusal_for_no_keyrin
 /// A keyring that answers whatever a case needs, so the route's choices are what the test reads.
 struct FakeKeyring {
     state: SecretServiceLockState,
-    held: Option<SignIn>,
+    held: std::cell::RefCell<Option<SignIn>>,
     relation: KeyringRelation,
     writes: std::cell::RefCell<Vec<SignIn>>,
     cleared: std::cell::Cell<bool>,
@@ -266,7 +266,7 @@ impl FakeKeyring {
     fn new(state: SecretServiceLockState, relation: KeyringRelation) -> Self {
         Self {
             state,
-            held: None,
+            held: std::cell::RefCell::new(None),
             relation,
             writes: std::cell::RefCell::new(Vec::new()),
             cleared: std::cell::Cell::new(false),
@@ -278,19 +278,21 @@ impl LinuxKeyring for FakeKeyring {
     type Value = SignIn;
 
     fn read(&self) -> Result<Option<Self::Value>, String> {
-        Ok(self.held.clone())
+        Ok(self.held.borrow().clone())
     }
 
     fn read_authoritative(&self) -> Result<Option<Self::Value>, String> {
-        Ok(self.held.clone())
+        Ok(self.held.borrow().clone())
     }
 
     fn write(&self, value: &Self::Value) -> Result<(), String> {
+        *self.held.borrow_mut() = Some(value.clone());
         self.writes.borrow_mut().push(value.clone());
         Ok(())
     }
 
     fn clear(&self) -> Result<(), String> {
+        *self.held.borrow_mut() = None;
         self.cleared.set(true);
         Ok(())
     }
@@ -303,8 +305,11 @@ impl LinuxKeyring for FakeKeyring {
         Ok(self.relation)
     }
 
+    /// The move is a write plus a read-back, which is what makes the file safe to delete.
     fn move_to_keyring(&self, text: &str) -> Result<(), String> {
-        self.writes.borrow_mut().push(parse_sign_in(text));
+        let moved = parse_sign_in(text);
+        *self.held.borrow_mut() = Some(moved.clone());
+        self.writes.borrow_mut().push(moved);
         Ok(())
     }
 }
