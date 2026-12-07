@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use account_core::credential_owner::CredentialOwner;
 use account_core::machine_reconcile::{
     BoxError, MachineIdentity, Method, ReconcileOptions, ServiceFuture, ServiceRequest, TextFuture,
-    UnitFuture, machine_refusal_path, reconcile_device,
+    UnitFuture, machine_refusal_path, reconcile_device, staging_path,
 };
 use account_core::protocol::Credentials;
 use base64::Engine as _;
@@ -539,7 +539,13 @@ mod the_budget {
     #[test]
     fn a_budget_that_runs_out_as_the_device_list_is_answered_sends_nothing_more() {
         let service = DeviceService::new("omo CLI on build-box", Some(false), BindAnswer::Bound);
-        let fixup = Fixup::new(&service, "omo CLI on build-box");
+        let mut fixup = Fixup::new(&service, "omo CLI on build-box");
+        let digests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&digests);
+        fixup.machine.digest = Box::new(move || -> TextFuture {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Some(DIGEST.to_owned())) })
+        });
         let signal = fixup.signal.clone();
         let backing = Arc::clone(&service);
         let request = move |request: ServiceRequest| -> ServiceFuture {
@@ -551,6 +557,7 @@ mod the_budget {
         block_on(fixup.run_with(&request));
         assert_eq!(summary(&service.requests()), ["GET /v1/devices"]);
         assert!(service.binds().is_empty() && service.renames().is_empty());
+        assert_eq!(digests.load(Ordering::SeqCst), 0);
         assert!(fixup.lines().is_empty());
     }
 
@@ -949,7 +956,7 @@ mod remembers_a_refusal {
     }
 
     #[test]
-    fn a_budget_that_runs_out_as_the_digest_is_read_sends_no_bind_the_note_no_longer_holds_back() {
+    fn a_budget_that_runs_out_as_the_digest_is_read_sends_no_bind() {
         let service = DeviceService::new("build-box", Some(false), BindAnswer::MachineExists);
         let mut fixup = refused(&service);
         let signal = fixup.signal.clone();
@@ -961,6 +968,20 @@ mod remembers_a_refusal {
         fixup.now_ms = NOW_MS + 7 * DAY_MS;
         fixup.run();
         assert_eq!(service.binds().len(), 1);
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_staged_is_logged_and_never_written() {
+        let service = DeviceService::new("build-box", Some(false), BindAnswer::MachineExists);
+        let fixup = Fixup::new(&service, "build-box");
+        fs::create_dir_all(fixup.refusal_path.parent().expect("a directory"))
+            .expect("the directory");
+        fs::create_dir(staging_path(&fixup.refusal_path)).expect("an obstacle");
+
+        fixup.run();
+        assert_eq!(fixup.lines().len(), 2);
+        assert!(fixup.lines()[1].starts_with("omo: could not remember that refusal ("));
+        assert!(!fixup.refusal_path.exists());
     }
 
     #[test]
