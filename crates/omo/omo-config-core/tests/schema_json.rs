@@ -8,6 +8,19 @@ fn document() -> Value {
     omo_config_json_schema()
 }
 
+#[test]
+fn shipped_schema_matches_generated_document() {
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&document()).expect("serialize generated schema")
+    );
+    let shipped = include_str!("../../../../assets/omo.schema.json");
+    assert!(
+        shipped == generated,
+        "shipped schema differs from generated document\nMHC_GENERATED_SCHEMA_BEGIN\n{generated}MHC_GENERATED_SCHEMA_END"
+    );
+}
+
 fn property_schema<'a>(document: &'a Value, path: &[&str]) -> &'a Value {
     let mut current = document;
     for segment in path {
