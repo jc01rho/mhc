@@ -1,3 +1,5 @@
+//! Upstream: packages/memory-core/src/sync/engine/engine-deps.ts (omo v5.1.101).
+
 use std::rc::Rc;
 
 use super::error::EngineResult;
@@ -65,7 +67,7 @@ pub struct EngineDeps {
     pub clock: Rc<dyn Clock>,
     pub fault: Option<EngineFault>,
     pub log: Option<SyncLog>,
-    /// The plaintext bound per pushed batch; defaults to `MAX_BATCH_BYTES`.
+    /// The plaintext bound per pushed batch; defaults to the sealer's limit.
     pub batch_bytes: Option<usize>,
     /// Uniform `[0, 1)` source for the jittered stale-base backoff.
     pub random: Option<Rc<dyn Fn() -> f64>>,

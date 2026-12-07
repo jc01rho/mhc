@@ -21,6 +21,8 @@ pub(super) struct FakeServer {
     appended: RefCell<Vec<Vec<u8>>>,
     fail_next_append: Cell<bool>,
     gate: RefCell<Option<PullGate>>,
+    limit_bytes: Cell<Option<usize>>,
+    record_bytes: Cell<Option<usize>>,
 }
 
 impl FakeServer {
@@ -30,6 +32,11 @@ impl FakeServer {
 
     pub(super) fn fail_next_append(&self) {
         self.fail_next_append.set(true);
+    }
+
+    pub(super) fn set_budget(&self, limit: Option<usize>, record: Option<usize>) {
+        self.limit_bytes.set(limit);
+        self.record_bytes.set(record);
     }
 
     pub(super) fn gate_next_pull(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -99,7 +106,9 @@ impl Transport for FakeServer {
     }
 }
 
-struct FakeCrypto;
+struct FakeCrypto {
+    server: Rc<FakeServer>,
+}
 
 impl Verifier for FakeCrypto {
     fn verify_entry<'a>(&'a self, _: &'a PulledEntry, _: &'a [u8]) -> PortFuture<'a, Verdict> {
@@ -116,6 +125,20 @@ impl Verifier for FakeCrypto {
 }
 
 impl Sealer for FakeCrypto {
+    fn limit_bytes(&self) -> usize {
+        self.server
+            .limit_bytes
+            .get()
+            .unwrap_or(super::super::batches::MAX_BATCH_BYTES)
+    }
+
+    fn record_bytes(&self, key: &str, body_bytes: usize) -> usize {
+        self.server
+            .record_bytes
+            .get()
+            .unwrap_or(23usize.saturating_add(key.len()).saturating_add(body_bytes))
+    }
+
     fn seal<'a>(
         &'a self,
         _: &'a str,
@@ -151,7 +174,9 @@ fn git(repo: &Path, args: &[&str]) -> TestResult {
 }
 
 fn open(root: &Path, server: &Rc<FakeServer>) -> TestResult<DeviceSync> {
-    let crypto = Rc::new(FakeCrypto);
+    let crypto = Rc::new(FakeCrypto {
+        server: Rc::clone(server),
+    });
     let options = OpenDeviceSyncOptions {
         on_status_change: None,
         repo_dir: root.join("repo"),

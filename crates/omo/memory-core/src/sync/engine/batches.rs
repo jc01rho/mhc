@@ -1,10 +1,19 @@
+//! Upstream: packages/memory-core/src/sync/engine/batches.ts (omo v5.1.101).
+
 use super::journal::WireItem;
 
 /// sync-design §6: at most 8 MiB of plaintext per batch, a hard bound.
 pub const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 fn plaintext_bytes(item: &WireItem) -> usize {
-    item.ops.len() * 3 / 4
+    let encoded = item.ops.as_bytes();
+    let padding = encoded
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'=')
+        .count()
+        .min(2);
+    (encoded.len() / 4 * 3 + encoded.len() % 4 * 3 / 4).saturating_sub(padding)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,18 +33,27 @@ pub fn split_batches(
     items: &[WireItem],
     limit: usize,
 ) -> Result<Vec<Vec<WireItem>>, OversizedItemError> {
+    split_batches_with_budget(items, limit, |_, bytes| bytes)
+}
+
+/// Splits using the sealer's full record cost rather than the operation body alone.
+pub fn split_batches_with_budget(
+    items: &[WireItem],
+    limit: usize,
+    cost: impl Fn(&str, usize) -> usize,
+) -> Result<Vec<Vec<WireItem>>, OversizedItemError> {
     let mut batches = Vec::new();
     let mut current: Vec<WireItem> = Vec::new();
     let mut size = 0usize;
     for item in items {
-        let bytes = plaintext_bytes(item);
+        let bytes = cost(&item.key, plaintext_bytes(item));
         if bytes > limit {
             return Err(OversizedItemError(format!(
                 "item {} ({bytes} bytes) exceeds the {limit}-byte batch bound",
                 item.key
             )));
         }
-        if !current.is_empty() && size + bytes > limit {
+        if !current.is_empty() && bytes > limit.saturating_sub(size) {
             batches.push(std::mem::take(&mut current));
             size = 0;
         }

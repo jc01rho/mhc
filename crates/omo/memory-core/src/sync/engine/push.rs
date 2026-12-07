@@ -2,12 +2,13 @@
 //! batch on the applied cursor, reserve, upload, append. Each step is journaled before the next,
 //! and the batch id is the append's idempotency key, so a crash after the server accepted the batch
 //! re-sends the same id and gets the original seq back instead of a second entry.
+//! Upstream: packages/memory-core/src/sync/engine/push.ts (omo v5.1.101).
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-use super::batches::{MAX_BATCH_BYTES, split_batches};
+use super::batches::split_batches_with_budget;
 use super::engine_deps::EngineDeps;
 use super::error::{EngineError, EngineResult};
 use super::journal::{
@@ -97,7 +98,9 @@ async fn seal(
 }
 
 pub async fn push(deps: &EngineDeps, journal: &SyncJournal) -> EngineResult<PushOutcome> {
-    let batch_bytes = deps.batch_bytes.unwrap_or(MAX_BATCH_BYTES);
+    let batch_bytes = deps
+        .batch_bytes
+        .unwrap_or_else(|| deps.sealer.limit_bytes());
     let mut outcome = PushOutcome::Idle;
     loop {
         match push_one(deps, journal, batch_bytes).await? {
@@ -117,7 +120,10 @@ async fn push_one(
     let mut out = match pending.outgoing.clone() {
         Some(out) => out,
         None => {
-            let Some(first) = split_batches(&pending.items, batch_bytes)?
+            let Some(first) =
+                split_batches_with_budget(&pending.items, batch_bytes, |key, bytes| {
+                    deps.sealer.record_bytes(key, bytes)
+                })?
                 .into_iter()
                 .next()
             else {

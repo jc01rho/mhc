@@ -610,3 +610,7 @@ mod test_support;
 #[cfg(test)]
 #[path = "engine_stop_tests.rs"]
 mod stop_tests;
+
+#[cfg(test)]
+#[path = "engine_push_shape_tests.rs"]
+mod push_shape_tests;
