@@ -14,7 +14,8 @@ use crate::lifecycle::{
 use crate::manager::{ManagedChildHandle, ManagedChildListener, Unsubscribe};
 use crate::runners::RunnerOutcome;
 use crate::state::{
-    DeliverAs, TaskRecord, TaskRecordInput, TaskStatus, TaskTransition, create_task_record,
+    DeliverAs, PendingSteeringEntry, TaskRecord, TaskRecordInput, TaskStatus, TaskTransition,
+    create_task_record,
 };
 use crate::store::{StateDirConfig, TaskRecordDiagnostic, TaskRecordStore};
 
