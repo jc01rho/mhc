@@ -6,6 +6,9 @@ use crate::delegate_adapter::DelegateFallbackEntry;
 // `category-model-requirements.ts`). senpi-only differences model-core does not carry:
 //   - kimi rungs carry both the `kimi-coding` registry id and the `kimi-for-coding` models.dev id;
 //   - every rung names a thinking level senpi's catalog accepts for that model (#9378);
+//   - the engine retired "qwen3.8-max-preview" for the GA "qwen3.8-max" (#15919) while models.dev, which
+//     model-core follows, still lists the preview id. The Qwen token plan accepts low/medium/xhigh for
+//     it and the Alibaba token plan accepts high, so the rung is split per lane at its highest level;
 //   - glm rungs use the engine ids `zai` and `zai-coding-cn` (#8799, #8824);
 //   - every claude-* rung is headed by `anthropic-subscription` and every GPT rung by
 //     `chatgpt-subscription` then `openai`: rung provider order is the ranking, so a subscription
@@ -141,13 +144,13 @@ pub static CATEGORY_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFal
                     rung(GPT_EVERY_LANE, "gpt-5.6-sol", Some("medium")),
                     rung(CLAUDE, "claude-sonnet-5", Some("low")),
                     rung(
-                        &[
-                            "qwen-token-plan",
-                            "alibaba-token-plan",
-                            "qwen-token-plan-cn",
-                            "alibaba-token-plan-cn",
-                        ],
-                        "qwen3.8-max-preview",
+                        &["qwen-token-plan", "qwen-token-plan-cn"],
+                        "qwen3.8-max",
+                        Some("xhigh"),
+                    ),
+                    rung(
+                        &["alibaba-token-plan", "alibaba-token-plan-cn"],
+                        "qwen3.8-max",
                         Some("high"),
                     ),
                     rung(&["deepseek", "opencode-go"], "deepseek-v4-pro", Some("max")),

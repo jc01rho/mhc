@@ -2,6 +2,7 @@
 //! wait with throttled progress updates, abort handling). The TS `setTimeout` trailing progress
 //! emit becomes a detached timer thread parked on a condvar; `clearTimeout` bumps the timer slot.
 
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,7 @@ use crate::tools::task::result_details::{
 };
 use crate::tools::task::skill_result::append_missing_skills;
 use crate::tools::task::spawn_policy::{
-    SpawnPolicyDeps, SpawnPolicyVerdict, evaluate_spawn_policy,
+    SpawnPolicyDeps, SpawnPolicyVerdict, evaluate_spawn_policy_in,
 };
 use crate::tools::task::start_presentation::{
     StartLabels, StartedView, background_conversion_text, background_start_text,
@@ -377,11 +378,12 @@ pub fn run_spawn(
         TaskTargetSelection::SubagentType(agent) => SpawnTarget::SubagentType(agent),
     };
     let policy = match &target {
-        SpawnTarget::SubagentType(agent) => Some(evaluate_spawn_policy(
+        SpawnTarget::SubagentType(agent) => Some(evaluate_spawn_policy_in(
             deps.policy,
             agent,
             &params.prompt,
             &ctx.session_id,
+            Path::new(&ctx.cwd),
         )),
         SpawnTarget::Category(_) => None,
     };

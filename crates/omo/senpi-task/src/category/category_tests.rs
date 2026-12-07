@@ -675,13 +675,13 @@ fn unspecified_low_chain_is_sonnet_5_5_medium_first_and_excludes_luna() {
             entry(GPT_EVERY_LANE, "gpt-5.6-sol", Some("medium")),
             entry(CLAUDE, "claude-sonnet-5", Some("low")),
             entry(
-                &[
-                    "qwen-token-plan",
-                    "alibaba-token-plan",
-                    "qwen-token-plan-cn",
-                    "alibaba-token-plan-cn"
-                ],
-                "qwen3.8-max-preview",
+                &["qwen-token-plan", "qwen-token-plan-cn"],
+                "qwen3.8-max",
+                Some("xhigh")
+            ),
+            entry(
+                &["alibaba-token-plan", "alibaba-token-plan-cn"],
+                "qwen3.8-max",
                 Some("high")
             ),
             entry(&["deepseek", "opencode-go"], "deepseek-v4-pro", Some("max")),

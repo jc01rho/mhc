@@ -1,6 +1,7 @@
 //! `tools/task/plan-reviewer-policy.integration.test.ts`
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -269,13 +270,14 @@ impl SpawnPolicyDeps for OpenSessionPolicy {
         None
     }
 
-    fn plan_review_contract_outcome(
+    fn plan_review_contract_outcome_in(
         &self,
         subagent_type: &str,
         caller_prompt: &str,
         _session_id: &str,
+        cwd: &Path,
     ) -> Option<PlanReviewContractOutcome> {
-        resolve_plan_review_contract(subagent_type, caller_prompt, &OpenPlanSession)
+        resolve_plan_review_contract(subagent_type, caller_prompt, &OpenPlanSession, cwd)
     }
 }
 

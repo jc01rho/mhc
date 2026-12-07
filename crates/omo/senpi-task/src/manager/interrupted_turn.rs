@@ -79,3 +79,7 @@ fn read_last_message_line(session_path: &Path) -> Option<String> {
         bytes = size.min(bytes.saturating_mul(2));
     }
 }
+
+#[cfg(test)]
+#[path = "interrupted_turn_tests.rs"]
+mod tests;
