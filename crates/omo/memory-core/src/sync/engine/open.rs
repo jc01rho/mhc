@@ -4,6 +4,7 @@
 //! lock layer's dead-owner proof. Applies and renders run under the shared `memory-write` lock, so
 //! memory tool writes and sync commits never interleave. The account session (transport, verifier,
 //! sealer) is supplied by the harness once the device is signed in and holds its keys.
+//! Upstream: packages/memory-core/src/sync/engine/open.ts (omo v5.1.101).
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -65,12 +66,29 @@ impl DeviceSync {
 
     /// Stops the engine and releases the lease; idempotent.
     pub async fn close(&self) -> EngineResult<()> {
+        self.close_with_flush(false).await
+    }
+
+    /// Stops and releases the lease, optionally uploading pending local work first.
+    pub async fn close_with_flush(&self, flush_local: bool) -> EngineResult<()> {
         if self.closed.replace(true) {
             return Ok(());
         }
-        self.engine.stop().await;
-        release_lock(&self.lease_path, &self.lease)?;
-        Ok(())
+        let stopped = if flush_local {
+            self.engine.stop_with_flush().await
+        } else {
+            self.engine.stop().await;
+            Ok(())
+        };
+        let released = release_lock(&self.lease_path, &self.lease);
+        match (stopped, released) {
+            (Ok(()), Ok(_)) => Ok(()),
+            (Err(error), Ok(_)) => Err(error),
+            (Ok(()), Err(error)) => Err(error.into()),
+            (Err(stop_error), Err(release_error)) => Err(EngineError::Other(format!(
+                "sync stop failed: {stop_error}; lease release failed: {release_error}"
+            ))),
+        }
     }
 }
 

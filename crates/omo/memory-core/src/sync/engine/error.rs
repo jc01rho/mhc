@@ -1,4 +1,5 @@
 //! The engine's one error type: every port and journal failure funnels through it.
+//! Upstream: packages/memory-core/src/sync/engine/engine.ts (omo v5.1.101).
 
 use super::adapters::git_sync_repo::SyncCommitError;
 use super::adapters::http_transport::SyncHttpError;
@@ -12,6 +13,7 @@ pub enum EngineError {
     Account(super::super::account::http::AccountHttpError),
     Recovery(super::super::recovery::RecoveryError),
     Seal(super::super::account::sealer::SealRefusedError),
+    Stopped,
     Auth,
     Network,
     StrandedLock(Vec<String>),
@@ -34,6 +36,7 @@ impl std::fmt::Display for EngineError {
             Self::Account(e) => e.fmt(f),
             Self::Recovery(e) => e.fmt(f),
             Self::Seal(e) => e.fmt(f),
+            Self::Stopped => f.write_str("the sync engine is stopped; no cycle starts after stop"),
             Self::Auth => f.write_str("sync authentication failed"),
             Self::Network => f.write_str("sync network request failed"),
             Self::StrandedLock(paths) => write!(f, "stranded git locks: {}", paths.join(", ")),

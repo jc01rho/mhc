@@ -6,8 +6,10 @@
 //!
 //! The engine is single-threaded: `start` and the triggers spawn onto the current
 //! `tokio::task::LocalSet`.
+//! Upstream: packages/memory-core/src/sync/engine/engine.ts (omo v5.1.101).
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 
 use super::apply::{advance, apply_verified, capture};
@@ -75,10 +77,16 @@ struct Inner {
     journal: SyncJournal,
     cycles_run: Cell<u64>,
     loaded: Cell<bool>,
-    running: Cell<bool>,
     rerun: Cell<bool>,
+    rerun_on_event: Cell<bool>,
+    next_ticket: Cell<u64>,
+    serving_ticket: Cell<u64>,
+    admitted: Cell<usize>,
+    cancelled_tickets: RefCell<BTreeSet<u64>>,
     event_head: Cell<u64>,
     applied_mirror: Cell<u64>,
+    captured_head: RefCell<Option<String>>,
+    next_captured_head: RefCell<Option<String>>,
     /// The open service freeze and when this device first saw it.
     frozen: Cell<Option<(FreezeReason, i64)>>,
     /// Bumped whenever a cycle settles (successfully or not).
@@ -89,6 +97,29 @@ struct Inner {
     unsubscribe: RefCell<Option<Unsubscribe>>,
     cancel_poll: RefCell<Option<Cancel>>,
     cancel_debounce: RefCell<Option<Cancel>>,
+}
+
+struct CyclePermit {
+    inner: Rc<Inner>,
+    ticket: u64,
+}
+
+impl Drop for CyclePermit {
+    fn drop(&mut self) {
+        let mut cancelled = self.inner.cancelled_tickets.borrow_mut();
+        if self.ticket == self.inner.serving_ticket.get() {
+            let mut next = self.ticket.wrapping_add(1);
+            while cancelled.remove(&next) {
+                next = next.wrapping_add(1);
+            }
+            self.inner.serving_ticket.set(next);
+        } else {
+            cancelled.insert(self.ticket);
+        }
+        drop(cancelled);
+        self.inner.admitted.set(self.inner.admitted.get() - 1);
+        self.inner.settled.bump();
+    }
 }
 
 pub struct SyncEngine {
@@ -108,10 +139,16 @@ impl SyncEngine {
                 journal,
                 cycles_run: Cell::new(0),
                 loaded: Cell::new(false),
-                running: Cell::new(false),
                 rerun: Cell::new(false),
+                rerun_on_event: Cell::new(false),
+                next_ticket: Cell::new(0),
+                serving_ticket: Cell::new(0),
+                admitted: Cell::new(0),
+                cancelled_tickets: RefCell::new(BTreeSet::new()),
                 event_head: Cell::new(0),
                 applied_mirror: Cell::new(0),
+                captured_head: RefCell::new(None),
+                next_captured_head: RefCell::new(None),
                 frozen: Cell::new(None),
                 settled: Generation::default(),
                 reports: Generation::default(),
@@ -172,7 +209,7 @@ impl SyncEngine {
                 if let Some(inner) = advanced.upgrade() {
                     inner.event_head.set(inner.event_head.get().max(head));
                     if head > inner.applied_mirror.get() {
-                        Inner::request(&inner);
+                        Inner::request_event(&inner);
                     }
                 }
             }),
@@ -192,8 +229,33 @@ impl SyncEngine {
 
     /// Stops the triggers and waits for a running cycle to settle.
     pub async fn stop(&self) {
+        self.stop_admissions().await;
+    }
+
+    /// Stops the engine after attempting one final cycle for unpushed local work.
+    pub async fn stop_with_flush(&self) -> EngineResult<()> {
+        let requested = self.stop_admissions().await;
+        if !requested && !self.inner.local_work_owed()? {
+            return Ok(());
+        }
+        let permit = Inner::reserve(&self.inner);
+        let uploaded = match Inner::run_admitted(permit).await {
+            Ok(_) => !self.inner.local_work_owed()?,
+            Err(_) => false,
+        };
+        if !uploaded {
+            self.inner.deps.log_line(
+                "sync: local changes were not uploaded before sync stopped; they upload the next time sync starts on this device",
+            );
+        }
+        Ok(())
+    }
+
+    async fn stop_admissions(&self) -> bool {
+        let requested = self.inner.cancel_debounce.borrow().is_some() || self.inner.rerun.get();
         self.inner.stopped.set(true);
         self.inner.rerun.set(false);
+        self.inner.rerun_on_event.set(false);
         if let Some(unsubscribe) = self.inner.unsubscribe.borrow_mut().take() {
             unsubscribe();
         }
@@ -201,10 +263,11 @@ impl SyncEngine {
         if let Some(cancel) = self.inner.cancel_debounce.borrow_mut().take() {
             cancel();
         }
-        while self.inner.running.get() {
+        while self.inner.admitted.get() > 0 {
             let seen = self.inner.settled.current();
             self.inner.settled.changed(seen).await;
         }
+        requested
     }
 
     pub fn notify_local_commit(&self) {
@@ -244,28 +307,47 @@ impl SyncEngine {
 
     /// Runs one cycle after any running one has settled.
     pub async fn run_cycle(&self) -> EngineResult<CycleReport> {
-        Inner::run_cycle(&self.inner).await
+        if self.inner.stopped.get() {
+            return Err(EngineError::Stopped);
+        }
+        let permit = Inner::reserve(&self.inner);
+        Inner::run_admitted(permit).await
     }
 }
 
 impl Inner {
-    async fn run_cycle(this: &Rc<Self>) -> EngineResult<CycleReport> {
-        while this.running.get() {
+    fn reserve(this: &Rc<Self>) -> CyclePermit {
+        let ticket = this.next_ticket.get();
+        this.next_ticket.set(ticket.wrapping_add(1));
+        this.admitted.set(this.admitted.get() + 1);
+        CyclePermit {
+            inner: Rc::clone(this),
+            ticket,
+        }
+    }
+
+    fn local_work_owed(&self) -> EngineResult<bool> {
+        let Some(captured_head) = self.captured_head.borrow().clone() else {
+            return Ok(true);
+        };
+        let pending = self.journal.pending()?;
+        if !pending.items.is_empty() || pending.outgoing.is_some() {
+            return Ok(true);
+        }
+        Ok(self
+            .deps
+            .repo
+            .head()
+            .map_or(true, |head| head.as_deref() != Some(captured_head.as_str())))
+    }
+
+    async fn run_admitted(permit: CyclePermit) -> EngineResult<CycleReport> {
+        let this = Rc::clone(&permit.inner);
+        while permit.ticket != this.serving_ticket.get() {
             let seen = this.settled.current();
             this.settled.changed(seen).await;
         }
-        if this.stopped.get() {
-            return Ok(CycleReport {
-                applied: 0,
-                refused: 0,
-                pushed: false,
-                snapshot: None,
-                waiting: true,
-            });
-        }
-        this.running.set(true);
         let outcome = this.cycle().await;
-        this.running.set(false);
         let before = this.shown_key();
         match &outcome {
             Ok(report) => {
@@ -273,6 +355,7 @@ impl Inner {
                 *this.shown.borrow_mut() = None;
                 *this.last_error.borrow_mut() = None;
                 *this.last_report.borrow_mut() = Some(report.clone());
+                *this.captured_head.borrow_mut() = this.next_captured_head.borrow().clone();
             }
             Err(error) => {
                 let failure = describe_sync_failure(error);
@@ -298,12 +381,14 @@ impl Inner {
             notify();
         }
         this.reports.bump();
-        this.settled.bump();
-        if this.rerun.get()
-            && (outcome.is_err() || this.event_head.get() > this.applied_mirror.get())
-        {
-            this.rerun.set(false);
-            Self::request(this);
+        let rerun = this.rerun.replace(false);
+        let rerun_on_event = this.rerun_on_event.replace(false);
+        let requested = rerun
+            || (rerun_on_event
+                && (outcome.is_err() || this.event_head.get() > this.applied_mirror.get()));
+        drop(permit);
+        if requested {
+            Self::request(&this);
         }
         outcome
     }
@@ -316,16 +401,29 @@ impl Inner {
     }
 
     fn request(this: &Rc<Self>) {
+        Self::request_trigger(this, false);
+    }
+
+    fn request_event(this: &Rc<Self>) {
+        Self::request_trigger(this, true);
+    }
+
+    fn request_trigger(this: &Rc<Self>, event: bool) {
         if this.stopped.get() {
             return;
         }
-        if this.running.get() {
-            this.rerun.set(true);
+        if this.admitted.get() > 0 {
+            if event {
+                this.rerun_on_event.set(true);
+            } else {
+                this.rerun.set(true);
+            }
             return;
         }
-        let inner = this.clone();
+        let permit = Self::reserve(this);
+        let inner = Rc::clone(this);
         tokio::task::spawn_local(async move {
-            if let Err(error) = Self::run_cycle(&inner).await {
+            if let Err(error) = Self::run_admitted(permit).await {
                 inner.deps.log_line(&format!("sync cycle failed: {error}"));
             }
         });
@@ -395,11 +493,14 @@ impl Inner {
         *refused += got.refused;
         *snapshot = got.snapshot.or(*snapshot);
         let mut done = None;
+        let mut captured_head = None;
         deps.lock.with_lock(&mut || {
             capture(deps, journal, None)?;
             done = Some(apply_verified(deps, journal)?);
+            captured_head = deps.repo.head()?;
             Ok(())
         })?;
+        *self.next_captured_head.borrow_mut() = captured_head;
         if let Some(done) = done {
             *applied += done.batches;
             *memories += done.memories;
@@ -501,3 +602,11 @@ impl Inner {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "engine_test_support.rs"]
+mod test_support;
+
+#[cfg(test)]
+#[path = "engine_stop_tests.rs"]
+mod stop_tests;

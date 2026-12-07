@@ -131,7 +131,10 @@ fn offline_status_threshold_notifications_and_stop() -> Result<(), Box<dyn std::
         assert!(device.engine.run_cycle().await.is_err());
         assert_eq!(notices.get(), 1);
         device.close().await?;
-        assert!(device.engine.run_cycle().await?.waiting);
+        assert!(matches!(
+            device.engine.run_cycle().await,
+            Err(EngineError::Stopped)
+        ));
         Ok::<_, EngineError>(())
     })?;
     Ok(())
