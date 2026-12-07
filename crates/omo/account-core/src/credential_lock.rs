@@ -1,8 +1,7 @@
-//! omo `packages/account-core/src/credential-lock.ts` (pure parts): the per-origin lock
-//! paths, the stale bound, and the holder messages. The async `withCredentialLock` queue
-//! needs tokio task-locals plus team-core's `with_lock`, and the busy-holder message needs
-//! `getProcessCommandName`; both are open scope for a later slice.
+//! Per-origin credential locking and helper lease handover.
 
+use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -11,6 +10,84 @@ use sha2::{Digest, Sha256};
 
 use crate::account_home::{account_home, lock_directory_in};
 use crate::protocol::{SignInError, service_origin};
+
+#[path = "credential_lock_guard.rs"]
+mod guard;
+#[path = "credential_lock_holder.rs"]
+mod holder;
+#[path = "credential_lock_lease.rs"]
+mod lease;
+#[path = "credential_lock_record.rs"]
+mod record;
+#[path = "credential_lock_runtime.rs"]
+mod runtime;
+
+pub use lease::CredentialLockLease;
+pub use runtime::{
+    credential_lock_scope, held_credential_lease, held_credential_lease_in, with_credential_lock,
+    with_credential_lock_in,
+};
+
+#[derive(Debug)]
+pub enum LockError {
+    Busy(SignInError),
+    InvalidOrigin(SignInError),
+    Io(io::Error),
+    LeaseLost,
+    InvalidHandover(String),
+    RegistryPoisoned,
+    Combined {
+        operation: Box<LockError>,
+        cleanup: Box<LockError>,
+    },
+}
+
+impl fmt::Display for LockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy(error) | Self::InvalidOrigin(error) => write!(f, "{error}"),
+            Self::Io(error) => write!(f, "{error}"),
+            Self::LeaseLost => f.write_str("credential lock lease was lost"),
+            Self::InvalidHandover(message) => f.write_str(message),
+            Self::RegistryPoisoned => f.write_str("credential lock registry is poisoned"),
+            Self::Combined { operation, cleanup } => {
+                write!(f, "{operation}; cleanup also failed: {cleanup}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LockError {}
+
+impl From<io::Error> for LockError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[derive(Debug)]
+pub enum CredentialLockError<E> {
+    Lock(LockError),
+    Action(E),
+    ActionAndRelease { action: E, release: LockError },
+}
+
+impl<E: fmt::Display> fmt::Display for CredentialLockError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lock(error) => write!(f, "{error}"),
+            Self::Action(error) => write!(f, "{error}"),
+            Self::ActionAndRelease { action, release } => {
+                write!(
+                    f,
+                    "{action}; credential lock release also failed: {release}"
+                )
+            }
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for CredentialLockError<E> {}
 
 /// A torn or dead-pid record older than this is stale; a live owner is never stale (#12989).
 pub const CREDENTIAL_LOCK_STALE_AFTER_MS: i64 = 60_000;

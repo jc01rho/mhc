@@ -3419,6 +3419,7 @@ dependencies = [
  "chrono",
  "dirs",
  "ed25519-dalek",
+ "filetime",
  "futures",
  "getrandom 0.4.2",
  "libc",
@@ -3435,6 +3436,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "uuid",
  "windows-sys 0.61.2",
  "winsafe",
 ]
