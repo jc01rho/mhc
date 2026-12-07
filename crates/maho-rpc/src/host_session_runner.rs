@@ -420,6 +420,7 @@ async fn act(
                 HostSessionAction::ModelWithThinking { thinking, .. } => Some(*thinking),
                 _ => None,
             };
+            let mut thinking_applied = false;
             if let Some(level) = thinking
                 && state["pendingModelSwitch"].is_null()
                 && state["model"]["provider"] == model.provider.as_str()
@@ -429,6 +430,7 @@ async fn act(
                     .set_thinking_level(level.as_str(), Some("turn"))
                     .await?;
                 state = client.get_state().await?;
+                thinking_applied = state["thinkingLevel"] == level.as_str();
             }
             let current = match state.get("model").filter(|model| model.is_object()) {
                 Some(model) => json!({"provider": model["provider"], "id": model["id"]}),
@@ -444,6 +446,7 @@ async fn act(
             if let Some(level) = thinking {
                 payload["requested"]["thinkingLevel"] = level.as_str().into();
                 payload["thinkingLevel"] = state["thinkingLevel"].clone();
+                payload["thinkingApplied"] = thinking_applied.into();
             }
             ok(payload)
         }
@@ -1069,6 +1072,7 @@ mod tests {
         assert_eq!(outcome.exit_code, HOST_EXIT_OK);
         assert_eq!(outcome.payload["model"]["id"], "group/nested-model");
         assert_eq!(outcome.payload["thinkingLevel"], "off");
+        assert_eq!(outcome.payload["thinkingApplied"], true);
         assert_eq!(rig.seen("set_thinking_level")[0]["scope"], "turn");
     }
 
@@ -1091,6 +1095,7 @@ mod tests {
             .await;
         assert_eq!(outcome.exit_code, HOST_EXIT_OK);
         assert_eq!(outcome.payload["thinkingLevel"], "high");
+        assert_eq!(outcome.payload["thinkingApplied"], false);
         assert_eq!(
             outcome.payload["pendingModelSwitch"]["id"],
             "group/nested-model"

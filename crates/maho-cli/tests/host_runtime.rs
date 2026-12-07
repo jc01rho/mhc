@@ -60,7 +60,7 @@ fn scoped_fixture() -> (
     let provider = maho_ai::providers::faux::faux_provider(
         maho_ai::providers::faux::RegisterFauxProviderOptions {
             models: Some(
-                ["qa-alpha", "qa-beta"]
+                ["qa-alpha", "qa-beta", "faux/qa-nested"]
                     .map(|id| maho_ai::providers::faux::FauxModelDefinition {
                         id: id.to_owned(),
                         reasoning: Some(true),
@@ -226,8 +226,67 @@ async fn host_factory_preserves_explicit_thinking_level() {
                 .map(|selection| selection.level),
             Some(level)
         );
+        assert_eq!(resolved.session().thinking_level(), level);
         resolved.dispose().await;
     }
+}
+
+#[tokio::test]
+async fn host_factory_preserves_saved_thinking_when_resuming() {
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let sessions = dir.path().join("sessions").to_string_lossy().into_owned();
+    let mut manager =
+        maho_core::session_manager::SessionManager::create(&cwd, Some(&sessions), None);
+    manager.append_model_change("faux", "qa-beta", None, None);
+    manager.append_thinking_level_change("high", None);
+    manager.append_message(serde_json::json!({"role":"user", "content":"hello"}));
+    manager.append_message(
+        serde_json::json!({"role":"assistant","content":[],"stopReason":"stop","timestamp":2}),
+    );
+    let path = manager.session_file().expect("session path").to_owned();
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(sessions),
+        app_mode: AppMode::Rpc,
+        thinking: Some("low".into()),
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let profile = maho_rpc::session_registry::RpcSessionLaunchProfile {
+        runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+            cwd,
+            ..Default::default()
+        },
+        session_path: Some(path),
+        ..Default::default()
+    };
+    let resumed = factory(profile).await.expect("resumed host runtime");
+    assert_eq!(
+        resumed.session().thinking_level(),
+        maho_ai::types::ModelThinkingLevel::High
+    );
+    resumed.dispose().await;
+}
+
+#[tokio::test]
+async fn explicit_model_preserves_id_starting_with_provider_name() {
+    let (_dir, _provider, runtime, settings) = scoped_fixture();
+    let resolved = resolve_cli_initial_model(
+        Some(("faux".into(), "faux/qa-nested".into())),
+        None,
+        false,
+        &settings,
+        &runtime,
+        &[],
+    )
+    .await
+    .expect("initial model");
+    assert_eq!(
+        resolved.model.as_ref().map(|model| model.id.as_str()),
+        Some("faux/qa-nested")
+    );
 }
 
 #[tokio::test]

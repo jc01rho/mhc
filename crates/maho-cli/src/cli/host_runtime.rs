@@ -1394,6 +1394,7 @@ pub fn host_runtime_factory_with_mcp_registry(
             let mcp_registry = mcp_registry.clone();
             Box::pin(async move {
                 let session_manager = open_profile_session_manager(&config, &profile)?;
+                let is_continuing = !session_manager.current_context().messages.is_empty();
                 // The profile's per-session startup choices feed the same resolver as
                 // `--provider/--model/--thinking`: an open that names none keeps the CLI's own
                 // (senpi `runtimeParsed` inside `createCliRuntimeFactory`).
@@ -1401,7 +1402,7 @@ pub fn host_runtime_factory_with_mcp_registry(
                     .runtime
                     .initial_thinking_level
                     .clone()
-                    .or_else(|| config.thinking.clone())
+                    .or_else(|| (!is_continuing).then(|| config.thinking.clone()).flatten())
                     .and_then(|level| maho_ai::types::ModelThinkingLevel::parse(&level));
                 let creation_model = profile
                     .runtime
@@ -1435,7 +1436,6 @@ pub fn host_runtime_factory_with_mcp_registry(
                     maho_core::output_guard::maho_write_stderr(&format!("Warning: {warning}\n"));
                 }
                 let settings = resolved.settings_manager(&profile.runtime.cwd, &config.agent_dir);
-                let is_continuing = !session_manager.current_context().messages.is_empty();
                 let initial = resolve_cli_initial_model(
                     creation_model,
                     thinking,
@@ -1578,9 +1578,10 @@ pub async fn resolve_cli_initial_model(
         });
     }
     if let Some((provider, model_id)) = creation_model {
+        let qualified_model_id = format!("{provider}/{model_id}");
         let resolved = maho_core::model_resolver::resolve_cli_model(
             Some(provider.as_str()),
-            Some(model_id.as_str()),
+            Some(qualified_model_id.as_str()),
             thinking,
             model_runtime,
         );
