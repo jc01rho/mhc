@@ -307,7 +307,10 @@ impl fmt::Debug for Credentials {
             .field("refresh_state", &self.refresh_state)
             .field("credential_generation", &self.credential_generation)
             .field("account_id", &self.account_id)
-            .field("refresh_attempt", &self.refresh_attempt)
+            .field(
+                "refresh_attempt",
+                &self.refresh_attempt.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
