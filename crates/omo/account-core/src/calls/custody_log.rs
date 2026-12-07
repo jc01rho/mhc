@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use super::custody_lock::{DEFAULT_WAIT, LockWait, SystemClock, random_id, with_custody_lock_at};
 use super::custody_owner_only::{
-    CustodyOwnerOnly, OwnerOnlyPass, UnprotectedWarning, once_per_directory,
+    CustodyOwnerOnly, OwnerOnlyPass, UnprotectedWarning, warn_unprotected,
 };
-use super::custody_recovery::Interruption;
+use super::custody_recovery::{Interruption, recover_custody_log};
 use super::outcome::{CallOutcome, Refusal};
 use super::process_scope::{NamedScope, process_scope, process_start};
 
@@ -261,7 +261,7 @@ impl CustodyLogBuilder {
             wait: DEFAULT_WAIT,
             owner_only: None,
             verified_pass_required: cfg!(windows),
-            unprotected: once_per_directory(),
+            unprotected: Arc::new(warn_unprotected),
         }
     }
 
