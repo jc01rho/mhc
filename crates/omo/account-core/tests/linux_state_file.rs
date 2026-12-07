@@ -174,9 +174,11 @@ fn a_symlink_in_the_files_place_is_refused_and_never_followed() {
 
 #[test]
 fn a_crashed_write_leaves_no_temporary_file_behind() {
+    use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().expect("tempdir");
     let dir = state_file_directory(&home.path().to_string_lossy());
     std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("private");
     let leftover = dir.join(".default.json.deadbeef.tmp");
     std::fs::write(&leftover, "half a credential").expect("leftover");
     let store = store(home.path(), "default.json", codec());
@@ -465,6 +467,7 @@ fn a_sign_out_keeps_another_sign_ins_file_and_takes_the_keyring_item() {
 
 #[test]
 fn writing_a_refusal_sentence_matches_the_upstream_code() {
+    use std::os::unix::fs::PermissionsExt;
     assert_eq!(StateFileRefusal::Open.code(), "open");
     assert_eq!(
         refusal_message(StateFileRefusal::Symlink),
@@ -473,6 +476,7 @@ fn writing_a_refusal_sentence_matches_the_upstream_code() {
     let home = tempfile::tempdir().expect("tempdir");
     let dir = state_file_directory(&home.path().to_string_lossy());
     std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("private");
     std::fs::write(dir.join("default.json"), "text").expect("seed");
     assert!(write_state_file(&dir, "default.json", "again", current_uid()).is_ok());
 }

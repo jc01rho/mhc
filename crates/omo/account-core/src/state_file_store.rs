@@ -268,6 +268,8 @@ pub struct StateFileCodec<T> {
     pub amend: Option<fn(Option<&str>, &T) -> T>,
 }
 
+pub type StateFileLogger = Box<dyn Fn(&str)>;
+
 /// `createStateFileStore`'s input.
 pub struct StateFileStoreOptions<T> {
     /// The credential lock's origin: a same-origin key never removes another origin's file.
@@ -278,7 +280,7 @@ pub struct StateFileStoreOptions<T> {
     pub home: Option<String>,
     pub codec: StateFileCodec<T>,
     pub failure: Box<dyn Fn(String) -> crate::protocol::SignInError>,
-    pub log: Option<Box<dyn Fn(&str)>>,
+    pub log: Option<StateFileLogger>,
 }
 
 /// One private state file: the stored text, its parse, and the writes under the credential lock.
