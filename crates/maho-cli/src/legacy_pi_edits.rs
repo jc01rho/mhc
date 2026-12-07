@@ -373,6 +373,34 @@ mod tests {
     }
 
     #[test]
+    fn credential_import_replaces_and_backs_up_privately_once() {
+        // Given: readable auth files on both sides.
+        let (_root, home, pi, agent) = fixture();
+        fs::write(pi.join("auth.json"), "new").expect("pi auth");
+        fs::write(agent.join("auth.json"), "old").expect("agent auth");
+        #[cfg(unix)]
+        for path in [pi.join("auth.json"), agent.join("auth.json")] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("mode");
+        }
+        let files = ["auth.json", "auth.json"].map(str::to_owned);
+        // When
+        let result = import_legacy_pi_config(&files, &agent, &home, UNIX_EPOCH).expect("import");
+        // Then: one import, the new credential and the backup of the old one are owner-only.
+        assert!(result.failures.is_empty());
+        assert_eq!(result.imported.len(), 1);
+        let backup = agent.join("auth.json.bak-19700101T000000000Z");
+        assert_eq!(fs::read(agent.join("auth.json")).expect("auth"), b"new");
+        assert_eq!(fs::read(&backup).expect("backup"), b"old");
+        #[cfg(unix)]
+        for path in [agent.join("auth.json"), backup] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        }
+    }
+
+    #[test]
     fn explicit_import_reports_failures_without_stopping_other_files() {
         // Given
         let (_root, home, _pi, agent) = fixture();
