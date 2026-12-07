@@ -441,6 +441,10 @@ pub fn prepare_reflection_fork_spawn(
     }
     args.push(format!("@{}", base.paths.prompt.display()));
     base.env.remove("OMO_SENPI_DISABLED");
+    base.env.insert(
+        crate::reflection_fork_guard::REFLECTION_FORK_ROOT_ENV.into(),
+        base.paths.worktree.to_string_lossy().into_owned(),
+    );
     base.parent_session_file = Some(parent);
     base.args = args;
     if let Some(cwd) = parent_cwd {
@@ -899,6 +903,33 @@ mod tests {
             prepare_reflection_fork_spawn(reflection_input(root.path(), &run, &worktree, &policy))
                 .is_err()
         );
+    }
+    #[test]
+    fn fork_arms_the_side_effect_fence_without_touching_the_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let (run, worktree, policy) = reflection_fixture(root.path());
+        let session = root.path().join("parent.jsonl");
+        let mut input = reflection_input(root.path(), &run, &worktree, &policy);
+        input.parent_session_file = Some(&session);
+        input.parent_cwd = Some(root.path());
+        let fork = prepare_reflection_fork_spawn(input).unwrap();
+        let fence = crate::reflection_fork_guard::REFLECTION_FORK_ROOT_ENV;
+        assert_eq!(fork.env[fence], worktree.dir.to_string_lossy());
+        assert_eq!(
+            crate::reflection_fork_guard::fork_root(&fork.env),
+            Some(worktree.dir.clone())
+        );
+        assert!(
+            !fork.args.iter().any(|arg| arg == "--tools"
+                || arg == "--system-prompt"
+                || arg.starts_with("--no-"))
+        );
+        assert_eq!(fork.cwd, root.path());
+        let quick =
+            prepare_reflection_spawn(reflection_input(root.path(), &run, &worktree, &policy))
+                .unwrap();
+        assert!(!quick.env.contains_key(fence));
+        assert!(crate::reflection_fork_guard::fork_root(&quick.env).is_none());
     }
     #[test]
     fn dream_requires_budget_metadata() {
