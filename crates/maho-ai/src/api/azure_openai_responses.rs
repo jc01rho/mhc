@@ -591,6 +591,7 @@ async fn drive(
         super::openai_responses::observe_responses_transport(
             Box::pin(response.bytes_stream()),
             provenance.clone(),
+            sink,
         ),
         output,
         sink,

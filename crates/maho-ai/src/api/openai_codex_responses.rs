@@ -2229,6 +2229,7 @@ async fn drive(
         body: super::openai_responses::observe_responses_transport(
             Box::pin(response.bytes_stream()),
             provenance.clone(),
+            stream,
         ),
         buffer: String::new(),
         decoder: Default::default(),

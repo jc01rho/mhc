@@ -3529,7 +3529,6 @@ mod audit_compat_tests {
             &params,
             None,
             None,
-            None,
         )
         .await;
 
@@ -3576,7 +3575,6 @@ mod audit_compat_tests {
                 activity: None,
             },
             &params,
-            None,
             None,
             None,
         )
