@@ -3417,12 +3417,16 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dirs",
+ "ed25519-dalek",
+ "futures",
  "getrandom 0.4.2",
+ "maho-memory-core",
  "regex",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio-util",
  "url",
 ]
 
