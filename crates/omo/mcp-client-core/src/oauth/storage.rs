@@ -95,9 +95,11 @@ impl OmoTokenStore {
     }
 
     pub fn delete(&self) -> Result<(), OAuthError> {
+        // Read and validate the legacy store first: a corrupt file must fail before anything is
+        // removed, so a delete never leaves the two stores half applied.
+        let mut legacy = self.read_legacy()?;
         remove_file(&self.token_path())?;
         delete_token_index_entry(&self.directory(), &self.hash())?;
-        let mut legacy = self.read_legacy()?;
         if legacy.remove(&self.key()).is_some() {
             let path = self.config_dir.join("mcp-oauth.json");
             if legacy.is_empty() {
@@ -130,7 +132,8 @@ impl OmoTokenStore {
             let Some(hash) = path.file_stem().and_then(|value| value.to_str()) else {
                 continue;
             };
-            if let Some(token) = read_json(&path)? {
+            // Listing stays available when one record is corrupt; `load` still reports it.
+            if let Some(token) = read_json(&path).ok().flatten() {
                 tokens.insert(
                     index.get(hash).cloned().unwrap_or_else(|| hash.into()),
                     token,
@@ -217,9 +220,13 @@ fn normalize_host(server_host: &str) -> String {
     if first.starts_with('[')
         && let Some(end) = first.find(']')
     {
-        return first[..=end].to_owned();
+        return first[..=end].to_ascii_lowercase();
     }
-    first.split(':').next().unwrap_or_default().to_owned()
+    first
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, OAuthError> {
@@ -250,6 +257,9 @@ pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), OAu
     }
     serde_json::to_writer_pretty(&mut temporary, value)?;
     temporary.write_all(b"\n")?;
+    // Persist the bytes before the rename: a crash must not leave an empty or truncated file,
+    // which this store treats as corrupt credentials.
+    temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
