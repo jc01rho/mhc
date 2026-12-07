@@ -104,3 +104,20 @@ fn an_abort_wakes_a_timer_thread_that_is_already_waiting() {
         "the timer thread stayed asleep after the abort"
     );
 }
+
+// The listener that opens the gate goes away with the sleep future, so a cancelled sign-in has to release its own
+// timer thread: otherwise every interrupted login leaves one thread asleep for the rest of the code lifetime.
+#[test]
+fn a_dropped_sleep_releases_its_timer_thread() {
+    let gate = Arc::new(Gate::default());
+    let sleeping = on_timer(600_000, None, Arc::clone(&gate));
+    assert!(
+        gate.wait_until(Duration::from_secs(10), Gate::is_waiting),
+        "the timer thread never entered the wait"
+    );
+    drop(sleeping);
+    assert!(
+        gate.wait_until(Duration::from_secs(10), |gate| !gate.is_waiting()),
+        "the timer thread stayed asleep after its future was dropped"
+    );
+}

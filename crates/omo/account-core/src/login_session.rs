@@ -246,17 +246,21 @@ impl Gate {
 
     /// Waits up to `timeout`; true when the time ran out before the gate opened.
     pub(crate) fn timed_out(&self, timeout: Duration) -> bool {
+        // The count and its notification change under the mutex every waiter registers on. Outside it, a notify
+        // sent after a test's predicate check but before its wait registered was lost, and the waiter slept out its
+        // whole limit while the count it was waiting for had already changed.
+        let guard = lock(&self.opened);
         self.waiting.fetch_add(1, Ordering::SeqCst);
         self.wake.notify_all();
-        let guard = lock(&self.opened);
         let (guard, result) = self
             .wake
             .wait_timeout_while(guard, timeout, |opened| !*opened)
             .unwrap_or_else(PoisonError::into_inner);
-        drop(guard);
         self.waiting.fetch_sub(1, Ordering::SeqCst);
         self.wake.notify_all();
-        result.timed_out() && !*lock(&self.opened)
+        let opened = *guard;
+        drop(guard);
+        result.timed_out() && !opened
     }
 
     /// True while a timer thread is inside the wait.
@@ -271,12 +275,26 @@ impl Gate {
     #[cfg(test)]
     pub(crate) fn wait_until(&self, limit: Duration, done: impl Fn(&Self) -> bool) -> bool {
         let guard = lock(&self.opened);
-        let (guard, result) = self
+        let (guard, _) = self
             .wake
             .wait_timeout_while(guard, limit, |_| !done(self))
             .unwrap_or_else(PoisonError::into_inner);
         drop(guard);
-        done(self) && !result.timed_out()
+        // The predicate is re-read once the wait is over: every change is made under this mutex, so a change that
+        // landed as the limit passed must still count, and a notify that never came is the same false the
+        // assertion is looking for.
+        done(self)
+    }
+}
+
+/// Opens the gate when the sleep future is dropped. The listener that opens it belongs to that same future, so a
+/// cancelled sign-in (Ctrl-C, `select`, a dropped `block_on`) would otherwise leave its timer thread asleep for the
+/// whole remaining code lifetime.
+struct OpenOnDrop(Arc<Gate>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
     }
 }
 
@@ -303,6 +321,7 @@ fn on_timer(
             gate.open();
         })
     });
+    let release_on_drop = OpenOnDrop(Arc::clone(&gate));
     thread::spawn(move || {
         if gate.timed_out(Duration::from_millis(ms)) {
             first.settle(Ok(()));
@@ -310,6 +329,7 @@ fn on_timer(
     });
     async move {
         let _registration = registration;
+        let _release_on_drop = release_on_drop;
         receiver.await.unwrap_or_else(|_| Err(aborted()))
     }
     .boxed()
