@@ -8,7 +8,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::custody_lock::{DEFAULT_WAIT, LockWait, SystemClock, random_id, with_custody_lock_at};
-use super::custody_owner_only::{CustodyOwnerOnly, OwnerOnlyPass};
+use super::custody_owner_only::{
+    CustodyOwnerOnly, OwnerOnlyPass, UnprotectedWarning, once_per_directory,
+};
 use super::custody_recovery::Interruption;
 use super::outcome::{CallOutcome, Refusal};
 use super::process_scope::{NamedScope, process_scope, process_start};
@@ -246,6 +248,8 @@ pub struct CustodyLogBuilder {
     now: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     wait: LockWait,
     owner_only: Option<OwnerOnlyPass>,
+    verified_pass_required: bool,
+    unprotected: UnprotectedWarning,
 }
 
 impl CustodyLogBuilder {
@@ -256,7 +260,21 @@ impl CustodyLogBuilder {
             now: None,
             wait: DEFAULT_WAIT,
             owner_only: None,
+            verified_pass_required: cfg!(windows),
+            unprotected: once_per_directory(),
         }
+    }
+
+    /// Declares whether this platform needs a verified protection pass, and how its absence is
+    /// reported. Without a pass the record is still written, as upstream always writes it.
+    pub fn verified_pass_required(
+        mut self,
+        required: bool,
+        unprotected: UnprotectedWarning,
+    ) -> Self {
+        self.verified_pass_required = required;
+        self.unprotected = unprotected;
+        self
     }
 
     pub fn now(mut self, now: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
@@ -290,6 +308,8 @@ impl CustodyLogBuilder {
             now,
             wait: self.wait,
             guard,
+            verified_pass_required: self.verified_pass_required,
+            unprotected: self.unprotected,
         }
     }
 }
@@ -302,6 +322,8 @@ pub struct CustodyLog {
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     wait: LockWait,
     guard: Option<Arc<CustodyOwnerOnly>>,
+    verified_pass_required: bool,
+    unprotected: UnprotectedWarning,
 }
 
 impl CustodyLog {
@@ -316,6 +338,10 @@ impl CustodyLog {
                 .create(true)
                 .open(self.path.as_path());
             guard.ensure(&self.directory, Some(self.path.as_path()));
+            return;
+        }
+        if self.verified_pass_required {
+            (self.unprotected)(&self.directory);
         }
     }
 

@@ -186,6 +186,37 @@ fn windows_account() -> String {
     format!("{domain}\\{user}")
 }
 
+/// Reports that no verified owner-only pass protects a directory, once per directory.
+pub type UnprotectedWarning = Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// A warning sink with its own memory of which directories it already named.
+pub fn once_per_directory_to(write: Arc<dyn Fn(&str) + Send + Sync>) -> UnprotectedWarning {
+    let warned: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+    Arc::new(move |directory: &Path| {
+        let first = warned
+            .lock()
+            .map(|mut warned| warned.insert(directory.to_path_buf()))
+            .unwrap_or(false);
+        if first {
+            write(&format!(
+                "omo: {} could not be made readable by this account only; the custody log is written there as before.",
+                directory.display()
+            ));
+        }
+    })
+}
+
+/// A warning sink that writes this process's standard error.
+pub fn once_per_directory() -> UnprotectedWarning {
+    once_per_directory_to(Arc::new(|line: &str| eprintln!("{line}")))
+}
+
+/// This process's single warning sink for a directory with no verified owner-only pass.
+pub fn warn_unprotected(directory: &Path) {
+    static WARNED: std::sync::OnceLock<UnprotectedWarning> = std::sync::OnceLock::new();
+    (WARNED.get_or_init(once_per_directory))(directory);
+}
+
 /// The directory's `dev:ino:birth` identity: a recreated directory never matches an old marker.
 fn identity_of(path: &Path) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
