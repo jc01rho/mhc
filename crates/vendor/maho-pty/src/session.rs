@@ -1,5 +1,5 @@
 use crate::session_input::PtyInput;
-use crate::session_threads::{spawn_reader, spawn_timeout};
+use crate::session_threads::{spawn_reader, spawn_timeout, TimeoutGuard};
 use crate::signals::{kill_signal, process_group, send_signal, signal_signal};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::fmt::{Display, Formatter};
@@ -118,6 +118,7 @@ pub struct PtySession {
     pid: Option<u32>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     reader_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    timeout: Option<TimeoutGuard>,
     finished: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
@@ -222,7 +223,7 @@ impl PtySession {
             }
         });
 
-        if let Some(timeout) = opts.timeout {
+        let timeout = opts.timeout.map(|timeout| {
             spawn_timeout(
                 timeout,
                 Arc::clone(&finished),
@@ -230,8 +231,8 @@ impl PtySession {
                 Arc::clone(&timed_out),
                 process_group,
                 timeout_killer,
-            );
-        }
+            )
+        });
 
         Ok(Self {
             master: Arc::new(Mutex::new(Some(pair.master))),
@@ -240,6 +241,7 @@ impl PtySession {
             pid,
             killer,
             reader_thread: Arc::new(Mutex::new(Some(reader_thread))),
+            timeout,
             finished,
             cancelled,
             timed_out,
@@ -291,7 +293,7 @@ impl PtySession {
 
     pub fn kill(&mut self) -> PtyResult<()> {
         self.cancelled.store(true, Ordering::SeqCst);
-        match self.signal_number(kill_signal()) {
+        let result = match self.signal_number(kill_signal()) {
             Ok(()) => Ok(()),
             Err(error) if error.to_string().contains("No such process") => Ok(()),
             #[cfg(windows)]
@@ -317,7 +319,11 @@ impl PtySession {
                 }
                 Err(error) => Err(error),
             },
+        };
+        if result.is_ok() {
+            self.timeout = None;
         }
+        result
     }
 
     pub fn wait(&mut self) -> PtyResult<PtyExit> {
@@ -330,6 +336,7 @@ impl PtySession {
             .ok_or_else(|| PtyError::new("pty session is closed"))?;
         let status = child.wait()?;
         self.finished.store(true, Ordering::SeqCst);
+        self.timeout = None;
         drain_output(&self.input, &self.master, &self.reader_thread);
         let exit = PtyExit {
             exit_code: Some(status.exit_code() as i32),
@@ -355,10 +362,20 @@ impl PtySession {
         let input = Arc::clone(&self.input);
         let master = Arc::clone(&self.master);
         let reader_thread = Arc::clone(&self.reader_thread);
+        let timeout = self.timeout.take();
 
         Ok(std::thread::spawn(move || {
-            let status = child.wait()?;
+            let status = match child.wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    if let Some(timeout) = timeout {
+                        timeout.detach();
+                    }
+                    return Err(error.into());
+                }
+            };
             finished.store(true, Ordering::SeqCst);
+            drop(timeout);
             drain_output(&input, &master, &reader_thread);
             Ok(PtyExit {
                 exit_code: Some(status.exit_code() as i32),
@@ -373,6 +390,72 @@ impl PtySession {
             return Err(PtyError::new("pty session is closed"));
         }
         send_signal(self.process_group, signal, &mut *self.killer)
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        if let Some(timeout) = self.timeout.take() {
+            timeout.detach();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod timeout_lifecycle_tests {
+    use super::{PtySession, PtySessionOptions};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn completed_session_releases_timer() {
+        let mut session = PtySession::start(
+            PtySessionOptions::new("true").timeout(Duration::from_secs(60)),
+            |_| {},
+        )
+        .unwrap();
+        let exit = session.wait().unwrap();
+        assert_eq!(exit.exit_code, Some(0));
+        assert!(!exit.timed_out);
+        assert!(session.timeout.is_none());
+    }
+
+    #[test]
+    fn dropping_running_session_keeps_deadline() {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let mut output = Vec::new();
+        let mut session = PtySession::start(
+            PtySessionOptions::new("sh")
+                .arg("-c")
+                .arg("trap '' HUP; echo ready; exec sleep 30")
+                .timeout(Duration::from_secs(10)),
+            move |chunk| {
+                output.extend_from_slice(chunk);
+                if output.windows(5).any(|window| window == b"ready") {
+                    let _ = ready_tx.send(());
+                }
+            },
+        )
+        .unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        let mut child = session.child.take().unwrap();
+        let mut killer = session.killer.clone_killer();
+        let (done_tx, done_rx) = mpsc::channel();
+        let observer = std::thread::spawn(move || done_tx.send(child.wait()).unwrap());
+
+        drop(session);
+
+        let result = done_rx.recv_timeout(Duration::from_secs(20));
+        if result.is_err() {
+            killer.kill().unwrap();
+            if done_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                observer.join().unwrap();
+            }
+            panic!("abandoned child survived the deadline");
+        }
+        let status = result.unwrap().unwrap();
+        observer.join().unwrap();
+        assert_ne!(status.exit_code(), 0);
     }
 }
 
