@@ -3420,6 +3420,7 @@ dependencies = [
  "dirs",
  "getrandom 0.4.2",
  "libc",
+ "maho-team-core",
  "regex",
  "serde",
  "serde_json",
