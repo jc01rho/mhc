@@ -57,11 +57,6 @@ const MAX_STEPS: usize = 4_000_000;
 /// overflows and catches the RangeError as `unparsed`; Rust cannot catch a stack overflow, so the
 /// nesting is bounded explicitly and a deeper chain is `unparsed` too.
 const MAX_WRAPPER_DEPTH: usize = 64;
-/// Words one command may materialise across every line it copies. `expand_one_command` copies
-/// every word it wraps before it decides whether the command is a wrapper, and each wrapper level
-/// repeats that copy on its own remaining words, so a deep chain of wide commands copies
-/// `depth × words`. A real command stays far below this bound; a pathological wrapper chain fails
-/// closed here instead of spending that work only to be `unparsed` anyway.
 const MAX_EXPANSION_WORDS: usize = 1 << 18;
 /// Words a best-effort candidate needs: the longest `BashArity` prefix is three words.
 const CANDIDATE_WORDS: usize = 3;

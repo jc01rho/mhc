@@ -9,7 +9,11 @@ use crate::{
 };
 pub use maho_ext_api::ToolDefinition;
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 
 /// A permission request without ID/session metadata (TS `PermissionRequest`).
 ///
@@ -67,9 +71,10 @@ fn string<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
         .find_map(|key| input.get(key).and_then(Value::as_str))
 }
 fn uniq(values: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
     let mut out: Vec<String> = Vec::new();
     for value in values {
-        if !out.contains(&value) {
+        if seen.insert(value.clone()) {
             out.push(value);
         }
     }

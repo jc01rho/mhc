@@ -1,5 +1,7 @@
+const MAX_PREFIX_WORDS: usize = 3;
+
 pub fn prefix(tokens: &[&str]) -> Vec<String> {
-    for len in (1..=tokens.len()).rev() {
+    for len in (1..=tokens.len().min(MAX_PREFIX_WORDS)).rev() {
         let joined = tokens[..len].join(" ");
         let arity = match joined.as_str() {
             "cat" => 1,
