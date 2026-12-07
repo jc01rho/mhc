@@ -192,6 +192,53 @@ impl RecoveryTransport for KeyRows {
 }
 
 #[tokio::test]
+async fn a_malformed_served_list_never_reports_a_pin_conflict() {
+    let state = tempfile::tempdir().expect("pinned state");
+    let member = device(11);
+    let member_id = member.principal().id;
+    let server = Server::new(&member, state.path());
+    pin_member(state.path(), &server, &member).await;
+
+    let null_row = json!(null);
+    let shaped = KeyRowsWithEntries(
+        json!([{"seq": 1, "digest": "foreign-genesis", "keyring_link": "link"}, null_row]),
+        json!([]),
+    );
+    assert_eq!(
+        read_recovery_status(RecoveryStatusInput {
+            transport: &shaped,
+            account: ACCOUNT,
+            state_dir: state.path(),
+            device_id: &member_id,
+        })
+        .await
+        .expect("status"),
+        None,
+        "a hostile row must read as a transient failure, not a lasting pin conflict"
+    );
+}
+
+struct KeyRowsWithEntries(Value, Value);
+
+impl RecoveryTransport for KeyRowsWithEntries {
+    fn list_keys(&self) -> PortFuture<'_, Value> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+    fn list_entries(&self) -> PortFuture<'_, Value> {
+        Box::pin(async { Ok(self.1.clone()) })
+    }
+    fn list_recovery_wraps(&self) -> PortFuture<'_, Value> {
+        Box::pin(async { Ok(Value::Null) })
+    }
+    fn append_keys(&self, _request: KeyringAppendRequest) -> PortFuture<'_, AppendResult> {
+        Box::pin(async { Ok(Err(super::super::ports::TransportRefusal::Refused)) })
+    }
+    fn recovery_join(&self, _request: KeyringAppendRequest) -> PortFuture<'_, AppendResult> {
+        Box::pin(async { Ok(Err(super::super::ports::TransportRefusal::Refused)) })
+    }
+}
+
+#[tokio::test]
 async fn status_classifies_each_available_recovery_method() {
     let state = tempfile::tempdir().expect("fresh state");
     let passkey = json!({"body": {

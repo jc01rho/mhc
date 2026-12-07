@@ -61,6 +61,7 @@ pub struct RecoveryStatusInput<'a> {
 struct CachedKeys<'a> {
     source: &'a dyn RecoveryTransport,
     keys: Value,
+    entries: Option<Value>,
 }
 
 impl RecoveryTransport for CachedKeys<'_> {
@@ -69,6 +70,9 @@ impl RecoveryTransport for CachedKeys<'_> {
     }
 
     fn list_entries(&self) -> PortFuture<'_, Value> {
+        if let Some(entries) = &self.entries {
+            return Box::pin(async move { Ok(entries.clone()) });
+        }
         self.source.list_entries()
     }
 
@@ -92,9 +96,12 @@ pub async fn pinned_membership(
     anchor: &TrustAnchor,
     device_id: &str,
 ) -> Result<Result<bool, MembershipRefusal>, RecoveryError> {
+    let keys = transport.list_keys().await?;
+    let entries = transport.list_entries().await?;
     let cached = CachedKeys {
         source: transport,
-        keys: transport.list_keys().await?,
+        keys,
+        entries: Some(entries.clone()),
     };
     let served = load_served_chain(
         &cached,
@@ -110,12 +117,17 @@ pub async fn pinned_membership(
         Err(ServedRefusal::Unavailable) => Err(MembershipRefusal::Unavailable),
         Err(ServedRefusal::AnchorMismatch) => Err(MembershipRefusal::PinConflict),
         Err(ServedRefusal::Unverified) => {
-            let other_genesis = cached
-                .keys
+            let well_formed = entries
                 .as_array()
-                .and_then(|keys| keys.first())
-                .and_then(|key| key["digest"].as_str())
-                .is_some_and(|digest| digest != anchor.genesis_digest());
+                .zip(cached.keys.as_array())
+                .is_some_and(|(rows, keys)| rows.iter().chain(keys.iter()).all(Value::is_object));
+            let other_genesis = well_formed
+                && cached
+                    .keys
+                    .as_array()
+                    .and_then(|keys| keys.first())
+                    .and_then(|key| key["digest"].as_str())
+                    .is_some_and(|digest| digest != anchor.genesis_digest());
             Err(if other_genesis {
                 MembershipRefusal::PinConflict
             } else {
@@ -143,6 +155,7 @@ pub async fn read_recovery_status(
     let cached = CachedKeys {
         source: input.transport,
         keys: input.transport.list_keys().await?,
+        entries: None,
     };
     let member = if let Some(anchor) = pin {
         let mut rejections = RejectionCounter::default();
