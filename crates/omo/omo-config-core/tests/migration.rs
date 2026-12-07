@@ -364,13 +364,13 @@ fn merge_commit_keeps_credentials_without_exposing_them_in_diagnostics() {
     file_system
         .write(
             fixture.source_path,
-            &json!({ "token": legacy_secret }).to_string(),
+            &json!({ "[opencode]": { "token": legacy_secret } }).to_string(),
         )
         .unwrap();
     file_system
         .write(
             fixture.target_path,
-            &json!({ "token": kept_secret }).to_string(),
+            &json!({ "[opencode]": { "token": kept_secret } }).to_string(),
         )
         .unwrap();
 
@@ -387,18 +387,20 @@ fn merge_commit_keeps_credentials_without_exposing_them_in_diagnostics() {
         should_run: None,
         sources: vec![MigrationSourceDescriptor::new(fixture.source_path)],
         target_path: fixture.target_path.to_string(),
-        transform: Box::new(|_| Ok(json!({ "token": "legacy-example-secret" }).into())),
+        transform: Box::new(|_| {
+            Ok(json!({ "[opencode]": { "token": "legacy-example-secret" } }).into())
+        }),
         write_target: None,
     })
     .expect("run migration");
 
     assert_eq!(result.status, MigrationStatus::Migrated);
     assert_eq!(
-        parse_file(&file_system, fixture.target_path)["token"],
+        parse_file(&file_system, fixture.target_path)["[opencode]"]["token"],
         kept_secret
     );
     assert_eq!(result.diagnostics.len(), 1);
-    assert!(result.diagnostics[0].contains("token"));
+    assert!(result.diagnostics[0].contains("[opencode].token"));
     assert!(!result.diagnostics[0].contains(legacy_secret));
     assert!(!result.diagnostics[0].contains(kept_secret));
 }
