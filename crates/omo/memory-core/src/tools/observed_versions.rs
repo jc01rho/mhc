@@ -68,8 +68,15 @@ fn observed_version<'a>(
         return Some((expected, Some(canonical)));
     }
     let resolved = resolved_path(path)?;
-    let expected = observations.versions.get(&resolved)?;
-    Some((expected, observations.aliases.get(path)))
+    if let Some(expected) = observations.versions.get(&resolved) {
+        return Some((expected, observations.aliases.get(path)));
+    }
+    observations
+        .aliases
+        .iter()
+        .find(|(_, canonical)| **canonical == resolved)
+        .and_then(|(alias, _)| observations.versions.get(alias))
+        .map(|expected| (expected, None))
 }
 
 fn alias_conflict(path: &Path, canonical: &Path) -> Result<bool, MemoryToolError> {
@@ -214,13 +221,11 @@ pub(crate) fn check_directory_versions(
         let matches = match alias {
             Some(canonical) => {
                 let within_root = canonical.starts_with(&canonical_root);
-                !within_root || alias_conflict(path, canonical)?
+                within_root && !alias_conflict(path, canonical)?
             }
-            None => match relative {
-                Some(relative) => regular_files.contains(&directory.join(relative)),
-                None => resolved_path(path)
-                    .is_some_and(|resolved| resolved.starts_with(&canonical_directory)),
-            },
+            None => {
+                relative.is_some_and(|relative| regular_files.contains(&directory.join(relative)))
+            }
         };
         if !matches {
             return Err(MemoryToolError::stale_read(

@@ -15,7 +15,7 @@
 | `memory-claim-receipts.test.ts` | 이식 | `claim_frontmatter_tests.rs`: 위조된 출처만 바꾸는 패치를 커밋 없는 성공으로 처리하고 원본을 보존한다. |
 | `memory-stale-hook.test.ts` | 부분 | `memory_write_outcome_tests.rs`: 외부 훅 거절 시 복구와 후속 쓰기를 검증한다. 구형 omo 훅 마이그레이션은 소유 경계 밖인 `git`과 `memfs` 담당이다. |
 | `memory-validation.test.ts` | 이식 | `memory_validation_tests.rs`, `memory_write_outcome_tests.rs`: 무변경 memory 편집과 빈 디렉터리 삭제는 성공하고 human-command의 거절은 유지한다. |
-| `memory.ts` | 이식 | `memory.rs`, `observed_versions.rs`, `memory_cas_directory_tests.rs`, `memory_review_fix_tests.rs`: 관찰 버전 검사, 디렉터리 삭제와 이름 변경, 경로 별칭 확인, 중복 삽입 및 무변경 결과. |
+| `memory.ts` | 이식 | `memory.rs`, `observed_versions.rs`, `memory_cas_directory_tests.rs`, `memory_review_fix_tests.rs`, `memory_review_followup_tests.rs`: 관찰 버전 검사, 디렉터리 삭제와 이름 변경, 경로 별칭 확인, 중복 삽입 및 무변경 결과. |
 | `observed-versions.ts` | 이식 | `observed_versions.rs`: SHA-256, 경로별 버전과 별칭, 패치와 디렉터리 삭제 검사. |
 | `patch-apply.ts` | 이식 | `memory_apply_patch.rs`: memory 명령의 패치와 독립 패치가 같은 잠금 내부 사전 검사를 쓴다. |
 | `tool-errors.ts` | 이식 | `tool_errors.rs`: 충돌의 경로와 예상·실제 버전, 커밋 훅 거절을 구분한다. |
@@ -31,4 +31,4 @@
 
 ## 원본보다 강한 부분
 
-교차 리뷰 지적을 반영해 원본에 없는 검사를 더했다. 디렉터리 `rename`은 `delete`와 같이 내부 관찰 파일을 검사하고(memory 도구 경로는 `.md`로 정규화되므로 이 분기는 이름이 `.md`로 끝나는 디렉터리에서만 닿는다), `create` 대상과 `rename` 목적지도 관찰 버전을 확인한다. 단일 파일 편집은 관찰한 심볼릭 링크의 대상이 바뀔 때 같은 바이트라도 거절한다. 독립 `memory_apply_patch` 경로도 커밋 훅 거절을 구분하고, Git 인자의 경로가 아닌 실제 하위 명령으로 `commit`을 판별한다. human-command의 중복 삽입은 원본처럼 계속 커밋한다.
+교차 리뷰 지적을 반영해 원본에 없는 검사를 더했다. 디렉터리 `rename`은 `delete`와 같이 내부 관찰 파일을 검사하고(memory 도구 경로는 `.md`로 정규화되므로 이 분기는 이름이 `.md`로 끝나는 디렉터리에서만 닿는다), `create` 대상과 `rename` 목적지도 관찰 버전을 확인한다. 단일 파일 편집은 관찰한 심볼릭 링크의 대상이 바뀔 때 같은 바이트라도 거절하고, 별칭으로 읽은 파일의 실제 대상을 직접 고칠 때도 관찰 버전을 찾는다. 저장소 밖을 가리키는 관찰 별칭이 있는 디렉터리는 삭제·이동하지 않는다. 독립 `memory_apply_patch` 경로도 커밋 훅 거절을 구분하고, Git 인자의 경로가 아닌 실제 하위 명령으로 `commit`을 판별한다. human-command의 중복 삽입은 원본처럼 계속 커밋한다.
