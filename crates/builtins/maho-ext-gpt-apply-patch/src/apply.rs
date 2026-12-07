@@ -77,14 +77,33 @@ impl From<std::io::Error> for MutationError {
     }
 }
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-struct FileOperations;
+struct FileOperations {
+    #[cfg(unix)]
+    permissions: Option<std::fs::Permissions>,
+}
 impl crate::types::AtomicWriteOperations for FileOperations {
     fn write_file<'a>(
         &'a self,
         path: &'a Path,
         content: &'a [u8],
     ) -> crate::types::AtomicWriteFuture<'a> {
-        Box::pin(tokio::fs::write(path, content))
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            if self.permissions.is_some() {
+                options.mode(0o600);
+            }
+            let mut file = options.open(path).await?;
+            file.write_all(content).await?;
+            file.flush().await?;
+            #[cfg(unix)]
+            if let Some(permissions) = &self.permissions {
+                file.set_permissions(permissions.clone()).await?;
+            }
+            Ok(())
+        })
     }
     fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> crate::types::AtomicWriteFuture<'a> {
         Box::pin(tokio::fs::rename(from, to))
@@ -94,7 +113,15 @@ impl crate::types::AtomicWriteOperations for FileOperations {
     }
 }
 async fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), MutationError> {
-    write_file_atomic_with_operations(path, content, &FileOperations)
+    let operations = FileOperations {
+        #[cfg(unix)]
+        permissions: match tokio::fs::metadata(path).await {
+            Ok(meta) => Some(meta.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        },
+    };
+    write_file_atomic_with_operations(path, content, &operations)
         .await
         .map_err(MutationError::from)
 }
@@ -395,7 +422,11 @@ mod tests {
                 path: &'a Path,
                 content: &'a [u8],
             ) -> crate::types::AtomicWriteFuture<'a> {
-                FileOperations.write_file(path, content)
+                static FILES: FileOperations = FileOperations {
+                    #[cfg(unix)]
+                    permissions: None,
+                };
+                FILES.write_file(path, content)
             }
             fn rename<'a>(
                 &'a self,
@@ -411,7 +442,7 @@ mod tests {
             }
             fn unlink<'a>(&'a self, path: &'a Path) -> crate::types::AtomicWriteFuture<'a> {
                 self.unlinks.fetch_add(1, Ordering::Relaxed);
-                FileOperations.unlink(path)
+                Box::pin(tokio::fs::remove_file(path))
             }
         }
         let directory = tempfile::tempdir().unwrap();
@@ -428,6 +459,42 @@ mod tests {
         assert_eq!(operations.renames.load(Ordering::Relaxed), 2);
         assert_eq!(operations.unlinks.load(Ordering::Relaxed), 1);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn updating_a_private_file_preserves_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("private");
+        tokio::fs::write(&path, b"before\n").await.unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        apply_patch(
+            directory.path(),
+            "*** Begin Patch\n*** Update File: private\n@@\n-before\n+after\n*** End Patch",
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"after\n");
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn existing_temporary_symlink_cannot_overwrite_its_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        let temporary = directory.path().join("temporary");
+        tokio::fs::write(&target, b"unchanged").await.unwrap();
+        std::os::unix::fs::symlink(&target, &temporary).unwrap();
+        let operations = FileOperations { permissions: None };
+        let error =
+            crate::types::AtomicWriteOperations::write_file(&operations, &temporary, b"new")
+                .await
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(tokio::fs::read(target).await.unwrap(), b"unchanged");
     }
     #[tokio::test]
     async fn detailed_result_tracks_fuzz_tier() {
