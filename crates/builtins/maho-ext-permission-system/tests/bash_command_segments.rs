@@ -484,6 +484,52 @@ fn bounded_work_and_fail_closed_limits() {
     );
 }
 
+/// Each wrapper level copies the words it wraps, so a chain that stays inside the nesting limit can
+/// still multiply the copies by its depth. 63 `env` wrappers in front of 32 000 words fit in
+/// `MAX_COMMAND_LENGTH`, yet they make the lexer materialise ~2 million words and leave a request
+/// carrying 32 000 bash patterns. The expansion budget fails such a command closed, like the
+/// length, depth and step budgets, and the deny-only check still sees the wrapped command.
+#[tokio::test]
+async fn a_deep_wrapper_chain_over_many_words_fails_closed_instead_of_copying_every_level() {
+    let words = "x ".repeat(32_000);
+    let nested = format!("{}false {words}", "env ".repeat(63));
+    assert!(nested.len() <= MAX_COMMAND_LENGTH);
+    let shape = match analyze_bash_command(&nested) {
+        BashCommandAnalysis::Parsed { segments } => format!(
+            "parsed into {} commands holding {} words",
+            segments.len(),
+            segments.iter().map(Vec::len).sum::<usize>()
+        ),
+        BashCommandAnalysis::Unparsed => "unparsed".to_owned(),
+    };
+    assert_eq!(shape, "unparsed");
+    assert!(
+        parse(&nested).iter().any(|request| request
+            .patterns
+            .iter()
+            .any(|pattern| pattern.starts_with(UNPARSED_BASH_PREFIX))),
+        "an over-budget command is only decidable by a deny rule"
+    );
+    assert_eq!(
+        decide(
+            PermissionPresetName::FullAccess,
+            &nested,
+            config(&[("bash", "false", "deny")]),
+            vec![]
+        )
+        .await,
+        Outcome::Deny
+    );
+    // The same word count without the wrappers stays inside the budget.
+    let flat = format!("false {words}");
+    assert!(flat.len() <= MAX_COMMAND_LENGTH);
+    let BashCommandAnalysis::Parsed { segments } = analyze_bash_command(&flat) else {
+        panic!("a flat command with 32 000 words must still parse");
+    };
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].len(), 32_001);
+}
+
 fn remembered(command: &str) -> Ruleset {
     parse(command)
         .into_iter()
