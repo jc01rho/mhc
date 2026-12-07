@@ -393,19 +393,17 @@ async fn run_helper(
             return Err(HelperError::MissingPid);
         }
     };
-    let (mut stdin, stdout) = match child.stdin().take() {
-        Some(stdin) => stdin,
-        None => {
-            reap(child);
-            return Err(HelperError::MissingPipe("stdin"));
-        }
-    };
-    let stdout = match child.stdout().take() {
-        Some(stdout) => stdout,
-        None => {
-            drop(stdin);
-            reap(child);
-            return Err(HelperError::MissingPipe("stdout"));
+    let (mut stdin, stdout) = {
+        let stdin = child.stdin().take();
+        let stdout = child.stdout().take();
+        match (stdin, stdout) {
+            (Some(stdin), Some(stdout)) => (stdin, stdout),
+            (stdin, stdout) => {
+                drop(stdin);
+                drop(stdout);
+                reap(child);
+                return Err(HelperError::MissingPipe("stdin or stdout"));
+            }
         }
     };
     if let Some(lease) = lease {
