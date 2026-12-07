@@ -15,6 +15,7 @@ aws-lc-rs = "=1.18.1"
 base64.workspace = true
 chrono = { workspace = true, features = ["default"] }
 dirs.workspace = true
+ed25519-dalek = { version = "=2.2.0", features = ["pkcs8"] }
 futures.workspace = true
 getrandom = "=0.4.2"
 maho-service-endpoints = { path = "../../maho-service-endpoints" }
@@ -25,6 +26,7 @@ reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
+tokio-util = "=0.7.18"
 url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
