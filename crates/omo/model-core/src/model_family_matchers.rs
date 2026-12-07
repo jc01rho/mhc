@@ -66,10 +66,10 @@ fn family_version(pattern: &Regex, model: &str) -> Option<(u32, u32)> {
 }
 
 #[must_use]
-pub fn newest_family_model_on_provider<'a>(
+pub fn newest_family_model_on_provider<M: AsRef<str>>(
     rung_model: &str,
     provider: &str,
-    available: impl IntoIterator<Item = &'a String>,
+    available: impl IntoIterator<Item = M>,
 ) -> Option<String> {
     let bare = bare_model_id(rung_model);
     let (family, _) = LATEST_MODEL_BY_FAMILY
@@ -78,9 +78,10 @@ pub fn newest_family_model_on_provider<'a>(
     let (_, pattern) = family_patterns().iter().find(|(name, _)| name == family)?;
     let floor = family_version(pattern, rung_model)?;
     let prefix = format!("{provider}/");
-    let mut newest: Option<(&String, (u32, u32))> = None;
+    let mut newest: Option<(String, (u32, u32))> = None;
 
     for model in available {
+        let model = model.as_ref();
         let Some(id) = model.strip_prefix(&prefix) else {
             continue;
         };
@@ -94,10 +95,10 @@ pub fn newest_family_model_on_provider<'a>(
             .as_ref()
             .is_none_or(|(_, current)| version > *current)
         {
-            newest = Some((model, version));
+            newest = Some((model.to_string(), version));
         }
     }
-    newest.map(|(model, _)| model.clone())
+    newest.map(|(model, _)| model)
 }
 
 #[must_use]
