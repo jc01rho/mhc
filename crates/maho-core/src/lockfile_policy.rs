@@ -572,6 +572,88 @@ mod tests {
         );
         assert!(error.message().contains("was held for"));
     }
+
+    fn stale_lock(owner: &str) -> (tempfile::TempDir, String, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let dir = lock_dir(&path);
+        std::fs::create_dir(&dir).expect("lock directory");
+        std::fs::write(dir.join("owner-token"), owner).expect("owner token");
+        filetime::set_file_mtime(&dir, filetime::FileTime::from_unix_time(0, 0)).expect("age lock");
+        (tmp, path, dir)
+    }
+
+    fn hold_reclaim_lock(dir: &Path) -> std::fs::File {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.with_file_name(format!(
+                "{}.reclaim",
+                dir.file_name().expect("lock name").to_string_lossy()
+            )))
+            .expect("reclaim lock file");
+        file.try_lock().expect("hold reclaim lock");
+        file
+    }
+
+    fn owner_token(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("owner-token")).expect("owner token")
+    }
+
+    #[test]
+    fn stale_recovery_replaces_abandoned_directory() {
+        let (_tmp, path, dir) = stale_lock("abandoned");
+        let guard = acquire_host_lock_sync(&path, 0).expect("stale lock is recovered");
+        assert_ne!(owner_token(&dir), "abandoned");
+        assert!(guard.assert_held().is_ok());
+        drop(guard);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn stale_recovery_lock_contention_is_retryable() {
+        let (_tmp, path, dir) = stale_lock("abandoned");
+        let holder = hold_reclaim_lock(&dir);
+        let error = reclaim_stale_lock(&dir).expect_err("another reclaimer holds the lock");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let busy = acquire_host_lock_sync(&path, 0).expect_err("contended reclaim");
+        assert_eq!(
+            busy.path, path,
+            "contention must be reported as busy, not as an I/O failure"
+        );
+        assert_eq!(owner_token(&dir), "abandoned");
+        drop(holder);
+        assert!(acquire_host_lock_sync(&path, 0).is_ok());
+    }
+
+    #[test]
+    fn stale_recovery_preserves_new_owner() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let owner = acquire_host_lock_sync(&path, 0).expect("new owner");
+        let dir = owner.path().to_path_buf();
+        let token = owner_token(&dir);
+        let error = reclaim_stale_lock(&dir).expect_err("a fresh directory is not reclaimed");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(owner_token(&dir), token);
+        assert!(owner.assert_held().is_ok());
+    }
+
+    #[test]
+    fn release_leaves_the_directory_to_an_in_progress_reclaim() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let guard = acquire_host_lock_sync(&path, 0).expect("lock");
+        let dir = guard.path().to_path_buf();
+        let holder = hold_reclaim_lock(&dir);
+        drop(guard);
+        assert!(dir.exists(), "a reclaimer may be renaming this directory");
+        drop(holder);
+        filetime::set_file_mtime(&dir, filetime::FileTime::from_unix_time(0, 0)).expect("age lock");
+        assert!(acquire_host_lock_sync(&path, 0).is_ok());
+    }
 }
 
 #[cfg(test)]
