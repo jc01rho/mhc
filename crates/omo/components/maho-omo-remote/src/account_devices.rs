@@ -224,6 +224,7 @@ impl ListedDevice {
 
 /// Why a devices verb stopped: the storage failure keeps its own outcome, the session outcomes
 /// answer their own lines, and a message runs the shared `sessionFailure`.
+#[derive(Debug)]
 enum DevicesFailure {
     Store(AccountStoreError),
     Ended(String),

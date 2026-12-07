@@ -139,12 +139,14 @@ impl AccountCredentialStore for MemoryStore {
     }
 }
 
+type Answer = Result<(u16, Value), String>;
+
 struct Harness {
     deps: AccountCommandDependencies,
     out: Arc<Mutex<Vec<Value>>>,
     err: Arc<Mutex<Vec<String>>>,
     requests: Arc<Mutex<Vec<AccountRequest>>>,
-    answers: Arc<Mutex<VecDeque<Result<(u16, Value), String>>>>,
+    answers: Arc<Mutex<VecDeque<Answer>>>,
 }
 
 impl Harness {
@@ -152,8 +154,7 @@ impl Harness {
         let out = Arc::new(Mutex::new(Vec::new()));
         let err = Arc::new(Mutex::new(Vec::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let answers: Arc<Mutex<VecDeque<Result<(u16, Value), String>>>> =
-            Arc::new(Mutex::new(VecDeque::new()));
+        let answers: Arc<Mutex<VecDeque<Answer>>> = Arc::new(Mutex::new(VecDeque::new()));
         let out_sink = Arc::clone(&out);
         let err_sink = Arc::clone(&err);
         let log_sink = Arc::clone(&err);
