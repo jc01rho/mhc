@@ -19,7 +19,7 @@ struct Process(Child);
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.0.stdin.take();
+        drop(self.0.stdin.take());
         if matches!(self.0.try_wait(), Ok(None))
             && let Err(error) = self.0.kill()
         {
@@ -41,11 +41,11 @@ async fn start_pending<F: Future>(mut future: Pin<&mut F>) {
 
 fn event(name: &str) {
     println!("{EVENT}{name}");
-    std::io::stdout().flush().unwrap();
+    std::io::stdout().flush().expect("flush test event");
 }
 
 fn spawn_contender(home: &str, role: &str) -> (Process, Receiver<String>) {
-    let child = Command::new(std::env::current_exe().unwrap())
+    let child = Command::new(std::env::current_exe().expect("test binary path"))
         .args([
             "--exact",
             "file_lock_serializes_independent_processes",
@@ -57,16 +57,16 @@ fn spawn_contender(home: &str, role: &str) -> (Process, Receiver<String>) {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .unwrap();
+        .expect("spawn contender process");
     process_with_events(child)
 }
 
 fn process_with_events(mut child: Child) -> (Process, Receiver<String>) {
-    let stdout = child.stdout.take().unwrap();
+    let stdout = child.stdout.take().expect("piped child stdout");
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
-            let line = line.unwrap();
+            let line = line.expect("read child stdout line");
             if let Some((_, name)) = line.split_once(EVENT)
                 && sender.send(name.to_owned()).is_err()
             {
@@ -79,7 +79,9 @@ fn process_with_events(mut child: Child) -> (Process, Receiver<String>) {
 
 fn expect_event(receiver: &Receiver<String>, expected: &str) {
     assert_eq!(
-        receiver.recv_timeout(Duration::from_secs(20)).unwrap(),
+        receiver
+            .recv_timeout(Duration::from_secs(20))
+            .expect("child event before timeout"),
         expected
     );
 }
@@ -88,7 +90,7 @@ fn run_contender(home: &str, role: &str) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
-        .unwrap();
+        .expect("contender runtime");
     runtime.block_on(async {
         let sentinel = std::path::Path::new(home).join("active");
         let mut lock = Box::pin(with_credential_lock_in(API, home, role, |_| async {
@@ -107,7 +109,7 @@ fn run_contender(home: &str, role: &str) {
             start_pending(lock.as_mut()).await;
             event("waiting");
         }
-        lock.await.unwrap();
+        lock.await.expect("contender lock section");
         event("finished");
     });
 }

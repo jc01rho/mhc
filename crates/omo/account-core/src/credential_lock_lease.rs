@@ -95,8 +95,7 @@ impl CredentialLockLease {
                 "cannot hand the credential lock to pid {pid}"
             )));
         }
-        if !record::observe(&state.path)?
-            .is_some_and(|current| current.content == state.owner_record)
+        if record::observe(&state.path)?.is_none_or(|current| current.content != state.owner_record)
         {
             return Err(LockError::LeaseLost);
         }
@@ -166,7 +165,7 @@ impl CredentialLockLease {
             ));
         };
         let restored = guard::with_guard(&state.path, &handed, || {
-            if !record::observe(&state.path)?.is_some_and(|current| current.content == handed) {
+            if record::observe(&state.path)?.is_none_or(|current| current.content != handed) {
                 return Err(LockError::LeaseLost);
             }
             replace_record(&state.path, &state.owner_record)
