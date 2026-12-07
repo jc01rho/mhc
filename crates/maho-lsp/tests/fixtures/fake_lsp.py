@@ -2,6 +2,7 @@
 """Minimal stdio language server for maho-lsp tests (written for this crate)."""
 import json
 import os
+import pathlib
 import sys
 
 docs = {}
@@ -61,7 +62,20 @@ def handle(method, params):
     if method == "textDocument/prepareRename":
         return {"range": rng(0, 4, 7), "placeholder": "foo"}
     if method == "textDocument/rename":
-        return {"changes": {uri: [{"range": rng(0, 4, 7), "newText": params["newName"]}]}}
+        new_name = params["newName"]
+        edit = [{"range": rng(0, 4, 7), "newText": new_name}]
+        if new_name.startswith("escape:"):
+            # Tests: also edit a file the test names, normally outside the workspace.
+            outside = pathlib.Path(new_name[len("escape:"):]).as_uri()
+            return {"changes": {uri: edit, outside: [{"range": rng(0, 0, 4), "newText": "PWND"}]}}
+        return {"changes": {uri: edit}}
+    if method == "textDocument/formatting":
+        text = docs.get(uri, "")
+        if "BADFMT" in text:
+            far = {"line": 999, "character": 0}
+            return [{"range": {"start": far, "end": far}, "newText": "padded"}]
+        first = text.split("\n")[0]
+        return [{"range": rng(0, 0, len(first)), "newText": first.upper() + "\n// formatted"}]
     if method == "shutdown":
         return None
     raise KeyError(method)
