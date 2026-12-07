@@ -15,6 +15,7 @@ use crate::schema::format_on_mutation::{
 use crate::schema::git_master::{
     omo_git_master_settings_layer_schema, omo_git_master_settings_schema,
 };
+use crate::schema::github_cli_reminder::omo_github_cli_reminder_settings_schema;
 use crate::schema::keyword_detector::omo_keyword_detector_settings_schema;
 use crate::schema::memory::{omo_memory_settings_layer_schema, omo_memory_settings_schema};
 use crate::schema::model_catalog::{omo_model_catalog_layer_schema, omo_model_catalog_schema};
@@ -80,6 +81,10 @@ pub fn omo_typed_harness_config_schema() -> Node {
         optional("computer", omo_computer_settings_layer_schema()),
         optional("disabled_skills", omo_disabled_skills_schema()),
         optional("keyword_detector", omo_keyword_detector_settings_schema()),
+        optional(
+            "github_cli_reminder",
+            omo_github_cli_reminder_settings_schema(),
+        ),
         optional("exclude_models", omo_excluded_models_schema()),
         optional("model_policy", omo_model_policy_schema()),
     ])
@@ -107,6 +112,10 @@ pub fn omo_config_profile_schema() -> Node {
         optional("computer", omo_computer_settings_layer_schema()),
         optional("disabled_skills", omo_disabled_skills_schema()),
         optional("keyword_detector", omo_keyword_detector_settings_schema()),
+        optional(
+            "github_cli_reminder",
+            omo_github_cli_reminder_settings_schema(),
+        ),
         optional("exclude_models", omo_excluded_models_schema()),
         optional("model_policy", omo_model_policy_schema()),
         optional("[opencode]", omo_open_code_harness_config_schema()),
@@ -139,6 +148,10 @@ pub fn omo_config_schema() -> Node {
         optional("computer", omo_computer_settings_schema()),
         optional("disabled_skills", omo_disabled_skills_schema()),
         optional("keyword_detector", omo_keyword_detector_settings_schema()),
+        optional(
+            "github_cli_reminder",
+            omo_github_cli_reminder_settings_schema(),
+        ),
         optional("exclude_models", omo_excluded_models_schema()),
         optional("model_policy", omo_model_policy_schema()),
         optional("[opencode]", omo_open_code_harness_config_schema()),
@@ -178,6 +191,10 @@ pub fn omo_config_layer_schema() -> Node {
         optional("computer", omo_computer_settings_layer_schema()),
         optional("disabled_skills", omo_disabled_skills_schema()),
         optional("keyword_detector", omo_keyword_detector_settings_schema()),
+        optional(
+            "github_cli_reminder",
+            omo_github_cli_reminder_settings_schema(),
+        ),
         optional("exclude_models", omo_excluded_models_schema()),
         optional("model_policy", omo_model_policy_schema()),
         optional("[opencode]", omo_open_code_harness_config_schema()),

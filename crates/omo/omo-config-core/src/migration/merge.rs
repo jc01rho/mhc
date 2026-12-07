@@ -11,10 +11,6 @@ pub struct NoClobberMergeResult {
     pub merged: Value,
 }
 
-fn display_value(value: &Value) -> String {
-    value.to_string()
-}
-
 fn display_path(path: &[String]) -> String {
     path.join(".")
 }
@@ -70,12 +66,7 @@ fn merge_into(
             continue;
         }
 
-        diagnostics.push(format!(
-            "skipped: {} legacy={} kept={}",
-            display_path(&next_path),
-            display_value(legacy_value),
-            display_value(kept_value)
-        ));
+        diagnostics.push(format!("skipped: {}", display_path(&next_path)));
     }
 
     additions
