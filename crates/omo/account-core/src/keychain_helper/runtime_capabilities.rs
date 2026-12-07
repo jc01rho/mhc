@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/keychain-helper/runtime-capabilities.ts`.
+
 use std::path::Path;
 
 pub const RUNTIME_CAPABILITIES_FILE: &str = "omo-runtime-capabilities.json";
@@ -17,6 +19,6 @@ pub fn runtime_declares_keychain_handoff(runtime: &Path) -> bool {
         .get("keychainHandoff")
         .and_then(serde_json::Value::as_f64)
         .is_some_and(|level| {
-            level >= 1.0 && level <= 9_007_199_254_740_991.0 && level.fract() == 0.0
+            (1.0..=9_007_199_254_740_991.0).contains(&level) && level.fract() == 0.0
         })
 }

@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/keychain-helper/signature.ts`.
+
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};

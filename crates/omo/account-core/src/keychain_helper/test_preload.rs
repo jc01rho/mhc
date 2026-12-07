@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/keychain-helper/test-preload.ts`.
+
 use std::io;
 use std::path::Path;
 

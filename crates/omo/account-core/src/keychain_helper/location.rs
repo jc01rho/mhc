@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/keychain-helper/location.ts`.
+
 use std::io;
 use std::path::{Path, PathBuf};
 

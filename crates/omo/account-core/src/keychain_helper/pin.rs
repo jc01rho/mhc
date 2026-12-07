@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/keychain-helper/pin.ts`.
+
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};

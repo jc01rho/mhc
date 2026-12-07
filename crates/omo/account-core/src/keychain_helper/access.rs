@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/keychain-helper/access.ts`.
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

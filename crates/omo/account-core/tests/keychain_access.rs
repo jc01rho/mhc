@@ -36,8 +36,13 @@ fn content_check(signed: &'static str) -> SharedVerifier {
     })
 }
 
-fn always_valid(_path: &Path) -> std::io::Result<SignatureVerdict> {
-    Ok(SignatureVerdict::Valid)
+fn valid_if_present(path: &Path) -> std::io::Result<SignatureVerdict> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(SignatureVerdict::Valid),
+        Ok(_) => Ok(SignatureVerdict::Invalid),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SignatureVerdict::Missing),
+        Err(error) => Err(error),
+    }
 }
 
 fn pin_into(pins: PathBuf) -> Arc<PinFn> {
@@ -203,7 +208,7 @@ fn a_copy_that_fails_its_own_check_leaves_no_pin_behind_and_reports_invalid() {
         "no copy survives a failed check"
     );
 
-    let valid: SharedVerifier = Arc::new(always_valid);
+    let valid: SharedVerifier = Arc::new(valid_if_present);
     assert!(matches!(
         pin_verified_copy(
             &signed_source(&root.path().join("other"), "signed helper"),
@@ -232,7 +237,7 @@ fn a_signature_check_that_fails_during_location_is_a_typed_unavailable() {
 fn no_candidate_is_missing_and_a_present_unsigned_copy_is_invalid() {
     let root = tempfile::tempdir().expect("tempdir");
     let pins = pins_dir(root.path());
-    let valid: SharedVerifier = Arc::new(always_valid);
+    let valid: SharedVerifier = Arc::new(valid_if_present);
     assert!(matches!(
         resolve_helper_access(&[root.path().join("absent")], options(valid, &pins))
             .expect("resolve"),

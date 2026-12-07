@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/keychain-helper`.
+
 pub mod access;
 pub mod location;
 pub mod pin;
