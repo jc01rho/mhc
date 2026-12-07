@@ -324,14 +324,17 @@ pub async fn launch_own_group(launch: OwnGroupLaunch) -> Result<GatedChild, Laun
     let (cancel_group, mut cancellation) = mpsc::unbounded_channel();
     let mut pending_launch = GroupCancellation(Some(cancel_group.clone()));
     tokio::spawn(async move {
-        let status = tokio::select! {
+        let mut waiting = Box::pin(shim.wait());
+        let cancelled = tokio::select! {
             biased;
-            status = shim.wait() => status.ok(),
-            Some(()) = cancellation.recv() => {
-                kill_group(pid);
-                shim.wait().await.ok()
-            }
+            _ = &mut waiting => false,
+            Some(()) = cancellation.recv() => true,
         };
+        if cancelled {
+            // The leader is still unreaped here, so its pid is still this launch's group.
+            kill_group(pid);
+        }
+        let status = waiting.await.ok();
         let enoent = waiter_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
