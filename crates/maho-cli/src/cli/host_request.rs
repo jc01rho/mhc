@@ -88,11 +88,15 @@ pub fn resolve_launch_spec(
 }
 
 fn validate_launch_extensions(host_args: &[String]) -> Result<(), HostCommandError> {
-    if let Some(path) = host_args.windows(2).find_map(|pair| {
-        let [flag, path] = pair else { return None };
-        (flag == "--extension" && !super::user_extensions::is_native_extension_path(path))
-            .then_some(path)
-    }) {
+    let unported = host_args.iter().enumerate().find_map(|(index, arg)| {
+        let path = match arg.strip_prefix("--extension=") {
+            Some(path) => path,
+            None if arg == "--extension" => host_args.get(index + 1)?.as_str(),
+            None => return None,
+        };
+        (!super::user_extensions::is_native_extension_path(path)).then_some(path)
+    });
+    if let Some(path) = unported {
         return Err(HostCommandError::Host(format!(
             "launch spec extension {path} has no native port; mhc cannot load arbitrary JavaScript or TypeScript extensions"
         )));
@@ -350,8 +354,13 @@ mod tests {
     fn extension_validation_does_not_depend_on_argument_pair_alignment() {
         let unported = ["--offline", "--extension", "arbitrary.ts"].map(str::to_owned);
         let native = ["--offline", "--extension", "pi-ast-grep.ts"].map(str::to_owned);
-        let error = validate_launch_extensions(&unported).unwrap_err();
-        assert_eq!(error.payload()["reason"], "host_error");
+        let joined = ["--offline", "--extension=arbitrary.ts"].map(str::to_owned);
+        let trailing = ["--extension"].map(str::to_owned);
+        for args in [&unported, &joined] {
+            let error = validate_launch_extensions(args).unwrap_err();
+            assert_eq!(error.payload()["reason"], "host_error");
+        }
         assert!(validate_launch_extensions(&native).is_ok());
+        assert!(validate_launch_extensions(&trailing).is_ok());
     }
 }
