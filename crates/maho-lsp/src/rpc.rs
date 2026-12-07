@@ -171,12 +171,19 @@ impl Connection {
             // between frames, so a frame already in flight still completes; reader EOF also
             // cancels a write the peer will never drain, so this task cannot park forever.
             let mut interrupted = false;
+            let mut draining = false;
             loop {
                 let body = tokio::select! {
                     biased;
                     () = eof.notified() => None,
+                    // `close` refuses new frames but keeps the queued ones, so the loop ends once
+                    // the queue is empty even while the peer keeps sending server requests.
+                    () = closing.notified(), if !draining => {
+                        draining = true;
+                        queue.close();
+                        continue;
+                    }
                     body = queue.recv() => body,
-                    () = closing.notified() => None,
                 };
                 let Some(body) = body else { break };
                 let written = tokio::select! {

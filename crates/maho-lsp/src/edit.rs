@@ -4,7 +4,7 @@
 //! inside the document they name, and every path a `changes`/`documentChanges` entry would touch
 //! must resolve inside an authorized workspace root before anything on disk changes.
 use crate::client::uri_to_path;
-use crate::types::TextEdit;
+use crate::types::{Position, TextEdit};
 use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsString;
@@ -48,43 +48,78 @@ fn utf16_byte_index(line: &str, column: u32) -> usize {
     line.len()
 }
 
+fn position_key(position: &Position) -> (u32, u32) {
+    (position.line, position.character)
+}
+
+/// Line index and byte index of `position` in `lines`; a position past the last line is the end of
+/// the document. Only a range's end may be there (see [`apply_text_edits`]).
+fn locate(lines: &[String], position: &Position) -> (usize, usize) {
+    let last = lines.len() - 1;
+    match position.line as usize {
+        line if line > last => (last, lines[last].len()),
+        line => (line, utf16_byte_index(&lines[line], position.character)),
+    }
+}
+
 /// Applies `edits` (positions in UTF-16 columns) to `content`, last edit first.
 ///
-/// Rejects edits whose range does not exist in `content` instead of padding the
-/// document, so one out-of-range position cannot allocate unbounded memory.
+/// An edit that starts past the last line is rejected instead of padding the document, so one
+/// out-of-range position cannot allocate unbounded memory. An end past the last line is the end of
+/// the document, as editors treat it: servers express "replace everything" with an end line one past
+/// the last (or `u32::MAX`). Reversed and overlapping ranges are rejected: applied bottom-up they
+/// would silently splice text twice.
+///
+/// Start lines are checked against the original line count, which stays valid while edits apply:
+/// they run latest start first, so an edit only changes lines at or after its own start.
 pub fn apply_text_edits(content: &str, edits: &[TextEdit]) -> Result<String, String> {
+    // `split` always yields at least one line, which `locate` relies on.
     let mut lines: Vec<String> = content.split('\n').map(str::to_owned).collect();
     let mut sorted: Vec<&TextEdit> = edits.iter().collect();
+    // Latest start first; for one start the wider edit first, so an insert at the start of a
+    // replaced range is not taken for an overlap.
     sorted.sort_by(|a, b| {
-        (b.range.start.line, b.range.start.character)
-            .cmp(&(a.range.start.line, a.range.start.character))
+        (position_key(&b.range.start), position_key(&b.range.end))
+            .cmp(&(position_key(&a.range.start), position_key(&a.range.end)))
     });
-    for edit in sorted {
+    for edit in &sorted {
         let (start, end) = (&edit.range.start, &edit.range.end);
         // A reversed range on one line would splice the text between the two columns in twice.
-        if (end.line, end.character) < (start.line, start.character) {
+        if position_key(end) < position_key(start) {
             return Err(format!(
                 "edit range {}:{}..{}:{} ends before it starts",
                 start.line, start.character, end.line, end.character
             ));
         }
-        let (start_line, end_line) = (start.line as usize, end.line as usize);
-        let out_of_range = |line: usize| {
-            format!(
-                "edit range line {line} is outside the document ({} lines)",
+        if start.line as usize >= lines.len() {
+            return Err(format!(
+                "edit range line {} is outside the document ({} lines)",
+                start.line,
                 lines.len()
-            )
-        };
-        if start_line >= lines.len() {
-            return Err(out_of_range(start_line));
+            ));
         }
-        if end_line >= lines.len() {
-            return Err(out_of_range(end_line));
+    }
+    for pair in sorted.windows(2) {
+        let (later, earlier) = (&pair[0].range, &pair[1].range);
+        if position_key(&earlier.end) > position_key(&later.start) {
+            return Err(format!(
+                "edit ranges {}:{}..{}:{} and {}:{}..{}:{} overlap",
+                earlier.start.line,
+                earlier.start.character,
+                earlier.end.line,
+                earlier.end.character,
+                later.start.line,
+                later.start.character,
+                later.end.line,
+                later.end.character
+            ));
         }
-        let first = lines[start_line].clone();
-        let last = lines[end_line].clone();
-        let prefix = &first[..utf16_byte_index(&first, edit.range.start.character)];
-        let suffix = &last[utf16_byte_index(&last, edit.range.end.character)..];
+    }
+    for edit in sorted {
+        let (start_line, start_byte) = locate(&lines, &edit.range.start);
+        let (end_line, end_byte) = locate(&lines, &edit.range.end);
+        let prefix = &lines[start_line][..start_byte];
+        let suffix = &lines[end_line][end_byte..];
         let replaced = format!("{prefix}{}{suffix}", edit.new_text);
         lines.splice(
             start_line..=end_line,
@@ -148,9 +183,13 @@ fn rename_file(
     Ok(Created::Created)
 }
 
-fn apply_to_file(path: &Path, edits: &[TextEdit]) -> Result<usize, String> {
+fn edited_content(path: &Path, edits: &[TextEdit]) -> Result<String, String> {
     let content = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let updated = apply_text_edits(&content, edits)?;
+    apply_text_edits(&content, edits)
+}
+
+fn apply_to_file(path: &Path, edits: &[TextEdit]) -> Result<usize, String> {
+    let updated = edited_content(path, edits)?;
     std::fs::write(path, updated).map_err(|error| error.to_string())?;
     Ok(edits.len())
 }
@@ -480,6 +519,11 @@ fn unauthorized(edit: &Value, roots: &[PathBuf]) -> Vec<String> {
 /// again immediately before each mutation, because an earlier operation in the same edit can move
 /// a symlink that a later one writes through; that second check is a backstop and cannot undo
 /// operations that already ran.
+///
+/// Every `changes` entry is computed in memory before any is written, so a bad range in one file
+/// leaves all of them untouched. `documentChanges` run in order and may depend on one another (a
+/// text edit on a file an earlier entry created), so an entry that fails while it runs is reported,
+/// the others still run, and entries applied before it are not rolled back.
 pub fn apply_workspace_edit(edit: &Value, roots: &[PathBuf]) -> ApplyResult {
     if edit.is_null() {
         return ApplyResult {
@@ -521,13 +565,25 @@ pub fn apply_workspace_edit(edit: &Value, roots: &[PathBuf]) -> ApplyResult {
         true
     };
     if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
+        let mut planned: Vec<(PathBuf, String, usize)> = Vec::new();
         for (uri, edits) in changes {
             let path = uri_to_path(uri);
             if refuse_outside(&path, &mut result) {
                 continue;
             }
-            let outcome = apply_to_file(&path, &parse_edits(Some(edits)));
-            record(path, outcome, &mut result);
+            let edits = parse_edits(Some(edits));
+            match edited_content(&path, &edits) {
+                Ok(updated) => planned.push((path, updated, edits.len())),
+                Err(error) => record(path, Err(error), &mut result),
+            }
+        }
+        if result.success {
+            for (path, updated, count) in planned {
+                let outcome = std::fs::write(&path, updated)
+                    .map(|()| count)
+                    .map_err(|error| error.to_string());
+                record(path, outcome, &mut result);
+            }
         }
     }
     for change in document_changes(edit) {
@@ -690,12 +746,21 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_edits_are_rejected_without_padding() {
-        let error = apply_text_edits("a\nb", &[edit((0, 0), (u32::MAX, 0), "x")])
-            .expect_err("out-of-range edit must fail");
-        assert!(error.contains("outside the document"), "{error}");
+    fn an_end_past_the_document_clamps_and_a_start_past_it_is_rejected_without_padding() {
+        assert_eq!(
+            apply_text_edits("a\nb", &[edit((0, 0), (u32::MAX, 0), "x")])
+                .expect("whole-document replacement"),
+            "x"
+        );
+        assert_eq!(
+            apply_text_edits("a\nb", &[edit((1, 0), (2, 0), "c")]).expect("end line one past"),
+            "a\nc"
+        );
         let error = apply_text_edits("a\nb", &[edit((7, 0), (7, 0), "x")])
-            .expect_err("out-of-range edit must fail");
+            .expect_err("an edit starting past the end must fail");
+        assert!(error.contains("outside the document"), "{error}");
+        let error = apply_text_edits("a\nb", &[edit((2, 0), (2, 0), "x")])
+            .expect_err("an edit starting one line past the end must fail");
         assert!(error.contains("outside the document"), "{error}");
         let error = apply_text_edits("a\nb", &[edit((1, 0), (0, 0), "x")])
             .expect_err("reversed edit must fail");
@@ -704,6 +769,38 @@ mod tests {
             .expect_err("same-line reversed edit must fail");
         assert!(error.contains("ends before it starts"), "{error}");
         assert!(apply_text_edits("", &[]).expect("no edits").is_empty());
+    }
+
+    #[test]
+    fn overlapping_edits_are_rejected_and_touching_ones_apply() {
+        let error = apply_text_edits(
+            "abcdef",
+            &[edit((0, 1), (0, 4), "x"), edit((0, 2), (0, 5), "y")],
+        )
+        .expect_err("overlapping edits must fail");
+        assert!(error.contains("overlap"), "{error}");
+        let error = apply_text_edits(
+            "a\nb",
+            &[edit((0, 0), (u32::MAX, 0), "x"), edit((1, 0), (1, 1), "y")],
+        )
+        .expect_err("an edit inside a whole-document replacement overlaps it");
+        assert!(error.contains("overlap"), "{error}");
+        assert_eq!(
+            apply_text_edits(
+                "abcdef",
+                &[edit((0, 0), (0, 2), "x"), edit((0, 2), (0, 4), "y")]
+            )
+            .expect("touching edits"),
+            "xyef"
+        );
+        assert_eq!(
+            apply_text_edits(
+                "abcdef",
+                &[edit((0, 2), (0, 2), "i"), edit((0, 2), (0, 4), "r")]
+            )
+            .expect("an insert at the start of a replaced range"),
+            "abiref"
+        );
     }
 
     #[test]
@@ -726,7 +823,33 @@ mod tests {
     }
 
     #[test]
-    fn a_file_with_an_out_of_range_edit_is_left_unchanged() {
+    fn a_bad_range_in_one_changes_file_leaves_every_file_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let good = dir.path().join("a.txt");
+        let bad = dir.path().join("b.txt");
+        std::fs::write(&good, "keep me").expect("write good");
+        std::fs::write(&bad, "keep too").expect("write bad");
+        let edit_value = json!({
+            "changes": {
+                path_to_uri(&good): [change_json((0, 0), (0, 4), "new")],
+                path_to_uri(&bad): [
+                    change_json((0, 0), (0, 4), "x"),
+                    change_json((0, 2), (0, 6), "y"),
+                ],
+            }
+        });
+        let result = apply_workspace_edit(&edit_value, &[dir.path().to_path_buf()]);
+        assert!(!result.success);
+        assert!(result.files_modified.is_empty(), "{result:?}");
+        assert_eq!(result.total_edits, 0, "{result:?}");
+        assert_eq!(result.errors.len(), 1, "{result:?}");
+        assert!(result.errors[0].contains("overlap"), "{result:?}");
+        assert_eq!(std::fs::read_to_string(&good).expect("good"), "keep me");
+        assert_eq!(std::fs::read_to_string(&bad).expect("bad"), "keep too");
+    }
+
+    #[test]
+    fn a_file_with_an_edit_starting_past_its_end_is_left_unchanged() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("a.txt");
         std::fs::write(&path, "keep me").expect("write");
@@ -746,6 +869,19 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "keep me");
+    }
+
+    #[test]
+    fn a_replacement_ending_past_the_end_of_a_file_replaces_it_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "old\nlines\n").expect("write");
+        let edit_value = json!({
+            "changes": {path_to_uri(&path): [change_json((0, 0), (9, 0), "new\n")]},
+        });
+        let result = apply_workspace_edit(&edit_value, &[]);
+        assert!(result.success, "{result:?}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "new\n");
     }
 
     #[test]
