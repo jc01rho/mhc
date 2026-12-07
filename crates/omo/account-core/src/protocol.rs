@@ -3,7 +3,7 @@
 //! `serviceOrigin`/`jsonRequest`.
 
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -383,11 +383,54 @@ pub struct RefusalContext {
     pub wire: Option<WireRefusal>,
 }
 
+/// `timestamp.nullable()`: the key must be present, and a present value is `null` or an RFC 3339
+/// timestamp with offset. Without `#[serde(default)]` a custom deserializer turns off serde's
+/// implicit `Option` default, so a missing key fails the parse as in zod.
+fn nullable_timestamp<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        Some(text) if !valid_timestamp(&text) => Err(<D::Error as serde::de::Error>::custom(
+            "must be an RFC 3339 timestamp with offset",
+        )),
+        other => Ok(other),
+    }
+}
+
+/// A row of `deviceListSchema`: a device of the account, revoked or not.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedDevice {
+    pub id: String,
+    pub name: String,
+    #[serde(deserialize_with = "nullable_timestamp")]
+    pub revoked_at: Option<String>,
+}
+
+/// `deviceListSchema`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeviceList {
+    pub devices: Vec<ListedDevice>,
+}
+
+impl DeviceList {
+    /// The zod schema's checks beyond the shape: nonempty id and name on every row.
+    pub fn validate(&self) -> Result<(), String> {
+        for device in &self.devices {
+            require_nonempty("devices[].id", &device.id)?;
+            require_nonempty("devices[].name", &device.name)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CurrentDeviceRow {
     id: String,
     current: bool,
+    #[serde(deserialize_with = "nullable_timestamp")]
     revoked_at: Option<String>,
 }
 
@@ -397,17 +440,26 @@ struct CurrentDeviceList {
 }
 
 /// `currentServiceDevice`: the one unrevoked device the calling token authenticates, or
-/// `None` when the list does not name exactly one.
+/// `None` when the list does not name exactly one. The whole list must satisfy the zod
+/// schema, so a row without `revokedAt`, with an empty id or with a malformed timestamp names
+/// no device even beside a good current row.
 pub fn current_service_device(body: &serde_json::Value) -> Option<String> {
     let parsed: CurrentDeviceList = serde_json::from_value(body.clone()).ok()?;
+    if parsed.devices.iter().any(|d| !nonempty(&d.id)) {
+        return None;
+    }
     let current: Vec<&CurrentDeviceRow> = parsed.devices.iter().filter(|d| d.current).collect();
     let only = current.first()?;
-    if current.len() == 1 && only.revoked_at.is_none() && nonempty(&only.id) {
+    if current.len() == 1 && only.revoked_at.is_none() {
         Some(only.id.clone())
     } else {
         None
     }
 }
+
+/// `ChooseDevice`: asked which of the account's live (unrevoked) devices to remove so that a
+/// sign-in can go on under the device limit; `None` declines and removes nothing.
+pub type ChooseDevice = Arc<dyn Fn(&[ListedDevice]) -> Option<String> + Send + Sync>;
 
 /// The closed set of refusal codes; anything else reads as `unknown`.
 pub const REFUSAL_CODES: [&str; 21] = [
@@ -524,7 +576,7 @@ pub fn refusal_message(guidance: RefusalGuidance) -> String {
 
 /// `ApiRefusal`: a typed refusal. Server messages and unknown codes can contain
 /// credentials; never echo either.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiRefusal {
     pub message: String,
     pub retryable: bool,
@@ -601,6 +653,18 @@ impl fmt::Display for ApiRefusal {
     }
 }
 
+/// Shows what the refusal is and never the management token, the `Retry-After` text or the
+/// service's own code and detail, which the TS class keeps in private fields.
+impl fmt::Debug for ApiRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiRefusal")
+            .field("code", &self.code)
+            .field("status", &self.status)
+            .field("retryable", &self.retryable)
+            .finish_non_exhaustive()
+    }
+}
+
 impl std::error::Error for ApiRefusal {}
 
 /// `ServiceRefusal`: a caught service error as plain data.
@@ -639,6 +703,69 @@ pub fn service_refusal(error: &(dyn std::error::Error + 'static)) -> Option<Serv
     })
 }
 
+/// What `parseReply` reads a reply as (`z.ZodType<T>`): the shape serde deserializes, then the
+/// refinements and transforms zod runs on it.
+pub trait ReplySchema: serde::de::DeserializeOwned {
+    fn checked(self) -> Result<Self, String>;
+}
+
+impl ReplySchema for Token {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for Grant {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for DeviceTokenGrant {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for Credentials {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for Limit {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for DeviceList {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for DeviceCode {
+    fn checked(self) -> Result<Self, String> {
+        self.normalized()
+    }
+}
+
+/// `parseReply`: a reply that fails its schema is one `SignInError` that names nothing the
+/// service sent.
+pub fn parse_reply<T: ReplySchema>(value: &serde_json::Value) -> Result<T, SignInError> {
+    serde_json::from_value::<T>(value.clone())
+        .ok()
+        .and_then(|reply| reply.checked().ok())
+        .ok_or_else(|| SignInError::new("The service returned an invalid response.", false))
+}
+
 /// `serviceOrigin`: HTTPS origins only, or `http://127.0.0.1:<port>` for local testing.
 pub fn service_origin(value: &str) -> Result<String, SignInError> {
     let url = Url::parse(value).map_err(|_| SignInError::new("Invalid service URL.", false))?;
@@ -659,14 +786,18 @@ pub fn service_origin(value: &str) -> Result<String, SignInError> {
     Ok(url.origin().ascii_serialization())
 }
 
-/// `jsonRequest`: a POST with a JSON body.
+/// `jsonRequest`: the `RequestInit` of a POST that carries a JSON body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonRequest {
+    pub method: &'static str,
+    pub headers: Vec<(String, String)>,
     pub body: String,
 }
 
 pub fn json_request(body: &serde_json::Value) -> JsonRequest {
     JsonRequest {
+        method: "POST",
+        headers: vec![("content-type".to_string(), "application/json".to_string())],
         body: body.to_string(),
     }
 }

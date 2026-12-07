@@ -57,16 +57,16 @@ fn is_win32_absolute(path: &str) -> bool {
     RE.is_match(path)
 }
 
+/// The first record that names the uid decides, even a short one: a later record for the same
+/// uid is never consulted, as in the TS lookup.
 fn passwd_home(facts: &dyn PlatformFacts) -> Option<String> {
     let uid = facts.uid()?.to_string();
     let passwd = facts.read_file("/etc/passwd").ok()?;
-    let home = passwd
+    let record = passwd
         .lines()
         .map(|line| line.split(':').collect::<Vec<_>>())
-        .find(|fields| fields.len() > 5 && fields[2] == uid)?
-        .get(5)?
-        .to_string();
-    Some(home)
+        .find(|fields| fields.get(2).copied() == Some(uid.as_str()))?;
+    record.get(5).map(|home| (*home).to_string())
 }
 
 /// `id -P` prints the real uid's record in master.passwd form, looked up through Open
@@ -93,6 +93,9 @@ fn windows_profile(facts: &dyn PlatformFacts) -> Option<String> {
     let whoami = system32_tool(facts, "whoami.exe")?;
     let reg = system32_tool(facts, "reg.exe")?;
     let out = facts.run(&whoami, &["/user", "/fo", "csv", "/nh"]).ok()?;
+    // whoami prints `"NAME","SID"`, so the SID is the last match: an account whose name is itself
+    // shaped like a SID must not select another profile's registry key. TS takes the first match;
+    // the merge-gate review of #145 recorded this hardening.
     let sid = SID.find_iter(&out).last()?.as_str().to_string();
     let key = format!("HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\{sid}");
     let out = facts
@@ -272,10 +275,11 @@ pub fn set_test_secrets_marked(marked: bool) {
 }
 
 /// The lock home a test hands to the real CLI it starts as a child, honored only when the
-/// process carries the test stand-in marker.
+/// process carries the test stand-in marker. A path absolute in either platform's form counts on
+/// every host (`posix.isAbsolute || win32.isAbsolute`), never the host's own rule.
 pub fn test_lock_home(env: &dyn Fn(&str) -> Option<String>, marked: bool) -> Option<String> {
     let home = env(TEST_LOCK_HOME_ENV)?;
-    if !Path::new(&home).is_absolute() {
+    if !(home.starts_with('/') || is_win32_absolute(&home)) {
         return None;
     }
     if marked { Some(home) } else { None }

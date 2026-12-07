@@ -1,8 +1,8 @@
 use account_core::protocol::{
-    ApiRefusal, Credentials, DeviceCode, DeviceRef, DeviceTokenGrant, Grant, REFUSAL_CODES,
-    RefusalCode, RefusalContext, RefusalGuidance, RequestFailure, ServiceRefusal, Token,
-    current_service_device, json_request, refusal_guidance, refusal_message, service_origin,
-    service_refusal,
+    ApiRefusal, Credentials, DeviceCode, DeviceList, DeviceRef, DeviceTokenGrant, Grant, Limit,
+    REFUSAL_CODES, RefusalCode, RefusalContext, RefusalGuidance, RequestFailure, ServiceRefusal,
+    Token, WireRefusal, current_service_device, json_request, parse_reply, refusal_guidance,
+    refusal_message, service_origin, service_refusal,
 };
 
 fn token() -> Token {
@@ -153,26 +153,120 @@ fn retry_delay_reads_http_dates_and_never_overflows_or_panics() {
 }
 
 #[test]
-fn current_service_device_names_exactly_one_unrevoked_current() {
-    let body = serde_json::json!({
-        "devices": [
-            {"id": "a", "current": true, "revokedAt": null},
-            {"id": "b", "current": false, "revokedAt": null}
-        ]
+fn the_current_service_device_is_the_one_unrevoked_current_row() {
+    let row = |id: &str, current: bool, revoked_at: serde_json::Value| {
+        serde_json::json!({
+            "id": id,
+            "name": "fixture",
+            "current": current,
+            "revokedAt": revoked_at,
+        })
+    };
+    let list = |rows: Vec<serde_json::Value>| serde_json::json!({ "devices": rows });
+    let unrevoked = serde_json::Value::Null;
+    let revoked = serde_json::json!("2030-01-01T00:00:00.000Z");
+    let cases = [
+        (
+            "exactly one unrevoked current row",
+            list(vec![
+                row("a", true, unrevoked.clone()),
+                row("b", false, unrevoked.clone()),
+            ]),
+            Some("a"),
+        ),
+        (
+            "no current row",
+            list(vec![row("a", false, unrevoked.clone())]),
+            None,
+        ),
+        (
+            "two current rows",
+            list(vec![
+                row("a", true, unrevoked.clone()),
+                row("b", true, unrevoked.clone()),
+            ]),
+            None,
+        ),
+        (
+            "a revoked current row",
+            list(vec![row("a", true, revoked.clone())]),
+            None,
+        ),
+        (
+            "a row without the current field",
+            list(vec![
+                serde_json::json!({"id": "a", "name": "fixture", "revokedAt": null}),
+            ]),
+            None,
+        ),
+        (
+            "current outside the devices array",
+            serde_json::json!({"current": {"id": "a"}, "devices": []}),
+            None,
+        ),
+        (
+            "a body without a devices array",
+            serde_json::json!({}),
+            None,
+        ),
+        (
+            "a revoked row that is not the current one",
+            list(vec![
+                row("a", true, unrevoked.clone()),
+                row("b", false, revoked.clone()),
+            ]),
+            Some("a"),
+        ),
+    ];
+    for (name, body, expected) in cases {
+        assert_eq!(current_service_device(&body).as_deref(), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_list_zod_would_reject_names_no_device_even_beside_a_good_current_row() {
+    let good = serde_json::json!({
+        "id": "a",
+        "name": "fixture",
+        "current": true,
+        "revokedAt": null,
     });
-    assert_eq!(current_service_device(&body).as_deref(), Some("a"));
-    let two = serde_json::json!({
-        "devices": [
-            {"id": "a", "current": true, "revokedAt": null},
-            {"id": "b", "current": true, "revokedAt": null}
-        ]
+    assert_eq!(
+        current_service_device(&serde_json::json!({"devices": [good.clone()]})).as_deref(),
+        Some("a")
+    );
+    let bad_rows = [
+        (
+            "a row without revokedAt",
+            serde_json::json!({"id": "b", "name": "fixture", "current": false}),
+        ),
+        (
+            "a row with an empty id",
+            serde_json::json!({
+                "id": "",
+                "name": "fixture",
+                "current": false,
+                "revokedAt": null,
+            }),
+        ),
+        (
+            "a row with a malformed revokedAt",
+            serde_json::json!({
+                "id": "b",
+                "name": "fixture",
+                "current": false,
+                "revokedAt": "yesterday",
+            }),
+        ),
+    ];
+    for (name, bad) in bad_rows {
+        let body = serde_json::json!({"devices": [good.clone(), bad]});
+        assert_eq!(current_service_device(&body), None, "{name}");
+    }
+    let current_without_revoked_at = serde_json::json!({
+        "devices": [{"id": "a", "name": "fixture", "current": true}]
     });
-    assert_eq!(current_service_device(&two), None);
-    let revoked = serde_json::json!({
-        "devices": [{"id": "a", "current": true, "revokedAt": "2026-12-01T00:00:00Z"}]
-    });
-    assert_eq!(current_service_device(&revoked), None);
-    assert_eq!(current_service_device(&serde_json::json!({})), None);
+    assert_eq!(current_service_device(&current_without_revoked_at), None);
 }
 
 #[test]
@@ -264,8 +358,13 @@ fn service_origin_accepts_https_and_loopback_only() {
 }
 
 #[test]
-fn json_request_serializes_the_body() {
+fn json_request_is_a_post_with_a_json_content_type_and_the_serialized_body() {
     let req = json_request(&serde_json::json!({"a": 1}));
+    assert_eq!(req.method, "POST");
+    assert_eq!(
+        req.headers,
+        [("content-type".to_string(), "application/json".to_string())]
+    );
     assert_eq!(req.body, r#"{"a":1}"#);
 }
 
@@ -344,4 +443,180 @@ fn service_refusal_and_retry_delay_read_a_padded_retry_after_alike() {
             .retry_after_seconds,
         Some(7)
     );
+}
+
+#[test]
+fn a_reply_that_fails_its_schema_is_one_error_that_names_nothing_the_service_sent() {
+    let valid = serde_json::json!({
+        "accessToken": "at",
+        "accessTokenExpiresAt": "2026-12-06T00:00:00+00:00",
+        "refreshToken": "rt"
+    });
+    let parsed: Token = parse_reply(&valid).expect("a valid token reply");
+    assert_eq!(parsed, token());
+    let rejected = [
+        serde_json::json!({
+            "accessToken": "secret-access",
+            "accessTokenExpiresAt": "not-a-date",
+            "refreshToken": "secret-refresh"
+        }),
+        serde_json::json!({
+            "accessToken": "secret-access",
+            "accessTokenExpiresAt": "2026-12-06T00:00:00+00:00",
+            "refreshToken": ""
+        }),
+        serde_json::json!({"accessToken": "secret-access"}),
+        serde_json::json!("secret-access"),
+        serde_json::Value::Null,
+    ];
+    for body in rejected {
+        let error = parse_reply::<Token>(&body).expect_err("an invalid reply");
+        assert_eq!(error.message, "The service returned an invalid response.");
+        assert!(!error.retryable);
+        assert!(!format!("{error} {error:?}").contains("secret"));
+    }
+}
+
+#[test]
+fn a_device_code_reply_is_normalized_before_its_checks_like_the_zod_transform() {
+    let body = serde_json::json!({
+        "deviceCode": format!("dc.{}", "A".repeat(43)),
+        "userCode": "BCDF-GHJK",
+        "matchingCode": "123 456",
+        "verificationUri": "https://accounts.example.com/\u{1b}[31mdevice\u{200D}",
+        "expiresAt": "2026-12-06T00:00:00+00:00",
+        "intervalSeconds": 5
+    });
+    let code: DeviceCode = parse_reply(&body).expect("a device code reply");
+    assert_eq!(code.verification_uri, "https://accounts.example.com/device");
+    let mut too_slow = body.clone();
+    too_slow["intervalSeconds"] = serde_json::json!(61);
+    assert!(parse_reply::<DeviceCode>(&too_slow).is_err());
+}
+
+#[test]
+fn a_device_list_reply_reads_revoked_at_as_null_or_a_timestamp_and_rejects_the_rest() {
+    let list = |rows: serde_json::Value| {
+        parse_reply::<DeviceList>(&serde_json::json!({ "devices": rows }))
+    };
+    let devices = list(serde_json::json!([
+        {"id": "a", "name": "alpha", "revokedAt": null, "lastSeenAt": "2026-11-19T00:00:00Z"},
+        {"id": "b", "name": "beta", "revokedAt": "2026-11-18T00:00:00Z"}
+    ]))
+    .expect("a device list")
+    .devices;
+    let seen: Vec<(&str, bool)> = devices
+        .iter()
+        .map(|device| (device.id.as_str(), device.revoked_at.is_some()))
+        .collect();
+    assert_eq!(seen, [("a", false), ("b", true)]);
+    let rejected = [
+        (
+            "an empty id",
+            serde_json::json!({"id": "", "name": "n", "revokedAt": null}),
+        ),
+        (
+            "an empty name",
+            serde_json::json!({"id": "a", "name": "", "revokedAt": null}),
+        ),
+        (
+            "a missing revokedAt",
+            serde_json::json!({"id": "a", "name": "n"}),
+        ),
+        (
+            "a malformed revokedAt",
+            serde_json::json!({"id": "a", "name": "n", "revokedAt": "yesterday"}),
+        ),
+    ];
+    for (name, row) in rejected {
+        assert!(list(serde_json::json!([row])).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn a_refusal_is_guided_by_its_code_and_by_the_status_only_for_an_unknown_code() {
+    let cases = [
+        ("unauthorized", 401, RefusalGuidance::SignInAgain),
+        ("reauth_required", 401, RefusalGuidance::SignInAgain),
+        ("invalid_grant", 400, RefusalGuidance::SignInAgain),
+        ("device_revoked", 401, RefusalGuidance::SignInAgain),
+        ("rate_limited", 429, RefusalGuidance::Wait),
+        ("slow_down", 400, RefusalGuidance::Wait),
+        ("internal", 500, RefusalGuidance::ServiceTrouble),
+        ("unavailable", 503, RefusalGuidance::ServiceTrouble),
+        ("invalid_request", 400, RefusalGuidance::UpdateOmo),
+        ("not_found", 404, RefusalGuidance::UpdateOmo),
+        ("account_deleted", 410, RefusalGuidance::AccountDeleted),
+        ("forbidden", 403, RefusalGuidance::AccountRefused),
+        ("entitlement_required", 403, RefusalGuidance::AccountRefused),
+        ("no_such_code", 401, RefusalGuidance::SignInAgain),
+        ("no_such_code", 429, RefusalGuidance::Wait),
+        ("no_such_code", 502, RefusalGuidance::ServiceTrouble),
+        ("no_such_code", 418, RefusalGuidance::AccountRefused),
+    ];
+    for (code, status, guidance) in cases {
+        let refusal = ApiRefusal::new(code, status, None, None, RefusalContext::default());
+        assert_eq!(
+            refusal_guidance(refusal.code, status),
+            guidance,
+            "{code} {status}"
+        );
+    }
+}
+
+#[test]
+fn an_insecure_service_origin_is_rejected() {
+    for origin in [
+        "http://example.com",
+        "http://localhost:8080",
+        "http://127.0.0.1",
+        "http://[::1]:8080",
+        "file:///tmp/test",
+        "javascript:alert(1)",
+    ] {
+        assert!(service_origin(origin).is_err(), "{origin}");
+    }
+}
+
+#[test]
+fn an_api_refusal_never_shows_the_service_text_or_the_management_token() {
+    let secrets = [
+        "access-secret",
+        "refresh-secret",
+        "management-secret",
+        "dc.device-code-secret",
+        "retry-secret",
+    ];
+    let unknown_code = secrets[..4].join(":");
+    let limit = Limit {
+        reason: "device_limit".to_string(),
+        management_token: "management-secret".to_string(),
+        used: 3,
+        limit: 3,
+    };
+    let context = RefusalContext {
+        wire: Some(WireRefusal {
+            code: unknown_code.clone(),
+            detail: Some(serde_json::json!({"managementToken": "management-secret"})),
+        }),
+        ..RefusalContext::default()
+    };
+    let scenarios = [
+        ("terminal", "reauth_required", 401, None),
+        ("management", "entitlement_required", 403, Some(limit)),
+        ("unknown-code", unknown_code.as_str(), 401, None),
+    ];
+    for (name, code, status, detail) in scenarios {
+        let refusal = ApiRefusal::new(
+            code,
+            status,
+            detail,
+            Some("retry-secret".to_string()),
+            context.clone(),
+        );
+        let shown = format!("{refusal} {refusal:?}");
+        for secret in secrets {
+            assert!(!shown.contains(secret), "{name} shows {secret}: {shown}");
+        }
+    }
 }
