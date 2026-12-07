@@ -25,6 +25,7 @@
     "eval-integrity",
     "frontend",
     "git-master",
+    "github",
     "give-me-tips",
     "hyperplan",
     "init-deep",
@@ -5222,6 +5223,728 @@
         "sha256": "ded9bb4bfb1fc2d63bb53ae0008319abda77a8bb5d5797c501d8b4196fcf0b58",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/visualize/scripts/preview-local.py"
       }
+    ],
+    "github": [
+      {
+        "path": "SKILL.md",
+        "bytes": 15600,
+        "sha256": "bc1c0a555465572d9d1c203849471f57e612017cf9ac0252d5cc0b9afeeb7904",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/SKILL.md (SUL-1.0)"
+      },
+      {
+        "path": "references/branch-rules.md",
+        "bytes": 7335,
+        "sha256": "7056603b08cd44be9ec648ed55866e3423990fcef55ad1d6cc7ca6e2c561735a",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/references/branch-rules.md (SUL-1.0)"
+      },
+      {
+        "path": "references/evidence-attachments.md",
+        "bytes": 1632,
+        "sha256": "cea20b8aea8b761392a5e6c2a1d30efe3fd6e79bda56b4c659491e5eae788cd2",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/references/evidence-attachments.md (SUL-1.0)"
+      },
+      {
+        "path": "references/repo-setup.md",
+        "bytes": 8974,
+        "sha256": "d6fbfbda151b4283efa0b7a4f46cf98338a1f6b121ac79c0d93e2692ed2bddd9",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/references/repo-setup.md (SUL-1.0)"
+      },
+      {
+        "path": "references/waiting.md",
+        "bytes": 4596,
+        "sha256": "c2497e416ca81c04efb619db108b27e3ad779c0ac12afd0e4ca300b7e5c7ceaa",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/references/waiting.md (SUL-1.0)"
+      },
+      {
+        "path": "references/workflows.md",
+        "bytes": 7668,
+        "sha256": "e711120b8b9163322585307a5cc60584d824ed3cd633007c3b1dcbaa3a014dd8",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/references/workflows.md (SUL-1.0)"
+      },
+      {
+        "path": "scripts/cli.ts",
+        "bytes": 296,
+        "sha256": "8977e4e94aca2a4ac4ec09c68d8079723c18fcdda470d52d150c03cd3611c66d",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/cli.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/package.json",
+        "bytes": 258,
+        "sha256": "120221b0b17cea1d27a56e07baaacb536ba9d6dfe60b047848c39d53e2008a36",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/package.json (SUL-1.0)"
+      },
+      {
+        "path": "scripts/sdk.ts",
+        "bytes": 508,
+        "sha256": "a1b5d9dab758f345082bce3ba130f11a321216187182042cd391ac801d879a28",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/sdk.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/account.ts",
+        "bytes": 8436,
+        "sha256": "b20ad8b191b54ce08bead76ed9ad100369ad0421d09df7c6aaaa14c37718637d",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/account.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/actions-write.ts",
+        "bytes": 3150,
+        "sha256": "6cb4b9521f4b8fb655093f8a9f759d1a55ff9356007c8c08d4bc26e16d70090b",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/actions-write.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/actions.ts",
+        "bytes": 6004,
+        "sha256": "d6102e82ac3dee4f7c3dc34955d4e95f47fac185fdc9e0d7553ecc6eeda632bc",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/actions.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/attestations.ts",
+        "bytes": 4936,
+        "sha256": "4ddb60f8fbe0b78a96594590426c3f265ee006d12a6985da82c7218af6b88bf4",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/attestations.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/blake2b.ts",
+        "bytes": 3351,
+        "sha256": "3a4192a769e3e56ae4cd8ad75deb85c50bcd0eff3d797fa16e6c3a26b3ffdcb0",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/blake2b.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/branch-protection.ts",
+        "bytes": 6856,
+        "sha256": "1f0cae2d0cf2ff78bf84cc28d474d04c0c6a4b09ed67518b61f946b30b02a5d5",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/branch-protection.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/caches.ts",
+        "bytes": 3464,
+        "sha256": "95f87a53ffb2ce36df96808e9f41138582721a19b8564cd6967451b215e4e7a8",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/caches.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/checks.ts",
+        "bytes": 7256,
+        "sha256": "4ec7651a62f8a7ea38a5be2f7c6f0b0526365c205e92cc82aa6dc507cee5ae5c",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/checks.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/codespaces.ts",
+        "bytes": 8176,
+        "sha256": "4e415c3fba92f6835e6a7dbc7d26481f91d9cd6e9be250872acdf521a97ed791",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/codespaces.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/comments.ts",
+        "bytes": 2737,
+        "sha256": "5702946260e941ea11bef1d8791bb5a4fc32f27a5bbdb6b3948a827e220e2c4b",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/comments.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/commits.ts",
+        "bytes": 7427,
+        "sha256": "f17122d229f6f7f296b0da365d142b6225ca3307a70e912786cd5bf5c0c67d36",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/commits.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/conversation-lock.ts",
+        "bytes": 1852,
+        "sha256": "1a3ecdf6cc00a660b69981949426bc7255dbb632abc2995113e7199b8f6ca5a0",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/conversation-lock.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/deployments.ts",
+        "bytes": 5805,
+        "sha256": "fac082db04dbe59d1539b1a954b5160d7ba58f894d3903cfed21707418b67713",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/deployments.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/discussion-extras.ts",
+        "bytes": 3880,
+        "sha256": "0fc77e673244dc1abca46f693b0cc1f72d86ccc7e0603485956a0e33aec0e094",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/discussion-extras.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/discussion-list.ts",
+        "bytes": 4679,
+        "sha256": "5bfcf6ecce4094756b6eee78b57765e8d24809947b48b79daeea53bdfb3ef8fd",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/discussion-list.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/discussion-lookup.ts",
+        "bytes": 4087,
+        "sha256": "f6a5533d70069da75c1beb5716091d3dd461565972102fabf466f08caa36b7c2",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/discussion-lookup.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/discussions.ts",
+        "bytes": 8092,
+        "sha256": "1a4d877352af24ccaefd16b4acb2fd4536134903494ff9f7618232de0b68e0f5",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/discussions.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/env.ts",
+        "bytes": 5071,
+        "sha256": "85ae6b384664bae04ac18c4483a8341622101a6d0623656e68ebb366544c2f1b",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/env.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/errors.ts",
+        "bytes": 2895,
+        "sha256": "3f0da9bbd74ffbecafddecae143e9410c90c67f2f8ac25d3471f665a425bbc16",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/errors.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/fields.ts",
+        "bytes": 791,
+        "sha256": "c13f96c2be20a96bedd1726197c327a366aec637a07c0f5544593b2a8968d028",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/fields.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/files-write.ts",
+        "bytes": 4652,
+        "sha256": "ec779ab8f664d02674ddf2b15466855aa32749cf3b27d76c77fe2eae0cf4fda9",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/files-write.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/gist-shape.ts",
+        "bytes": 1645,
+        "sha256": "e90eb215bf031c17c4066f9cd72161abe12cea97886e5bbea5f53c4df59a7a17",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/gist-shape.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/gists-write.ts",
+        "bytes": 4161,
+        "sha256": "fa2263b7de69216cf8e32674f4412ddbe06e65ee73c50054aa918ee40214030e",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/gists-write.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/gists.ts",
+        "bytes": 4792,
+        "sha256": "3f044069b15c365c06cb40930a2ec2de01414f46dcc5f2c64954dfcb310bc79f",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/gists.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/git-auth.ts",
+        "bytes": 1824,
+        "sha256": "0032eea133f1b7db13e198d9c739f79685a71e305edf17c914a51278123420a2",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/git-auth.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/graphql.ts",
+        "bytes": 3034,
+        "sha256": "3b093996a9c18569d65e80f19ddc6115ac02e3b1357993736067688176bccac7",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/graphql.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/http.ts",
+        "bytes": 3920,
+        "sha256": "65265bf8787f612521c6e4620b0369d5eee22ed034569a8bf8a93c0ad54b1bcf",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/http.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/issue-activity.ts",
+        "bytes": 3713,
+        "sha256": "88ca184c94a7ce9ab96b83887c351e450399733871c3c7a71c3dc3fd3620d8e6",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/issue-activity.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/issue-develop.ts",
+        "bytes": 4514,
+        "sha256": "6ca2e430edf4f110c909087b087e1f1f25338108394efaf1756551f1dda77350",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/issue-develop.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/issue-structure.ts",
+        "bytes": 5071,
+        "sha256": "fb1404608aa31934d18f25f6157fc75ac5c8b682de0f199fe535ec773426610c",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/issue-structure.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/issues-extra.ts",
+        "bytes": 5000,
+        "sha256": "0e41fc88bb23a6f525d41b31f76edb4cc8bcf193ce1154d5abd8a8f4bfb3a758",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/issues-extra.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/issues-write.ts",
+        "bytes": 5385,
+        "sha256": "d2d2b33489100f700c71c5b156c901e3025e8e191e92b1e379572e73445a81ba",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/issues-write.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/issues.ts",
+        "bytes": 6827,
+        "sha256": "304cda7a30c4cb6b5bc5d6c72f5bcfae9d4eb989a96eba36c1c08c1ecefee999",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/issues.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/keys.ts",
+        "bytes": 5930,
+        "sha256": "8dc069c78aaa5eb7534786d46dc6d750637c70e9ea17650db36ebc9dc0fb7815",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/keys.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/labels.ts",
+        "bytes": 8216,
+        "sha256": "343bd433f27cf7688da9950eba90880727de5be3964b725dc3ae8a5dd643bb18",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/labels.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/merge-queue.ts",
+        "bytes": 3634,
+        "sha256": "38ffb71bf605ee11269aaf2d698a2a96b5cbea7bcafc794bb9629b7f50e8da46",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/merge-queue.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/merge.ts",
+        "bytes": 7728,
+        "sha256": "5b310a08aa6a54196e199d2aa9960c2de699b9580d32a843070d3c332984346f",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/merge.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/notifications.ts",
+        "bytes": 3771,
+        "sha256": "1d769852ee09a904ef4b9a3ce84934604dcd11bf8c6d4dd3b41c31f264833ea3",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/notifications.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/poly1305.ts",
+        "bytes": 898,
+        "sha256": "19e365a61c6fdfa342018c01dbfbd96feb81cb1eb5e3d94e2a7ae21ce0ad30bc",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/poly1305.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/pr-checkout.ts",
+        "bytes": 3083,
+        "sha256": "e3515888ae24c524f60138f8643952dddae1bed9d81e4eef7a1c3e7b8fb9a111",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/pr-checkout.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/pr-list.ts",
+        "bytes": 5220,
+        "sha256": "b8ff4bc0f6a99d53a0cfc159482c9c3befc723ad9d70a2cf93e8b7280200e908",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/pr-list.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/pr-view.ts",
+        "bytes": 7044,
+        "sha256": "98a406f156044a9ab85c26c4663e5872d7f151fe87d8c4d76367144c6bb32ba2",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/pr-view.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/project-fields.ts",
+        "bytes": 4607,
+        "sha256": "21c262bbc467ef54bd115b2d0e35b428a2c6679ad86b4900cbba30964ec0fc77",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/project-fields.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/project-item-edit.ts",
+        "bytes": 5196,
+        "sha256": "e2746f00313b1c4ee99a1d337a3f87dadeb018ff25adf972db7b1a4ca7456b47",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/project-item-edit.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/project-items.ts",
+        "bytes": 6524,
+        "sha256": "1b93c46621fff8cd7d3bd1c03f740fda47fcd9ae54ac2509e7f4681ee27ffa0a",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/project-items.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/project-links.ts",
+        "bytes": 3256,
+        "sha256": "c6161b33de7b0e59b5a44e4677432e10fced1699b0d17a4e351926d3c100673a",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/project-links.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/project-ref.ts",
+        "bytes": 4872,
+        "sha256": "93a0e3c76c30f0c56849401a74861d3a6cd795844ad8c2d769c9a5f539bad665",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/project-ref.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/project-state.ts",
+        "bytes": 3110,
+        "sha256": "ee50806ca94455ea530b13df4a83310c9d5254af03e7e9c8405c43958ea0ee67",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/project-state.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/projects.ts",
+        "bytes": 5359,
+        "sha256": "66a3becc4d16f80c31df9b0d3cc789802798fb777ff2adc06f29ad6bb6059b36",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/projects.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/pulls-extra.ts",
+        "bytes": 6361,
+        "sha256": "7d6939277655353e62a457f90e17750647e1f54b6ed5f4f79972d662fa943bac",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/pulls-extra.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/pulls-read.ts",
+        "bytes": 4869,
+        "sha256": "67492f28468e6dc85d0d17c79db17a45ea5d2ec290057067db70bf485d536add",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/pulls-read.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/pulls-review.ts",
+        "bytes": 9448,
+        "sha256": "b1801a74296b5ca7c997bb8f32d7d501d91bfa830815c27a4f5a0568f5831f4f",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/pulls-review.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/pulls-write.ts",
+        "bytes": 7836,
+        "sha256": "6152b7e6cd8e4134a99bea6e34317dcecc5d6505a7039f743e6505fdb8f9837e",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/pulls-write.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/raw.ts",
+        "bytes": 5895,
+        "sha256": "a4a125d2b89c4ca65e4c420aaf4205179e635ebba24a3315d4fa96635d8b9553",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/raw.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/read.ts",
+        "bytes": 2192,
+        "sha256": "ffd5ae93a725ded3f5030d6cbab491deac094cbc98558f40baa6cda64ed69ff7",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/read.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/refs.ts",
+        "bytes": 8914,
+        "sha256": "26dd443369c172a393dd8da6359f66b8c0258df707b81d620b653dedca141948",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/refs.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/release-assets.ts",
+        "bytes": 3956,
+        "sha256": "5e6db673cd9733f2bf4907099166f81a3cdf9ee65e70e07a6da412d9e99656a8",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/release-assets.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/release-download.ts",
+        "bytes": 5220,
+        "sha256": "6f042895952c0890dcdd4952b66cfe6510ff4c305395d52bb7bff9bc8564e832",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/release-download.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/release-extras.ts",
+        "bytes": 2234,
+        "sha256": "e3b60038af28703ce2a9cdc173c9ad94f8dd9fcc58a02bcd1b3728b4f36d7f6a",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/release-extras.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/release-write.ts",
+        "bytes": 7904,
+        "sha256": "663da1a2bab9c1d88cc95713089e17b04e7f47454091b455a2e15690dbfa9a6f",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/release-write.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/repo-admin.ts",
+        "bytes": 3840,
+        "sha256": "2c009890df2159e4c1d3a14f8e9a42c2d912333e1c7bd475474b239ecd268b2a",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/repo-admin.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/repo-content.ts",
+        "bytes": 7748,
+        "sha256": "c1f4e2aa1efbe9fdfa69d689e33648a113ab285985f0c5678fd560afd05063bc",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/repo-content.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/repo-create.ts",
+        "bytes": 5148,
+        "sha256": "667bb6372e4ec6a8c3e92dd53ab9f85cc360075a6d5656049fcdd15c9c8eebb1",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/repo-create.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/repo-extras.ts",
+        "bytes": 7456,
+        "sha256": "351a9be1dda5d656641413b0d77ef84c9b215da220831577a62caefd2d6816ee",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/repo-extras.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/repo-list.ts",
+        "bytes": 5466,
+        "sha256": "0c4f1738d59b8cde31b5427542014bbf91b5bed2ba8fda546e95109647802a21",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/repo-list.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/repo-people.ts",
+        "bytes": 3586,
+        "sha256": "874a953701a2de8c7c8fd948aec6d608456ff7bdf0394a05737a759d1ceb1967",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/repo-people.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/repo-settings.ts",
+        "bytes": 7176,
+        "sha256": "a23f03381b40f605bc003122ed39e897d0cac88fc4afaaf5ed8d28698c18c2ee",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/repo-settings.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/repo-sync.ts",
+        "bytes": 3075,
+        "sha256": "568a3c16ee453117f5a2bdeeb9d2b35e5acde17043cf27ed5c6831622c040b0d",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/repo-sync.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/repo-tree.ts",
+        "bytes": 1847,
+        "sha256": "a6edcf5aab67385b4cab8824bcc9c6655f289c4e4db880a27400437a08159acf",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/repo-tree.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/repo-url.ts",
+        "bytes": 3739,
+        "sha256": "dc177d54c7fe3087b5842aaff8190a1e5158f19ddb912f5e9d4b0acf01ac2f5f",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/repo-url.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/repos.ts",
+        "bytes": 3584,
+        "sha256": "881d9fe3569c2cdea52c87ffe49c094d1bcaa7fe21a0c40b31878b431aaee7ab",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/repos.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/review-comments.ts",
+        "bytes": 4925,
+        "sha256": "3555acd6896dc489d3fa007048ce766210d54231d908e7cd7e9b0871c626172c",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/review-comments.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/ruleset-shape.ts",
+        "bytes": 2942,
+        "sha256": "a2006c9e59e9682f10f8f9a1f896dd00d2e72699158d0220e33f90d89bc12e53",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/ruleset-shape.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/rulesets-write.ts",
+        "bytes": 4344,
+        "sha256": "12c61f5015357d1198656fc1e6bd40a585603efbcca4757c6b8f32de8d43706f",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/rulesets-write.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/rulesets.ts",
+        "bytes": 3045,
+        "sha256": "67a9604a66adebe9ab9240ffa3c7738a28f78bad5953a57a39b861e3c36f473d",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/rulesets.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/run-download.ts",
+        "bytes": 4888,
+        "sha256": "4f8aef2e5c12a710bd1ff14ddaa578e44842da7f9554dde6d8612e6d86ac1de0",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/run-download.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/run-extras.ts",
+        "bytes": 3427,
+        "sha256": "c262fc59c7b0a12679ac9c38b36186a0104f1ba17617e76b3a4b584ec4d76a5e",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/run-extras.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/run-log-jobs.ts",
+        "bytes": 2621,
+        "sha256": "d47d5ce4669abdee824a6a8ba6915c55b1dc535f5cfa5f0d14930ca0de7e1c39",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/run-log-jobs.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/run-logs.ts",
+        "bytes": 9830,
+        "sha256": "658a95c87442d00a088dad6f008132f0ed4918ccfba7e84305ad77a50d16817e",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/run-logs.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/salsa20.ts",
+        "bytes": 3033,
+        "sha256": "c382256d537c6ff91a7b779fb1c23a0c9e593a908f78b6f906a877076ea349b0",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/salsa20.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/scopes.ts",
+        "bytes": 4700,
+        "sha256": "f3002772e6635edf4117a6b48fe249fa48a53b439f34633305a2519cda23559d",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/scopes.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/sealed-box.ts",
+        "bytes": 2600,
+        "sha256": "b9f58550bf631ec21e7ebb4c39145aa3e4f9619572b7d2b5749c5c08f3c79b5c",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/sealed-box.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/search-commits.ts",
+        "bytes": 4012,
+        "sha256": "063c7df83d978f5ff6812e35c2ebdc6bf377de50678314c2a1d618b15446dffc",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/search-commits.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/search-page.ts",
+        "bytes": 777,
+        "sha256": "9bd9b1a8d67b8e55220e66ca8cd9e0a8efcf173479e00708dc5f3e045c0b6bd5",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/search-page.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/search.ts",
+        "bytes": 4401,
+        "sha256": "d45807e4f4f099c932a54c14c35d6a1a7e144e30d8fabc21e94bf4e0536bc360",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/search.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/secrets.ts",
+        "bytes": 4531,
+        "sha256": "ee66b6ff9568069956b051caa1950a805054f07acb82c901797d66de7a33953e",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/secrets.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/security-alerts.ts",
+        "bytes": 7005,
+        "sha256": "d6ca719d798756e2c76d14d01413f44558c4a2186479188d4b35d2d1aba1bf5b",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/security-alerts.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/snappy.ts",
+        "bytes": 1928,
+        "sha256": "78de9966afe9d23abcd56e680b04548749511f0e17ef6e19ad9107e651fb0f09",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/snappy.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/status-search.ts",
+        "bytes": 2230,
+        "sha256": "eae92f22dc23e6d1759d253b03c061cd4b9f2acf1a9f23bbd12f313eaf30c5f0",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/status-search.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/transfer.ts",
+        "bytes": 3074,
+        "sha256": "609f92912490e4068e86003f2dac29c0423a90b77892f34cd588a05ae4a54e8a",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/transfer.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/types.ts",
+        "bytes": 3551,
+        "sha256": "86b387dd446f72d2528ecb1d47dee932b366817d87b65992800153bae581065e",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/types.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/users.ts",
+        "bytes": 2739,
+        "sha256": "b30c6ebd2d72c06e6daf99bdc5528b74e8e142b2e9e9ff0f7d96d8e81922dc41",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/users.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/variables.ts",
+        "bytes": 3079,
+        "sha256": "2bdf9a3ffbac9de4381112a07e83deafa014532233fd2f8a1611e3ae09672ca9",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/variables.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/wait.ts",
+        "bytes": 8541,
+        "sha256": "9cbc72410675d2444fdf63a2c26987a49682a59f6d509e68ad10fba702541ade",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/wait.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/webhooks.ts",
+        "bytes": 5073,
+        "sha256": "eaca4445c10847f2c0b6383d9158b87da2e7c8c4850392f9a4e8456ffef6733e",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/webhooks.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/wire.ts",
+        "bytes": 8376,
+        "sha256": "252bf257648049d9d282dfefe5c254f4e6dabdf82f0c76f37361d1c3389eef63",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/wire.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/workflows.ts",
+        "bytes": 4780,
+        "sha256": "01d0ded2e9c5fc210fdeb9bd627aa2d3d6944b20f23b139df08107fb03519ea6",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/workflows.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/src/zip.ts",
+        "bytes": 3637,
+        "sha256": "161e98c0b36da432d420b3f98763438a36ab17caf892d0ee002c8d9039ae0724",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/zip.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/surface.ts",
+        "bytes": 6347,
+        "sha256": "07193425b3571feb74230030c0baca035408b1c7f5f8c47a74ae91eeebf933b9",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/surface.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/SOURCE.json",
+        "bytes": 975,
+        "sha256": "8a7cca5b622a9b3b96049e8e12f796dea0767e5701c98edbc96fe9f66f31f51e",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/SOURCE.json (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/cli.ts",
+        "bytes": 7661,
+        "sha256": "eb1abe2af93c1f9b7ed3bf260244dd2eafd4cedc97d6ff73430ad3215f23157b",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/cli.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/flags.ts",
+        "bytes": 7315,
+        "sha256": "b0a4625ce2228689885c48b0b62c0465f26e3342025024a585eb0fd08dc53ecb",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/flags.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/help.ts",
+        "bytes": 3695,
+        "sha256": "99b6da60136c48bc526f8d324b0661cec3846783bbc97b67e67afc1f4dfb72e5",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/help.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/http.ts",
+        "bytes": 6560,
+        "sha256": "932bd91feeae47045267227bc6235c093d1d6320605ba9b04d7422759bb30f38",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/http.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/index.ts",
+        "bytes": 867,
+        "sha256": "1ffdc25a3375e143ef5fd195cad6680afac76b500f5cdfca45d694037413ada1",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/index.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/mcp.ts",
+        "bytes": 7729,
+        "sha256": "c278d2546bd22bf71694fa50d4f6ac0aa7ba3daad18385a0017b453b1ef2296b",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/mcp.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/pick.ts",
+        "bytes": 1373,
+        "sha256": "a7bdc5b7133603a854698768e83ca88c3168afadf0ee8e0ecbccd3cf247b321c",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/pick.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/schema.ts",
+        "bytes": 9149,
+        "sha256": "523b7c6f8dbb8708c91eb1eea65d7c19146278e9e04872e383f9a761ab93c030",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/schema.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/stdio.ts",
+        "bytes": 1759,
+        "sha256": "3f94670e6a3ed3e4aace92a147420337571e832549cebfd7ae5c53853dfa732a",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/stdio.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/surface.ts",
+        "bytes": 8577,
+        "sha256": "6adec6e830cb845d5854b163dbd6b31f84a63b99249cb6e48d981c915c66db06",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/surface.ts (SUL-1.0)"
+      },
+      {
+        "path": "scripts/vendor/surface/tools.ts",
+        "bytes": 2685,
+        "sha256": "d84be74864c8c82b890208836ca4438fb3c025b27ce5e68a6e9566d6ea6fffb9",
+        "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/vendor/surface/tools.ts (SUL-1.0)"
+      }
     ]
   },
   "targetNames": [
@@ -5235,6 +5958,7 @@
     "eval-integrity",
     "frontend",
     "git-master",
+    "github",
     "give-me-tips",
     "hyperplan",
     "init-deep",
@@ -8271,8 +8995,8 @@
     "invocation": "bun tools/package-native.mjs --binary <mhc> --output <install> --skill-source latest --git-bash-binary <omo-git-bash> --omowright-runtime <materialized runtime dir>; the installed tree is then exercised through the native app-server: `mhc app-server --listen stdio://` with MAHO_CODING_AGENT_DIR=<install> and JSON-RPC `skills/list` (crates/maho-server/src/app_server/skills.rs). The OMO packaged root itself (OMO_SENPI_SKILLS_ROOT -> builtin_skills_root()) is consumed by the onboarding, init-deep-advisor and skill-pointers components and by the telemetry skill_loaded event (crates/omo/components/maho-omo-telemetry/src/omo_native_tools.rs::builtin_skill_name); it has no CLI/RPC list surface of its own."
   },
   "contentBinding": {
-    "files": 848,
-    "declaredSha256": 848,
+    "files": 968,
+    "declaredSha256": 968,
     "unbound": 0,
     "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared sha256 is checked against the overlay bytes before staging."
   }

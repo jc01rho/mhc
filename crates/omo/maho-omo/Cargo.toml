@@ -38,6 +38,7 @@ maho-omo-model-profile = { path = "../components/maho-omo-model-profile" }
 maho-omo-bundled-skills = { path = "../components/maho-omo-bundled-skills" }
 maho-omo-skill-commands = { path = "../components/maho-omo-skill-commands" }
 maho-omo-git-master = { path = "../components/maho-omo-git-master" }
+maho-omo-github-cli-reminder = { path = "../components/maho-omo-github-cli-reminder" }
 maho-omo-feedback = { path = "../components/maho-omo-feedback" }
 maho-omo-builtin-mcps = { path = "../components/maho-omo-builtin-mcps" }
 maho-omo-browser-bridge = { path = "../components/maho-omo-browser-bridge" }

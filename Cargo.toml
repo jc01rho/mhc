@@ -185,6 +185,7 @@ members = [
     "crates/omo/components/maho-omo-bundled-skills",
     "crates/omo/components/maho-omo-skill-commands",
     "crates/omo/components/maho-omo-git-master",
+    "crates/omo/components/maho-omo-github-cli-reminder",
     "crates/omo/components/maho-omo-builtin-mcps",
     "crates/omo/components/maho-omo-browser-bridge",
     "crates/omo/components/maho-omo-desktop-toolkit",
