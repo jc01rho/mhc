@@ -318,9 +318,10 @@ unsafe fn run_stream(
             .name("pw-first-frame".into())
             .spawn(move || {
                 watch_first_frame(WatchDeadline::FIRST_FRAME, &waiting, || {
-                    // SAFETY: this thread is joined before `pw_main_loop_destroy`
-                    // runs, and pipewire queues the stop onto its own loop.
-                    unsafe { quit(loop_address as *mut PwMainLoop) };
+                    // This thread is joined before `pw_main_loop_destroy` runs, and
+                    // the capture thread entered the loop first, so PipeWire queues
+                    // the stop onto that loop instead of running it here.
+                    quit(loop_address as *mut PwMainLoop);
                 })
             }) {
             Ok(watchdog) => watchdog,

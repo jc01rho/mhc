@@ -6,8 +6,6 @@
 //! mode-specific outcome. The child is always reaped by GNU `timeout`, so no
 //! test can wait unboundedly.
 
-#![cfg(test)]
-
 use std::env;
 use std::fs;
 use std::os::fd::OwnedFd;
@@ -50,7 +48,7 @@ fn run_parent(mode: &str, test_name: &str) {
 
     let build = Command::new("timeout")
         .args([TIMEOUT, "cc", "-shared", "-fPIC", "-pthread", "-o"])
-        .arg(&lib_out)
+        .arg(lib_out)
         .arg(&source)
         .output()
         .expect("run cc to build fake_pipewire.c");
@@ -146,11 +144,7 @@ fn run_child(mode: &str) {
 fn stream_fake_frame_returns_the_rgba_frame() {
     run_case(
         "frame",
-        &format!(
-            "{}::{}",
-            module_path!(),
-            "stream_fake_frame_returns_the_rgba_frame"
-        ),
+        concat!(module_path!(), "::stream_fake_frame_returns_the_rgba_frame"),
     );
 }
 
@@ -158,11 +152,7 @@ fn stream_fake_frame_returns_the_rgba_frame() {
 fn stream_fake_sync_returns_the_rgba_frame() {
     run_case(
         "sync",
-        &format!(
-            "{}::{}",
-            module_path!(),
-            "stream_fake_sync_returns_the_rgba_frame"
-        ),
+        concat!(module_path!(), "::stream_fake_sync_returns_the_rgba_frame"),
     );
 }
 
@@ -170,10 +160,6 @@ fn stream_fake_sync_returns_the_rgba_frame() {
 fn stream_fake_silent_returns_timeout_error() {
     run_case(
         "silent",
-        &format!(
-            "{}::{}",
-            module_path!(),
-            "stream_fake_silent_returns_timeout_error"
-        ),
+        concat!(module_path!(), "::stream_fake_silent_returns_timeout_error"),
     );
 }
