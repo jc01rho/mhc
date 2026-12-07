@@ -124,11 +124,18 @@ mod windows {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use serde_json::json;
 
     use super::{OwnerOnlyEntry, OwnerOnlyVerified, insecure, verify_windows_result};
     use crate::local_api::LocalApiError;
     use crate::local_api::access::EntryKind;
+
+    fn encoded_command(script: &str) -> String {
+        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        STANDARD.encode(utf16)
+    }
 
     const OWNER_ONLY_PASS: &str = r#"
 $ErrorActionPreference = 'Stop'
@@ -195,8 +202,8 @@ $token = (New-Object System.Security.AccessControl.RawSecurityDescriptor("O:$sid
                 "-NonInteractive",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-Command",
-                OWNER_ONLY_PASS,
+                "-EncodedCommand",
+                &encoded_command(OWNER_ONLY_PASS),
             ])
             .env_remove("PSModulePath")
             .env("LA_ENTRIES", serde_json::Value::Array(rows).to_string())
