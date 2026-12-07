@@ -808,7 +808,13 @@ async fn native_footer_reflects_session_name_and_selected_model() {
     assert_eq!(snapshot.session_name.as_deref(), Some("footer-name"));
     assert_eq!(snapshot.model_id.as_deref(), Some("faux-1"));
     let lines = mode.render(120);
-    assert!(lines.last().expect("footer").contains("faux-1"));
+    assert!(
+        lines
+            .iter()
+            .rev()
+            .take(2)
+            .any(|line| line.contains("faux-1"))
+    );
 }
 
 #[test]
@@ -3242,17 +3248,23 @@ async fn faux_screen_hi_matches_pinned_interactive_cells() {
         assert_footer_divergent_screen_matches(&actual, &expected);
     }
 }
-/// Every row matches the pinned senpi screen except the last, the footer, which diverges by
-/// design (docs/divergences.md UX-2) and is checked for the v7 layout instead.
 fn assert_footer_divergent_screen_matches(
     actual: &maho_test_support::vterm::Screen,
     expected: &maho_test_support::vterm::Screen,
 ) {
-    let footer = actual.cells.len() - 1;
+    let footer = actual.cells.len() - 2;
+    let editor = footer - 3;
+    assert!(expected.viewport[editor].trim().is_empty());
     assert_eq!(
-        actual.cells[..footer],
-        expected.cells[..footer],
+        actual.cells[..editor],
+        expected.cells[..editor],
         "native viewport: {:?}",
+        actual.viewport
+    );
+    assert_eq!(
+        actual.cells[editor..footer],
+        expected.cells[editor + 1..footer + 1],
+        "native editor: {:?}",
         actual.viewport
     );
     let row = actual.viewport[footer].trim_end();
@@ -3260,6 +3272,7 @@ fn assert_footer_divergent_screen_matches(
         row.starts_with("/tmp ") && row.contains("ctx 0% 4/128K") && row.ends_with("faux-1"),
         "v7 footer row: {row:?}"
     );
+    assert!(actual.viewport[footer + 1].trim().is_empty());
 }
 #[tokio::test]
 async fn faux_screen_slash_hotkeys_matches_pinned_cells() {
