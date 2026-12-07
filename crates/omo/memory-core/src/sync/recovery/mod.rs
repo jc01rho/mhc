@@ -1,4 +1,5 @@
 //! Passkey recovery, bridge-side key custody, and persisted fail-closed write holds.
+//! Source: packages/memory-core/src/sync/recovery/membership.ts.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
@@ -14,6 +15,7 @@ pub mod hpke_seal;
 pub mod join_notice;
 pub mod key_material;
 pub mod keyring_append;
+pub mod membership;
 pub mod phrase;
 pub mod phrase_hints;
 pub mod ports;
@@ -25,6 +27,8 @@ pub mod salt_inputs;
 pub mod served_chain;
 pub mod write_hold;
 
+#[cfg(test)]
+mod recovery_guard_tests;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
