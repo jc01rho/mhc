@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::protocol::{
     ApiRefusal, JsonRequest, Limit, MachineDevice, RefusalContext, ReplaceMismatch, RequestFailure,
-    ServiceResource, WireRefusal, parse_reply,
+    ServiceResource, WireRefusal, json_request, parse_reply,
 };
 
 /// The bound every call carries (`AbortSignal.timeout(30_000)`).
