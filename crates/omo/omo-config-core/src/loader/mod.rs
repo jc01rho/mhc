@@ -7,6 +7,7 @@ pub mod merge;
 pub mod paths;
 pub mod prune_invalid_leaves;
 pub mod resolution;
+pub mod telemetry_switch;
 pub mod types;
 
 pub use diagnostic_lines::*;
@@ -17,4 +18,5 @@ pub use merge::*;
 pub use paths::*;
 pub use prune_invalid_leaves::*;
 pub use resolution::*;
+pub use telemetry_switch::*;
 pub use types::*;
