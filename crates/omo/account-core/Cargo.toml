@@ -26,7 +26,12 @@ url.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring"] }
+rustls-pki-types = "=1.14.0"
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt"] }
+tokio-rustls = "=0.26.4"
 
 [lints]
 workspace = true

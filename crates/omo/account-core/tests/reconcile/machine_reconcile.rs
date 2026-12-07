@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::support::{
-    ACCOUNT_ID, API, DAY_MS, DEVICE_ID, DIGEST, NOW_MS, OTHER_DIGEST, credentials, locked, machine,
-    refusal, signing_key,
+    ACCOUNT_ID, API, DAY_MS, DEVICE_ID, DIGEST, NOW_MS, OTHER_DIGEST, TemporaryHome, credentials,
+    locked, machine, refusal, signing_key, temporary_home,
 };
 
 type RequestFn = dyn Fn(ServiceRequest) -> ServiceFuture + Send + Sync;
@@ -194,12 +194,12 @@ struct Fixup {
     lines: Arc<Mutex<Vec<String>>>,
     renamed: Arc<Mutex<Vec<String>>>,
     refusal_path: PathBuf,
-    _home: tempfile::TempDir,
+    _home: TemporaryHome,
 }
 
 impl Fixup {
     fn new(service: &Arc<DeviceService>, stored_name: &str) -> Self {
-        let home = tempfile::tempdir().expect("a temporary home");
+        let home = temporary_home();
         let refusal_path = machine_refusal_path(
             home.path().to_str().expect("a UTF-8 temporary path"),
             "credential-1",

@@ -22,7 +22,9 @@ use account_core::protocol::{Credentials, RequestFailure, SignInError};
 use futures::executor::block_on;
 use serde_json::{Value, json};
 
-use super::support::{ACCOUNT_ID, DAY_MS, NOW_MS, credentials, locked, refusal};
+use super::support::{
+    ACCOUNT_ID, DAY_MS, NOW_MS, TemporaryHome, credentials, locked, refusal, temporary_home,
+};
 
 type RequestFn = dyn Fn(ServiceRequest) -> ServiceFuture + Send + Sync;
 
@@ -51,7 +53,7 @@ struct State {
 /// `METHOD path bearer`.
 struct World {
     state: Mutex<State>,
-    home: tempfile::TempDir,
+    home: TemporaryHome,
     locks: AtomicUsize,
 }
 
@@ -77,7 +79,7 @@ impl World {
                 dies: false,
                 calls: Vec::new(),
             }),
-            home: tempfile::tempdir().expect("a temporary home"),
+            home: temporary_home(),
             locks: AtomicUsize::new(0),
         })
     }
