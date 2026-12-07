@@ -2,6 +2,7 @@
 //! `enabled` is the engine flag, off by default; it may be turned on only after the service floor
 //! refuses older clients, and the floor is re-read on every creation. Fail-closed: no gate, the flag
 //! off, or a floor that is not positively `on` all refuse creation.
+//! Source: packages/memory-core/src/sync/genesis/phrase-gate.ts and phrase-gate.test.ts.
 
 use std::time::Duration;
 
@@ -96,6 +97,7 @@ pub fn phrase_creation_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, rc::Rc};
 
     fn enabled(floor: ServiceFloor) -> PhraseGate {
         PhraseGate {
@@ -131,7 +133,18 @@ mod tests {
         Stall,
     }
 
-    struct StateClient(FloorReply);
+    struct ReadWitness(Rc<Cell<bool>>);
+
+    impl Drop for ReadWitness {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    struct StateClient {
+        reply: FloorReply,
+        dropped: Option<Rc<Cell<bool>>>,
+    }
 
     impl crate::sync::engine::adapters::http_transport::HttpClient for StateClient {
         fn send(
@@ -141,21 +154,19 @@ mod tests {
             '_,
             crate::sync::engine::adapters::http_transport::HttpResponse,
         > {
-            match &self.0 {
-                FloorReply::Json(status, body) => {
-                    let status = *status;
-                    let bytes = body.to_string().into_bytes();
-                    Box::pin(async move {
-                        Ok(
-                            crate::sync::engine::adapters::http_transport::HttpResponse {
-                                status,
-                                body: bytes,
-                            },
-                        )
-                    })
+            let witness = self.dropped.clone().map(ReadWitness);
+            Box::pin(async move {
+                let _witness = witness;
+                match &self.reply {
+                    FloorReply::Json(status, body) => Ok(
+                        crate::sync::engine::adapters::http_transport::HttpResponse {
+                            status: *status,
+                            body: body.to_string().into_bytes(),
+                        },
+                    ),
+                    FloorReply::Stall => std::future::pending().await,
                 }
-                FloorReply::Stall => Box::pin(std::future::pending()),
-            }
+            })
         }
 
         fn open_stream(
@@ -170,12 +181,18 @@ mod tests {
     }
 
     fn account_http(reply: FloorReply) -> AccountHttp {
-        use std::rc::Rc;
+        account_http_with_witness(reply, None)
+    }
+
+    fn account_http_with_witness(
+        reply: FloorReply,
+        dropped: Option<Rc<Cell<bool>>>,
+    ) -> AccountHttp {
         crate::sync::account::http::create_account_http(
             crate::sync::engine::adapters::http_transport::HttpTransportOptions {
                 base_url: "https://test.invalid".into(),
                 token: Rc::new(|| Box::pin(async { Ok("token".into()) })),
-                client: Rc::new(StateClient(reply)),
+                client: Rc::new(StateClient { reply, dropped }),
             },
         )
     }
@@ -222,13 +239,25 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stalled_floor_read_counts_as_unknown() {
-        let floor =
-            read_service_floor_within(&account_http(FloorReply::Stall), Duration::from_millis(1))
-                .await;
+        let dropped = Rc::new(Cell::new(false));
+        let account = account_http_with_witness(FloorReply::Stall, Some(dropped.clone()));
+        let floor = read_service_floor_within(&account, Duration::from_millis(1)).await;
         assert_eq!(floor, ServiceFloor::Unknown);
+        assert!(dropped.get(), "timed-out HTTP future must be dropped");
         assert_eq!(
             phrase_creation_refusal(Some(&enabled(floor)), floor),
             Some(PhraseGateRefusal::ServiceFloorOff)
         );
+    }
+
+    #[tokio::test]
+    async fn a_completed_floor_read_releases_its_http_future() {
+        let dropped = Rc::new(Cell::new(false));
+        let account = account_http_with_witness(
+            FloorReply::Json(200, state_json(Some(true))),
+            Some(dropped.clone()),
+        );
+        assert_eq!(read_service_floor(&account).await, ServiceFloor::On);
+        assert!(dropped.get(), "completed HTTP future must be dropped");
     }
 }

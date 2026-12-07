@@ -1,7 +1,10 @@
+//! Source: packages/memory-core/src/sync/recovery/recover.ts and membership.ts.
+
 use super::{
     RecoveryError,
     key_material::{WrapAddress, open_bridge_sealed_wrap},
     keyring_append::{RotationInput, rotation_append},
+    membership::{MembershipRefusal, pinned_membership},
     ports::*,
     recover_join::*,
     salt_inputs::*,
@@ -37,6 +40,7 @@ pub enum RecoverRefusalReason {
 #[serde(rename_all = "kebab-case")]
 pub enum RecoverLocalRefusal {
     ApprovalRequired,
+    AlreadyMember,
     Unavailable,
     Unverified,
     NoRecoveryKey,
@@ -93,7 +97,7 @@ async fn recover_inner(input: &mut RecoverInput<'_>) -> Result<RecoverOutcome, R
         return Ok(local(RecoverLocalRefusal::BadDevice));
     }
     let pinned = match load_trust_anchor(input.state_dir, input.account)? {
-        PinLoad::Loaded { anchor } => Some(anchor.genesis_digest().to_owned()),
+        PinLoad::Loaded { anchor } => Some(anchor),
         PinLoad::Refused {
             reason: "corrupt_pin",
             ..
@@ -104,6 +108,34 @@ async fn recover_inner(input: &mut RecoverInput<'_>) -> Result<RecoverOutcome, R
         }
         PinLoad::Refused { .. } => None,
     };
+    let hold = load_write_hold(input.state_dir, input.account)?;
+    if let Some(anchor) = &pinned {
+        match pinned_membership(
+            input.transport,
+            input.account,
+            input.rejections,
+            anchor,
+            &id,
+        )
+        .await?
+        {
+            Ok(true) if hold == WriteHold::Released => {
+                return Ok(local(RecoverLocalRefusal::AlreadyMember));
+            }
+            Ok(_) => {}
+            Err(MembershipRefusal::PinConflict) => {
+                return Ok(RecoverOutcome::PinConflict {
+                    next: ANCHOR_NEXT_STEP,
+                });
+            }
+            Err(MembershipRefusal::Unavailable) => {
+                return Ok(local(RecoverLocalRefusal::Unavailable));
+            }
+            Err(MembershipRefusal::Unverified) => {
+                return Ok(local(RecoverLocalRefusal::Unverified));
+            }
+        }
+    }
     let salts = match served_salt_inputs(input.transport).await? {
         Ok(salts) if salts.is_empty() => return Ok(local(RecoverLocalRefusal::NoRecoveryKey)),
         Ok(salts) => salts,
@@ -143,13 +175,22 @@ async fn recover_inner(input: &mut RecoverInput<'_>) -> Result<RecoverOutcome, R
         sealing_public_key: keys.sealing,
         signing_public_key: keys.signing,
     };
-    recover_with_handle(input, bridge, &begun, pinned.as_deref(), device).await
+    recover_with_handle(
+        input,
+        bridge,
+        &begun,
+        pinned.as_ref().map(|anchor| anchor.genesis_digest()),
+        &hold,
+        device,
+    )
+    .await
 }
 async fn recover_with_handle(
     input: &mut RecoverInput<'_>,
     bridge: &dyn RecoveryBridge,
     begun: &BegunRecovery,
     pinned: Option<&str>,
+    hold: &WriteHold,
     device: Principal,
 ) -> Result<RecoverOutcome, RecoveryError> {
     let anchor = ChainAnchor::Bootstrap(recovery_anchor(
@@ -190,6 +231,23 @@ async fn recover_with_handle(
             next: ANCHOR_NEXT_STEP,
         });
     }
+    let resuming = authority.members.get(&device.id);
+    if let Some(existing) = resuming {
+        if *hold == WriteHold::Released || existing.signing_public_key != device.signing_public_key
+        {
+            return Ok(local(RecoverLocalRefusal::AlreadyMember));
+        }
+        if !matches!(
+            hold,
+            WriteHold::Held {
+                credential_id: Some(credential_id)
+            } if credential_id == &begun.credential_id
+        ) {
+            return Ok(RecoverOutcome::Refused(RecoverRefusalReason::Bridge(
+                RecoverRefusal::KeyMismatch,
+            )));
+        }
+    }
     let Some(candidate) = recovery_candidates(&state, wrap_rows)
         .into_iter()
         .find(|candidate| candidate.key.credential_id == begun.credential_id)
@@ -220,25 +278,44 @@ async fn recover_with_handle(
             )));
         }
     };
-    hold_writes(input.state_dir, input.account, &recovered.credential_id)?;
-    let confirmed = match append_and_confirm_join(ConfirmJoinInput {
-        transport: input.transport,
-        account: input.account,
-        rejections: input.rejections,
-        anchor: anchor.clone(),
-        head,
-        recovered: &recovered,
-    })
-    .await?
-    {
-        Ok(confirmed) => confirmed,
-        Err(JoinRefusal::Transport(reason)) => {
-            return Ok(RecoverOutcome::Refused(RecoverRefusalReason::Transport(
-                reason,
+    if recovered.credential_id != begun.credential_id {
+        return Ok(RecoverOutcome::Refused(RecoverRefusalReason::Bridge(
+            RecoverRefusal::KeyMismatch,
+        )));
+    }
+    let confirmed = if resuming.is_some() {
+        let Some(used_key) = authority.registry.get(&recovered.credential_id) else {
+            return Ok(RecoverOutcome::Refused(RecoverRefusalReason::Bridge(
+                RecoverRefusal::NotEnrolled,
             )));
+        };
+        ConfirmedJoin {
+            authority: authority.clone(),
+            head: head.clone(),
+            pin: pin.clone(),
+            used_key: used_key.clone(),
         }
-        Err(JoinRefusal::JoinUnconfirmed) => {
-            return Ok(local(RecoverLocalRefusal::JoinUnconfirmed));
+    } else {
+        hold_writes(input.state_dir, input.account, &recovered.credential_id)?;
+        match append_and_confirm_join(ConfirmJoinInput {
+            transport: input.transport,
+            account: input.account,
+            rejections: input.rejections,
+            anchor: anchor.clone(),
+            head,
+            recovered: &recovered,
+        })
+        .await?
+        {
+            Ok(confirmed) => confirmed,
+            Err(JoinRefusal::Transport(reason)) => {
+                return Ok(RecoverOutcome::Refused(RecoverRefusalReason::Transport(
+                    reason,
+                )));
+            }
+            Err(JoinRefusal::JoinUnconfirmed) => {
+                return Ok(local(RecoverLocalRefusal::JoinUnconfirmed));
+            }
         }
     };
     match pin_trust_anchor(input.state_dir, input.account, &confirmed.pin) {
