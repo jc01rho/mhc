@@ -1,13 +1,10 @@
-//! omo `packages/account-core/src/device-invite.ts` (partial): the device invite's wire rules
+//! omo `packages/account-core/src/device-invite.ts`: the device invite's wire rules
 //! (#14368) — the transcripts a device signs, the hashes they name, the jti, and the access
 //! token claims. Each transcript is fixed lines of printable ASCII joined by one `\n`, with no
 //! trailing newline.
-//!
-//! `signWithDeviceKey` (an Ed25519 signature by a pkcs8-DER key) needs an Ed25519 dependency
-//! and is open scope for the device-keys slice.
-
 use std::sync::LazyLock;
 
+use aws_lc_rs::signature::Ed25519KeyPair;
 use base64::Engine;
 use base64::alphabet::URL_SAFE;
 use base64::engine::DecodePaddingMode;
@@ -173,6 +170,35 @@ pub fn new_jti() -> Result<String, getrandom::Error> {
     let mut bytes = [0u8; 24];
     getrandom::fill(&mut bytes)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Sign UTF-8 text using an Ed25519 PKCS#8 DER key encoded as standard base64.
+pub fn sign_with_device_key(private_key_pkcs8: &str, text: &str) -> Result<String, String> {
+    let mut encoded: String = private_key_pkcs8
+        .bytes()
+        .take_while(|&byte| byte != b'=')
+        .filter_map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => Some(char::from(byte)),
+            b'-' => Some('+'),
+            b'_' => Some('/'),
+            _ => None,
+        })
+        .collect();
+    if encoded.len() % 4 == 1 {
+        encoded.pop();
+    }
+    let decoder = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let der = decoder
+        .decode(encoded)
+        .map_err(|_| "invalid device signing key".to_string())?;
+    let key =
+        Ed25519KeyPair::from_pkcs8(&der).map_err(|_| "invalid device signing key".to_string())?;
+    Ok(URL_SAFE_NO_PAD.encode(key.sign(text.as_bytes()).as_ref()))
 }
 
 pub fn epoch_seconds(now_ms: i64) -> i64 {
