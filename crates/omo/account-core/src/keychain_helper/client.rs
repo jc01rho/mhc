@@ -406,12 +406,12 @@ async fn run_helper(
             }
         }
     };
-    if let Some(lease) = lease {
-        if let Err(error) = lease.hand_over(pid).await {
-            drop(stdin);
-            reap(child);
-            return Err(HelperError::Handover(error));
-        }
+    if let Some(lease) = lease
+        && let Err(error) = lease.hand_over(pid).await
+    {
+        drop(stdin);
+        reap(child);
+        return Err(HelperError::Handover(error));
     }
 
     let request = HelperRequest {

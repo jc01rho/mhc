@@ -109,11 +109,13 @@ fn validity_rejects_changed_items_same_second_writes_and_backwards_clock() {
         assert_eq!(is_entry_valid(&entry, attributes, now), expected);
     }
     let same_second = ApprovalEntry {
+        item: ITEM.to_owned(),
+        value: "token".to_owned(),
         attributes: ItemAttributes {
             cdat: 100.0,
             mdat: 300.0,
         },
-        ..entry
+        read_started_at: 300.5,
     };
     assert!(!is_entry_valid(&same_second, same_second.attributes, 301.0));
 }
@@ -132,11 +134,13 @@ fn validity_holds_at_epoch_magnitudes() {
     };
     assert!(is_entry_valid(&entry, entry.attributes, 1_760_000_125.0));
     let rewritten_in_that_second = ApprovalEntry {
+        item: ITEM.to_owned(),
+        value: "token".to_owned(),
         attributes: ItemAttributes {
             cdat: 1_760_000_000.0,
             mdat: 1_760_000_124.0,
         },
-        ..entry
+        read_started_at: 1_760_000_124.5,
     };
     assert!(!is_entry_valid(
         &rewritten_in_that_second,
