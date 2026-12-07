@@ -222,6 +222,79 @@ async fn a_device_limit_refusal_keeps_its_management_token() {
 }
 
 #[tokio::test]
+async fn a_detail_field_of_the_wrong_shape_fails_that_detail_not_the_refusal() {
+    // `machineDeviceSchema.safeParse`: both fields are optional, but a present field of the
+    // wrong type fails the whole parse, so the refusal keeps its code and drops the device.
+    let body = envelope("machine_exists", Some(json!({ "deviceId": 123 })));
+    let (api, server) = serve_once(http_response(
+        "409 Conflict",
+        &[],
+        body.to_string().as_bytes(),
+    ))
+    .await;
+    let error = request_api(&api, "/v1/devices", &ApiRequest::post(&json!({})))
+        .await
+        .expect_err("a refusal");
+    let refusal = refusal_of(&*error);
+    assert_eq!(refusal.code.as_str(), "machine_exists");
+    assert_eq!(refusal.machine_device(), MachineDevice::default());
+    // The wire detail is kept as sent: only the typed parse failed.
+    assert_eq!(
+        refusal.wire().and_then(|wire| wire.detail.clone()),
+        Some(json!({ "deviceId": 123 }))
+    );
+    server.await.expect("served");
+}
+
+#[tokio::test]
+async fn a_device_limit_whose_numbers_are_not_numbers_keeps_no_typed_limit() {
+    // `limitSchema.safeParse` fails on the first wrong field, so a `used` that is a string is
+    // not a limit the caller may act on.
+    let body = envelope(
+        "entitlement_required",
+        Some(json!({
+            "reason": "device_limit",
+            "managementToken": "mt-2b",
+            "used": "3",
+            "limit": 3,
+        })),
+    );
+    let (api, server) = serve_once(http_response(
+        "403 Forbidden",
+        &[],
+        body.to_string().as_bytes(),
+    ))
+    .await;
+    let error = request_api(&api, "/v1/devices", &ApiRequest::post(&json!({})))
+        .await
+        .expect_err("a refusal");
+    let refusal = refusal_of(&*error);
+    assert_eq!(refusal.code.as_str(), "entitlement_required");
+    assert_eq!(refusal.detail, None);
+    server.await.expect("served");
+}
+
+#[tokio::test]
+async fn a_server_error_refusal_is_retryable_whatever_the_envelope_says() {
+    // The envelope's own `retryable` is shape-checked and then ignored: the status decides, and
+    // a 5xx is retryable even with an envelope that says it is not.
+    let body = envelope("unavailable", None);
+    let (api, server) = serve_once(http_response(
+        "503 Service Unavailable",
+        &[],
+        body.to_string().as_bytes(),
+    ))
+    .await;
+    let error = request_api(&api, "/v1/health", &ApiRequest::get())
+        .await
+        .expect_err("a refusal");
+    let refusal = refusal_of(&*error);
+    assert!(refusal.retryable);
+    assert_eq!(refusal.status, 503);
+    server.await.expect("served");
+}
+
+#[tokio::test]
 async fn a_replace_mismatch_grant_is_flagged_and_keeps_no_limit() {
     let body = envelope(
         "invalid_grant",
@@ -285,14 +358,7 @@ async fn a_non_json_body_is_a_failure_carrying_the_status() {
 async fn not_modified_keeps_its_status_instead_of_becoming_a_redirect() {
     // 304 is a normal answer to a conditional request, so `fetch` does not reject it: upstream
     // reaches `response.json()`, which fails on the empty body and reports the status.
-    let (api, server) = serve_once(
-        b"HTTP/1.1 304 Not Modified
-connection: close
-
-"
-        .to_vec(),
-    )
-    .await;
+    let (api, server) = serve_once(http_response("304 Not Modified", &[], b"")).await;
     let error = request_api(&api, "/v1/me", &ApiRequest::get())
         .await
         .expect_err("no JSON body");
@@ -314,6 +380,9 @@ async fn an_unusable_header_is_the_callers_bug_not_a_transport_failure() {
     // Not a `RequestFailure`: a caller that retried on one would retry its own bug forever.
     assert!(error.downcast_ref::<RequestFailure>().is_none());
     assert!(error.to_string().starts_with("Invalid service request:"));
+    // The builder error repeats the request URL, and the URL carries the caller's path: a
+    // message that kept it would put whatever the path held into a log.
+    assert!(!error.to_string().contains("127.0.0.1"), "{error}");
 }
 
 #[tokio::test]

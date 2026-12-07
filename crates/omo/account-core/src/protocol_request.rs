@@ -10,6 +10,7 @@
 //! JSON at all (a gateway's HTML page) is a [`RequestFailure`] with the status, which is what
 //! upstream's `response.json()` rejection produces before the envelope is ever considered.
 
+use std::error::Error as _;
 use std::time::Duration;
 
 use maho_service_endpoints::refuse_if_local_only;
@@ -110,10 +111,11 @@ pub fn resource_of(path: &str) -> Option<ServiceResource> {
 ///
 /// Certificate checks and explicitly connect/handshake-phase failures precede HTTP; generic
 /// resets and timeouts do not prove which phase failed, so they stay "no answer, phase unknown".
-/// The list is upstream's, verbatim, so the two can be read side by side. Most entries are Node
-/// `code` strings this client never produces: [`connection_failed_before_http`] reads the
-/// native error's typed kinds first, and the two Node timeout codes below are unreachable
-/// because a timeout returns before the list is consulted.
+/// The list is upstream's, verbatim, so the two can be read side by side. Every entry is a Node
+/// `code` string this client never produces; [`connection_failed_before_http`] reads the native
+/// error's typed kinds instead, and the list is only matched against the `source()` chain — never
+/// the error's `Display`, which carries the request URL. A path that happened to spell
+/// `ECONNREFUSED` would otherwise make a non-idempotent request look safe to retry.
 const CONNECT_PHASE_FAILURES: &[&str] = &[
     "ENOTFOUND",
     "ECONNREFUSED",
@@ -142,34 +144,51 @@ const CONNECT_PHASE_FAILURES: &[&str] = &[
 /// Whether the transport error proves nothing reached HTTP.
 ///
 /// The native client reports these as typed error kinds (a refused or unresolvable host, an
-/// unbuilt TLS session) instead of Node's `code` strings, so both spellings are read.
+/// unbuilt TLS session) instead of Node's `code` strings, so the typed kinds decide. A connect
+/// phase timeout is a connect failure that ran out of time: upstream keeps
+/// `UND_ERR_CONNECT_TIMEOUT` and `ERR_TLS_HANDSHAKE_TIMEOUT` in its "nothing was sent" set, so
+/// the connect check precedes the timeout check here too.
 pub fn connection_failed_before_http(error: &reqwest::Error) -> bool {
-    if error.is_timeout() || error.is_body() || error.is_decode() {
-        return false;
-    }
     if error.is_connect() {
         return true;
     }
-    let text = error.to_string();
-    CONNECT_PHASE_FAILURES
-        .iter()
-        .any(|code| text.contains(*code))
+    if error.is_timeout() || error.is_body() || error.is_decode() {
+        return false;
+    }
+    // The list stays readable beside upstream's, matched only against the `source()` chain: the
+    // error's own `Display` repeats the request URL, and a path that spelled a code would turn a
+    // proven-nothing-sent answer into a retry of a request that may already have been handled.
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if CONNECT_PHASE_FAILURES
+            .iter()
+            .any(|code| text.contains(*code))
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 /// The one client every request shares, so the pool and the caches outlive a single call.
 ///
-/// The build happens once and cannot fail for a reason the caller could act on: a client that
-/// cannot be built has no TLS backend, which no request in this process could use either.
-fn client() -> reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+/// A client that cannot be built has no TLS backend, which no request in this process could use
+/// either; the failure is cached and reported as a `SignInError` instead of panicking a library
+/// caller.
+fn client() -> Result<reqwest::Client, SignInError> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .expect("build the shared HTTP client")
+                .map_err(|error| format!("Cannot build the HTTP client: {error}"))
         })
         .clone()
+        .map_err(|message| SignInError::new(message, false))
 }
 
 /// The statuses `fetch` treats as a redirect under `redirect: "error"`: 301, 302, 303, 307 and
@@ -264,7 +283,7 @@ pub async fn request_api(
     // status check below turns the redirect statuses into the same no-answer failure `fetch`
     // produces. One client per process, so the connection pool, the TLS session cache and the
     // DNS cache are reused the way `fetch`'s shared agent reuses them.
-    let mut builder = client()
+    let mut builder = client()?
         .request(method, &url)
         .timeout(Duration::from_millis(REQUEST_TIMEOUT_MS));
     for (name, value) in &request.headers {
@@ -282,8 +301,10 @@ pub async fn request_api(
             // because `fetch` refuses those requests synchronously and the rejection carries a
             // `TypeError` no code list matches.
             if error.is_builder() {
+                // `without_url` keeps the request's path and query out of the message: a caller
+                // that logs this must not log whatever the path carried.
                 return Err(Box::new(SignInError::new(
-                    format!("Invalid service request: {error}"),
+                    format!("Invalid service request: {}", error.without_url()),
                     false,
                 )));
             }
