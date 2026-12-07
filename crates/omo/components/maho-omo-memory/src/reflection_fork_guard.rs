@@ -499,13 +499,15 @@ impl Lexer {
     fn end_segment(&mut self, reset: bool) {
         self.end_word();
         self.skip_next = false;
-        self.pending_reset |= reset;
-        if !self.words.is_empty() {
-            self.segments.push(Segment {
-                words: std::mem::take(&mut self.words),
-                reset: std::mem::take(&mut self.pending_reset),
-            });
+        if self.words.is_empty() {
+            self.pending_reset |= reset;
+            return;
         }
+        self.segments.push(Segment {
+            words: std::mem::take(&mut self.words),
+            reset: std::mem::take(&mut self.pending_reset),
+        });
+        self.pending_reset = reset;
     }
 }
 
