@@ -121,15 +121,18 @@ impl MemoryComponent {
             self.supervisor.release();
         }
     }
+    fn arm_reflection_fork_fence(&self, api: &mut ExtensionApi) {
+        if let Some(root) = crate::reflection_fork_guard::fork_root(&self.options.env) {
+            crate::reflection_fork_guard::register_reflection_fork_guard(api, root);
+        }
+    }
     pub fn register(
         self: &Arc<Self>,
         api: &mut ExtensionApi,
         hooks: MemoryComponentHooks,
         register_static: impl FnOnce(&mut ExtensionApi),
     ) -> Result<bool, String> {
-        if let Some(root) = crate::reflection_fork_guard::fork_root(&self.options.env) {
-            crate::reflection_fork_guard::register_reflection_fork_guard(api, root);
-        }
+        self.arm_reflection_fork_fence(api);
         let boot = self.settings()?;
         if !self.enabled(&boot) {
             return Ok(false);
@@ -391,6 +394,41 @@ mod tests {
                 "true".into()
             )])));
         }
+    }
+    #[test]
+    fn only_a_fork_reflection_child_arms_the_tool_call_fence() {
+        let fenced = |pairs: &[(&str, &str)]| {
+            let component = MemoryComponent::new(MemoryComponentOptions {
+                env: pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).into(), (*value).into()))
+                    .collect(),
+                cwd: "/project".into(),
+                now: Arc::new(|| 0.0),
+                disabled: Arc::new(|| false),
+                sync_runner: None,
+                load_config: Arc::new(|| Ok(serde_json::json!({}))),
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let mut api = ExtensionApi::new(
+                maho_ext_api::LoadedExtension::new("memory", dir.path().into(), Default::default()),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            );
+            component.arm_reflection_fork_fence(&mut api);
+            api.registered
+                .handlers
+                .contains_key(&maho_ext_api::EventKind::ToolCall)
+        };
+        let root = crate::reflection_fork_guard::REFLECTION_FORK_ROOT_ENV;
+        assert!(fenced(&[
+            ("SENPI_MEMORY_REFLECTION", "1"),
+            (root, "/work/memory/run-1")
+        ]));
+        assert!(!fenced(&[("SENPI_MEMORY_REFLECTION", "1")]));
+        assert!(!fenced(&[(root, "/work/memory/run-1")]));
+        assert!(!fenced(&[]));
     }
     #[test]
     fn bound_context_follows_the_active_session_binding() {
