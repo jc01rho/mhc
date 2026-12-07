@@ -903,3 +903,97 @@ async fn devices_escapes_the_device_id_in_the_revoke_path() {
     assert_eq!(code, AccountExit::Ok.code());
     assert_eq!(h.requests()[1].path, "/v1/devices/a%2Fb%3Fc");
 }
+#[tokio::test]
+async fn devices_reports_a_transport_failure_and_a_refused_list_through_the_session_outcome() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(Some(credential("dev_this", 3_600_000, "rt")));
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    h.answer_transport_failure("connection refused");
+    let (code, out, err) = h.run(&["devices"], None).await;
+    assert_eq!(code, 1, "an unreachable service is the plain failed exit");
+    assert!(out.is_empty(), "no answer means no JSON line: {out:?}");
+    assert!(err.join("\n").contains("connection refused"), "{err:?}");
+    assert_eq!(h.requests().len(), 1, "one attempt, no retry");
+
+    h.answer(
+        500,
+        json!({ "error": { "code": "unavailable", "message": "down", "retryable": true, "requestId": "r" } }),
+    );
+    let (code, out, err) = h.run(&["devices"], None).await;
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert!(
+        err.join("\n")
+            .contains("the device list was refused (unavailable, 500)"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn devices_answers_the_refresh_outcome_when_the_stored_token_is_expired() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(Some(credential("dev_this", 1_000, "rt-stale")));
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    let (code, out, _) = h.run(&["devices"], None).await;
+    assert_eq!(code, AccountExit::Ended.code());
+    assert_eq!(
+        out,
+        vec![json!({ "ended": { "code": "refresh_recovery_expired" } })],
+        "a refresh that cannot be had journals uncertain and answers ended"
+    );
+    assert!(h.requests().is_empty(), "no token means no request");
+    assert_eq!(
+        store.current().and_then(|c| c.refresh_state),
+        Some("uncertain".to_owned())
+    );
+
+    let pending_store = MemoryStore::new(Some(credential("dev_this", 1_000, "rt-stale")));
+    let mut pending = Harness::new(
+        Arc::clone(&pending_store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    pending.deps.refresh_token = Arc::new(|_, _| {
+        Box::pin(async {
+            RefreshOutcome::Pending {
+                deadline_iso: "2026-11-30T00:00:00.000Z".into(),
+            }
+        })
+    });
+    let (code, out, _) = pending.run(&["devices", "revoke", "dev_other"], None).await;
+    assert_eq!(code, AccountExit::Uncertain.code());
+    assert_eq!(
+        out,
+        vec![json!({ "uncertain": { "deadline": "2026-11-30T00:00:00.000Z" } })]
+    );
+    assert!(pending.requests().is_empty());
+}
+
+#[tokio::test]
+async fn devices_exit_codes_are_the_integers_the_desktop_reads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(Some(credential("dev_this", 3_600_000, "rt")));
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    h.answer(
+        200,
+        json!({ "devices": [device_row("dev_this", json!({ "current": true }))] }),
+    );
+    assert_eq!(
+        h.run(&["devices", "revoke", "dev_missing"], None).await.0,
+        1
+    );
+    assert_eq!(h.run(&["devices", "revoke", "dev_this"], None).await.0, 2);
+    assert_eq!(h.run(&["devices", "revoke"], None).await.0, 2);
+}

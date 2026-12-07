@@ -20,15 +20,27 @@ pub const DEVICES_USAGE: &str = "omo account devices: use devices or devices rev
 
 const FAILED_REQUEST: &str = "omo account devices: the request failed";
 const UNEXPECTED_LIST: &str = "omo account devices: the service returned an unexpected device list";
-/// The account API is reached with this device's bearer token and never follows a redirect.
+/// One account API request gives up after this long, as upstream's `AbortSignal.timeout(30_000)`.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// One account API request: the bearer token rides along as `syncRequestHeaders` sends it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One account API request: the bearer token rides along as `syncRequestHeaders` sends it. `Debug` is
+/// hand-written below so a token can never reach a log line or an assert message.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AccountRequest {
     pub method: &'static str,
     pub path: String,
     pub access_token: String,
+}
+
+impl std::fmt::Debug for AccountRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AccountRequest")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("access_token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// `(request)` -> the response status and its JSON body (`null` when the answer carried none). A
@@ -36,21 +48,25 @@ pub struct AccountRequest {
 pub type AccountRequestFn =
     Arc<dyn Fn(AccountRequest) -> BoxFuture<'static, Result<(u16, Value), String>> + Send + Sync>;
 
-/// The account API over HTTPS, refusing before any I/O in a local-only process.
+/// The account API over HTTPS: redirects refused (the bearer token must not follow one), a 30 s
+/// bound per request, and no I/O at all in a local-only process. The client is built once per
+/// helper, so one `devices revoke` (GET, DELETE, GET) reuses its pool and TLS session.
 pub fn reqwest_account_request(api: impl Into<String>) -> AccountRequestFn {
-    let api = api.into();
+    let api = api.into().trim_end_matches('/').to_owned();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .timeout(REQUEST_TIMEOUT)
+        .build();
     Arc::new(move |request| {
         let api = api.clone();
+        let client = client.clone();
         Box::pin(async move {
             maho_service_endpoints::refuse_if_local_only(
                 "omo-native/account-devices.ts accountRequest",
             )
             .map_err(|error| error.to_string())?;
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(REQUEST_TIMEOUT)
-                .build()
-                .map_err(|error| error.to_string())?;
+            let client = client.map_err(|error| error.to_string())?;
             let method = reqwest::Method::from_bytes(request.method.as_bytes())
                 .map_err(|error| error.to_string())?;
             let mut builder = client.request(method, format!("{api}{}", request.path));
@@ -66,6 +82,12 @@ pub fn reqwest_account_request(api: impl Into<String>) -> AccountRequestFn {
             Ok((status, serde_json::from_str(&body).unwrap_or(Value::Null)))
         })
     })
+}
+
+/// A value a caller handed us, made safe for a terminal: the `DISPLAY_UNSAFE` contract every other
+/// line out of this crate keeps.
+fn display_safe(value: &str) -> String {
+    crate::render::escape_for_display(value)
 }
 
 /// `encodeURIComponent`: everything but the unreserved set is percent-encoded, so a device id
@@ -118,6 +140,9 @@ fn nonempty(object: &Map<String, Value>, field: &str) -> Result<String, DevicesF
         .ok_or_else(unexpected)
 }
 
+/// An optional string field: `z.string().optional()` in upstream, where an empty string is a value
+/// zod accepts but a device row should never carry. It reads as absent, so one malformed label never
+/// costs the whole list — `devices revoke` lists first, so a strict field would break both verbs.
 fn optional_nonempty(
     object: &Map<String, Value>,
     field: &str,
@@ -126,8 +151,7 @@ fn optional_nonempty(
         None => Ok(None),
         Some(value) => value
             .as_str()
-            .filter(|text| !text.is_empty())
-            .map(|text| Some(text.to_owned()))
+            .map(|text| Some(text.to_owned()).filter(|text| !text.is_empty()))
             .ok_or_else(unexpected),
     }
 }
@@ -219,7 +243,9 @@ fn refusal(what: &str, status: u16, body: &Value) -> String {
     }
 }
 
-/// `GET /v1/devices` mapped to the rows the account still lists as signed in.
+/// `GET /v1/devices` mapped to the rows the account still lists as signed in. Upstream sends no
+/// cursor or limit either: the route answers the account's whole device list, so a truncated list
+/// is not a shape this verb has to follow.
 async fn live_devices(
     deps: &AccountCommandDependencies,
 ) -> Result<Vec<ListedDevice>, DevicesFailure> {
@@ -253,10 +279,11 @@ async fn live_devices(
 }
 
 async fn revoke(deps: &AccountCommandDependencies, id: &str) -> Result<i32, DevicesFailure> {
+    let shown = display_safe(id);
     let before = live_devices(deps).await?;
     let Some(target) = before.into_iter().find(|device| device.id == id) else {
         (deps.error)(&format!(
-            "omo account devices revoke: no live device {id} on this account (run omo account devices)"
+            "omo account devices revoke: no live device {shown} on this account (run omo account devices)"
         ));
         return Ok(deps.reply(
             &json!({ "revoked": false, "error": "not_found" }),
@@ -306,7 +333,7 @@ async fn revoke(deps: &AccountCommandDependencies, id: &str) -> Result<i32, Devi
         .any(|device| device.id == id)
     {
         (deps.error)(&format!(
-            "omo account devices revoke: {id} is still listed as live after the revoke"
+            "omo account devices revoke: {shown} is still listed as live after the revoke"
         ));
         return Ok(deps.reply(
             &json!({ "revoked": false, "error": "still_live", "device": target.view() }),
