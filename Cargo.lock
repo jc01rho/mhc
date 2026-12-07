@@ -3414,6 +3414,7 @@ dependencies = [
 name = "maho-account-core"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "chrono",
  "dirs",
