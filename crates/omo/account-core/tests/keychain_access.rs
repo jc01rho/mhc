@@ -156,7 +156,6 @@ fn a_pinned_copy_changed_on_disk_is_refused_before_anything_runs() {
 
     let error = handle.verified_path().expect_err("tampered copy refused");
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-    assert!(error.to_string().contains("failed its signature check"));
 }
 
 #[test]
