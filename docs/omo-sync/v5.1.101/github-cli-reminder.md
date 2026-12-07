@@ -104,6 +104,10 @@ one by one:
 - **File arithmetic (LOW)**: valid; upstream has 188 files, of which 62 are `*.test.ts`, 5 live under
   `scripts/tests/` and 1 is `.npmignore`, leaving 120. The PR body now writes that subtraction
   instead of "tests 68 plus .npmignore".
+- **`README.md` selection count (LOW, second round)**: valid that the row jumped `26` to `29`, but the
+  stale number was already wrong before this track: `origin/main`'s manifest staged 28 names, not 26.
+  The row now reads the real staged count (29); the miss belongs to whichever track last changed
+  `selection` without touching the README, not to this one.
 - **Hand-written crypto shipped (LOW)**: true and already stated in `MIT-SKILLS.md`; the ledger's
   "Carried upstream scripts" section repeats that no review happened here.
 - **Shell interpolation in `references/waiting.md` (LOW)**: real, but the file is upstream's and the
