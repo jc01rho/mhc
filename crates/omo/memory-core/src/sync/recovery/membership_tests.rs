@@ -12,7 +12,10 @@ use crate::sync::{
     recovery::testing::{ACCOUNT, Server, device},
 };
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    rc::Rc,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 struct Inspected<'a> {
     source: &'a dyn RecoveryTransport,
@@ -171,11 +174,11 @@ async fn status_reports_conflicting_and_corrupt_pins() {
     );
 }
 
-struct KeyRows(Value);
+struct KeyRows(Rc<Value>);
 
 impl RecoveryTransport for KeyRows {
     fn list_keys(&self) -> PortFuture<'_, Value> {
-        Box::pin(async { Ok(self.0.clone()) })
+        Box::pin(async { Ok(self.0.as_ref().clone()) })
     }
     fn list_entries(&self) -> PortFuture<'_, Value> {
         Box::pin(async { Ok(Value::Null) })
@@ -239,7 +242,7 @@ impl RecoveryTransport for KeyRowsWithEntries {
 }
 
 #[tokio::test]
-async fn status_classifies_each_available_recovery_method() {
+async fn local_transport_classifies_each_available_recovery_method() {
     let state = tempfile::tempdir().expect("fresh state");
     let passkey = json!({"body": {
         "kind": "recovery-key", "credential_id": "passkey", "enrollment_nonce": "nonce",
@@ -255,7 +258,7 @@ async fn status_classifies_each_available_recovery_method() {
         (vec![phrase.clone()], RecoveryMethod::Phrase),
         (vec![passkey, phrase], RecoveryMethod::Both),
     ] {
-        let transport = KeyRows(json!(rows));
+        let transport = KeyRows(Rc::new(json!(rows)));
         let status = read_recovery_status(RecoveryStatusInput {
             transport: &transport,
             account: ACCOUNT,
