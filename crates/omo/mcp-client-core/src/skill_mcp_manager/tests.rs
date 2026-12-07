@@ -1,3 +1,5 @@
+//! Tests adapted from `packages/mcp-client-core/src/skill-mcp-manager/*.test.ts`.
+
 use super::{env_grants_store as store, manager::*, project_env_policy as policy, types::*};
 use serde_json::json;
 use std::sync::Arc;
@@ -47,6 +49,21 @@ fn declaration_identity_shared_fixture() {
         policy::declaration_digest(&declaration, &identity["raw"]),
         expected
     );
+    let from_provenance = SkillMcpClientInfo {
+        source_path: None,
+        provenance: Some(Provenance {
+            kind: "project-auto".into(),
+            selected_root: "/fixture/project/skills/a/mcp.json".into(),
+            project_root: Some("/fixture/project".into()),
+        }),
+        ..declaration
+    };
+    assert_eq!(
+        policy::declaration_digest(&from_provenance, &identity["raw"]),
+        expected
+    );
+    let reordered = json!({"cwdBase":"/fixture/project","raw":{"env":{"NODE_OPTIONS":"--no-warnings","TOKEN":"${TOKEN}"},"cwd":"./work","args":["--serve"],"command":"tool","type":"stdio"},"serverName":"probe","projectRoot":"/fixture/project","sourceKind":"sidecar","sourcePath":"/fixture/project/skills/a/mcp.json"});
+    assert_eq!(policy::policy_hash(&reordered), expected);
     for field in ["command", "env", "url", "sourceKind", "cwdBase"] {
         let mut changed = identity.clone();
         if matches!(field, "sourceKind" | "cwdBase") {
@@ -646,12 +663,15 @@ async fn real_http_manager_deduplicates_lists_pages_and_reconnects_after_reload(
         .expect("listener");
     let address = listener.local_addr().expect("address");
     let initializations = Arc::new(AtomicUsize::new(0));
+    let tool_calls = Arc::new(AtomicUsize::new(0));
     let (pending_started, mut pending_events) = tokio::sync::mpsc::unbounded_channel();
     let count = initializations.clone();
+    let calls = tool_calls.clone();
     let server = tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.expect("accept");
             let count = count.clone();
+            let calls = calls.clone();
             let pending_started = pending_started.clone();
             tokio::spawn(async move {
                 let mut bytes = Vec::new();
@@ -702,6 +722,11 @@ async fn real_http_manager_deduplicates_lists_pages_and_reconnects_after_reload(
                 let request: serde_json::Value =
                     serde_json::from_slice(&bytes[header_end..header_end + length])
                         .expect("request JSON");
+                if request["method"] == "server/discover" {
+                    let body = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"Method not found"}}).to_string();
+                    stream.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.expect("legacy discovery response");
+                    return;
+                }
                 if request.get("id").is_none() {
                     stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.expect("notification");
                     return;
@@ -750,7 +775,8 @@ async fn real_http_manager_deduplicates_lists_pages_and_reconnects_after_reload(
                         result
                     }
                     "tools/call" => {
-                        json!({"content":[{"type":"text","text":"tool failed"}],"isError":true,"structuredContent":{"preserved":true},"_meta":{"fixture":"kept"}})
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        json!({"content":[{"type":"text","text":"Not connected: synthetic failure"}],"isError":true,"structuredContent":{"preserved":true},"_meta":{"fixture":"kept"}})
                     }
                     _ => panic!("unexpected request: {request}"),
                 };
@@ -828,8 +854,9 @@ async fn real_http_manager_deduplicates_lists_pages_and_reconnects_after_reload(
     .expect("tool result");
     assert_eq!(
         result,
-        json!({"content":[{"type":"text","text":"tool failed"}],"isError":true,"structuredContent":{"preserved":true},"_meta":{"fixture":"kept"}})
+        json!({"content":[{"type":"text","text":"Not connected: synthetic failure"}],"isError":true,"structuredContent":{"preserved":true},"_meta":{"fixture":"kept"}})
     );
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
     for mode in ["single", "endless"] {
         let config =
             json!({"url":format!("http://{address}/mcp"),"headers":{"x-fixture-mode":mode}});
@@ -898,6 +925,7 @@ async fn real_http_manager_deduplicates_lists_pages_and_reconnects_after_reload(
         .get_or_create_client(&project_info, &project_config, None)
         .await
         .expect("live project");
+    let mut live_closed = live.closed.subscribe();
     let pending_config = json!({"url":format!("http://{address}/mcp"),"headers":{"x-fixture-mode":"pending","x-private":"${ODD_DSN}"}});
     let pending_identity = policy::declaration_digest(&project_info, &pending_config);
     store::add_grant(&path, &pending_identity, label(), &["ODD_DSN".into()])
@@ -934,6 +962,15 @@ async fn real_http_manager_deduplicates_lists_pages_and_reconnects_after_reload(
         .err()
         .expect("policy rejection");
     assert!(error.contains("policy changed"), "{error}");
+    drop(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            live_closed.wait_for(|closed| *closed),
+        )
+        .await
+        .expect("revoked live transport closed")
+        .expect("close signal"),
+    );
     manager.environment_policy.refresh(false).await;
     let renewed = manager
         .get_or_create_client(&project_info, &project_config, None)
@@ -1448,4 +1485,27 @@ async fn a_type_sse_skill_mcp_lists_tools_over_the_get_event_stream_and_the_anno
             .and_then(|(_, _, version)| version.as_deref()),
         Some("2024-11-05")
     );
+}
+
+#[tokio::test]
+async fn connection_error_does_not_expose_credentials_in_server_name() {
+    let root = tempfile::tempdir().expect("config root");
+    let manager = SkillMcpManager::new(Some(root.path()), None, None);
+    let secret = "xoxp-1111111111-2222222222";
+    let mut server = info();
+    server.scope = Some("user".into());
+    server.server_name = secret.into();
+    let config = json!({});
+
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        manager.get_or_create_client(&server, &config, None),
+    )
+    .await
+    .expect("connection error")
+    .err()
+    .expect("invalid configuration rejected");
+    assert!(!error.contains(secret));
+    assert!(error.contains("[REDACTED]"));
+    manager.disconnect_all().await;
 }

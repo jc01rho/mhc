@@ -1,3 +1,5 @@
+//! Port of `packages/mcp-client-core/src/skill-mcp-manager/stdio-client.ts`.
+
 use super::{
     project_env_policy::create_clean_mcp_environment,
     types::{Environment, McpClient, SkillMcpClientInfo},
@@ -46,11 +48,23 @@ pub async fn create_stdio_client(
         None,
     )
     .map_err(|e| e.to_string())?;
-    McpClient::materialize_stdio_with_policy(
+    let logger = Arc::new(Mutex::new(logger));
+    let spawn = || async {
+        McpClient::materialize_stdio_with_policy(&info.server_name, &spec, logger.clone(), true)
+            .await
+    };
+    super::protocol_transport::materialize(
+        maho_ext_mcp::modern::dispatch::NegotiationInputs {
+            spec: &spec,
+            skill_sse: false,
+            logger: logger.clone(),
+            auth: None,
+            ui: None,
+            readiness: None,
+            elicitation_enabled: false,
+        },
         &info.server_name,
-        &spec,
-        Arc::new(Mutex::new(logger)),
-        true,
+        spawn,
     )
     .await
     .map_err(|e| e.to_string())

@@ -1,3 +1,5 @@
+//! Port of `packages/mcp-client-core/src/skill-mcp-manager/cleanup.ts`.
+
 use super::{environment_grant_policy::EnvironmentGrantPolicy, types::SharedState};
 use std::{
     sync::Arc,
@@ -5,7 +7,10 @@ use std::{
 };
 async fn close(client: Arc<super::types::McpClient>) {
     if let Err(error) = client.close().await {
-        eprintln!("MCP cleanup: {error}");
+        eprintln!(
+            "MCP cleanup: {}",
+            super::error_redaction::redact_error(&error.to_string())
+        );
     }
 }
 pub async fn disconnect_session(state: &SharedState, session_id: &str) {
@@ -126,7 +131,25 @@ pub fn register_process_cleanup(
                 };
             tokio::select! {_=interrupt.recv()=>{},_=terminate.recv()=>{}}
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let mut interrupt = match tokio::signal::windows::ctrl_c() {
+                Ok(signal) => signal,
+                Err(error) => {
+                    eprintln!("MCP interrupt registration: {error}");
+                    return;
+                }
+            };
+            let mut brk = match tokio::signal::windows::ctrl_break() {
+                Ok(signal) => signal,
+                Err(error) => {
+                    eprintln!("MCP break registration: {error}");
+                    return;
+                }
+            };
+            tokio::select! {_=interrupt.recv()=>{},_=brk.recv()=>{}}
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             if let Err(error) = tokio::signal::ctrl_c().await {
                 eprintln!("MCP interrupt registration: {error}");

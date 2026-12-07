@@ -1,5 +1,7 @@
+//! Port of `packages/mcp-client-core/src/skill-mcp-manager/policy-connection.ts`.
+
 use super::types::McpClient;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio::sync::watch;
 pub const MCP_ENVIRONMENT_POLICY_CHANGED: &str =
     "MCP environment policy changed during connection; retry with the current grant snapshot.";
@@ -16,11 +18,7 @@ pub async fn connect_with_policy_signal(
     client: &Arc<McpClient>,
     mut signal: Option<watch::Receiver<bool>>,
 ) -> super::Result<()> {
-    let timeout = if client.is_legacy_sse() {
-        super::request_options::SDK_REQUEST_TIMEOUT
-    } else {
-        Duration::from_secs(30)
-    };
+    let timeout = super::request_options::SDK_REQUEST_TIMEOUT;
     let cancelled = async {
         match signal.as_mut() {
             Some(signal) => {
@@ -32,7 +30,7 @@ pub async fn connect_with_policy_signal(
         }
     };
     tokio::select! {biased;
-        ()=cancelled=>{if let Err(error)=client.close().await {eprintln!("MCP policy close: {error}");}Err(MCP_ENVIRONMENT_POLICY_CHANGED.into())},
+        ()=cancelled=>{if let Err(error)=client.close().await {eprintln!("MCP policy close: {}",super::error_redaction::redact_error(&error.to_string()));}Err(MCP_ENVIRONMENT_POLICY_CHANGED.into())},
         result=client.initialize(timeout)=>result.map_err(|e|e.to_string()),
     }
 }

@@ -1,3 +1,5 @@
+//! Port of `packages/mcp-client-core/src/skill-mcp-manager/types.ts`.
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Instant};

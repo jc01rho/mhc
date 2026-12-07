@@ -1,3 +1,5 @@
+//! Tests adapted from `packages/mcp-client-core/src/skill-mcp-manager/legacy-sse-transport.test.ts`.
+
 use super::{
     SKILL_MCP_ABORTED_MESSAGE, SkillMcpClientInfo, SkillMcpClientOptions, SkillMcpManager,
     SkillMcpServerContext,
@@ -38,6 +40,182 @@ async fn assert_echo(
         .await
         .expect("echo");
     assert_eq!(result, json!({"content":[{"type":"text","text":"hello"}]}));
+}
+
+#[tokio::test]
+async fn modern_http_negotiates_then_lists_and_calls_a_tool() {
+    let fixture = Fixture::new(Transport::ModernHttp).await;
+    let context = fixture.context();
+    let (_root, manager, info) = manager_fixture();
+    timeout(
+        WATCHDOG,
+        fixture.run(Replies::Normal, async {
+            let tools = manager
+                .list_tools(&info, &context, None)
+                .await
+                .expect("list tools");
+            assert_eq!(
+                tools,
+                [json!({"name":"echo","inputSchema":{"type":"object"}})]
+            );
+            let result = manager
+                .call_tool(&info, &context, "echo", json!({"text":"hello"}), None)
+                .await
+                .expect("echo");
+            assert_eq!(result["content"], json!([{"type":"text","text":"hello"}]));
+            manager.disconnect_all().await;
+        }),
+    )
+    .await
+    .expect("modern HTTP round trip");
+    assert_eq!(
+        *fixture.received(),
+        ["server/discover", "tools/list", "tools/call"]
+    );
+}
+
+#[tokio::test]
+async fn legacy_http_reconnect_uses_the_remembered_protocol() {
+    let fixture = Fixture::new(Transport::Http).await;
+    let context = fixture.context();
+    let (_root, manager, info) = manager_fixture();
+    timeout(
+        WATCHDOG,
+        fixture.run(Replies::Normal, async {
+            manager
+                .list_tools(&info, &context, None)
+                .await
+                .expect("first connection");
+            manager.disconnect_session(&info.session_id).await;
+            manager
+                .list_tools(&info, &context, None)
+                .await
+                .expect("remembered legacy connection");
+            manager.disconnect_all().await;
+        }),
+    )
+    .await
+    .expect("legacy reconnect");
+    assert_eq!(
+        *fixture.received(),
+        [
+            "server/discover",
+            INIT,
+            INITIALIZED,
+            "tools/list",
+            INIT,
+            INITIALIZED,
+            "tools/list"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failed_remembered_legacy_initialization_restores_discovery() {
+    let fixture = Fixture::new(Transport::Http).await;
+    let context = fixture.context();
+    let (_root, manager, info) = manager_fixture();
+    timeout(
+        WATCHDOG,
+        fixture.run(Replies::LegacyInitFailsOnce, async {
+            manager
+                .list_tools(&info, &context, None)
+                .await
+                .expect("first connection");
+            manager.disconnect_session(&info.session_id).await;
+            manager
+                .list_tools(&info, &context, None)
+                .await
+                .expect_err("remembered initialization must fail");
+            manager
+                .list_tools(&info, &context, None)
+                .await
+                .expect("discovery after failed initialization");
+            manager.disconnect_all().await;
+        }),
+    )
+    .await
+    .expect("legacy memory invalidation");
+    assert_eq!(
+        *fixture.received(),
+        [
+            "server/discover",
+            INIT,
+            INITIALIZED,
+            "tools/list",
+            INIT,
+            "server/discover",
+            INIT,
+            INITIALIZED,
+            "tools/list"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn header_mismatch_refreshes_the_catalog_before_retrying_once() {
+    let fixture = Fixture::new(Transport::ModernHttp).await;
+    let context = fixture.context();
+    let (_root, manager, info) = manager_fixture();
+    timeout(
+        WATCHDOG,
+        fixture.run(Replies::HeaderMismatch { removed: false }, async {
+            manager
+                .list_tools(&info, &context, None)
+                .await
+                .expect("initial catalog");
+            let result = manager
+                .call_tool(&info, &context, "regional", json!({"region":"eu"}), None)
+                .await
+                .expect("retry with refreshed header");
+            assert_eq!(result["content"], json!([]));
+            manager.disconnect_all().await;
+        }),
+    )
+    .await
+    .expect("header mismatch retry");
+    assert_eq!(
+        *fixture.received(),
+        [
+            "server/discover",
+            "tools/list",
+            "tools/call",
+            "tools/list",
+            "tools/call"
+        ]
+    );
+    let ids = fixture.call_ids();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[tokio::test]
+async fn header_mismatch_does_not_retry_a_removed_tool() {
+    let fixture = Fixture::new(Transport::ModernHttp).await;
+    let context = fixture.context();
+    let (_root, manager, info) = manager_fixture();
+    timeout(
+        WATCHDOG,
+        fixture.run(Replies::HeaderMismatch { removed: true }, async {
+            manager
+                .list_tools(&info, &context, None)
+                .await
+                .expect("initial catalog");
+            let error = manager
+                .call_tool(&info, &context, "regional", json!({"region":"eu"}), None)
+                .await
+                .expect_err("removed tool");
+            assert!(error.contains("no longer available"), "{error}");
+            manager.disconnect_all().await;
+        }),
+    )
+    .await
+    .expect("removed tool response");
+    assert_eq!(
+        *fixture.received(),
+        ["server/discover", "tools/list", "tools/call", "tools/list"]
+    );
+    assert_eq!(fixture.call_ids().len(), 1);
 }
 
 #[tokio::test]

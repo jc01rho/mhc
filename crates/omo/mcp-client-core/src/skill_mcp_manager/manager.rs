@@ -1,3 +1,5 @@
+//! Port of `packages/mcp-client-core/src/skill-mcp-manager/manager.ts`.
+
 use super::{
     env_grant_store::{GrantStore, create_file_grant_store},
     environment_grant_policy::{EnvironmentGrantPolicy, Notice},
@@ -269,10 +271,25 @@ impl SkillMcpManager {
                 let client = self
                     .get_or_create_client_with_retry(info, config, options)
                     .await?;
-                client
+                let response = client
                     .request_with_options(method, params.clone(), timeout, &request_options)
-                    .await
-                    .map_err(|error| error.to_string())
+                    .await;
+                let response = match response {
+                    Err(error) if method == "tools/call" => {
+                        super::header_mismatch_retry::retry(
+                            super::header_mismatch_retry::Call {
+                                client: client.as_ref(),
+                                params: &params,
+                                timeout,
+                                options: &request_options,
+                            },
+                            error,
+                        )
+                        .await
+                    }
+                    other => other,
+                };
+                response.map_err(|error| super::error_redaction::redact_error(&error.to_string()))
             }
             .await;
             match result {

@@ -1,3 +1,6 @@
+//! Port of `packages/mcp-client-core/src/skill-mcp-manager/project-env-policy.ts`.
+
+pub use super::env_cleaner::create_clean_mcp_environment;
 pub use super::env_grants_store::declaration_digest as policy_hash;
 use super::types::{Environment, SkillMcpClientInfo};
 use serde_json::{Value, json};
@@ -113,16 +116,6 @@ fn package_exclusion(name: &str) -> bool {
         || name.starts_with("YARN_")
         || name.starts_with("PNPM_")
         || name == "NO_UPDATE_NOTIFIER"
-}
-pub fn create_clean_mcp_environment(custom: &Environment, ambient: &Environment) -> Environment {
-    let excluded=regex::Regex::new(r"(?i)(^(ANTHROPIC_API_KEY|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_PROJECT|GITHUB_TOKEN|DATABASE_URL|OPENAI_API_KEY|KUBECONFIG)$|^(AZURE_|GCP_|FIREBASE_|HEROKU_|DOCKER_AUTH|VAULT_)|_(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|CREDENTIALS)$)").expect("static pattern");
-    let mut result: Environment = ambient
-        .iter()
-        .filter(|(name, _)| !package_exclusion(name) && !excluded.is_match(name))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    result.extend(custom.clone());
-    result
 }
 pub struct ResolvedEnvironment {
     pub config: Value,

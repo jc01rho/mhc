@@ -1,4 +1,5 @@
 //! Upstream `request-options.ts`: the per-request timeout every direct skill MCP operation uses (#6631).
+//! Source: `packages/mcp-client-core/src/skill-mcp-manager/request-options.ts`.
 use super::manager::SkillMcpClientOptions;
 use maho_ext_mcp::request_origin::{McpRequestOptions, mcp_request_options};
 use serde_json::Value;
