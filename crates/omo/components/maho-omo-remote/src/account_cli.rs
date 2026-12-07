@@ -8,6 +8,7 @@ use std::sync::Arc;
 use memory_core::sync::crypto::trust_pin::{PinLoad, forget_trust_anchor, load_trust_anchor};
 use serde_json::{Value, json};
 
+use crate::account_devices::{AccountRequestFn, reqwest_account_request, run_devices_verb};
 use crate::account_store::{
     AccountCredentialStore, AccountExit, AccountStoreError, BeforeKeysDiscarded, BoxFuture,
     Credentials, DiscardCause, DiscardedCredential, FileAccountCredentialStore,
@@ -50,6 +51,7 @@ pub struct AccountCommandDependencies {
     pub before_keys_discarded: BeforeKeysDiscarded,
     pub device_service: Option<Arc<dyn DeviceServiceHandoff>>,
     pub refresh_token: RefreshTokenFn,
+    pub account_request: AccountRequestFn,
     pub read_stdin: Arc<dyn Fn() -> String + Send + Sync>,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub output: LineSink,
@@ -57,7 +59,7 @@ pub struct AccountCommandDependencies {
 }
 
 impl AccountCommandDependencies {
-    fn reply(&self, value: &Value, code: AccountExit) -> i32 {
+    pub(crate) fn reply(&self, value: &Value, code: AccountExit) -> i32 {
         (self.output)(&value.to_string());
         code.code()
     }
@@ -232,27 +234,33 @@ const REVOKING_CODES: [&str; 5] = [
     "device_revoked",
 ];
 
-async fn token(deps: &AccountCommandDependencies) -> Result<i32, AccountStoreError> {
+/// What one access-token read produced, before a verb turns it into its own reply: upstream's
+/// `session.accessToken()`, whose failures every account verb answers through `sessionFailure`.
+pub enum AccessToken {
+    /// The credential to send, already refreshed when it sat within the 30 s skew.
+    Token(Credentials),
+    /// Nothing is stored: the verb answers as signed out.
+    SignedOut,
+    /// The service ended this sign-in, and `code` says why.
+    Ended(String),
+    /// Another process holds the refresh; `deadline` is when that attempt is decided.
+    Uncertain(String),
+    /// The refresh failed in a way `sessionFailure` answers from the store's own state.
+    Failure,
+}
+
+pub async fn access_token(
+    deps: &AccountCommandDependencies,
+) -> Result<AccessToken, AccountStoreError> {
     let Some(current) = deps.store.read().await? else {
-        return Ok(deps.signed_out());
+        return Ok(AccessToken::SignedOut);
     };
     if current.refresh_state.as_deref() == Some("uncertain") || current.refresh_attempt.is_some() {
-        return Ok(deps.reply(
-            &json!({ "ended": { "code": "refresh_recovery_expired" } }),
-            AccountExit::Ended,
-        ));
+        return Ok(AccessToken::Ended("refresh_recovery_expired".into()));
     }
     let now_ms = (deps.now)();
     if parse_expiry_ms(&current.access_token_expires_at).unwrap_or(0) > now_ms + 30_000 {
-        let mut reply = json!({
-            "accessToken": current.access_token,
-            "accessTokenExpiresAt": current.access_token_expires_at,
-            "device": { "id": current.device.id, "name": current.device.name },
-        });
-        if let Some(owner) = &current.owner {
-            reply["owner"] = owner.clone();
-        }
-        return Ok(deps.reply(&reply, AccountExit::Ok));
+        return Ok(AccessToken::Token(current));
     }
     let journaled = current.with_refresh_state(Some("uncertain"));
     deps.store.write(&journaled).await?;
@@ -267,15 +275,7 @@ async fn token(deps: &AccountCommandDependencies) -> Result<i32, AccountStoreErr
             next.access_token_expires_at = access_token_expires_at;
             next.refresh_token = refresh_token;
             deps.store.write(&next).await?;
-            let mut reply = json!({
-                "accessToken": next.access_token,
-                "accessTokenExpiresAt": next.access_token_expires_at,
-                "device": { "id": next.device.id, "name": next.device.name },
-            });
-            if let Some(owner) = &next.owner {
-                reply["owner"] = owner.clone();
-            }
-            Ok(deps.reply(&reply, AccountExit::Ok))
+            Ok(AccessToken::Token(next))
         }
         RefreshOutcome::Refused { status, code }
             if status < 500 && REVOKING_CODES.contains(&code.as_str()) =>
@@ -285,23 +285,47 @@ async fn token(deps: &AccountCommandDependencies) -> Result<i32, AccountStoreErr
             if let Some(ds) = &deps.device_service {
                 ds.forget().await;
             }
+            Ok(AccessToken::Ended(code))
+        }
+        RefreshOutcome::Pending { deadline_iso } => Ok(AccessToken::Uncertain(deadline_iso)),
+        RefreshOutcome::RateLimited | RefreshOutcome::NotSent => {
+            deps.store.write(&current).await?;
+            Ok(AccessToken::Failure)
+        }
+        RefreshOutcome::Refused { .. } | RefreshOutcome::Failed(_) => Ok(AccessToken::Failure),
+    }
+}
+
+fn token_reply(deps: &AccountCommandDependencies, current: &Credentials) -> i32 {
+    let mut reply = json!({
+        "accessToken": current.access_token,
+        "accessTokenExpiresAt": current.access_token_expires_at,
+        "device": { "id": current.device.id, "name": current.device.name },
+    });
+    if let Some(owner) = &current.owner {
+        reply["owner"] = owner.clone();
+    }
+    deps.reply(&reply, AccountExit::Ok)
+}
+
+async fn token(deps: &AccountCommandDependencies) -> Result<i32, AccountStoreError> {
+    match access_token(deps).await? {
+        AccessToken::Token(current) => Ok(token_reply(deps, &current)),
+        AccessToken::SignedOut => Ok(deps.signed_out()),
+        AccessToken::Ended(code) => {
             Ok(deps.reply(&json!({ "ended": { "code": code } }), AccountExit::Ended))
         }
-        RefreshOutcome::Pending { deadline_iso } => Ok(deps.reply(
+        AccessToken::Uncertain(deadline_iso) => Ok(deps.reply(
             &json!({ "uncertain": { "deadline": deadline_iso } }),
             AccountExit::Uncertain,
         )),
-        RefreshOutcome::RateLimited | RefreshOutcome::NotSent => {
-            deps.store.write(&current).await?;
-            session_failure(deps, "omo account token: the refresh failed").await
-        }
-        RefreshOutcome::Refused { .. } | RefreshOutcome::Failed(_) => {
+        AccessToken::Failure => {
             session_failure(deps, "omo account token: the refresh failed").await
         }
     }
 }
 
-async fn session_failure(
+pub(crate) async fn session_failure(
     deps: &AccountCommandDependencies,
     fallback_message: &str,
 ) -> Result<i32, AccountStoreError> {
@@ -475,6 +499,7 @@ pub async fn run_account_verb(deps: &AccountCommandDependencies, args: &[String]
             Err(error) => Err(error),
         },
         "forget" => forget(deps, flags).await,
+        "devices" => run_devices_verb(deps, flags).await,
         "store" => Ok(run_account_store(deps, flags)),
         "retire-sync" => {
             let account = if flags.len() == 2 && flags[0] == "--account" {
@@ -524,6 +549,7 @@ pub async fn run_account_cli(ctx: &RemoteContext, args: &[String]) -> i32 {
         Arc::clone(&ctx.error),
     ));
     let ctx_for_stdin = ctx.clone();
+    let account_request = reqwest_account_request(api.clone());
     let deps = AccountCommandDependencies {
         api,
         store,
@@ -538,6 +564,7 @@ pub async fn run_account_cli(ctx: &RemoteContext, args: &[String]) -> i32 {
                 )
             })
         }),
+        account_request,
         read_stdin: Arc::new(move || ctx_for_stdin.read_stdin()),
         now: Arc::clone(&ctx.now),
         output: Arc::clone(&ctx.output),
