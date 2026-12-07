@@ -25,9 +25,14 @@ fn breaks_a_stale_directory_but_not_a_fresh_one() {
     let path = root.path().join("state.json.lock");
     std::fs::create_dir(&path).expect("abandoned lock");
     let stale = DirectoryLockOptions {
-        stale: Duration::ZERO,
+        stale: Duration::from_secs(1),
         ..NO_WAIT
     };
+    assert!(
+        DirectoryLock::acquire(&path, &stale).is_err(),
+        "a fresh lock is respected"
+    );
+    filetime_in_past(&path);
     assert!(DirectoryLock::acquire(&path, &NO_WAIT).is_err());
     drop(DirectoryLock::acquire(&path, &stale).expect("stale lock broken"));
 }
@@ -81,4 +86,44 @@ fn filetime_in_past(path: &std::path::Path) {
         .expect("directory handle")
         .set_times(std::fs::FileTimes::new().set_modified(past))
         .expect("set mtime");
+}
+
+#[test]
+fn the_heartbeat_keeps_a_held_lock_fresh() {
+    let root = tempfile::tempdir().expect("root");
+    let path = root.path().join("state.json.lock");
+    let short = DirectoryLockOptions {
+        stale: Duration::from_millis(300),
+        ..NO_WAIT
+    };
+    let lock = DirectoryLock::acquire(&path, &short).expect("lock");
+    // Elapsed time is the behaviour under test: three stale windows pass while the lock is held.
+    std::thread::sleep(Duration::from_millis(900));
+    lock.ensure_owned()
+        .expect("still owned after several stale windows");
+    assert!(
+        DirectoryLock::acquire(&path, &short).is_err(),
+        "a live lock is not broken"
+    );
+}
+
+#[test]
+fn a_waiting_writer_takes_the_lock_once_it_is_released() {
+    let root = tempfile::tempdir().expect("root");
+    let path = root.path().join("state.json.lock");
+    let held = DirectoryLock::acquire(&path, &NO_WAIT).expect("first holder");
+    let (started, waiting) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn({
+        let path = path.clone();
+        move || {
+            started.send(()).expect("started");
+            DirectoryLock::acquire(&path, &DirectoryLockOptions::GRANTS).map(drop)
+        }
+    });
+    waiting.recv().expect("waiter running");
+    drop(held);
+    waiter
+        .join()
+        .expect("waiter")
+        .expect("acquired after release");
 }

@@ -4,6 +4,10 @@
 //!
 //! Older mhc builds locked the same path as a regular file with an OS lock. Such a leftover file is
 //! removed only after an OS lock on it proves that no older process still holds it.
+//!
+//! Ownership is judged by mtime, as proper-lockfile does: a holder whose directory now carries a
+//! different mtime knows it was broken. A filesystem with coarse timestamps cannot tell a
+//! replacement made within the same tick from the original.
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -44,8 +48,13 @@ impl DirectoryLockOptions {
     };
 
     fn delay(&self, attempt: u32) -> Duration {
-        let millis = self.min_timeout.as_secs_f64() * 1000.0 * self.factor.powi(attempt as i32);
-        Duration::from_secs_f64(millis / 1000.0).min(self.max_timeout)
+        let exponent = i32::try_from(attempt).unwrap_or(i32::MAX);
+        let seconds = self.min_timeout.as_secs_f64() * self.factor.powi(exponent);
+        if seconds.is_finite() && seconds < self.max_timeout.as_secs_f64() {
+            Duration::from_secs_f64(seconds.max(0.0))
+        } else {
+            self.max_timeout
+        }
     }
 }
 
@@ -85,11 +94,13 @@ fn touch(path: &Path) -> std::io::Result<SystemTime> {
     modified(path)
 }
 
-fn is_stale(path: &Path, stale: Duration) -> bool {
-    modified(path)
+/// The mtime of a lock older than `stale`, if it is one.
+fn stale_mtime(path: &Path, stale: Duration) -> Option<SystemTime> {
+    let time = modified(path).ok()?;
+    time.elapsed()
         .ok()
-        .and_then(|time| time.elapsed().ok())
         .is_some_and(|age| age > stale)
+        .then_some(time)
 }
 
 /// A regular file at the lock path is an older mhc's OS file lock. It is deleted only when an OS
@@ -114,10 +125,13 @@ fn clear_legacy_file_lock(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn held_error(path: &Path) -> std::io::Error {
+fn held_error(path: &Path, retries: u32) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::WouldBlock,
-        format!("Lock {} is already being held", path.display()),
+        format!(
+            "Lock {} is already being held (gave up after {retries} retries)",
+            path.display()
+        ),
     )
 }
 
@@ -133,7 +147,11 @@ impl DirectoryLock {
                         if clear_legacy_file_lock(path)? {
                             continue;
                         }
-                    } else if is_stale(path, options.stale) {
+                    } else if let Some(seen) = stale_mtime(path, options.stale) {
+                        // A heartbeat between the check and the removal means the holder is alive.
+                        if modified(path).ok() != Some(seen) {
+                            continue;
+                        }
                         match fs::remove_dir(path) {
                             Ok(()) => continue,
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -147,11 +165,21 @@ impl DirectoryLock {
                 std::thread::sleep(options.delay(attempt));
             }
         }
-        Err(held_error(path))
+        Err(held_error(path, options.retries))
     }
 
     fn held(path: &Path, options: &DirectoryLockOptions) -> std::io::Result<Self> {
-        let mtime = Arc::new(Mutex::new(touch(path)?));
+        let first = match touch(path) {
+            Ok(time) => time,
+            Err(error) => {
+                // Never leave a lock behind that no heartbeat refreshes.
+                if let Err(cleanup) = fs::remove_dir(path) {
+                    eprintln!("lock cleanup {}: {cleanup}", path.display());
+                }
+                return Err(error);
+            }
+        };
+        let mtime = Arc::new(Mutex::new(first));
         let lost = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let heartbeat = std::thread::spawn({
@@ -202,13 +230,15 @@ impl DirectoryLock {
 
     /// Fails once the lock was broken or replaced; callers check this right before committing.
     pub fn ensure_owned(&self) -> std::io::Result<()> {
-        let expected = *self
+        // Held across the read so a heartbeat cannot refresh the mtime between the two.
+        let expected = self
             .mtime
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let owned = !self.lost.load(Ordering::Acquire)
             && fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_dir())
-            && modified(&self.path).is_ok_and(|current| current == expected);
+            && modified(&self.path).is_ok_and(|current| current == *expected);
+        drop(expected);
         if owned {
             Ok(())
         } else {

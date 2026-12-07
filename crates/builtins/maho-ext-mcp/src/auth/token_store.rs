@@ -61,6 +61,8 @@ pub struct McpTokenStore {
     legacy_hash: String,
     pub lock_retries: usize,
     pub disable_lock: bool,
+    /// The lock `with_lock` holds for the store it hands to its operation; writes check it first.
+    held_lock: Option<std::sync::Arc<crate::directory_lock::DirectoryLock>>,
 }
 impl McpTokenStore {
     pub fn new(agent_dir: &Path, server_name: &str, server_url: &str) -> Self {
@@ -72,6 +74,7 @@ impl McpTokenStore {
             legacy_hash: hash_server_url(server_url),
             lock_retries: crate::directory_lock::DirectoryLockOptions::TOKENS.retries as usize,
             disable_lock: false,
+            held_lock: None,
         }
     }
     pub fn root_dir(&self) -> PathBuf {
@@ -159,8 +162,12 @@ impl McpTokenStore {
                 path: self.lock_path(),
                 cause,
             })?;
-        let result = operation(self);
-        drop(lock);
+        let guarded = Self {
+            held_lock: Some(std::sync::Arc::new(lock)),
+            ..self.clone()
+        };
+        let result = operation(&guarded);
+        drop(guarded);
         result
     }
     pub fn update(
@@ -177,7 +184,19 @@ impl McpTokenStore {
         self.update(|_| Some(record))?;
         Ok(())
     }
+    /// A lock broken by another process (after this one stalled past the stale window) must not
+    /// be followed by a write: the other holder may already have rotated the refresh token.
+    fn ensure_lock_owned(&self) -> Result<(), TokenStoreError> {
+        match &self.held_lock {
+            Some(lock) => lock.ensure_owned().map_err(|cause| TokenStoreError::Lock {
+                path: self.lock_path(),
+                cause,
+            }),
+            None => Ok(()),
+        }
+    }
     pub fn write_unlocked(&self, record: Option<&McpStoredAuth>) -> Result<(), TokenStoreError> {
+        self.ensure_lock_owned()?;
         if let Some(record) = record {
             self.ensure_dir()?;
             atomic_json(&self.tokens_path(), record)?;
@@ -190,6 +209,7 @@ impl McpTokenStore {
     }
     pub fn clear(&self) -> Result<(), TokenStoreError> {
         self.with_lock(|store| {
+            store.ensure_lock_owned()?;
             match fs::remove_dir_all(store.dir()) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

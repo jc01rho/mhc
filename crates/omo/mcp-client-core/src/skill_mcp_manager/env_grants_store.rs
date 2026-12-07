@@ -519,6 +519,41 @@ mod lock_tests {
         assert!(!lock_path.exists());
     }
     #[test]
+    fn an_omo_write_waits_for_senpis_lock_and_then_commits() {
+        let root = tempfile::tempdir().expect("root");
+        let path = resolve_grants_store_path(Some(root.path()));
+        fs::create_dir_all(root.path()).expect("config dir");
+        let held = maho_ext_mcp::directory_lock::DirectoryLock::acquire(
+            &path.with_extension("json.lock"),
+            &maho_ext_mcp::directory_lock::DirectoryLockOptions::GRANTS,
+        )
+        .expect("senpi store holds the lock");
+        let (started, waiting) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                started.send(()).expect("started");
+                add_grant(
+                    &path,
+                    &"c".repeat(64),
+                    GrantLabel {
+                        project: "project".into(),
+                        skill: "skill".into(),
+                        server: "server".into(),
+                    },
+                    &["WAITED".into()],
+                )
+            }
+        });
+        waiting.recv().expect("writer running");
+        drop(held);
+        writer
+            .join()
+            .expect("writer")
+            .expect("committed after release");
+        assert_eq!(read(&path).grants[&"c".repeat(64)].names, ["WAITED"]);
+    }
+    #[test]
     fn compromised_lock_never_replaces_previous_snapshot() {
         let root = tempfile::tempdir().expect("root");
         let path = resolve_grants_store_path(Some(root.path()));

@@ -389,6 +389,65 @@ fn the_token_lock_is_the_shared_directory_lock() {
     assert!(!store.lock_path().exists());
 }
 #[test]
+fn the_token_lock_follows_the_proper_lockfile_path_convention() {
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "path", "https://fixture.test");
+    let mut expected = store.tokens_path().into_os_string();
+    expected.push(".lock");
+    assert_eq!(store.lock_path().into_os_string(), expected);
+}
+#[test]
+fn a_broken_token_lock_stops_the_write() {
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "broken", "https://fixture.test");
+    store
+        .write(McpStoredAuth {
+            code_verifier: Some("kept".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let error = store
+        .with_lock(|store| {
+            // Another process broke this lock after a stall and took it with its own directory.
+            std::fs::remove_dir(store.lock_path()).unwrap();
+            std::fs::create_dir(store.lock_path()).unwrap();
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+            filetime_dir(&store.lock_path(), past);
+            store.write_unlocked(Some(&McpStoredAuth::default()))
+        })
+        .err()
+        .expect("lost lock refuses the write");
+    assert!(
+        error
+            .to_string()
+            .contains(&store.lock_path().display().to_string())
+    );
+    assert!(store.lock_path().is_dir(), "the new holder's lock stays");
+    std::fs::remove_dir(store.lock_path()).unwrap();
+    assert_eq!(
+        store.read().unwrap().unwrap().code_verifier.as_deref(),
+        Some("kept")
+    );
+}
+fn filetime_dir(path: &std::path::Path, time: std::time::SystemTime) {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options
+            .access_mode(0x0080 | 0x0100)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options
+        .open(path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(time))
+        .unwrap();
+}
+#[test]
 fn disabling_lock_allows_explicit_single_process_access() {
     let root = tempfile::tempdir().unwrap();
     let mut store = McpTokenStore::new(root.path(), "unlocked", "https://fixture.test");
