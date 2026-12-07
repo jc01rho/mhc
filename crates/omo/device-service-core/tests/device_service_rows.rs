@@ -70,6 +70,68 @@ async fn remembers_accepted_rows_version_across_subsequent_listings() {
     );
 }
 
+struct StalledListClient;
+
+impl SessionListClient for StalledListClient {
+    fn list(
+        &self,
+        _filter: Option<Value>,
+        _rows: Option<u64>,
+    ) -> BoxFuture<'_, Result<ListingResult, LocalApiError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_listing_round_returns_a_timeout() {
+    let mut listing = NewestRowsListing::new(StalledListClient);
+    let error = listing.list(None).await.expect_err("listing timed out");
+    assert_eq!(error.code, "request_timeout");
+}
+
+struct NearDeadlineListClient;
+
+impl SessionListClient for NearDeadlineListClient {
+    fn list(
+        &self,
+        _filter: Option<Value>,
+        _rows: Option<u64>,
+    ) -> BoxFuture<'_, Result<ListingResult, LocalApiError>> {
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_millis(34_999)).await;
+            Ok(ListingResult {
+                complete: true,
+                ..ListingResult::default()
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listing_completing_just_before_its_deadline_succeeds() {
+    let mut listing = NewestRowsListing::new(NearDeadlineListClient);
+    assert!(listing.list(None).await.expect("listing").complete);
+}
+
+struct IncompleteListClient;
+
+impl SessionListClient for IncompleteListClient {
+    fn list(
+        &self,
+        _filter: Option<Value>,
+        _rows: Option<u64>,
+    ) -> BoxFuture<'_, Result<ListingResult, LocalApiError>> {
+        Box::pin(async { Ok(ListingResult::default()) })
+    }
+}
+
+#[tokio::test]
+async fn a_listing_without_a_completed_round_returns_a_timeout() {
+    let mut listing = NewestRowsListing::new(IncompleteListClient);
+    let error = listing.list(None).await.expect_err("incomplete listing");
+    assert_eq!(error.code, "request_timeout");
+}
+
 #[cfg(unix)]
 mod unix_tests {
     use std::path::{Path, PathBuf};
