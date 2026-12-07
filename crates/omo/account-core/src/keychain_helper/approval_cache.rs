@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The two item attributes a cached answer is valid against.
 /// How far a write's `mdat` may sit ahead of this process's clock before `after_own_write` stops waiting for the
 /// second to pass. A stamp past this is not a clock this code can reason about, so the entry is dropped instead.
 const MAX_WRITE_SKEW_SECONDS: f64 = 5.0;
@@ -115,9 +114,9 @@ impl ApprovalCache {
         self.inner.denied_for_background.load(Ordering::SeqCst)
     }
 
-    /// Runs `approve` at most once at a time per process: a later caller waits for the pending
-    /// answer instead of opening a second dialog, and a late answer still fills the cache after a
-    /// caller's bounded wait expired (3.2 step 4).
+    /// Runs `approve` at most once at a time per process: the `approving` guard is held across `run`, so a later
+    /// caller of a different item waits for that dialog to finish and then runs its own instead of being handed the
+    /// first item's answer. A late answer still fills the cache after a caller's bounded wait expired (3.2 step 4).
     pub fn approve<F, E>(&self, item: &str, run: F) -> Result<ApprovalAnswer, E>
     where
         F: FnOnce() -> Result<ApprovalAnswer, E>,
@@ -185,7 +184,12 @@ impl ApprovalCache {
             }
             let remaining_ms =
                 (written.mdat.floor() + 1.0 - self.inner.clock.now_seconds()) * 1_000.0;
-            let waiting = remaining_ms.ceil().max(1.0);
+            // The ceiling applies to the wait itself, not just to the stamp: a 4.9s skew would otherwise sleep about
+            // 5.8s with the session lock still held.
+            let waiting = remaining_ms
+                .min(MAX_WRITE_SKEW_SECONDS * 1_000.0)
+                .ceil()
+                .max(1.0);
             let wait = if waiting.is_finite() && waiting > 0.0 {
                 u64::try_from(waiting as i64).unwrap_or(1)
             } else {

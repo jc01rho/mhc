@@ -180,12 +180,19 @@ impl<'a> DarwinSection<'a> {
             let delete_own = self.deps.own_delete.as_ref();
             let account = self.deps.read.account.clone();
             let call = |request: HelperCall| self.call(request).map_err(|error| error.message);
-            let _ = run_recovery(&account, &names, &call, &|name: &str| {
+            let outcome = run_recovery(&account, &names, &call, &|name: &str| {
                 delete_own(name).unwrap_or_else(|_| {
                     (self.deps.notice)("omo: a retired keychain item could not be removed.");
                     false
                 })
             });
+            // The recovery path has no other reader of `uncleared`; without this notice a copy that survived both
+            // identities would disappear into an "applied" outcome the session reports as success.
+            for name in &outcome.uncleared {
+                (self.deps.notice)(&format!(
+                    "omo: the retired keychain item {name} is still present."
+                ));
+            }
         }
     }
 
@@ -369,10 +376,9 @@ impl<'a> DarwinSection<'a> {
         let delete_own = self.deps.own_delete.as_ref();
         let call = |request: HelperCall| self.call(request).map_err(|error| error.message);
         let uncleared = delete_old_slots(&account, &slots, &call, &|name: &str| {
-            delete_own(name).unwrap_or_else(|_| {
-                (self.deps.notice)("omo: a retired keychain item could not be removed.");
-                false
-            })
+            // The per-copy notice below is the one report; a second notice from inside the closure said the same thing
+            // twice for the same copy.
+            delete_own(name).unwrap_or_default()
         });
         // A copy that survives holds a single-use token and occupies a rotation slot; the session reports it, since a
         // silent success here would tell the user every retired credential is gone.

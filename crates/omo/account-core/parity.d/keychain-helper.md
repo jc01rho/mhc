@@ -38,7 +38,7 @@ snake_case and its item order.
 ## Divergences kept
 
 Four safety additions go beyond upstream. Each one closes a way the same code could serve or hide the wrong
-credential, and each is pinned by a test:
+credential, and each is pinned by a test in `tests/keychain_runtime.rs` or `tests/keychain_recovery.rs`:
 
 - **A cached approval is bound to its item.** Upstream keys the cached `approve` answer on `cdat`/`mdat` only, so two
   items created and modified in the same second are indistinguishable and a read of the second item is served the
@@ -47,7 +47,8 @@ credential, and each is pinned by a test:
   a caller cannot tell "nothing to clean up" from "an old credential is still there". `RecoveryOutcome::uncleared`
   names each surviving copy, and the session notices it.
 - **`after_own_write` stops waiting on a future stamp.** Upstream loops until the clock passes the written `mdat`,
-  holding the session lock for the whole skew. Past five seconds the entry is dropped instead.
+  holding the session lock for the whole skew. Past five seconds, or once the wait itself would pass five seconds,
+  the entry is dropped instead.
 - **`ItemAttributes` is Unix epoch seconds.** A helper reporting CFAbsoluteTime (~9.78e8 s earlier) would make the
   same-second write defence always true and silently disable it, so the attribute fields say which clock they use and
   the defence is pinned at real epoch magnitudes as well as at small numbers.

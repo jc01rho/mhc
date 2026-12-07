@@ -3,6 +3,7 @@
 //! process, and one signature verdict per unchanged file identity.
 
 const ACCOUNT: &str = "account";
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -63,6 +64,7 @@ fn approved(value: &str, cdat: f64, mdat: f64) -> ApprovalAnswer {
 
 fn entry() -> ApprovalEntry {
     ApprovalEntry {
+        item: ACCOUNT.to_string(),
         value: "v".to_string(),
         cdat: 100.0,
         mdat: 200.0,
@@ -133,7 +135,7 @@ fn concurrent_callers_never_open_a_second_dialog() {
 #[test]
 fn a_cached_answer_never_serves_a_different_item_with_equal_attributes() {
     // Two items created and modified in the same second are indistinguishable by attributes alone, so the cached
-    // answer is also bound to the item it was read from.
+    // answer is also bound to the item it was read from. One cache holds them, as the process-wide cache does.
     let cache = create_approval_cache_with(Box::new(FakeClock::new(1_000.0)));
     cache
         .approve::<_, String>(ACCOUNT, || Ok(approved("token", 10.0, 20.0)))
@@ -142,13 +144,48 @@ fn a_cached_answer_never_serves_a_different_item_with_equal_attributes() {
         cache.consume(ACCOUNT, &attributes(10.0, 20.0)),
         Some("token".to_string())
     );
-
-    let cache = create_approval_cache_with(Box::new(FakeClock::new(1_000.0)));
-    cache
-        .approve::<_, String>(ACCOUNT, || Ok(approved("token", 10.0, 20.0)))
-        .expect("an approval is an answer");
     assert_eq!(
         cache.consume("another-account", &attributes(10.0, 20.0)),
+        None
+    );
+    // Reading under the wrong name also drops the entry, so the right name cannot revive it afterwards.
+    assert_eq!(cache.consume(ACCOUNT, &attributes(10.0, 20.0)), None);
+}
+
+#[test]
+fn a_write_stamped_far_in_the_future_drops_the_entry_instead_of_holding_the_lock() {
+    let clock = FakeClock::new(1_000.0);
+    let cache = create_approval_cache_with(Box::new(clock.clone()));
+    cache
+        .approve::<_, String>(ACCOUNT, || Ok(approved("old", 10.0, 20.0)))
+        .expect("an approval is an answer");
+    // Ten seconds ahead is past the ceiling, so the wait ends at once and the entry is dropped.
+    cache.after_own_write(ACCOUNT, "refreshed", || Some(attributes(10.0, 1_010.0)));
+    assert_eq!(clock.slept(), 0, "the ceiling stopped the wait");
+    assert_eq!(cache.consume(ACCOUNT, &attributes(10.0, 1_010.0)), None);
+}
+
+#[test]
+fn the_same_second_defence_holds_at_real_epoch_magnitudes() {
+    // A real reply carries epoch seconds (~1.76e9); the defence must still reject a write in the read's second.
+    let cache = create_approval_cache_with(Box::new(FakeClock::new(1_760_000_124.5)));
+    cache
+        .approve::<_, String>(ACCOUNT, || {
+            Ok(approved("token", 1_760_000_000.0, 1_760_000_123.0))
+        })
+        .expect("an approval is an answer");
+    assert_eq!(
+        cache.consume(ACCOUNT, &attributes(1_760_000_000.0, 1_760_000_123.0)),
+        Some("token".to_string())
+    );
+    let cache = create_approval_cache_with(Box::new(FakeClock::new(1_760_000_124.5)));
+    cache
+        .approve::<_, String>(ACCOUNT, || {
+            Ok(approved("token", 1_760_000_000.0, 1_760_000_123.0))
+        })
+        .expect("an approval is an answer");
+    assert_eq!(
+        cache.consume(ACCOUNT, &attributes(1_760_000_000.0, 1_760_000_124.0)),
         None
     );
 }
