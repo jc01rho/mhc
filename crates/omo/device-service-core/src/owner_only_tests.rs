@@ -105,18 +105,18 @@ fn windows_readback_requires_exact_order_and_no_extra_ace() {
         },
     ];
     let valid = json!({
-        "sid": "S-1-5-21-1000",
+        "sid": "S-1-5-21-1000-500",
         "account": "HOST\\user",
         "token": "O:LA",
         "entries": [
             { "index": 0, "sddl": "O:LAD:PAI(A;OICI;FA;;;LA)" },
-            { "index": 1, "sddl": "O:S-1-5-21-1000D:PAI(A;;FA;;;S-1-5-21-1000)" }
+            { "index": 1, "sddl": "O:S-1-5-21-1000-500D:PAI(A;;FA;;;S-1-5-21-1000-500)" }
         ]
     });
     assert_eq!(
         verify_windows_result(&entries, &valid).expect("verified identity"),
         OwnerOnlyVerified::Windows {
-            sid: "S-1-5-21-1000".into(),
+            sid: "S-1-5-21-1000-500".into(),
             account: "HOST\\user".into(),
         }
     );
@@ -129,4 +129,91 @@ fn windows_readback_requires_exact_order_and_no_extra_ace() {
     let mut missing = valid;
     missing["entries"].as_array_mut().expect("rows").pop();
     assert!(verify_windows_result(&entries, &missing).is_err());
+}
+
+#[test]
+fn windows_readback_rejects_an_unrelated_owner_or_broad_alias() {
+    let entries = [OwnerOnlyEntry {
+        path: Path::new("file"),
+        kind: EntryKind::File,
+    }];
+    let valid = json!({
+        "sid": "S-1-5-21-1000-500",
+        "account": "HOST\\user",
+        "token": "O:LA",
+        "entries": [{ "index": 0, "sddl": "O:LAD:PAI(A;;FA;;;LA)" }]
+    });
+    for bad in [
+        json!("O:S-1-5-21-999D:PAI(A;;FA;;;LA)"),
+        json!("O:LAD:PAI(A;OICI;FA;;;LA)"),
+        json!("O:LAD:AI(A;;FA;;;LA)"),
+    ] {
+        let mut output = valid.clone();
+        output["entries"][0]["sddl"] = bad;
+        assert!(verify_windows_result(&entries, &output).is_err());
+    }
+    let mut mixed = valid.clone();
+    mixed["entries"][0]["sddl"] = json!("O:S-1-5-21-1000-500D:PAI(A;;FA;;;LA)");
+    assert!(verify_windows_result(&entries, &mixed).is_ok());
+    let mut invalid_sid = valid.clone();
+    invalid_sid["sid"] = json!("not-a-sid");
+    assert!(verify_windows_result(&entries, &invalid_sid).is_err());
+    let mut broad = valid;
+    broad["token"] = json!("O:WD");
+    broad["entries"][0]["sddl"] = json!("O:WDD:PAI(A;;FA;;;WD)");
+    assert!(verify_windows_result(&entries, &broad).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_owner_only_rejects_wrong_kind_and_junction_without_changing_target() {
+    let home = tempfile::tempdir().expect("temporary directory");
+    let target = home.path().join("target");
+    let junction = home.path().join("junction");
+    std::fs::create_dir(&target).expect("target directory");
+    let child = target.join("child");
+    std::fs::write(&child, b"secret").expect("target file");
+    let created = std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&target)
+        .output()
+        .expect("create junction");
+    assert!(created.status.success(), "create junction");
+    let acl = |path: &Path| {
+        let output = std::process::Command::new("icacls.exe")
+            .arg(path)
+            .output()
+            .expect("read target ACL");
+        assert!(output.status.success(), "read target ACL");
+        output.stdout
+    };
+    let before = acl(&target);
+    let child_before = acl(&child);
+    assert!(
+        super::protect_owner_only(&[OwnerOnlyEntry {
+            path: &junction,
+            kind: EntryKind::Dir,
+        }])
+        .is_err()
+    );
+    assert_eq!(acl(&target), before);
+    let through_junction = junction.join("child");
+    assert!(
+        super::protect_owner_only(&[OwnerOnlyEntry {
+            path: &through_junction,
+            kind: EntryKind::File,
+        }])
+        .is_err()
+    );
+    assert_eq!(acl(&target), before);
+    assert_eq!(acl(&child), child_before);
+    assert!(
+        super::protect_owner_only(&[OwnerOnlyEntry {
+            path: &target,
+            kind: EntryKind::File,
+        }])
+        .is_err()
+    );
+    assert_eq!(acl(&target), before);
 }

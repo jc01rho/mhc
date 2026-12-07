@@ -6,7 +6,7 @@
 
 | 원본 경로 | 판정 | 근거와 남은 차이 |
 |---|---|---|
-| `src/owner-only.ts` | ported | `crates/omo/device-service-core/src/owner_only.rs`; POSIX 소유자·권한 확인과 Windows PowerShell 일괄 보호·읽기 검증. 소비자: account-core 트랙. |
+| `src/owner-only.ts` | ported | `crates/omo/device-service-core/src/owner_only.rs`; POSIX 소유자·권한 확인과 Windows PowerShell 일괄 보호·읽기 검증. Windows는 재분석 지점·종류 불일치와 현재 사용자 또는 기본 Administrators 외 소유자를 거부한다. 소비자: account-core 트랙. |
 | `src/release/owner-only-sddl.ts` | ported | `crates/omo/device-service-core/src/owner_only.rs`; 디렉터리와 파일의 보호된 단일 ACE를 생성하고 검증한다. |
 | `src/release/windows-dacl.ts` | ported | `crates/omo/device-service-core/src/owner_only.rs`; 입력 순서와 정확한 소유자·DACL을 확인하며 실패 시 거부한다. 실제 Windows 실행 검증은 별도 확인이 필요하다. |
 | `src/release/windows-dacl-ffi.ts` | n/a | Bun 전용 FFI 구현이며 네이티브 Rust는 동일한 안전 계약의 PowerShell 경로를 사용한다. 프로세스 내 고속 경로는 제공하지 않는다. |

@@ -82,9 +82,13 @@ fn verify_windows_result(
         .get("token")
         .and_then(serde_json::Value::as_str)
         .and_then(|token| token.trim().strip_prefix("O:"))
-        .filter(|token| {
-            *token == sid
-                || (token.len() == 2 && token.bytes().all(|byte| byte.is_ascii_uppercase()))
+        .filter(|token| match *token {
+            token if token == sid => true,
+            "LA" => sid.starts_with("S-1-5-21-") && sid.ends_with("-500"),
+            "SY" => sid == "S-1-5-18",
+            "LS" => sid == "S-1-5-19",
+            "NS" => sid == "S-1-5-20",
+            _ => false,
         });
     let rows = value
         .get("entries")
@@ -131,6 +135,7 @@ fn verify_windows_result(
 #[cfg(windows)]
 mod windows {
     use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
     use std::process::Command;
 
     use serde_json::json;
@@ -154,19 +159,39 @@ Import-Module -Name $managementManifest -ErrorAction Stop
 $reader.SecurityMask = 5
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
+$icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+function Read-Descriptor([string]$path) {
+  $raw = $reader.GetSecurityDescriptor($path, 1, 2)
+  $bytes = [byte[]]($raw | ForEach-Object { $_ -band 255 })
+  return [System.Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+}
+function Check-Entry($entry) {
+  $item = Get-Item -LiteralPath $entry.path -Force
+  $part = $item
+  while ($null -ne $part) {
+    if (($part.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'reparse point' }
+    if ($part -is [IO.DirectoryInfo]) { $part = $part.Parent }
+    elseif ($part -is [IO.FileInfo]) { $part = $part.Directory }
+    else { throw 'invalid entry type' }
+  }
+  if (($entry.kind -eq 'dir') -ne [bool]$item.PSIsContainer) { throw 'entry kind mismatch' }
+  return $item
+}
 $read = @()
 $entries = ConvertFrom-Json -InputObject $env:LA_ENTRIES
 foreach ($entry in $entries) {
   $sddl = $entry.sddl.Replace('%SID%', $sid)
-  $ownerSet = & { $ErrorActionPreference = 'Continue'; & icacls.exe $entry.path /setowner "*$sid" 2>&1 | ForEach-Object { "$_" } }
+  $item = Check-Entry $entry
+  $before = Read-Descriptor $entry.path
+  $previousSid = $before.Owner.Value
+  if ($previousSid -ne $sid -and $previousSid -ne 'S-1-5-32-544') { throw 'entry owner mismatch' }
+  $ownerSet = & { $ErrorActionPreference = 'Continue'; & $icacls $entry.path /setowner "*$sid" 2>&1 | ForEach-Object { "$_" } }
   if ($LASTEXITCODE -ne 0) { throw "setowner failed: $ownerSet" }
-  $item = Get-Item -LiteralPath $entry.path -Force
   $security = $item.GetAccessControl('Access')
   $security.SetSecurityDescriptorSddlForm($sddl, 'Access')
   $item.SetAccessControl($security)
-  $raw = $reader.GetSecurityDescriptor($entry.path, 1, 2)
-  $bytes = [byte[]]($raw | ForEach-Object { $_ -band 255 })
-  $descriptor = [System.Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+  $null = Check-Entry $entry
+  $descriptor = Read-Descriptor $entry.path
   $read += [pscustomobject]@{ index = [int]$entry.index; sddl = $descriptor.GetSddlForm('Owner,Access') }
 }
 $token = (New-Object System.Security.AccessControl.RawSecurityDescriptor("O:$sid")).GetSddlForm('Owner')
@@ -184,9 +209,9 @@ $token = (New-Object System.Security.AccessControl.RawSecurityDescriptor("O:$sid
                     .path
                     .to_str()
                     .ok_or_else(|| insecure("path is not Unicode"))?;
-                let flags = match entry.kind {
-                    EntryKind::Dir => "OICI",
-                    EntryKind::File => "",
+                let (kind, flags) = match entry.kind {
+                    EntryKind::Dir => ("dir", "OICI"),
+                    EntryKind::File => ("file", ""),
                     EntryKind::Socket => {
                         return Err(insecure(
                             "owner-only protection requires files or directories",
@@ -196,11 +221,21 @@ $token = (New-Object System.Security.AccessControl.RawSecurityDescriptor("O:$sid
                 Ok(json!({
                     "index": index,
                     "path": path,
+                    "kind": kind,
                     "sddl": format!("O:%SID%D:PAI(A;{flags};FA;;;%SID%)"),
                 }))
             })
             .collect::<Result<Vec<_>, LocalApiError>>()?;
-        let output = Command::new("powershell.exe")
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| insecure("the system directory is unavailable"))?;
+        let powershell = system_root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let output = Command::new(powershell)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
