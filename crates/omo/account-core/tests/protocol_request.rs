@@ -427,6 +427,44 @@ async fn a_call_carries_the_url_the_init_and_the_two_bounds_every_call_has() {
     assert_eq!(request.body, None);
 }
 
+#[tokio::test]
+async fn the_envelope_requires_every_field_the_schema_names_in_its_own_case() {
+    // A `retryable` renamed to `Retryable`, a missing `requestId` or a non-string `message` is not
+    // the envelope, so the reply is an invalid response rather than a refusal with a stray code.
+    let cases = [
+        r#"{"error":{"code":"rate_limited","message":"no","retryable":false}}"#,
+        r#"{"error":{"code":"rate_limited","message":"no","Retryable":false,"requestId":"r"}}"#,
+        r#"{"error":{"code":"rate_limited","message":7,"retryable":false,"requestId":"r"}}"#,
+        r#"{"error":{"code":"rate_limited","message":"no","retryable":"false","requestId":"r"}}"#,
+    ];
+    for body in cases {
+        let transport = FakeTransport::answering(reply(429, body));
+        let error = error_of(request_api(
+            &transport,
+            API,
+            "/v1/me",
+            &RequestInit::default(),
+        ))
+        .await;
+        assert!(
+            error.downcast_ref::<InvalidApiResponse>().is_some(),
+            "{body}: {error}"
+        );
+    }
+    // `detail` is optional, so its absence still reads as a refusal.
+    let bare =
+        r#"{"error":{"code":"rate_limited","message":"no","retryable":true,"requestId":"r"}}"#;
+    let transport = FakeTransport::answering(reply(429, bare));
+    let error = error_of(request_api(
+        &transport,
+        API,
+        "/v1/me",
+        &RequestInit::default(),
+    ))
+    .await;
+    assert!(error.downcast_ref::<ApiRefusal>().is_some(), "{error}");
+}
+
 #[test]
 fn a_request_init_from_a_json_request_is_the_post_the_credential_calls_send() {
     let init = RequestInit::from(json_request(&serde_json::json!({"a": 1})));

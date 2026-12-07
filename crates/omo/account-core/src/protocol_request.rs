@@ -10,7 +10,6 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::protocol::{
@@ -157,24 +156,33 @@ impl fmt::Display for InvalidApiResponse {
 
 impl std::error::Error for InvalidApiResponse {}
 
-#[derive(Debug, Deserialize)]
+/// `envelopeSchema` without a typed reader: every field the schema requires is checked on the
+/// `Value`, so the envelope's own text, flag and id never land in a struct that has to be kept
+/// alive only for serde to fill it.
 struct Envelope {
-    error: EnvelopeError,
+    code: String,
+    detail: Option<Value>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EnvelopeError {
-    /// required by the envelope as `nonempty`; the rest is read for the shape only, because the
-    /// service's own text can carry credentials.
-    code: String,
-    #[serde(rename = "message")]
-    _message: String,
-    _retryable: bool,
-    #[serde(rename = "requestId")]
-    _request_id: String,
-    #[serde(default)]
-    detail: Option<Value>,
+impl Envelope {
+    /// `envelopeSchema.safeParse`: an `error` object whose `code` is `nonempty`, `message` and
+    /// `requestId` strings and `retryable` a boolean. `detail` is `unknown` and optional.
+    fn parse(body: &Value) -> Option<Self> {
+        let error = body.get("error")?.as_object()?;
+        let code = error.get("code")?.as_str()?;
+        if code.is_empty() {
+            return None;
+        }
+        error.get("message")?.as_str()?;
+        if !error.get("retryable")?.is_boolean() {
+            return None;
+        }
+        error.get("requestId")?.as_str()?;
+        Some(Self {
+            code: code.to_string(),
+            detail: error.get("detail").cloned(),
+        })
+    }
 }
 
 /// `resourceOf`: the resource a path names, so a 404 can say what was not found.
@@ -192,23 +200,23 @@ fn refusal(
     status: u16,
     headers: &[(String, String)],
     path: &str,
-    error: &EnvelopeError,
+    envelope: &Envelope,
 ) -> ApiRefusal {
-    let detail = error.detail.as_ref();
+    let detail = envelope.detail.as_ref();
     let limit = detail
-        .filter(|_| error.code == "entitlement_required")
+        .filter(|_| envelope.code == "entitlement_required")
         .and_then(|value| parse_reply::<Limit>(value).ok());
     let machine_device = detail
-        .filter(|_| error.code == "machine_exists")
+        .filter(|_| envelope.code == "machine_exists")
         .and_then(|value| parse_reply::<MachineDevice>(value).ok());
-    let replace_mismatch = error.code == "invalid_grant"
+    let replace_mismatch = envelope.code == "invalid_grant"
         && detail.is_some_and(|value| parse_reply::<ReplaceMismatch>(value).is_ok());
     let retry_after = headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("retry-after"))
         .map(|(_, value)| value.clone());
     ApiRefusal::new(
-        &error.code,
+        &envelope.code,
         status,
         limit,
         retry_after,
@@ -217,8 +225,8 @@ fn refusal(
             replace_mismatch: Some(replace_mismatch),
             resource: resource_of(path),
             wire: Some(WireRefusal {
-                code: error.code.clone(),
-                detail: error.detail.clone(),
+                code: envelope.code.clone(),
+                detail: envelope.detail.clone(),
             }),
         },
     )
@@ -260,9 +268,7 @@ pub async fn request_api(
     if (200..300).contains(&response.status) {
         return Ok(body);
     }
-    let envelope = serde_json::from_value::<Envelope>(body)
-        .ok()
-        .filter(|envelope| !envelope.error.code.is_empty());
+    let envelope = Envelope::parse(&body);
     let Some(envelope) = envelope else {
         return Err(Box::new(InvalidApiResponse {
             status: response.status,
@@ -272,6 +278,6 @@ pub async fn request_api(
         response.status,
         &response.headers,
         path,
-        &envelope.error,
+        &envelope,
     )))
 }
