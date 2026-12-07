@@ -135,11 +135,23 @@ pub struct FactFile {
     pub trailing: Vec<String>,
     line_positions: Vec<usize>,
     missing_final_newline: bool,
+    /// Every line ended in `\r\n`; `render` writes them back that way.
+    crlf: bool,
 }
 
 impl FactFile {
-    /// Parse a whole facts block.
+    /// Parse a whole facts block. `\r\n` line endings are read as `\n`; a file that uses them
+    /// throughout is rendered back with them (a file that mixes both renders with `\n`).
     pub fn parse(source: &str) -> Self {
+        let crlf = source.contains("\r\n")
+            && source.matches('\n').count() == source.matches("\r\n").count();
+        let normalized;
+        let source = if source.contains("\r\n") {
+            normalized = source.replace("\r\n", "\n");
+            normalized.as_str()
+        } else {
+            source
+        };
         let (fields, body) = split_frontmatter(source);
         let mut facts = Vec::new();
         let mut trailing = Vec::new();
@@ -178,6 +190,7 @@ impl FactFile {
             trailing,
             line_positions,
             missing_final_newline: !body.is_empty() && !body.ends_with('\n'),
+            crlf,
         }
     }
 
@@ -199,7 +212,9 @@ impl FactFile {
             .position(|existing| existing.date < fact.date)
             .unwrap_or(self.facts.len());
         for index in &mut self.line_positions {
-            if *index > position || (*index == position && position == self.facts.len()) {
+            if *index > position
+                || (position > 0 && *index == position && position == self.facts.len())
+            {
                 *index += 1;
             }
         }
@@ -229,6 +244,9 @@ impl FactFile {
         }
         if self.missing_final_newline && out.ends_with('\n') {
             out.pop();
+        }
+        if self.crlf {
+            out = out.replace('\n', "\r\n");
         }
         out
     }
@@ -586,6 +604,42 @@ description: Observations - Indosaram
         assert_eq!(
             file.render(),
             "# Notes\n\n- [2026-10-18] First\n~~~~md\n~~~\n- [2026-10-12] Example\n~~~~\n- [2026-10-12] Inserted\n- [2026-10-06] Second\nEnd"
+        );
+    }
+
+    #[test]
+    fn crlf_files_parse_without_carriage_returns_and_round_trip() {
+        let source = FACTS.replace('\n', "\r\n");
+        let mut file = FactFile::parse(&source);
+        assert_eq!(file.facts, FactFile::parse(FACTS).facts);
+        assert!(file.facts.iter().all(|fact| !fact.text.contains('\r')));
+        assert_eq!(file.description, FactFile::parse(FACTS).description);
+        assert_eq!(file.render(), source);
+
+        file.insert(Fact {
+            date: "2026-10-25".to_owned(),
+            text: "Newest.".to_owned(),
+            source: None,
+        });
+        let rendered = file.render();
+        assert!(rendered.contains("- [2026-10-25] Newest.\r\n"));
+        assert_eq!(
+            rendered.matches('\n').count(),
+            rendered.matches("\r\n").count()
+        );
+    }
+
+    #[test]
+    fn the_first_fact_goes_below_the_prose_of_a_file_without_facts() {
+        let mut file = FactFile::parse("# Notes\n\nSome prose\n");
+        file.insert(Fact {
+            date: "2026-10-12".to_owned(),
+            text: "First".to_owned(),
+            source: None,
+        });
+        assert_eq!(
+            file.render(),
+            "# Notes\n\nSome prose\n- [2026-10-12] First\n"
         );
     }
 

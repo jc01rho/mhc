@@ -912,6 +912,30 @@ async fn another_scheduler_observes_fresh_state_without_controlling_the_run() {
 }
 
 #[tokio::test]
+async fn observing_a_settled_run_leaves_it_claimable_for_another_scheduler() {
+    let mut h = harness();
+    let run = failed_run(&mut h).await;
+    // The owner stops driving and releases the run's exclusive lock.
+    h.scheduler.shutdown();
+    let observer = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    let retrier = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+
+    assert_eq!(
+        observer
+            .snapshot(&h.caller, Some(&run))
+            .expect("observer reads the settled run")
+            .status,
+        RunStatus::Failed
+    );
+    let (_, retried) = retrier
+        .retry(&h.caller, Some(&run), None, None)
+        .expect("another scheduler can still claim and retry the settled run");
+    assert_eq!(retried, ["a", "b"]);
+    let again = h.next_start().await;
+    assert_eq!((again.node.as_str(), again.attempt), ("a", 2));
+}
+
+#[tokio::test]
 async fn result_storage_failure_fails_the_node_and_run() {
     let mut h = harness();
     let run = h

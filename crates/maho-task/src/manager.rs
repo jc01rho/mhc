@@ -330,9 +330,17 @@ impl TaskManager {
             system.push_str("\n\n");
             system.push_str(append);
         }
+        // The id is reserved by an empty record file; a failed start must not leave it behind.
+        let release = |id: &str| {
+            for path in [state.record_path(id), state.prompt_path(id)] {
+                let _ = std::fs::remove_file(path);
+            }
+        };
         if !system.trim().is_empty() {
-            std::fs::write(state.prompt_path(&id), system.trim())
-                .map_err(|error| format!("cannot write the task prompt: {error}"))?;
+            std::fs::write(state.prompt_path(&id), system.trim()).map_err(|error| {
+                release(&id);
+                format!("cannot write the task prompt: {error}")
+            })?;
         }
         let mut exclude = request.agent.disallowed_tools.clone();
         for tool in &request.choice.disabled_tools {
@@ -379,9 +387,10 @@ impl TaskManager {
             dropped_providers: Vec::new(),
             pid_started_at_ms: None,
         };
-        state
-            .save(&record)
-            .map_err(|error| format!("cannot save the task record: {error}"))?;
+        state.save(&record).map_err(|error| {
+            release(&id);
+            format!("cannot save the task record: {error}")
+        })?;
         let prompt = compose_prompt(request.context.as_deref(), &request.task);
         self.launch(record.clone(), prompt, request.choice.fallback.clone());
         Ok(record)

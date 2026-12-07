@@ -134,17 +134,29 @@ impl WorkflowScheduler {
         caller: &Caller,
         run_id: Option<&str>,
     ) -> Result<Arc<LiveRun>, WorkflowError> {
-        let live = self.observe(caller, run_id)?;
+        let live = self.resolve(caller, run_id, true)?;
         if !live.driven.load(Ordering::SeqCst) {
             return Err(foreign_run());
         }
         Ok(live)
     }
 
+    /// Read-only view of a run: a settled run is loaded without taking its exclusive lock.
     fn observe(
         self: &Arc<Self>,
         caller: &Caller,
         run_id: Option<&str>,
+    ) -> Result<Arc<LiveRun>, WorkflowError> {
+        self.resolve(caller, run_id, false)
+    }
+
+    /// `claim_settled` is true only for operations that change the run (retry, amend, ...): a
+    /// settled run is claimed, and so locked for every other scheduler, only for them.
+    fn resolve(
+        self: &Arc<Self>,
+        caller: &Caller,
+        run_id: Option<&str>,
+        claim_settled: bool,
     ) -> Result<Arc<LiveRun>, WorkflowError> {
         let run_id = run_id
             .map(str::trim)
@@ -160,7 +172,7 @@ impl WorkflowScheduler {
                         format!("run {run_id} belongs to another session"),
                     ));
                 }
-                if self.is_stopped() {
+                if self.is_stopped() || (run.status.is_terminal() && !claim_settled) {
                     Self::loaded_run(run, false, None)
                 } else {
                     match self.claim(run_id, &caller.session_id, true) {
@@ -546,19 +558,23 @@ impl WorkflowScheduler {
         let message = message
             .filter(|m| !m.trim().is_empty())
             .ok_or_else(|| WorkflowError::new("invalid_arguments", "send needs `message`"))?;
-        let run = owned_run(&live)?;
-        let node = run
-            .nodes
-            .get(node_id)
-            .ok_or_else(|| node_missing(node_id))?;
-        let task = node.task_id.as_deref().ok_or_else(|| {
-            WorkflowError::new(
-                "node_has_no_task",
-                format!("node \"{node_id}\" has not started a child task"),
-            )
-            .with_nodes(vec![node_id.to_owned()])
-        })?;
-        match self.executor.send(task, message) {
+        // The run mutex is released before the executor and the journal are called.
+        let (task, run_id) = {
+            let run = owned_run(&live)?;
+            let node = run
+                .nodes
+                .get(node_id)
+                .ok_or_else(|| node_missing(node_id))?;
+            let task = node.task_id.clone().ok_or_else(|| {
+                WorkflowError::new(
+                    "node_has_no_task",
+                    format!("node \"{node_id}\" has not started a child task"),
+                )
+                .with_nodes(vec![node_id.to_owned()])
+            })?;
+            (task, run.run_id.clone())
+        };
+        match self.executor.send(&task, message) {
             SendOutcome::NotContinuable => Err(WorkflowError::new(
                 "node_not_continuable",
                 format!("the child of node \"{node_id}\" cannot take a message"),
@@ -566,7 +582,7 @@ impl WorkflowScheduler {
             .with_nodes(vec![node_id.to_owned()])),
             outcome => {
                 self.journal(
-                    &run.run_id,
+                    &run_id,
                     "node_message",
                     Some(node_id),
                     json!({"bytes": message.len()}),

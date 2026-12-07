@@ -63,7 +63,7 @@ impl Banks {
             path = path.join("banks").join(name);
         }
         path.push(DB_FILENAME);
-        reject_symlinks(&path)?;
+        reject_symlinks(&self.data_dir, &path)?;
         Ok(path)
     }
 
@@ -71,7 +71,7 @@ impl Banks {
     pub fn list(&self) -> Vec<String> {
         let mut banks = vec![DEFAULT_BANK.to_owned()];
         let dir = self.data_dir.join("banks");
-        if reject_symlinks(&dir).is_ok()
+        if reject_symlinks(&self.data_dir, &dir).is_ok()
             && let Ok(entries) = std::fs::read_dir(dir)
         {
             for entry in entries.flatten() {
@@ -89,16 +89,25 @@ impl Banks {
     }
 }
 
-fn reject_symlinks(path: &Path) -> Result<(), String> {
-    let mut prefix = PathBuf::new();
-    for component in path.components() {
+/// Rejects a symlink in any component of `path` below `root`. `root` itself and its ancestors
+/// are the caller's configured location (`/var` -> `/private/var`, linked homes) and are not
+/// inspected; the walk stops at the first component that does not exist yet.
+fn reject_symlinks(root: &Path, path: &Path) -> Result<(), String> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        format!(
+            "memory bank path escapes its data directory: {}",
+            path.display()
+        )
+    })?;
+    let mut prefix = root.to_path_buf();
+    for component in relative.components() {
         prefix.push(component);
         match std::fs::symlink_metadata(&prefix) {
             Ok(metadata) if metadata.is_symlink() => {
                 return Err(format!("symlink in memory bank path: {}", prefix.display()));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(format!("{}: {error}", prefix.display())),
         }
     }
@@ -255,6 +264,29 @@ mod tests {
         let banks = Banks::new(redirected);
         assert!(banks.db_path("normal").is_err());
         assert_eq!(banks.list(), ["default"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_dir_behind_a_symlinked_ancestor_is_accepted() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real = temp.path().join("real");
+        std::fs::create_dir_all(real.join("data/banks/normal")).expect("normal bank");
+        symlink(&real, temp.path().join("home")).expect("linked ancestor");
+
+        // Neither the raw tempdir nor a data dir reached through a symlinked ancestor is
+        // canonicalized, and neither may be rejected.
+        for data_dir in [real.join("data"), temp.path().join("home/data")] {
+            let banks = Banks::new(&data_dir);
+            assert_eq!(
+                banks.db_path("normal").expect("normal path"),
+                data_dir.join("banks/normal/mnemopi.db")
+            );
+            assert!(banks.db_path("default").is_ok());
+            assert_eq!(banks.list(), ["default", "normal"]);
+        }
     }
 
     #[test]
