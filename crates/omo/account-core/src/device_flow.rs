@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use chrono::DateTime;
+use futures::FutureExt;
 use futures::future::{BoxFuture, Either, select};
 use serde_json::{Value, json};
 use url::Url;
@@ -341,7 +342,7 @@ async fn pause(
         // whole code lifetime, and the default path already ends at once.
         (Some(sleep), Some(signal)) => {
             let sleeping = sleep(ms);
-            let aborted = abort_on(signal.clone());
+            let aborted = abort_on(signal.clone()).boxed();
             match select(sleeping, aborted).await {
                 Either::Left((result, _)) => result,
                 Either::Right((result, _)) => result,
@@ -358,6 +359,6 @@ async fn abort_on(signal: AbortSignal) -> Result<(), LoginError> {
     let registration = signal.on_abort(move || first.settle(()));
     let _registration = registration;
     throw_if_aborted(Some(&signal))?;
-    receiver.await.unwrap_or(());
+    let _ = receiver.await;
     Err(aborted())
 }
