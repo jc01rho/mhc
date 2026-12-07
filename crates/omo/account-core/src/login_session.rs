@@ -160,8 +160,9 @@ pub trait LoginSession {
     /// `session.request`: a call that the session's signal cancels.
     async fn request(&self, path: &str, call: &ApiCall) -> Result<Value, LoginError>;
 
-    /// `session.exchange`: the call that turns an approval into a granted device. Once sent it is not cancelled, so
-    /// its grant is never lost.
+    /// `session.exchange`: the call that turns an approval into a granted device. A sign-in that is cancelled stops
+    /// before this call, so a grant the service has already issued is not dropped after the request went out; the
+    /// session must not abandon a request it has sent.
     async fn exchange(&self, path: &str, call: &ApiCall) -> Result<Value, LoginError>;
 
     /// `session.save`: stores the credential of a sign-in the service granted.

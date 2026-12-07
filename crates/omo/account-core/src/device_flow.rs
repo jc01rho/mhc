@@ -6,14 +6,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use chrono::DateTime;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Either, select};
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::device_keys::{DeviceKeys, generate_device_keys};
 use crate::login_session::{
-    AbortSignal, ApiCall, ChooseDevice, LoginError, LoginSession, MACHINE_EXISTS, abortable_sleep,
-    credentials_of, invalid_response, system_now_ms, throw_if_aborted,
+    AbortSignal, ApiCall, ChooseDevice, First, LoginError, LoginSession, MACHINE_EXISTS,
+    abortable_sleep, aborted, credentials_of, invalid_response, system_now_ms, throw_if_aborted,
 };
 use crate::protocol::{
     ApiRefusal, DeviceCode, DeviceTokenGrant, MachineDevice, Platform, SignInError, json_request,
@@ -336,8 +336,28 @@ async fn pause(
     ms: i64,
 ) -> Result<(), LoginError> {
     let ms = u64::try_from(ms).unwrap_or(0);
-    match &options.sleep {
-        Some(sleep) => sleep(ms).await,
-        None => abortable_sleep(ms, signal.cloned()).await,
+    match (&options.sleep, signal) {
+        // An injected sleep still has to end on an abort: waiting it out would delay the cancel by up to the
+        // whole code lifetime, and the default path already ends at once.
+        (Some(sleep), Some(signal)) => {
+            let sleeping = sleep(ms);
+            let aborted = abort_on(signal.clone());
+            match select(sleeping, aborted).await {
+                Either::Left((result, _)) => result,
+                Either::Right((result, _)) => result,
+            }
+        }
+        (Some(sleep), None) => sleep(ms).await,
+        (None, _) => abortable_sleep(ms, signal.cloned()).await,
     }
+}
+
+/// Resolves as soon as the signal is raised, so a wait can be raced against it.
+async fn abort_on(signal: AbortSignal) -> Result<(), LoginError> {
+    let (first, receiver) = First::<()>::new();
+    let registration = signal.on_abort(move || first.settle(()));
+    let _registration = registration;
+    throw_if_aborted(Some(&signal))?;
+    receiver.await.unwrap_or(());
+    Err(aborted())
 }
