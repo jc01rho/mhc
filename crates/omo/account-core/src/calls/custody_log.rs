@@ -360,9 +360,14 @@ impl CustodyLog {
 
     pub fn begin(&self, capability: CustodyCapability) -> CustodyOperation {
         self.recover();
-        let operation_id = random_id().unwrap_or_default();
+        let (Ok(operation_id), Ok(record_id)) = (random_id(), random_id()) else {
+            return CustodyOperation {
+                recorded: false,
+                end: Box::new(|_, _| Ok(false)),
+            };
+        };
         let record = CustodyRecord {
-            id: random_id().unwrap_or_default(),
+            id: record_id,
             at: timestamp((self.now)()),
             operation_id: operation_id.clone(),
             principal: self.principal.as_ref().clone(),
@@ -397,8 +402,11 @@ impl CustodyLog {
     /// A call refused before it ran: one terminal `refused` record carrying the refusal's code.
     pub fn refused(&self, capability: CustodyCapability, code: &str) -> bool {
         self.recover();
+        let Ok(operation_id) = random_id() else {
+            return false;
+        };
         let Ok(record) = CustodyRecord::terminal(
-            random_id().unwrap_or_default(),
+            operation_id,
             &self.principal,
             capability,
             (self.now)(),
@@ -413,15 +421,30 @@ impl CustodyLog {
 
 /// This process's own custody log, its principal the OS user running the command.
 pub fn process_custody_log(home: &str) -> CustodyLog {
-    let id = std::env::var("UID").unwrap_or_else(|_| std::process::id().to_string());
+    use std::io::IsTerminal;
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     CustodyLogBuilder::new(
         home,
         CustodyPrincipal {
-            kind: PrincipalKind::Script,
-            id,
+            kind: if interactive {
+                PrincipalKind::Person
+            } else {
+                PrincipalKind::Script
+            },
+            id: os_user_id(),
         },
     )
     .build()
+}
+
+#[cfg(unix)]
+fn os_user_id() -> String {
+    nix::unistd::getuid().as_raw().to_string()
+}
+
+#[cfg(not(unix))]
+fn os_user_id() -> String {
+    std::process::id().to_string()
 }
 
 /// A custody-bearing call's value, marked when its record could not be written.
