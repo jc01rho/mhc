@@ -232,6 +232,9 @@ impl<T> First<T> {
 pub(crate) struct Gate {
     opened: Mutex<bool>,
     wake: Condvar,
+    /// How many timer threads are inside the wait right now. A test that aborts a sleep has to know the
+    /// timer thread is already waiting, or it proves only that the listener settled before the wait began.
+    waiting: AtomicU64,
 }
 
 impl Gate {
@@ -242,12 +245,37 @@ impl Gate {
 
     /// Waits up to `timeout`; true when the time ran out before the gate opened.
     pub(crate) fn timed_out(&self, timeout: Duration) -> bool {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.wake.notify_all();
         let guard = lock(&self.opened);
         let (guard, result) = self
             .wake
             .wait_timeout_while(guard, timeout, |opened| !*opened)
             .unwrap_or_else(PoisonError::into_inner);
-        result.timed_out() && !*guard
+        drop(guard);
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        self.wake.notify_all();
+        result.timed_out() && !*lock(&self.opened)
+    }
+
+    /// True while a timer thread is inside the wait.
+    #[cfg(test)]
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) > 0
+    }
+
+    /// Blocks until `done` holds, or `limit` passes. A test that aborts a sleep has to see the timer thread
+    /// enter the wait and leave it again: an abort raised before the wait is settled by the listener and never
+    /// reaches the condvar, and a broken notify leaves the thread asleep for the whole sleep.
+    #[cfg(test)]
+    pub(crate) fn wait_until(&self, limit: Duration, done: impl Fn(&Self) -> bool) -> bool {
+        let guard = lock(&self.opened);
+        let (guard, result) = self
+            .wake
+            .wait_timeout_while(guard, limit, |_| !done(self))
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(guard);
+        done(self) && !result.timed_out()
     }
 }
 
@@ -256,8 +284,17 @@ pub(crate) fn abortable_sleep(
     ms: u64,
     signal: Option<AbortSignal>,
 ) -> BoxFuture<'static, Result<(), LoginError>> {
+    on_timer(ms, signal, Arc::new(Gate::default()))
+}
+
+/// The body of `abortable_sleep` with the timer latch passed in, so a test can watch the timer thread enter
+/// the wait before it aborts: a signal raised before that proves only that the listener ran first.
+fn on_timer(
+    ms: u64,
+    signal: Option<AbortSignal>,
+    gate: Arc<Gate>,
+) -> BoxFuture<'static, Result<(), LoginError>> {
     let (first, receiver) = First::<Result<(), LoginError>>::new();
-    let gate = Arc::new(Gate::default());
     let registration = signal.map(|signal| {
         let (first, gate) = (Arc::clone(&first), Arc::clone(&gate));
         signal.on_abort(move || {

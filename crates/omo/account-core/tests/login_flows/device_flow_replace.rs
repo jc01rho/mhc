@@ -201,3 +201,37 @@ fn a_service_without_replace_support_answers_machine_exists_again_and_is_named_a
     assert_eq!(run.offered.len(), 1);
     assert!(run.saved.is_empty());
 }
+
+#[test]
+fn an_agreed_replacement_starts_with_replace_and_never_asks_for_a_plain_code() {
+    let clock = Clock::new();
+    let code_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (recorded, counted) = (Arc::clone(&code_bodies), Arc::clone(&polls));
+    let api = FakeApi::start(move |request: &Request| {
+        if request.path.ends_with("/code") {
+            locked(&recorded).push(request.json());
+            return Response::json(200, &minted());
+        }
+        counted.fetch_add(1, Ordering::SeqCst);
+        Response::json(200, &grant_replacing("dev-earlier"))
+    });
+    let shown = Arc::new(AtomicUsize::new(0));
+    let displayed = Arc::clone(&shown);
+    let options = DeviceLoginOptions {
+        name: "Test CLI".to_string(),
+        show: Arc::new(move |_: &DisplayCode| {
+            displayed.fetch_add(1, Ordering::SeqCst);
+        }),
+        replacing: Some(earlier()),
+        ..device_options(&clock)
+    };
+    let (result, session) = run_device(&api, &options);
+    let result = result.expect("the agreed replacement");
+    assert_eq!(result.replaced_device_id.as_deref(), Some("dev-earlier"));
+    let mut replacing = plain_request();
+    replacing["replace"] = json!({ "deviceId": "dev-earlier" });
+    assert_eq!(locked(&code_bodies).clone(), vec![replacing]);
+    assert_eq!(shown.load(Ordering::SeqCst), 1);
+    assert_eq!(session.saved().len(), 1);
+}

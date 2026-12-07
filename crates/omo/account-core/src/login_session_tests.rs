@@ -85,12 +85,22 @@ fn a_finished_sleep_leaves_no_listener_on_the_signal() {
     assert!(block_on(abortable_sleep(1, Some(signal.clone()))).is_ok());
     assert!(lock(&signal.state.listeners).is_empty());
 }
-
+// The timer thread must be inside the wait and must leave it: aborting before the wait proves only that the
+// listener settled ahead of it, which a broken notify/predicate also passes.
 #[test]
-fn a_sleep_ends_as_soon_as_the_signal_is_aborted() {
+fn an_abort_wakes_a_timer_thread_that_is_already_waiting() {
     let signal = AbortSignal::new();
-    let sleeping = abortable_sleep(600_000, Some(signal.clone()));
+    let gate = Arc::new(Gate::default());
+    let sleeping = on_timer(600_000, Some(signal.clone()), Arc::clone(&gate));
+    assert!(
+        gate.wait_until(Duration::from_secs(10), Gate::is_waiting),
+        "the timer thread never entered the wait"
+    );
     signal.abort();
     let error = block_on(sleeping).expect_err("an aborted sleep");
     assert!(error.downcast_ref::<Aborted>().is_some());
+    assert!(
+        gate.wait_until(Duration::from_secs(10), |gate| !gate.is_waiting()),
+        "the timer thread stayed asleep after the abort"
+    );
 }
