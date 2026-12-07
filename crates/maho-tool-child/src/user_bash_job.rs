@@ -9,6 +9,7 @@
 //! the POSIX branch of it is reimplemented locally (`get_shell_config` below); this job is POSIX-only upstream too.
 use std::collections::HashMap;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use futures::future::FutureExt;
@@ -218,21 +219,6 @@ fn signal_number(_name: &str) -> i32 {
     0
 }
 
-/// `process.kill(-pid, "SIGKILL")`; the group may already have exited.
-#[cfg(unix)]
-fn kill_group(pid: u32) {
-    let Some(pid) = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    else {
-        return;
-    };
-    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-}
-
-#[cfg(not(unix))]
-fn kill_group(_pid: u32) {}
-
 /// Reads one output stream to its end, handing every chunk to `chunks` in arrival order, tagged with
 /// its stream. With `redact`, chunks pass through a per-stream `SecretOutputRedactor` and the pending
 /// tail is flushed at the end of the stream.
@@ -265,6 +251,24 @@ async fn forward_stream<R: AsyncRead + Unpin>(
         let tail = redactor.finish_stream();
         if !tail.is_empty() {
             let _ = chunks.send((tail.into_bytes(), name));
+        }
+    }
+}
+
+/// Waits for the armed sleep, or forever when the job has no timeout.
+async fn armed_sleep(sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
+    match sleep {
+        Some(sleep) => sleep.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+struct AbortTasksOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortTasksOnDrop {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
         }
     }
 }
@@ -313,6 +317,7 @@ async fn run_user_bash(
     .await
     // `launchOwnGroup` rejects with a raw error, which the entry labels `tool_child_job_failed`.
     .map_err(|error| ToolChildJobError::new("tool_child_job_failed", error.to_string()))?;
+    let mut owned_group = Some(launched.cancel_on_drop());
     if from_stdin && let Some(mut stdin) = launched.stdin.take() {
         let command = args.command.clone();
         tokio::spawn(async move {
@@ -359,30 +364,58 @@ async fn run_user_bash(
             failure
         })
     };
-    let pid = launched.pid;
-    let abort_watcher = {
-        let signal = job.signal.clone();
-        tokio::spawn(async move {
-            signal.cancelled().await;
-            kill_group(pid);
-        })
+    let mut task_aborts: Vec<_> = readers
+        .iter()
+        .map(tokio::task::JoinHandle::abort_handle)
+        .collect();
+    task_aborts.push(sender.abort_handle());
+    let _abort_tasks = AbortTasksOnDrop(task_aborts);
+    let mut kill_after: Option<Pin<Box<tokio::time::Sleep>>> =
+        args.timeout_seconds.map(|seconds| {
+            Box::pin(tokio::time::sleep(std::time::Duration::from_secs_f64(
+                seconds,
+            )))
+        });
+    let (outcome, interrupted) = tokio::select! {
+        biased;
+        outcome = launched.exited() => (outcome, false),
+        () = armed_sleep(&mut kill_after) => {
+            drop(owned_group.take());
+            (launched.exited().await, true)
+        }
+        () = job.signal.cancelled() => {
+            drop(owned_group.take());
+            (launched.exited().await, true)
+        }
     };
-    let timer = args.timeout_seconds.map(|seconds| {
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs_f64(seconds)).await;
-            kill_group(pid);
-        })
-    });
-    let outcome = launched.exited().await;
-    for reader in readers {
-        let _ = reader.await;
+    if let Some(mut group) = owned_group.take() {
+        group.disarm();
     }
-    let update_failure = sender.await.unwrap_or(None);
-    // The `finally`: the timer and the abort listener stop whatever the result.
-    if let Some(timer) = timer {
-        timer.abort();
-    }
-    abort_watcher.abort();
+    let drain = async {
+        for reader in readers {
+            let _ = reader.await;
+        }
+        sender.await.unwrap_or(None)
+    };
+    tokio::pin!(drain);
+    let drained = if interrupted {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            failure = &mut drain => Some(failure),
+            () = armed_sleep(&mut kill_after) => None,
+            () = job.signal.cancelled() => None,
+        }
+    };
+    let update_failure = match drained {
+        Some(failure) => failure,
+        None => match tokio::time::timeout(std::time::Duration::from_millis(250), &mut drain).await
+        {
+            Ok(failure) => failure,
+            Err(_) => None,
+        },
+    };
     if job.signal.is_aborted() {
         return Err(ToolChildJobError::new("user_bash_aborted", "aborted"));
     }
@@ -536,3 +569,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "user_bash_job_cancellation_tests.rs"]
+mod cancellation_tests;
