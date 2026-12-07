@@ -28,6 +28,7 @@ pub mod login_routes;
 pub mod login_session;
 pub mod loopback;
 mod loopback_server;
+pub mod machine_device;
 pub mod machine_digest;
 pub mod owned_refresh;
 pub mod protocol;
@@ -40,6 +41,8 @@ pub mod secret_service_lock;
 pub mod service_session;
 pub mod signed_out_marker;
 pub mod state_file_store;
+pub mod session;
+pub mod sync_pin_retire;
 pub mod terminal_text;
 
 pub use accounts_gate::{
