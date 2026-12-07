@@ -461,4 +461,87 @@ mod tests {
         );
         serve.await.unwrap();
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_refuses_a_pointer_whose_socket_answers_as_another_generation() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir().unwrap();
+        let socket_path = temp.path().join("host.sock");
+        let socket = socket_path.to_str().unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        let generation = generation_paths(&paths, "current");
+        std::fs::create_dir_all(&generation.dir).unwrap();
+        std::fs::write(&paths.pointer_file, r#"{"instance_id":"current"}"#).unwrap();
+
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "read value || :"])
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let start = read_process_start_time(pid).expect("child process identity");
+        let stdin = child.stdin.take().unwrap();
+        std::fs::write(
+            &generation.pid_file,
+            serde_json::json!({
+                "pid":pid,"processStartTime":start,"socket":socket,"generation":1
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let serve = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "{}\n",
+                        serde_json::json!({
+                            "id":request["id"],
+                            "type":"response",
+                            "success":true,
+                            "data":{"serverVersion":"test","instanceId":"other","capabilities":["generation_handoff"]}
+                        })
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let result = drain_host(
+            &paths,
+            DrainHostOptions {
+                socket: socket.into(),
+                instance_id: None,
+                wait_ms: None,
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result,
+            DrainHostResult::Refuse {
+                reason: "drain_unsupported"
+            }
+        );
+        drop(stdin);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            status.success(),
+            "the mismatched process must not be signalled"
+        );
+        serve.await.unwrap();
+    }
 }
