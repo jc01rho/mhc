@@ -41,6 +41,19 @@
       },
       "additionalProperties": false
     },
+    "session_wake": {
+      "type": "object",
+      "properties": {
+        "same_device": {
+          "type": "boolean"
+        },
+        "wake_limit": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "operator_alerts": {
       "type": "object",
       "properties": {
@@ -49,8 +62,7 @@
           "properties": {
             "threshold": {
               "type": "integer",
-              "minimum": 1,
-              "maximum": 9007199254740991.0
+              "exclusiveMinimum": 0
             },
             "realert_minutes": {
               "type": "number",
@@ -361,6 +373,12 @@
                 }
               ]
             }
+          },
+          "models_distribution": {
+            "enum": [
+              "sequential",
+              "round_robin"
+            ]
           },
           "reasoning": {
             "anyOf": [
@@ -702,6 +720,9 @@
           },
           "warn_unavailable": {
             "type": "boolean"
+          },
+          "allow_edits": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false
@@ -833,6 +854,12 @@
                 }
               ]
             }
+          },
+          "models_distribution": {
+            "enum": [
+              "sequential",
+              "round_robin"
+            ]
           },
           "reasoning": {
             "anyOf": [
@@ -1031,7 +1058,8 @@
           "enum": [
             "auto",
             "in-process",
-            "process"
+            "process",
+            "cloud"
           ],
           "default": "auto"
         },
@@ -1122,6 +1150,9 @@
         "resume_children": {
           "type": "boolean",
           "default": true
+        },
+        "parent_model_fallback": {
+          "type": "boolean"
         },
         "warnings": {
           "type": "object",
@@ -1250,6 +1281,48 @@
           "type": "integer",
           "exclusiveMinimum": 0,
           "default": 24000
+        },
+        "cloud": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "enum": [
+                "auto",
+                "always",
+                "off"
+              ]
+            },
+            "local_threshold": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "offload_isolated": {
+              "type": "boolean"
+            },
+            "fallback_to_local": {
+              "type": "boolean"
+            },
+            "sync_workspace": {
+              "type": "boolean"
+            },
+            "apply_patch": {
+              "type": "boolean"
+            },
+            "delete_on_release": {
+              "type": "boolean"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "ttl_seconds": {
+              "type": "integer",
+              "exclusiveMinimum": 0
+            },
+            "ferryx_cli": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
         }
       },
       "required": [],
@@ -2423,6 +2496,17 @@
       "required": [],
       "additionalProperties": false
     },
+    "device_service": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
     "computer": {
       "type": "object",
       "properties": {
@@ -2432,6 +2516,9 @@
         "display": {
           "type": "string",
           "minLength": 1
+        },
+        "showCursor": {
+          "type": "boolean"
         },
         "max_width": {
           "type": "integer",
@@ -2490,6 +2577,27 @@
         },
         "cua_adapter": {
           "type": "boolean"
+        },
+        "run_sandbox": {
+          "enum": [
+            "vm",
+            "quickjs"
+          ]
+        },
+        "intervention": {
+          "enum": [
+            "continue",
+            "pause"
+          ]
+        },
+        "macos_key_priming": {
+          "enum": [
+            "on",
+            "off"
+          ]
+        },
+        "trace": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -2506,7 +2614,6 @@
         "enabled_expansions": {
           "type": "array",
           "items": {
-            "type": "string",
             "enum": [
               "ultrawork",
               "team",
@@ -2518,7 +2625,6 @@
         "disabled_keywords": {
           "type": "array",
           "items": {
-            "type": "string",
             "enum": [
               "ultrawork",
               "team",
@@ -2526,6 +2632,15 @@
               "hyperplan-ultrawork"
             ]
           }
+        }
+      },
+      "additionalProperties": true
+    },
+    "github_cli_reminder": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -2543,7 +2658,6 @@
           "type": "boolean"
         }
       },
-      "required": [],
       "additionalProperties": false
     },
     "[opencode]": {
@@ -2589,6 +2703,19 @@
           },
           "additionalProperties": false
         },
+        "session_wake": {
+          "type": "object",
+          "properties": {
+            "same_device": {
+              "type": "boolean"
+            },
+            "wake_limit": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
         "operator_alerts": {
           "type": "object",
           "properties": {
@@ -2597,8 +2724,7 @@
               "properties": {
                 "threshold": {
                   "type": "integer",
-                  "minimum": 1,
-                  "maximum": 9007199254740991.0
+                  "exclusiveMinimum": 0
                 },
                 "realert_minutes": {
                   "type": "number",
@@ -2877,6 +3003,12 @@
                     }
                   ]
                 }
+              },
+              "models_distribution": {
+                "enum": [
+                  "sequential",
+                  "round_robin"
+                ]
               },
               "reasoning": {
                 "anyOf": [
@@ -3218,6 +3350,9 @@
               },
               "warn_unavailable": {
                 "type": "boolean"
+              },
+              "allow_edits": {
+                "type": "boolean"
               }
             },
             "additionalProperties": false
@@ -3349,6 +3484,12 @@
                     }
                   ]
                 }
+              },
+              "models_distribution": {
+                "enum": [
+                  "sequential",
+                  "round_robin"
+                ]
               },
               "reasoning": {
                 "anyOf": [
@@ -3530,7 +3671,8 @@
               "enum": [
                 "auto",
                 "in-process",
-                "process"
+                "process",
+                "cloud"
               ]
             },
             "process_runner": {
@@ -3609,6 +3751,9 @@
               "type": "boolean"
             },
             "resume_children": {
+              "type": "boolean"
+            },
+            "parent_model_fallback": {
               "type": "boolean"
             },
             "warnings": {
@@ -3704,6 +3849,48 @@
             "completion_batch_limit": {
               "type": "integer",
               "exclusiveMinimum": 0
+            },
+            "cloud": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "auto",
+                    "always",
+                    "off"
+                  ]
+                },
+                "local_threshold": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "offload_isolated": {
+                  "type": "boolean"
+                },
+                "fallback_to_local": {
+                  "type": "boolean"
+                },
+                "sync_workspace": {
+                  "type": "boolean"
+                },
+                "apply_patch": {
+                  "type": "boolean"
+                },
+                "delete_on_release": {
+                  "type": "boolean"
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "ttl_seconds": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0
+                },
+                "ferryx_cli": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false
@@ -4705,6 +4892,15 @@
           },
           "additionalProperties": false
         },
+        "device_service": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "computer": {
           "type": "object",
           "properties": {
@@ -4714,6 +4910,9 @@
             "display": {
               "type": "string",
               "minLength": 1
+            },
+            "showCursor": {
+              "type": "boolean"
             },
             "max_width": {
               "type": "integer",
@@ -4772,6 +4971,27 @@
             },
             "cua_adapter": {
               "type": "boolean"
+            },
+            "run_sandbox": {
+              "enum": [
+                "vm",
+                "quickjs"
+              ]
+            },
+            "intervention": {
+              "enum": [
+                "continue",
+                "pause"
+              ]
+            },
+            "macos_key_priming": {
+              "enum": [
+                "on",
+                "off"
+              ]
+            },
+            "trace": {
+              "type": "boolean"
             }
           },
           "additionalProperties": false
@@ -4788,7 +5008,6 @@
             "enabled_expansions": {
               "type": "array",
               "items": {
-                "type": "string",
                 "enum": [
                   "ultrawork",
                   "team",
@@ -4800,7 +5019,6 @@
             "disabled_keywords": {
               "type": "array",
               "items": {
-                "type": "string",
                 "enum": [
                   "ultrawork",
                   "team",
@@ -4808,6 +5026,15 @@
                   "hyperplan-ultrawork"
                 ]
               }
+            }
+          },
+          "additionalProperties": true
+        },
+        "github_cli_reminder": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
             }
           },
           "additionalProperties": false
@@ -4825,7 +5052,6 @@
               "type": "boolean"
             }
           },
-          "required": [],
           "additionalProperties": false
         }
       },
@@ -4870,6 +5096,19 @@
           },
           "additionalProperties": false
         },
+        "session_wake": {
+          "type": "object",
+          "properties": {
+            "same_device": {
+              "type": "boolean"
+            },
+            "wake_limit": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
         "operator_alerts": {
           "type": "object",
           "properties": {
@@ -4878,8 +5117,7 @@
               "properties": {
                 "threshold": {
                   "type": "integer",
-                  "minimum": 1,
-                  "maximum": 9007199254740991.0
+                  "exclusiveMinimum": 0
                 },
                 "realert_minutes": {
                   "type": "number",
@@ -5158,6 +5396,12 @@
                     }
                   ]
                 }
+              },
+              "models_distribution": {
+                "enum": [
+                  "sequential",
+                  "round_robin"
+                ]
               },
               "reasoning": {
                 "anyOf": [
@@ -5499,6 +5743,9 @@
               },
               "warn_unavailable": {
                 "type": "boolean"
+              },
+              "allow_edits": {
+                "type": "boolean"
               }
             },
             "additionalProperties": false
@@ -5630,6 +5877,12 @@
                     }
                   ]
                 }
+              },
+              "models_distribution": {
+                "enum": [
+                  "sequential",
+                  "round_robin"
+                ]
               },
               "reasoning": {
                 "anyOf": [
@@ -5811,7 +6064,8 @@
               "enum": [
                 "auto",
                 "in-process",
-                "process"
+                "process",
+                "cloud"
               ]
             },
             "process_runner": {
@@ -5890,6 +6144,9 @@
               "type": "boolean"
             },
             "resume_children": {
+              "type": "boolean"
+            },
+            "parent_model_fallback": {
               "type": "boolean"
             },
             "warnings": {
@@ -5985,6 +6242,48 @@
             "completion_batch_limit": {
               "type": "integer",
               "exclusiveMinimum": 0
+            },
+            "cloud": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "auto",
+                    "always",
+                    "off"
+                  ]
+                },
+                "local_threshold": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "offload_isolated": {
+                  "type": "boolean"
+                },
+                "fallback_to_local": {
+                  "type": "boolean"
+                },
+                "sync_workspace": {
+                  "type": "boolean"
+                },
+                "apply_patch": {
+                  "type": "boolean"
+                },
+                "delete_on_release": {
+                  "type": "boolean"
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "ttl_seconds": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0
+                },
+                "ferryx_cli": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false
@@ -6986,6 +7285,15 @@
           },
           "additionalProperties": false
         },
+        "device_service": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "computer": {
           "type": "object",
           "properties": {
@@ -6995,6 +7303,9 @@
             "display": {
               "type": "string",
               "minLength": 1
+            },
+            "showCursor": {
+              "type": "boolean"
             },
             "max_width": {
               "type": "integer",
@@ -7053,6 +7364,27 @@
             },
             "cua_adapter": {
               "type": "boolean"
+            },
+            "run_sandbox": {
+              "enum": [
+                "vm",
+                "quickjs"
+              ]
+            },
+            "intervention": {
+              "enum": [
+                "continue",
+                "pause"
+              ]
+            },
+            "macos_key_priming": {
+              "enum": [
+                "on",
+                "off"
+              ]
+            },
+            "trace": {
+              "type": "boolean"
             }
           },
           "additionalProperties": false
@@ -7069,7 +7401,6 @@
             "enabled_expansions": {
               "type": "array",
               "items": {
-                "type": "string",
                 "enum": [
                   "ultrawork",
                   "team",
@@ -7081,7 +7412,6 @@
             "disabled_keywords": {
               "type": "array",
               "items": {
-                "type": "string",
                 "enum": [
                   "ultrawork",
                   "team",
@@ -7089,6 +7419,15 @@
                   "hyperplan-ultrawork"
                 ]
               }
+            }
+          },
+          "additionalProperties": true
+        },
+        "github_cli_reminder": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
             }
           },
           "additionalProperties": false
@@ -7106,7 +7445,6 @@
               "type": "boolean"
             }
           },
-          "required": [],
           "additionalProperties": false
         }
       },
@@ -7151,6 +7489,19 @@
           },
           "additionalProperties": false
         },
+        "session_wake": {
+          "type": "object",
+          "properties": {
+            "same_device": {
+              "type": "boolean"
+            },
+            "wake_limit": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
         "operator_alerts": {
           "type": "object",
           "properties": {
@@ -7159,8 +7510,7 @@
               "properties": {
                 "threshold": {
                   "type": "integer",
-                  "minimum": 1,
-                  "maximum": 9007199254740991.0
+                  "exclusiveMinimum": 0
                 },
                 "realert_minutes": {
                   "type": "number",
@@ -7439,6 +7789,12 @@
                     }
                   ]
                 }
+              },
+              "models_distribution": {
+                "enum": [
+                  "sequential",
+                  "round_robin"
+                ]
               },
               "reasoning": {
                 "anyOf": [
@@ -7780,6 +8136,9 @@
               },
               "warn_unavailable": {
                 "type": "boolean"
+              },
+              "allow_edits": {
+                "type": "boolean"
               }
             },
             "additionalProperties": false
@@ -7911,6 +8270,12 @@
                     }
                   ]
                 }
+              },
+              "models_distribution": {
+                "enum": [
+                  "sequential",
+                  "round_robin"
+                ]
               },
               "reasoning": {
                 "anyOf": [
@@ -8092,7 +8457,8 @@
               "enum": [
                 "auto",
                 "in-process",
-                "process"
+                "process",
+                "cloud"
               ]
             },
             "process_runner": {
@@ -8171,6 +8537,9 @@
               "type": "boolean"
             },
             "resume_children": {
+              "type": "boolean"
+            },
+            "parent_model_fallback": {
               "type": "boolean"
             },
             "warnings": {
@@ -8266,6 +8635,48 @@
             "completion_batch_limit": {
               "type": "integer",
               "exclusiveMinimum": 0
+            },
+            "cloud": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "auto",
+                    "always",
+                    "off"
+                  ]
+                },
+                "local_threshold": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "offload_isolated": {
+                  "type": "boolean"
+                },
+                "fallback_to_local": {
+                  "type": "boolean"
+                },
+                "sync_workspace": {
+                  "type": "boolean"
+                },
+                "apply_patch": {
+                  "type": "boolean"
+                },
+                "delete_on_release": {
+                  "type": "boolean"
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "ttl_seconds": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0
+                },
+                "ferryx_cli": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false
@@ -9267,6 +9678,15 @@
           },
           "additionalProperties": false
         },
+        "device_service": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "computer": {
           "type": "object",
           "properties": {
@@ -9276,6 +9696,9 @@
             "display": {
               "type": "string",
               "minLength": 1
+            },
+            "showCursor": {
+              "type": "boolean"
             },
             "max_width": {
               "type": "integer",
@@ -9334,6 +9757,27 @@
             },
             "cua_adapter": {
               "type": "boolean"
+            },
+            "run_sandbox": {
+              "enum": [
+                "vm",
+                "quickjs"
+              ]
+            },
+            "intervention": {
+              "enum": [
+                "continue",
+                "pause"
+              ]
+            },
+            "macos_key_priming": {
+              "enum": [
+                "on",
+                "off"
+              ]
+            },
+            "trace": {
+              "type": "boolean"
             }
           },
           "additionalProperties": false
@@ -9350,7 +9794,6 @@
             "enabled_expansions": {
               "type": "array",
               "items": {
-                "type": "string",
                 "enum": [
                   "ultrawork",
                   "team",
@@ -9362,7 +9805,6 @@
             "disabled_keywords": {
               "type": "array",
               "items": {
-                "type": "string",
                 "enum": [
                   "ultrawork",
                   "team",
@@ -9370,6 +9812,15 @@
                   "hyperplan-ultrawork"
                 ]
               }
+            }
+          },
+          "additionalProperties": true
+        },
+        "github_cli_reminder": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
             }
           },
           "additionalProperties": false
@@ -9387,7 +9838,6 @@
               "type": "boolean"
             }
           },
-          "required": [],
           "additionalProperties": false
         }
       },
@@ -9434,6 +9884,19 @@
             },
             "additionalProperties": false
           },
+          "session_wake": {
+            "type": "object",
+            "properties": {
+              "same_device": {
+                "type": "boolean"
+              },
+              "wake_limit": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          },
           "operator_alerts": {
             "type": "object",
             "properties": {
@@ -9442,8 +9905,7 @@
                 "properties": {
                   "threshold": {
                     "type": "integer",
-                    "minimum": 1,
-                    "maximum": 9007199254740991.0
+                    "exclusiveMinimum": 0
                   },
                   "realert_minutes": {
                     "type": "number",
@@ -9722,6 +10184,12 @@
                       }
                     ]
                   }
+                },
+                "models_distribution": {
+                  "enum": [
+                    "sequential",
+                    "round_robin"
+                  ]
                 },
                 "reasoning": {
                   "anyOf": [
@@ -10063,6 +10531,9 @@
                 },
                 "warn_unavailable": {
                   "type": "boolean"
+                },
+                "allow_edits": {
+                  "type": "boolean"
                 }
               },
               "additionalProperties": false
@@ -10194,6 +10665,12 @@
                       }
                     ]
                   }
+                },
+                "models_distribution": {
+                  "enum": [
+                    "sequential",
+                    "round_robin"
+                  ]
                 },
                 "reasoning": {
                   "anyOf": [
@@ -10375,7 +10852,8 @@
                 "enum": [
                   "auto",
                   "in-process",
-                  "process"
+                  "process",
+                  "cloud"
                 ]
               },
               "process_runner": {
@@ -10454,6 +10932,9 @@
                 "type": "boolean"
               },
               "resume_children": {
+                "type": "boolean"
+              },
+              "parent_model_fallback": {
                 "type": "boolean"
               },
               "warnings": {
@@ -10549,6 +11030,48 @@
               "completion_batch_limit": {
                 "type": "integer",
                 "exclusiveMinimum": 0
+              },
+              "cloud": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "auto",
+                      "always",
+                      "off"
+                    ]
+                  },
+                  "local_threshold": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "offload_isolated": {
+                    "type": "boolean"
+                  },
+                  "fallback_to_local": {
+                    "type": "boolean"
+                  },
+                  "sync_workspace": {
+                    "type": "boolean"
+                  },
+                  "apply_patch": {
+                    "type": "boolean"
+                  },
+                  "delete_on_release": {
+                    "type": "boolean"
+                  },
+                  "provider": {
+                    "type": "string"
+                  },
+                  "ttl_seconds": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "ferryx_cli": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
               }
             },
             "additionalProperties": false
@@ -11550,6 +12073,15 @@
             },
             "additionalProperties": false
           },
+          "device_service": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
           "computer": {
             "type": "object",
             "properties": {
@@ -11559,6 +12091,9 @@
               "display": {
                 "type": "string",
                 "minLength": 1
+              },
+              "showCursor": {
+                "type": "boolean"
               },
               "max_width": {
                 "type": "integer",
@@ -11617,6 +12152,27 @@
               },
               "cua_adapter": {
                 "type": "boolean"
+              },
+              "run_sandbox": {
+                "enum": [
+                  "vm",
+                  "quickjs"
+                ]
+              },
+              "intervention": {
+                "enum": [
+                  "continue",
+                  "pause"
+                ]
+              },
+              "macos_key_priming": {
+                "enum": [
+                  "on",
+                  "off"
+                ]
+              },
+              "trace": {
+                "type": "boolean"
               }
             },
             "additionalProperties": false
@@ -11633,7 +12189,6 @@
               "enabled_expansions": {
                 "type": "array",
                 "items": {
-                  "type": "string",
                   "enum": [
                     "ultrawork",
                     "team",
@@ -11645,7 +12200,6 @@
               "disabled_keywords": {
                 "type": "array",
                 "items": {
-                  "type": "string",
                   "enum": [
                     "ultrawork",
                     "team",
@@ -11653,6 +12207,15 @@
                     "hyperplan-ultrawork"
                   ]
                 }
+              }
+            },
+            "additionalProperties": true
+          },
+          "github_cli_reminder": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
               }
             },
             "additionalProperties": false
@@ -11670,7 +12233,6 @@
                 "type": "boolean"
               }
             },
-            "required": [],
             "additionalProperties": false
           },
           "[opencode]": {
@@ -11716,6 +12278,19 @@
                 },
                 "additionalProperties": false
               },
+              "session_wake": {
+                "type": "object",
+                "properties": {
+                  "same_device": {
+                    "type": "boolean"
+                  },
+                  "wake_limit": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false
+              },
               "operator_alerts": {
                 "type": "object",
                 "properties": {
@@ -11724,8 +12299,7 @@
                     "properties": {
                       "threshold": {
                         "type": "integer",
-                        "minimum": 1,
-                        "maximum": 9007199254740991.0
+                        "exclusiveMinimum": 0
                       },
                       "realert_minutes": {
                         "type": "number",
@@ -12004,6 +12578,12 @@
                           }
                         ]
                       }
+                    },
+                    "models_distribution": {
+                      "enum": [
+                        "sequential",
+                        "round_robin"
+                      ]
                     },
                     "reasoning": {
                       "anyOf": [
@@ -12345,6 +12925,9 @@
                     },
                     "warn_unavailable": {
                       "type": "boolean"
+                    },
+                    "allow_edits": {
+                      "type": "boolean"
                     }
                   },
                   "additionalProperties": false
@@ -12476,6 +13059,12 @@
                           }
                         ]
                       }
+                    },
+                    "models_distribution": {
+                      "enum": [
+                        "sequential",
+                        "round_robin"
+                      ]
                     },
                     "reasoning": {
                       "anyOf": [
@@ -12657,7 +13246,8 @@
                     "enum": [
                       "auto",
                       "in-process",
-                      "process"
+                      "process",
+                      "cloud"
                     ]
                   },
                   "process_runner": {
@@ -12736,6 +13326,9 @@
                     "type": "boolean"
                   },
                   "resume_children": {
+                    "type": "boolean"
+                  },
+                  "parent_model_fallback": {
                     "type": "boolean"
                   },
                   "warnings": {
@@ -12831,6 +13424,48 @@
                   "completion_batch_limit": {
                     "type": "integer",
                     "exclusiveMinimum": 0
+                  },
+                  "cloud": {
+                    "type": "object",
+                    "properties": {
+                      "mode": {
+                        "enum": [
+                          "auto",
+                          "always",
+                          "off"
+                        ]
+                      },
+                      "local_threshold": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "offload_isolated": {
+                        "type": "boolean"
+                      },
+                      "fallback_to_local": {
+                        "type": "boolean"
+                      },
+                      "sync_workspace": {
+                        "type": "boolean"
+                      },
+                      "apply_patch": {
+                        "type": "boolean"
+                      },
+                      "delete_on_release": {
+                        "type": "boolean"
+                      },
+                      "provider": {
+                        "type": "string"
+                      },
+                      "ttl_seconds": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0
+                      },
+                      "ferryx_cli": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
                   }
                 },
                 "additionalProperties": false
@@ -13832,6 +14467,15 @@
                 },
                 "additionalProperties": false
               },
+              "device_service": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              },
               "computer": {
                 "type": "object",
                 "properties": {
@@ -13841,6 +14485,9 @@
                   "display": {
                     "type": "string",
                     "minLength": 1
+                  },
+                  "showCursor": {
+                    "type": "boolean"
                   },
                   "max_width": {
                     "type": "integer",
@@ -13899,6 +14546,27 @@
                   },
                   "cua_adapter": {
                     "type": "boolean"
+                  },
+                  "run_sandbox": {
+                    "enum": [
+                      "vm",
+                      "quickjs"
+                    ]
+                  },
+                  "intervention": {
+                    "enum": [
+                      "continue",
+                      "pause"
+                    ]
+                  },
+                  "macos_key_priming": {
+                    "enum": [
+                      "on",
+                      "off"
+                    ]
+                  },
+                  "trace": {
+                    "type": "boolean"
                   }
                 },
                 "additionalProperties": false
@@ -13915,7 +14583,6 @@
                   "enabled_expansions": {
                     "type": "array",
                     "items": {
-                      "type": "string",
                       "enum": [
                         "ultrawork",
                         "team",
@@ -13927,7 +14594,6 @@
                   "disabled_keywords": {
                     "type": "array",
                     "items": {
-                      "type": "string",
                       "enum": [
                         "ultrawork",
                         "team",
@@ -13935,6 +14601,15 @@
                         "hyperplan-ultrawork"
                       ]
                     }
+                  }
+                },
+                "additionalProperties": true
+              },
+              "github_cli_reminder": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
                   }
                 },
                 "additionalProperties": false
@@ -13952,7 +14627,6 @@
                     "type": "boolean"
                   }
                 },
-                "required": [],
                 "additionalProperties": false
               }
             },
@@ -13997,6 +14671,19 @@
                 },
                 "additionalProperties": false
               },
+              "session_wake": {
+                "type": "object",
+                "properties": {
+                  "same_device": {
+                    "type": "boolean"
+                  },
+                  "wake_limit": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false
+              },
               "operator_alerts": {
                 "type": "object",
                 "properties": {
@@ -14005,8 +14692,7 @@
                     "properties": {
                       "threshold": {
                         "type": "integer",
-                        "minimum": 1,
-                        "maximum": 9007199254740991.0
+                        "exclusiveMinimum": 0
                       },
                       "realert_minutes": {
                         "type": "number",
@@ -14285,6 +14971,12 @@
                           }
                         ]
                       }
+                    },
+                    "models_distribution": {
+                      "enum": [
+                        "sequential",
+                        "round_robin"
+                      ]
                     },
                     "reasoning": {
                       "anyOf": [
@@ -14626,6 +15318,9 @@
                     },
                     "warn_unavailable": {
                       "type": "boolean"
+                    },
+                    "allow_edits": {
+                      "type": "boolean"
                     }
                   },
                   "additionalProperties": false
@@ -14757,6 +15452,12 @@
                           }
                         ]
                       }
+                    },
+                    "models_distribution": {
+                      "enum": [
+                        "sequential",
+                        "round_robin"
+                      ]
                     },
                     "reasoning": {
                       "anyOf": [
@@ -14938,7 +15639,8 @@
                     "enum": [
                       "auto",
                       "in-process",
-                      "process"
+                      "process",
+                      "cloud"
                     ]
                   },
                   "process_runner": {
@@ -15017,6 +15719,9 @@
                     "type": "boolean"
                   },
                   "resume_children": {
+                    "type": "boolean"
+                  },
+                  "parent_model_fallback": {
                     "type": "boolean"
                   },
                   "warnings": {
@@ -15112,6 +15817,48 @@
                   "completion_batch_limit": {
                     "type": "integer",
                     "exclusiveMinimum": 0
+                  },
+                  "cloud": {
+                    "type": "object",
+                    "properties": {
+                      "mode": {
+                        "enum": [
+                          "auto",
+                          "always",
+                          "off"
+                        ]
+                      },
+                      "local_threshold": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "offload_isolated": {
+                        "type": "boolean"
+                      },
+                      "fallback_to_local": {
+                        "type": "boolean"
+                      },
+                      "sync_workspace": {
+                        "type": "boolean"
+                      },
+                      "apply_patch": {
+                        "type": "boolean"
+                      },
+                      "delete_on_release": {
+                        "type": "boolean"
+                      },
+                      "provider": {
+                        "type": "string"
+                      },
+                      "ttl_seconds": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0
+                      },
+                      "ferryx_cli": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
                   }
                 },
                 "additionalProperties": false
@@ -16113,6 +16860,15 @@
                 },
                 "additionalProperties": false
               },
+              "device_service": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              },
               "computer": {
                 "type": "object",
                 "properties": {
@@ -16122,6 +16878,9 @@
                   "display": {
                     "type": "string",
                     "minLength": 1
+                  },
+                  "showCursor": {
+                    "type": "boolean"
                   },
                   "max_width": {
                     "type": "integer",
@@ -16180,6 +16939,27 @@
                   },
                   "cua_adapter": {
                     "type": "boolean"
+                  },
+                  "run_sandbox": {
+                    "enum": [
+                      "vm",
+                      "quickjs"
+                    ]
+                  },
+                  "intervention": {
+                    "enum": [
+                      "continue",
+                      "pause"
+                    ]
+                  },
+                  "macos_key_priming": {
+                    "enum": [
+                      "on",
+                      "off"
+                    ]
+                  },
+                  "trace": {
+                    "type": "boolean"
                   }
                 },
                 "additionalProperties": false
@@ -16196,7 +16976,6 @@
                   "enabled_expansions": {
                     "type": "array",
                     "items": {
-                      "type": "string",
                       "enum": [
                         "ultrawork",
                         "team",
@@ -16208,7 +16987,6 @@
                   "disabled_keywords": {
                     "type": "array",
                     "items": {
-                      "type": "string",
                       "enum": [
                         "ultrawork",
                         "team",
@@ -16216,6 +16994,15 @@
                         "hyperplan-ultrawork"
                       ]
                     }
+                  }
+                },
+                "additionalProperties": true
+              },
+              "github_cli_reminder": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
                   }
                 },
                 "additionalProperties": false
@@ -16233,7 +17020,6 @@
                     "type": "boolean"
                   }
                 },
-                "required": [],
                 "additionalProperties": false
               }
             },
@@ -16278,6 +17064,19 @@
                 },
                 "additionalProperties": false
               },
+              "session_wake": {
+                "type": "object",
+                "properties": {
+                  "same_device": {
+                    "type": "boolean"
+                  },
+                  "wake_limit": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false
+              },
               "operator_alerts": {
                 "type": "object",
                 "properties": {
@@ -16286,8 +17085,7 @@
                     "properties": {
                       "threshold": {
                         "type": "integer",
-                        "minimum": 1,
-                        "maximum": 9007199254740991.0
+                        "exclusiveMinimum": 0
                       },
                       "realert_minutes": {
                         "type": "number",
@@ -16566,6 +17364,12 @@
                           }
                         ]
                       }
+                    },
+                    "models_distribution": {
+                      "enum": [
+                        "sequential",
+                        "round_robin"
+                      ]
                     },
                     "reasoning": {
                       "anyOf": [
@@ -16907,6 +17711,9 @@
                     },
                     "warn_unavailable": {
                       "type": "boolean"
+                    },
+                    "allow_edits": {
+                      "type": "boolean"
                     }
                   },
                   "additionalProperties": false
@@ -17038,6 +17845,12 @@
                           }
                         ]
                       }
+                    },
+                    "models_distribution": {
+                      "enum": [
+                        "sequential",
+                        "round_robin"
+                      ]
                     },
                     "reasoning": {
                       "anyOf": [
@@ -17219,7 +18032,8 @@
                     "enum": [
                       "auto",
                       "in-process",
-                      "process"
+                      "process",
+                      "cloud"
                     ]
                   },
                   "process_runner": {
@@ -17298,6 +18112,9 @@
                     "type": "boolean"
                   },
                   "resume_children": {
+                    "type": "boolean"
+                  },
+                  "parent_model_fallback": {
                     "type": "boolean"
                   },
                   "warnings": {
@@ -17393,6 +18210,48 @@
                   "completion_batch_limit": {
                     "type": "integer",
                     "exclusiveMinimum": 0
+                  },
+                  "cloud": {
+                    "type": "object",
+                    "properties": {
+                      "mode": {
+                        "enum": [
+                          "auto",
+                          "always",
+                          "off"
+                        ]
+                      },
+                      "local_threshold": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "offload_isolated": {
+                        "type": "boolean"
+                      },
+                      "fallback_to_local": {
+                        "type": "boolean"
+                      },
+                      "sync_workspace": {
+                        "type": "boolean"
+                      },
+                      "apply_patch": {
+                        "type": "boolean"
+                      },
+                      "delete_on_release": {
+                        "type": "boolean"
+                      },
+                      "provider": {
+                        "type": "string"
+                      },
+                      "ttl_seconds": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0
+                      },
+                      "ferryx_cli": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
                   }
                 },
                 "additionalProperties": false
@@ -18394,6 +19253,15 @@
                 },
                 "additionalProperties": false
               },
+              "device_service": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              },
               "computer": {
                 "type": "object",
                 "properties": {
@@ -18403,6 +19271,9 @@
                   "display": {
                     "type": "string",
                     "minLength": 1
+                  },
+                  "showCursor": {
+                    "type": "boolean"
                   },
                   "max_width": {
                     "type": "integer",
@@ -18461,6 +19332,27 @@
                   },
                   "cua_adapter": {
                     "type": "boolean"
+                  },
+                  "run_sandbox": {
+                    "enum": [
+                      "vm",
+                      "quickjs"
+                    ]
+                  },
+                  "intervention": {
+                    "enum": [
+                      "continue",
+                      "pause"
+                    ]
+                  },
+                  "macos_key_priming": {
+                    "enum": [
+                      "on",
+                      "off"
+                    ]
+                  },
+                  "trace": {
+                    "type": "boolean"
                   }
                 },
                 "additionalProperties": false
@@ -18477,7 +19369,6 @@
                   "enabled_expansions": {
                     "type": "array",
                     "items": {
-                      "type": "string",
                       "enum": [
                         "ultrawork",
                         "team",
@@ -18489,7 +19380,6 @@
                   "disabled_keywords": {
                     "type": "array",
                     "items": {
-                      "type": "string",
                       "enum": [
                         "ultrawork",
                         "team",
@@ -18497,6 +19387,15 @@
                         "hyperplan-ultrawork"
                       ]
                     }
+                  }
+                },
+                "additionalProperties": true
+              },
+              "github_cli_reminder": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
                   }
                 },
                 "additionalProperties": false
@@ -18514,7 +19413,6 @@
                     "type": "boolean"
                   }
                 },
-                "required": [],
                 "additionalProperties": false
               }
             },
