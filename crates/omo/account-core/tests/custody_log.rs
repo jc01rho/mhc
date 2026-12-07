@@ -650,6 +650,27 @@ fn a_marker_that_is_a_link_to_a_valid_one_counts_as_no_marker() {
     assert_eq!(passes.count(), 2);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_protected_directory_that_is_a_link_to_a_valid_one_counts_as_no_marker() {
+    let fixture = Fixture::new();
+    let passes = Passes::new();
+    let directory = custody_log_path(&fixture.home)
+        .parent()
+        .expect("dir")
+        .to_path_buf();
+    std::fs::create_dir_all(&directory).expect("dir");
+    let now = 1_700_000_000_000;
+    owner_only(&passes, now, "HOST\\person").ensure(&directory, None);
+    let real = Path::new(&fixture.home)
+        .join(".omo")
+        .join("account-state-real");
+    std::fs::rename(&directory, &real).expect("rename");
+    std::os::unix::fs::symlink(&real, &directory).expect("link");
+    owner_only(&passes, now, "HOST\\person").ensure(&directory, None);
+    assert_eq!(passes.count(), 2);
+}
+
 #[test]
 fn a_failing_pass_still_lets_the_record_be_written_and_is_recorded_once() {
     let fixture = Fixture::new();
