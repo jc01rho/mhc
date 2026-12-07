@@ -51,22 +51,40 @@ The fork child enforces its limits when a tool call executes, so the cached pref
 - The guard refuses: effect and spawner tools (`apply_patch`, `task*`, `team_*`, `dag`, `workflow`,
   `workpool`, `computer`, `generate_image`, `lsp_rename`, `lsp_format`, `ast_grep_replace`); MCP tools
   outside the read-only allowlist; `edit`/`write` outside the worktree (symlinks followed before `..`
-  applies, `.git` excluded case-insensitively); `eval` code that starts a process without `tool.bash`;
-  and shell text that runs `gh`, a `gh-*` helper, or any git subcommand except reads and `add`/`commit`.
-  Commands issued from an `eval` cell arrive as nested `bash` calls and are read the same way, as are
-  `bash_input` text and keys.
-- `add`/`commit` are allowed only when the effective directory is the worktree: the guard tracks `cd`,
-  `pushd`, `git -C` chains and `$MEMORY_DIR` per command, resets the tracked directory in subshells,
-  pipelines and after `)`, and treats an unknown directory (`cd -`, other variables) as outside.
-  A path merely mentioned in the text anchors nothing.
-- The shell reader unwraps `sh -c`/`eval` and command substitution inside double quotes (three levels
-  deep; deeper is refused), skips `env`/`sudo`/`timeout` options, drops redirection targets, here-strings
-  and here-document bodies, and refuses `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`/`GIT_INDEX_FILE`
-  assignments, `env -C`, git config other than `user.name`/`user.email`/`commit.gpgsign`, and `git ... --output`.
+  applies, `.git` excluded case-insensitively); `eval` (a code cell reaches the filesystem and the
+  network without a tool call to read); `bash_input` and `powershell` (typed input arrives one
+  keystroke at a time, and PowerShell has its own grammar); and any shell command outside the
+  program allowlist below.
+- The shell policy is an allowlist, not a list of refused programs. A pipeline segment may run one of
+  `cat head tail wc ls find grep rg sort uniq cut tr jq diff stat file du date echo printf true false
+  pwd test [ basename dirname realpath readlink tree which exit return`, or `cd`/`pushd`/`popd`, or
+  `git`, or a shell through `-c` only. Everything else (`gh`, `xargs`, `find -exec`, interpreters,
+  `cp`/`mv`/`sed -i`, `cargo`/`npm`, wrappers such as `env`/`sudo`/`timeout`/`nice`, a helper named by
+  expansion) is refused by name, and a command word that carries `$`, a backtick or a glob is refused
+  before its name is read.
+- `add`/`commit` are allowed only when the effective directory is a directory that exists right now
+  inside the worktree: the guard tracks `cd`, `pushd`/`popd` and `git -C` chains per command, resets the
+  tracked directory in subshells and pipelines, and forgets it on `cd -`, on a variable, on a glob and
+  on a path that does not exist (the real shell would stay where it was). A path merely mentioned in the
+  text anchors nothing.
+- `$MEMORY_DIR` is expanded only as a whole word; any other expansion makes the directory unknown.
+  Shell assignments are refused outright, so a child cannot shadow the name.
+- The shell reader unwraps `sh -c` and command substitution (quoted, unquoted and inside an unquoted
+  here-document body) three levels deep; deeper is refused. Redirections may only target `/dev/null`,
+  a file-descriptor duplicate or a `/dev` stream, since any other target is a file write outside the
+  `edit`/`write` path check. An unterminated here-document and a here-document with no delimiter are
+  refused, and `$((…))` is read as arithmetic rather than as a here-document.
+- A listed program keeps its own escape hatches closed: `find -exec`/`-execdir`/`-ok`/`-okdir`/
+  `-delete`/`-fprint`/`-fls`, `sort`/`tree` `-o`/`--output`/`--compress-program`/`-T`, `rg --pre`,
+  `uniq` with a second operand, `date -s`/`-f`, and on the git read side `--output`, `--ext-diff`,
+  `--open-files-in-pager` and `help` options.
 - Reads stay open, so the fork can still inspect the parent context and the transcript payload.
 
 ## Limits
 
-This is a soft boundary, like the memory guard: shell text is read, not sandboxed. A command that
-launches another program which publishes by itself is not recognized unless it is `gh`, a `gh-*`
-helper, or git. Keep `reflection.sandbox` on where bwrap or sandbox-exec exists.
+This is a soft boundary, like the memory guard: shell text is read, not sandboxed. The program
+allowlist closes the earlier denylist's blind spots (a wrapper, an interpreter, `xargs`, a variable
+program word), and the remaining exposure is a read-only program that itself runs a pager, a
+`core.fsmonitor` hook or a `PAGER` command: `git` config is limited to `user.name`/`user.email`/
+`commit.gpgsign` and shell assignments are refused, but the environment a tool inherits is not
+rewritten. Keep `reflection.sandbox` on where bwrap or sandbox-exec exists.
