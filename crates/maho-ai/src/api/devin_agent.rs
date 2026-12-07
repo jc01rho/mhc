@@ -173,6 +173,7 @@ async fn drive(
     state: &mut DevinStreamState,
     events: &AssistantMessageEventStream,
 ) -> Result<(), String> {
+    use futures::StreamExt;
     let resolved_context = crate::types::transcript::resolve_provider_context(context, false);
     let context = &resolved_context;
     let signal = options.request.signal.clone();
@@ -278,7 +279,6 @@ async fn drive(
     }
 
     let event_sink = events.clone();
-    use futures::StreamExt;
     // Any transport bytes prove the provider is still answering: a Connect keepalive carries no
     // frame, so without this count the agent's idle bound would cancel a live stream.
     let body = response.bytes_stream().map(move |chunk| {

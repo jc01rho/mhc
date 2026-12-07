@@ -395,16 +395,38 @@ async fn cancellation_drops_pending_response_hook_without_consuming_stream() {
     }
 }
 
+/// Every streaming adapter this loopback case can drive. `cursor-agent` and `devin-agent` are not
+/// here: both need a multi-RPC handshake and framed protobuf bodies, so their activity counting is
+/// covered by their own suites instead. The case asserts this list still covers [`KNOWN_APIS`], so a
+/// new streaming adapter cannot land without deciding about the counter.
+const COUNTED_APIS: &[&str] = &[
+    "anthropic-messages",
+    "azure-openai-responses",
+    "bedrock-converse-stream",
+    "google-generative-ai",
+    "google-vertex",
+    "mistral-conversations",
+    "openai-codex-responses",
+    "openai-completions",
+    "openai-responses",
+    "pi-messages",
+];
+
 /// A keepalive frame produces no event, so the wire counter is the only proof the provider is
 /// still answering; the agent loop's idle bound re-arms from it alone. Dropping any adapter's
 /// `note_provider_chunk` call reads zero here and cancels a healthy long turn at that bound.
 #[tokio::test]
 async fn every_streaming_adapter_counts_a_transport_chunk_that_becomes_no_event() {
-    for api in STREAM_APIS
-        .iter()
-        .copied()
-        .chain(["google-generative-ai", "google-vertex"])
-    {
+    for api in maho_ai::types::KNOWN_APIS {
+        if matches!(*api, "cursor-agent" | "devin-agent") {
+            continue;
+        }
+        assert!(
+            COUNTED_APIS.contains(api),
+            "{api}: a streaming adapter without a keepalive-activity case"
+        );
+    }
+    for api in COUNTED_APIS {
         let server = WireServer::with_body("text/event-stream", ": keepalive\n\n").await;
         let model = model(api, &server.url);
         let stream = start(&model, options(ProviderRequestOptions::default()));

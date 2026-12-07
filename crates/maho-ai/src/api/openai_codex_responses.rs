@@ -1182,6 +1182,7 @@ async fn run_web_socket_request(
         decoder: Default::default(),
         done: false,
         state: adapter_state.clone(),
+        activity: stream.clone(),
     };
     let started = StartOnFirstEvent {
         inner: Box::pin(adapter),
@@ -1466,6 +1467,10 @@ struct CodexEventStream {
     decoder: crate::utils::utf8_stream::Utf8ChunkDecoder,
     done: bool,
     state: Arc<Mutex<CodexStreamAdapterState>>,
+    /// The event sink this stream's frames are decoded for. This layer is where the Codex wire
+    /// bytes arrive, and a keepalive comment never becomes a frame, so the transport activity of
+    /// this stream has to be recorded here rather than downstream in the shared responses loop.
+    activity: AssistantMessageEventStream,
 }
 
 impl Stream for CodexEventStream {
@@ -1528,6 +1533,7 @@ impl Stream for CodexEventStream {
                     return Poll::Ready(None);
                 }
                 Poll::Ready(Some(Ok(chunk))) => {
+                    this.activity.note_provider_chunk();
                     this.decoder.push(&chunk, &mut this.buffer);
                 }
             }
@@ -2228,6 +2234,7 @@ async fn drive(
         decoder: Default::default(),
         done: false,
         state: adapter_state.clone(),
+        activity: stream.clone(),
     };
     let service_tier = body
         .get("service_tier")
@@ -2539,6 +2546,7 @@ mod tests {
             decoder: Default::default(),
             done: false,
             state,
+            activity: AssistantMessageEventStream::assistant(),
         };
         let collected: Vec<_> = adapter.collect().await;
         assert_eq!(collected.len(), 1);
@@ -2565,6 +2573,7 @@ mod tests {
             decoder: Default::default(),
             done: false,
             state: Arc::new(Mutex::new(CodexStreamAdapterState::default())),
+            activity: AssistantMessageEventStream::assistant(),
         };
         let frame = tokio::time::timeout(std::time::Duration::from_secs(5), adapter.next())
             .await
