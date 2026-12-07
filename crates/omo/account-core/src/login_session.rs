@@ -1,0 +1,251 @@
+//! The part of omo `packages/account-core/src/session.ts` that the sign-in flows use.
+//!
+//! `device-flow.ts`, `loopback.ts` and `login-routes.ts` take the TS `Session` structurally and call only `ready`,
+//! `signal`, `request`, `exchange`, `save` and `removeForLimit`. The session itself (credential store, lock, refresh)
+//! is a separate slice, so those six members are this trait and the real session adopts the flows by implementing it.
+//! The abort signal, the boxed error and the timers that JavaScript supplies for free live here too.
+
+use std::error::Error;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures::FutureExt;
+use futures::channel::oneshot;
+use futures::future::BoxFuture;
+use serde_json::Value;
+
+use crate::device_keys::DeviceKeys;
+use crate::protocol::{ApiRefusal, Credentials, Grant, JsonRequest, SignInError};
+
+/// The refusal code that ends a sign-in without any retry (#6503).
+pub(crate) const MACHINE_EXISTS: &str = "machine_exists";
+
+/// What a flow throws: anything the TS code would `catch` and branch on with `instanceof`. Branch with
+/// `downcast_ref`, as `service_refusal` does.
+pub type LoginError = Box<dyn Error + Send + Sync>;
+
+/// The `AbortError` that `signal.throwIfAborted()` throws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Aborted;
+
+impl fmt::Display for Aborted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("The operation was aborted.")
+    }
+}
+
+impl Error for Aborted {}
+
+pub(crate) fn aborted() -> LoginError {
+    Box::new(Aborted)
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `AbortSignal`: a flag plus the listeners that run once when it is raised.
+#[derive(Clone, Default)]
+pub struct AbortSignal {
+    state: Arc<AbortState>,
+}
+
+#[derive(Default)]
+struct AbortState {
+    aborted: AtomicBool,
+    listeners: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+}
+
+impl AbortSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.state.aborted.load(Ordering::SeqCst)
+    }
+
+    /// `signal.throwIfAborted()`.
+    pub fn throw_if_aborted(&self) -> Result<(), LoginError> {
+        if self.is_aborted() {
+            Err(aborted())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `controller.abort()`: raises the flag and runs each listener once.
+    pub fn abort(&self) {
+        if self.state.aborted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let listeners = std::mem::take(&mut *lock(&self.state.listeners));
+        for listener in listeners {
+            listener();
+        }
+    }
+
+    /// `addEventListener("abort", listener, { once: true })`. A signal that is already aborted runs it at once.
+    pub fn on_abort(&self, listener: impl FnOnce() + Send + 'static) {
+        let mut listeners = lock(&self.state.listeners);
+        if self.is_aborted() {
+            drop(listeners);
+            listener();
+        } else {
+            listeners.push(Box::new(listener));
+        }
+    }
+}
+
+pub(crate) fn throw_if_aborted(signal: Option<&AbortSignal>) -> Result<(), LoginError> {
+    signal.map_or(Ok(()), AbortSignal::throw_if_aborted)
+}
+
+/// The `RequestInit` the sign-in flows hand to the session: a bare GET, or the POST that `jsonRequest` builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiCall {
+    Get,
+    Post(JsonRequest),
+}
+
+/// A row of `deviceListSchema`: a device of the account that the person may pick to remove.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceChoice {
+    pub id: String,
+    pub name: String,
+    pub revoked_at: Option<String>,
+}
+
+/// `ChooseDevice`: asked which listed device to remove; `None` declines and removes nothing, an error ends the
+/// sign-in as the prompt's own failure.
+pub type ChooseDevice = Arc<
+    dyn Fn(&[DeviceChoice]) -> BoxFuture<'static, Result<Option<String>, LoginError>> + Send + Sync,
+>;
+
+/// The members of the TS `Session` that the sign-in flows call.
+#[allow(async_fn_in_trait)]
+pub trait LoginSession {
+    /// `session.ready()`: the credential store can be read, so a sign-in never starts into a store that cannot keep it.
+    async fn ready(&self) -> Result<(), LoginError>;
+
+    /// `session.signal`: the cancellation of this sign-in, when its caller gave one.
+    fn signal(&self) -> Option<AbortSignal>;
+
+    /// `session.request`: a call that the session's signal cancels.
+    async fn request(&self, path: &str, call: &ApiCall) -> Result<Value, LoginError>;
+
+    /// `session.exchange`: the call that turns an approval into a granted device. Once sent it is not cancelled, so
+    /// its grant is never lost.
+    async fn exchange(&self, path: &str, call: &ApiCall) -> Result<Value, LoginError>;
+
+    /// `session.save`: stores the credential of a sign-in the service granted.
+    async fn save(&self, credentials: &Credentials) -> Result<(), LoginError>;
+
+    /// `session.removeForLimit` for a refusal that carries a device-limit detail: lists the account's devices under
+    /// the refusal's management token, asks `choose`, and revokes the chosen one. `false` when `choose` declined.
+    async fn remove_for_limit(
+        &self,
+        refusal: &ApiRefusal,
+        choose: &ChooseDevice,
+    ) -> Result<bool, LoginError>;
+}
+
+/// `parseReply` failing: the service answered with a shape the schema rejects.
+pub(crate) fn invalid_response() -> LoginError {
+    Box::new(SignInError::new(
+        "The service returned an invalid response.",
+        false,
+    ))
+}
+
+/// `{ ...grant, ...keys.private }`: the credential a sign-in stores.
+pub(crate) fn credentials_of(grant: Grant, keys: &DeviceKeys) -> Credentials {
+    Credentials {
+        grant,
+        signing_private_key: keys.private.signing_private_key.clone(),
+        sealing_private_key: keys.private.sealing_private_key.clone(),
+        refresh_state: None,
+        credential_generation: None,
+        account_id: None,
+        refresh_attempt: None,
+    }
+}
+
+pub(crate) fn system_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Delivers the first of several competing outcomes and drops the rest, as a settled promise ignores later ones.
+pub(crate) struct First<T> {
+    sender: Mutex<Option<oneshot::Sender<T>>>,
+}
+
+impl<T> First<T> {
+    pub(crate) fn new() -> (Arc<Self>, oneshot::Receiver<T>) {
+        let (sender, receiver) = oneshot::channel();
+        let first = Self {
+            sender: Mutex::new(Some(sender)),
+        };
+        (Arc::new(first), receiver)
+    }
+
+    pub(crate) fn settle(&self, value: T) {
+        let sender = lock(&self.sender).take();
+        if let Some(sender) = sender {
+            let _ = sender.send(value);
+        }
+    }
+}
+
+/// A latch a timer thread waits on, so finishing early releases the thread instead of leaving it asleep.
+#[derive(Default)]
+pub(crate) struct Gate {
+    opened: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Gate {
+    pub(crate) fn open(&self) {
+        *lock(&self.opened) = true;
+        self.wake.notify_all();
+    }
+
+    /// Waits up to `timeout`; true when the time ran out before the gate opened.
+    pub(crate) fn timed_out(&self, timeout: Duration) -> bool {
+        let guard = lock(&self.opened);
+        let (guard, result) = self
+            .wake
+            .wait_timeout_while(guard, timeout, |opened| !*opened)
+            .unwrap_or_else(PoisonError::into_inner);
+        result.timed_out() && !*guard
+    }
+}
+
+/// `setTimeout(ms, undefined, { signal })`: sleeps `ms`, or fails with `Aborted` as soon as the signal is raised.
+pub(crate) fn abortable_sleep(
+    ms: u64,
+    signal: Option<AbortSignal>,
+) -> BoxFuture<'static, Result<(), LoginError>> {
+    let (first, receiver) = First::<Result<(), LoginError>>::new();
+    let gate = Arc::new(Gate::default());
+    if let Some(signal) = signal {
+        let (first, gate) = (Arc::clone(&first), Arc::clone(&gate));
+        signal.on_abort(move || {
+            first.settle(Err(aborted()));
+            gate.open();
+        });
+    }
+    thread::spawn(move || {
+        if gate.timed_out(Duration::from_millis(ms)) {
+            first.settle(Ok(()));
+        }
+    });
+    async move { receiver.await.unwrap_or_else(|_| Err(aborted())) }.boxed()
+}

@@ -3417,6 +3417,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dirs",
+ "futures",
  "getrandom 0.4.2",
  "regex",
  "serde",
