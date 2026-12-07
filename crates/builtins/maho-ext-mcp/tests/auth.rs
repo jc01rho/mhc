@@ -388,6 +388,64 @@ fn the_token_lock_is_the_shared_directory_lock() {
         .unwrap();
     assert!(!store.lock_path().exists());
 }
+// Both refresh paths take this lock through McpTokenStore::with_lock: McpRefreshManager in
+// auth/oauth_refresh.rs and mcp-client-core's mcp_oauth::refresh. Two stores for one server stand
+// in for two processes (or the two paths) writing the same record.
+#[test]
+fn two_stores_for_one_server_serialize_their_token_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let first = McpTokenStore::new(root.path(), "shared", "https://fixture.test");
+    let mut impatient = McpTokenStore::new(root.path(), "shared", "https://fixture.test");
+    impatient.lock_retries = 0;
+    first
+        .with_lock(|_| {
+            assert!(
+                impatient
+                    .update(|_| Some(McpStoredAuth::default()))
+                    .is_err(),
+                "a second writer is excluded while the first holds the lock"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let first = first.clone();
+        move || {
+            first.with_lock(|store| {
+                started.send(()).unwrap();
+                released.recv().unwrap();
+                store.write_unlocked(Some(&McpStoredAuth {
+                    code_verifier: Some("first".into()),
+                    ..Default::default()
+                }))
+            })
+        }
+    });
+    waiting.recv().unwrap();
+    let patient = McpTokenStore::new(root.path(), "shared", "https://fixture.test");
+    let writer = std::thread::spawn(move || {
+        patient.update(|current| {
+            assert_eq!(
+                current.and_then(|record| record.code_verifier).as_deref(),
+                Some("first"),
+                "the waiting writer reads what the holder committed"
+            );
+            Some(McpStoredAuth {
+                code_verifier: Some("second".into()),
+                ..Default::default()
+            })
+        })
+    });
+    release.send(()).unwrap();
+    holder.join().unwrap().unwrap();
+    writer.join().unwrap().unwrap();
+    assert_eq!(
+        first.read().unwrap().unwrap().code_verifier.as_deref(),
+        Some("second")
+    );
+}
 #[test]
 fn the_token_lock_follows_the_proper_lockfile_path_convention() {
     let root = tempfile::tempdir().unwrap();
