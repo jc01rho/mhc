@@ -3419,6 +3419,7 @@ dependencies = [
  "chrono",
  "dirs",
  "getrandom 0.4.2",
+ "maho-device-service-core",
  "regex",
  "serde",
  "serde_json",

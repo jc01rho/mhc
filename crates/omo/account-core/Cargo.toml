@@ -16,6 +16,7 @@ base64.workspace = true
 chrono = { workspace = true, features = ["default"] }
 dirs.workspace = true
 getrandom = "=0.4.2"
+maho-device-service-core = { path = "../device-service-core" }
 regex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
