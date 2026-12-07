@@ -1,10 +1,10 @@
 //! Independent executable model of the pinned item contract for the seeded property.
 //! Shares only YAML codecs, tag identifiers and Loro primitives, not item capture,
 //! receipts, field writers, history, state combination, transplant or rendering.
-use super::{FmValue, ItemError, ItemFrontier, crdt, split_item, yaml};
-use loro::{
-    ExportMode, JsonMapOp, JsonOpContent, LoroDoc, LoroValue, ToJson, UpdateOptions, VersionVector,
+use super::{
+    FmValue, ItemError, ItemFrontier, crdt, line_update::update_body_text, split_item, yaml,
 };
+use loro::{ExportMode, JsonMapOp, JsonOpContent, LoroDoc, LoroValue, ToJson, VersionVector};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -482,16 +482,11 @@ fn apply(
         text.commit();
         let left = text.fork();
         left.set_peer_id(2).map_err(crdt)?;
-        left.get_text("t")
-            .update(&a.body, UpdateOptions::default())
-            .map_err(crdt)?;
+        update_body_text(&left.get_text("t"), &a.body)?;
         left.commit();
         let right = text.fork();
         right.set_peer_id(3).map_err(crdt)?;
-        right
-            .get_text("t")
-            .update(&current, UpdateOptions::default())
-            .map_err(crdt)?;
+        update_body_text(&right.get_text("t"), &current)?;
         right.commit();
         left.import(
             &right
@@ -502,9 +497,7 @@ fn apply(
         left.get_text("t").to_string()
     };
     if body != current {
-        doc.get_text("body")
-            .update(&body, UpdateOptions::default())
-            .map_err(crdt)?;
+        update_body_text(&doc.get_text("body"), &body)?;
     }
     Ok(())
 }
@@ -629,10 +622,7 @@ impl Model {
                 let have = fields(&target);
                 let body = merged.get_text("body").to_string();
                 if target.get_text("body").to_string() != body {
-                    target
-                        .get_text("body")
-                        .update(&body, UpdateOptions::default())
-                        .map_err(crdt)?;
+                    update_body_text(&target.get_text("body"), &body)?;
                 }
                 for (root, want) in fields(&merged) {
                     let old = have.get(&root).cloned().unwrap_or_default();
