@@ -1,3 +1,4 @@
+// Source: packages/memory-core/src/sync/account/{account-chain,session}.test.ts.
 use super::{account_chain::*, http::*, session::*};
 use crate::sync::keyring_port::DeviceKeyring;
 use crate::sync::{
@@ -10,17 +11,25 @@ use crate::sync::{
 };
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
-struct Service {
-    rows: std::cell::RefCell<Vec<Value>>,
-    mismatch: Cell<bool>,
+pub(super) struct Service {
+    pub(super) rows: std::cell::RefCell<Vec<Value>>,
+    pub(super) mismatch: Cell<Option<u64>>,
+    pub(super) key_reads: Cell<usize>,
 }
 impl HttpClient for Service {
     fn send(&self, request: HttpRequest) -> PortFuture<'_, HttpResponse> {
         Box::pin(async move {
             let body = if request.url.contains("/keys") {
+                self.key_reads.set(self.key_reads.get() + 1);
                 let mut rows = self.rows.borrow().clone();
-                if self.mismatch.get() {
-                    rows[0]["digest"] = json!("mismatch");
+                for row in &mut rows {
+                    if self
+                        .mismatch
+                        .get()
+                        .is_some_and(|seq| row["seq"].as_u64() == Some(seq))
+                    {
+                        row["digest"] = json!("mismatch");
+                    }
                 }
                 json!({"entries":rows})
             } else {
@@ -42,7 +51,16 @@ impl HttpClient for Service {
         Box::pin(async { Err(EngineError::Other("unused stream".into())) })
     }
 }
-fn options(client: Rc<dyn HttpClient>) -> HttpTransportOptions {
+
+pub(super) fn service(rows: Vec<Value>, mismatch: Option<u64>) -> Rc<Service> {
+    Rc::new(Service {
+        rows: std::cell::RefCell::new(rows),
+        mismatch: Cell::new(mismatch),
+        key_reads: Cell::new(0),
+    })
+}
+
+pub(super) fn options(client: Rc<dyn HttpClient>) -> HttpTransportOptions {
     HttpTransportOptions {
         base_url: "https://test.invalid".into(),
         token: Rc::new(|| Box::pin(async { Ok("token".into()) })),
@@ -54,26 +72,27 @@ async fn verified_wrap_keys_and_pending_retry() {
     let dir = tempfile::tempdir().expect("temp");
     let keyring = Rc::new(device(1));
     let server = Server::new(keyring.as_ref(), dir.path());
-    let service = Rc::new(Service {
-        rows: std::cell::RefCell::new(server.rows.lock().expect("rows").clone()),
-        mismatch: Cell::new(true),
-    });
-    let mut chain = open_account_chain(
+    let service = service(server.rows.lock().expect("rows").clone(), Some(1));
+    let now = Rc::new(Cell::new(0));
+    let clock = now.clone();
+    let mut chain = open_account_chain_with_clock(
         ACCOUNT.into(),
         ChainAnchor::Bootstrap(creator_anchor(ACCOUNT.into(), keyring.as_ref())),
         keyring,
         create_account_http(options(service.clone())),
         RejectionCounter::default(),
+        Some(Rc::new(move || clock.get())),
     )
     .await
     .expect("chain");
     assert!(matches!(
         chain.reach(1).await.expect("position"),
-        ChainPosition::Pending
+        ChainPosition::Pending(HeldReason::Inconsistent)
     ));
     assert!(!chain.is_member());
     assert!(chain.epoch_key(1).is_none());
-    service.mismatch.set(false);
+    service.mismatch.set(None);
+    now.set(DISAGREEMENT_BACKOFF_MS);
     assert!(matches!(
         chain.reach(1).await.expect("retry"),
         ChainPosition::Keyring
@@ -83,6 +102,7 @@ async fn verified_wrap_keys_and_pending_retry() {
     assert!(chain.link_at(1).is_some());
     assert!(chain.link_at(2).is_none());
 }
+
 #[tokio::test]
 async fn no_pin_idles_without_http() {
     struct NoNetwork;
@@ -98,6 +118,7 @@ async fn no_pin_idles_without_http() {
     let result = open_account_session(AccountSessionOptions {
         http: options(Rc::new(NoNetwork)),
         account: ACCOUNT.into(),
+        service_device_id: "service-device".into(),
         keyring: Rc::new(device(1)),
         pin_dir: dir.path().into(),
         space_id: vec![1; 16],
@@ -125,10 +146,7 @@ async fn chain_seals_and_verifies_own_space_without_applying_other_spaces() {
     let dir = tempfile::tempdir().expect("temp");
     let keyring = Rc::new(device(1));
     let server = Server::new(keyring.as_ref(), dir.path());
-    let service = Rc::new(Service {
-        rows: std::cell::RefCell::new(server.rows.lock().expect("rows").clone()),
-        mismatch: Cell::new(false),
-    });
+    let service = service(server.rows.lock().expect("rows").clone(), None);
     let chain = Rc::new(tokio::sync::Mutex::new(
         open_account_chain(
             ACCOUNT.into(),

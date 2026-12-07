@@ -1,7 +1,9 @@
+//! Source: packages/memory-core/src/sync/account/sealer.ts.
+
 use super::{account_chain::AccountChain, verifier::OPS_RECORD};
 use crate::sync::{
     crypto::{
-        build::{BuildBatchInput, build_batch, sign_record},
+        build::{BuildBatchInput, build_batch, framed_record_bytes, sign_record},
         entry::SyncRecordFields,
         links::next_link,
         signatures::{decode_b64, sha256_b64},
@@ -55,6 +57,14 @@ pub fn create_chain_sealer(
     }
 }
 impl Sealer for ChainSealer {
+    fn limit_bytes(&self) -> usize {
+        8 * 1024 * 1024
+    }
+
+    fn record_bytes(&self, item_key: &str, body_bytes: usize) -> usize {
+        framed_record_bytes(item_key, body_bytes)
+    }
+
     fn seal<'a>(
         &'a self,
         batch_id: &'a str,

@@ -1,3 +1,5 @@
+//! Source: packages/memory-core/src/sync/crypto/build.ts and account/batch-bound.test.ts.
+
 use super::super::keyring_port::{DeviceKeyring, DeviceKeyringError, DeviceKeyringSignRequest};
 use super::{
     entry::SyncRecordFields,
@@ -11,6 +13,17 @@ use super::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flate2::{Compression, write::DeflateEncoder};
 use std::io::Write;
+
+const RECORD_HEAD_BYTES: usize = 1 + 16 + 2;
+const BODY_LENGTH_BYTES: usize = 4;
+
+pub fn framed_record_bytes(item_key: &str, body_bytes: usize) -> usize {
+    RECORD_HEAD_BYTES
+        .saturating_add(item_key.len())
+        .saturating_add(BODY_LENGTH_BYTES)
+        .saturating_add(body_bytes)
+}
+
 pub type SyncPayloadRecord = SyncObjectRecord;
 pub struct BuildBatchInput<'a> {
     pub account: &'a str,
@@ -147,4 +160,31 @@ pub fn sign_record(
             })
             .map_err(BatchInputError::Signing)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SyncPayloadRecord, encode_payload, framed_record_bytes};
+
+    #[test]
+    fn framed_record_size_matches_encoded_bytes_for_utf8_keys() {
+        for item_key in ["", "notes/a.md", "\u{d55c}\u{ae00}.md"] {
+            let record = SyncPayloadRecord {
+                r#type: 1,
+                space_id: vec![3; 16],
+                item_key: item_key.into(),
+                body: vec![1, 2, 3],
+            };
+            let encoded = encode_payload(std::slice::from_ref(&record)).expect("encode record");
+            assert_eq!(
+                framed_record_bytes(item_key, record.body.len()),
+                encoded.len()
+            );
+        }
+    }
+
+    #[test]
+    fn framed_record_size_saturates_when_the_body_size_overflows() {
+        assert_eq!(framed_record_bytes("key", usize::MAX), usize::MAX);
+    }
 }

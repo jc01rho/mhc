@@ -1,4 +1,6 @@
-use super::account_chain::{AccountChain, ChainPosition};
+//! Source: packages/memory-core/src/sync/account/verifier.ts.
+
+use super::account_chain::{AccountChain, ChainPosition, HeldReason};
 use crate::sync::{
     crypto::{
         open::{BatchBinding, OpenOutcome, open_batch},
@@ -58,7 +60,10 @@ impl Verifier for ChainVerifier {
             let mut chain = self.chain.lock().await;
             Ok(match chain.reach(entry.seq).await? {
                 ChainPosition::Refused(reason) => Verdict::Refused(refusal(reason)),
-                ChainPosition::Pending | ChainPosition::Unknown => {
+                ChainPosition::Pending(HeldReason::Inconsistent) => {
+                    Verdict::Refused(RefusalCode::ServerInconsistent)
+                }
+                ChainPosition::Pending(HeldReason::Unreadable) | ChainPosition::Unknown => {
                     Verdict::Refused(RefusalCode::SequenceGap)
                 }
                 ChainPosition::Keyring => {
