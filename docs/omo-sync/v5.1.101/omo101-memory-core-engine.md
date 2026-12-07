@@ -11,5 +11,10 @@ under review and must be recorded in subsequent increments.
 
 | Upstream path | Rust path | Verdict | Evidence or remaining work |
 | --- | --- | --- | --- |
-| `ports.ts` | `crates/omo/memory-core/src/sync/engine/ports.rs` | partial | Adds `server_inconsistent` and the sealer's byte-budget methods. Their compatibility defaults match the current wire encoder; the batcher still needs to consume the budget. Account-side implementations are owned by the account track. |
-| `engine-push-shape.test.ts` | `crates/omo/memory-core/src/sync/engine/open_tests.rs` | partial | Tests default UTF-8 record sizing and overflow. The upstream batching scenarios remain to be ported with the batcher. |
+| `ports.ts` | `crates/omo/memory-core/src/sync/engine/ports.rs` | partial | Adds `server_inconsistent` and the sealer's byte-budget methods. The defaults are checked against the real binary encoder and receiver; the batcher still needs to consume the budget. Account-side implementations are owned by the account track. |
+| `engine-push-shape.test.ts` | `crates/omo/memory-core/src/sync/engine/ports_tests.rs` | partial | Compares UTF-8 record sizing and the size boundary with the real encoder and receiver. The upstream batching scenarios remain to be ported with the batcher. |
+
+Downgrade risk: once `server_inconsistent` is written to a journal, an older
+build that does not recognize this variant rejects that state rather than
+silently mapping it to another refusal. This increment does not migrate old
+readers; the account integration must account for mixed-version operation.

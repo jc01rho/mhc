@@ -191,8 +191,8 @@ pub enum RefusalCode {
     ObjectBinding,
     ReplayedContent,
     SequenceGap,
-    ServerInconsistent,
     Malformed,
+    ServerInconsistent,
 }
 
 impl RefusalCode {
@@ -206,8 +206,8 @@ impl RefusalCode {
             Self::ObjectBinding => "object_binding",
             Self::ReplayedContent => "replayed_content",
             Self::SequenceGap => "sequence_gap",
-            Self::ServerInconsistent => "server_inconsistent",
             Self::Malformed => "malformed",
+            Self::ServerInconsistent => "server_inconsistent",
         }
     }
 }
@@ -253,6 +253,9 @@ pub struct SealedBatch {
     pub record_sig: String,
 }
 
+// Binary record framing: type, space id, key length, and body length.
+const DEFAULT_RECORD_FRAMING_BYTES: usize = 1 + 16 + 2 + 4;
+
 /// The outgoing half of the crypto port: encrypt and sign a batch for upload.
 pub trait Sealer {
     /// Maximum plaintext payload accepted by receivers for a single batch.
@@ -262,7 +265,9 @@ pub trait Sealer {
 
     /// Plaintext bytes used by one record, including its key and wire framing.
     fn record_bytes(&self, key: &str, body_bytes: usize) -> usize {
-        23usize.saturating_add(key.len()).saturating_add(body_bytes)
+        DEFAULT_RECORD_FRAMING_BYTES
+            .saturating_add(key.len())
+            .saturating_add(body_bytes)
     }
 
     fn seal<'a>(
@@ -330,3 +335,7 @@ pub trait SyncRepo {
     /// True when a commit reachable from HEAD carries `Sync-Seq: <range>`.
     fn has_sync_commit(&self, range: &str) -> EngineResult<bool>;
 }
+
+#[cfg(test)]
+#[path = "ports_tests.rs"]
+mod tests;
