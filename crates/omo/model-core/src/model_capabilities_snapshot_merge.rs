@@ -43,7 +43,7 @@ pub fn merge_model_capabilities_snapshots(
         .iter()
         .filter(|(id, _)| !committed.models.contains_key(*id))
         .collect();
-    added.sort_by(|(left, _), (right, _)| collator.compare(left, right));
+    added.sort_by(|(left, _), (right, _)| collator.compare(left.as_str(), right.as_str()));
     for (id, entry) in added {
         changes.added.push(id.clone());
         models.insert(id.clone(), entry.clone());

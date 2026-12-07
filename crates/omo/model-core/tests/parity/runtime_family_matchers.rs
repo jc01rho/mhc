@@ -98,7 +98,7 @@ fn older_models_do_not_satisfy_the_latest_family_rung() {
 fn each_latest_literal_matches_its_own_family_except_the_pinned_kimi() {
     for (family, model) in LATEST_MODEL_BY_FAMILY {
         let qualified = format!("provider/{model}");
-        let available = set(&[&qualified]);
+        let available = set(&[qualified.as_str()]);
         let selected = newest_family_model_on_provider(model, "provider", &available);
         let expected = (*family != "kimiK3").then_some(qualified);
         assert_eq!(selected, expected, "{family}");
