@@ -1,6 +1,123 @@
 use super::*;
 use crate::types::{ConstrainedSampling, ConstrainedSamplingConfig, JsonSchemaStrictness};
 
+/// A value shaped like a Claude OAuth token, assembled at run time so no credential-shaped literal sits in the source (senpi#5308).
+fn oat_shaped_key() -> String {
+    ["sk", "ant", "oat01", "not-a-real-token"].join("-")
+}
+
+// senpi#7391: an sk-ant-oat value given as an API key is an ordinary key, so both stream entry points go on to build
+// the request instead of refusing it.
+#[tokio::test]
+async fn streams_send_a_claude_oauth_api_key_instead_of_refusing_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut model = crate::providers::all::get_builtin_models("anthropic")
+        .into_iter()
+        .next()
+        .expect("Anthropic model");
+    model.base_url = "http://127.0.0.1:0".into();
+    let token = oat_shaped_key();
+    let context = Context::default();
+    let mut options = SimpleStreamOptions::default();
+    options.stream.request.api_key = Some(token.clone());
+    options.stream.request.max_retries = Some(0);
+    let built = std::sync::Arc::new(AtomicBool::new(false));
+    let observed = built.clone();
+    options.stream.request.on_payload = Some(std::sync::Arc::new(move |_, _, _| {
+        observed.store(true, Ordering::Relaxed);
+        None
+    }));
+
+    let simple = stream_simple(&model, &context, Some(options.clone()));
+    let full = stream(&model, &context, Some(options.stream));
+    for settled in [simple, full] {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), settled.result())
+            .await
+            .expect("request must settle")
+            .expect("assistant message");
+        let detail = message.error_message.unwrap_or_default();
+        assert!(!detail.contains("not accepted as an API key"), "{detail}");
+        assert!(!detail.contains(&token));
+    }
+    assert!(built.load(Ordering::Relaxed));
+}
+
+fn assert_plain_api_key_request(key: &str) {
+    let mut model = crate::providers::all::get_builtin_models("anthropic")
+        .into_iter()
+        .next()
+        .expect("Anthropic model");
+    // The upstream fixture has no native deferred-tool metadata.
+    model.compat = None;
+    let tools = ["read", "ask_user_question"].map(|name| Tool {
+        name: name.into(),
+        description: String::new(),
+        parameters: json!({"type":"object","properties":{}}),
+        output_schema: None,
+        freeform: None,
+        constrained_sampling: None,
+    });
+    let context = Context {
+        system_prompt: Some("System prompt.".into()),
+        tools: Some(tools.into()),
+        ..Default::default()
+    };
+    let options = StreamOptions::default();
+    let client = create_client(&model, &context, &options, Some(key), None, None);
+    let headers = request_headers(&client, &model, Some(key));
+    let body = build_params(&model, &context, &options, "text").expect("API key payload");
+
+    assert_eq!(headers["x-api-key"], key);
+    assert!(!headers.contains_key("authorization"));
+    assert!(!headers.contains_key("x-app"));
+    assert!(
+        !headers["user-agent"]
+            .to_str()
+            .unwrap()
+            .starts_with("claude-cli/")
+    );
+    let betas = ["claude-code-20250219", "oauth-2025-04-20"];
+    for beta in betas {
+        assert!(!headers.get("anthropic-beta").is_some_and(|value| {
+            value
+                .to_str()
+                .unwrap()
+                .split(',')
+                .any(|value| value == beta)
+        }));
+        assert!(
+            !body
+                .get("betas")
+                .and_then(Value::as_array)
+                .is_some_and(|values| { values.iter().any(|value| value.as_str() == Some(beta)) })
+        );
+    }
+    let system = body["system"].as_array().expect("system blocks");
+    assert_eq!(system.len(), 1);
+    assert_eq!(system[0]["text"], "System prompt.");
+    let names = body["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["read", "ask_user_question"]);
+}
+
+#[test]
+fn api_key_requests_keep_their_own_prompt_identity_and_tool_names() {
+    assert_plain_api_key_request("test-api-key");
+}
+
+// senpi#7391: the same request shape for an sk-ant-oat value: a plain x-api-key, none of the Claude Code identity.
+#[test]
+fn a_claude_oauth_token_given_as_an_api_key_goes_out_as_a_plain_x_api_key() {
+    let key = oat_shaped_key();
+    assert!(key.starts_with(&["sk", "ant", "oat"].join("-")));
+    assert_plain_api_key_request(&key);
+}
+
 #[tokio::test]
 async fn warmer_honors_already_aborted_request() -> anyhow::Result<()> {
     let mut model = crate::models_generated::MODELS
@@ -87,7 +204,7 @@ fn strict_policy_checks_nested_schema_nodes() {
         output_schema: None,
         freeform: None,
     };
-    let converted = convert_tools(std::slice::from_ref(&tool), false, false, true, None, false)
+    let converted = convert_tools(std::slice::from_ref(&tool), false, true, None, false)
         .expect("prefer falls back");
     assert!(converted[0].get("strict").is_none());
     let required = Tool {
@@ -98,7 +215,7 @@ fn strict_policy_checks_nested_schema_nodes() {
         )),
         ..tool
     };
-    assert!(convert_tools(&[required], false, false, true, None, false).is_err());
+    assert!(convert_tools(&[required], false, true, None, false).is_err());
 }
 
 #[test]
@@ -116,7 +233,7 @@ fn strict_policy_accepts_supported_array_and_format_constraints() {
         output_schema: None,
         freeform: None,
     };
-    let converted = convert_tools(&[tool], false, false, true, None, false).expect("strict");
+    let converted = convert_tools(&[tool], false, true, None, false).expect("strict");
     assert_eq!(converted[0]["strict"], true);
     assert_eq!(converted[0]["input_schema"]["additionalProperties"], false);
 }

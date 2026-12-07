@@ -117,7 +117,7 @@ pub const EFFECT_TOOLS_DENY_MEMORY_MCP_TOOLS: [(&str, &str); 2] = [
 /// name or a look-alike never does. A server gateway (`mcp_<first server word>`, `maho-ext-mcp`
 /// `create_mcp_proxy_tool`) may `search`/`describe` its local catalog, and `call` only a listed tool.
 /// The resource tools reach only the remote read-only servers.
-fn mcp_call_allowed(listed: &[(&str, &str)], tool_name: &str, input: &Value) -> bool {
+pub(crate) fn mcp_call_allowed(listed: &[(&str, &str)], tool_name: &str, input: &Value) -> bool {
     if MCP_RESOURCE_TOOLS.contains(&tool_name) {
         let server = input.get("server").and_then(Value::as_str);
         return MEMORY_WRITE_DENY_READ_ONLY_MCP_TOOLS

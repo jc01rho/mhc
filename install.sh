@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install mhc from a GitHub Release.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Indosaram/mhc/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/jc01rho/mhc/main/install.sh | sh
 #
 # Layout (install root R = MHC_INSTALL_DIR):
 #   R/mhc                  stable launcher; the bin symlink points here and updates never replace it
@@ -22,7 +22,7 @@
 #   MHC_VERIFY_ATTESTATION=1  also run `gh attestation verify` when gh is installed
 set -eu
 
-repo="Indosaram/mhc"
+repo="jc01rho/mhc"
 # Trusted release signing key (same value as mhc-release.pub); never fetched from the release.
 MHC_RELEASE_PUBKEY='RWR4GANxRiLz3QbBlgDTEW7J++qZ1fVmYPhYEN7cAnSsW4IJJ/smaLju'
 # Releases from this version on must carry a .minisig.

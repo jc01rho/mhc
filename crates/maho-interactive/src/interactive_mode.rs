@@ -31,6 +31,42 @@ type CustomUiBuild = std::pin::Pin<
 >;
 type QuestionActions = Rc<RefCell<std::collections::VecDeque<QuestionAction>>>;
 
+type EntryHandle = Rc<RefCell<crate::components::custom_entry::CustomEntryComponent>>;
+
+enum HistoryExpansion {
+    Callback(Box<dyn FnMut(bool)>),
+    Entry(EntryHandle),
+}
+
+#[derive(Default)]
+struct HistoryExpansions {
+    ordered: Vec<HistoryExpansion>,
+}
+
+impl HistoryExpansions {
+    fn push(&mut self, callback: Box<dyn FnMut(bool)>) {
+        self.ordered.push(HistoryExpansion::Callback(callback));
+    }
+
+    fn register_entry(&mut self, previous: Option<&EntryHandle>, card: &EntryHandle) {
+        if let Some(previous) = previous {
+            self.ordered.retain(|registration| {
+                !matches!(registration, HistoryExpansion::Entry(card) if Rc::ptr_eq(card, previous))
+            });
+        }
+        self.ordered.push(HistoryExpansion::Entry(Rc::clone(card)));
+    }
+
+    fn set_expanded(&mut self, expanded: bool) {
+        for registration in &mut self.ordered {
+            match registration {
+                HistoryExpansion::Callback(update) => update(expanded),
+                HistoryExpansion::Entry(card) => card.borrow_mut().set_expanded(expanded),
+            }
+        }
+    }
+}
+
 /// senpi `uploadShareWithLoader`'s in-flight state: the loader replacing the editor and the cancel
 /// handle; dropping it aborts the `gh gist create` upload.
 struct ShareInFlight {
@@ -231,6 +267,10 @@ struct ParkedAction {
     /// Settles on its own, outside park order: a clipboard paste only touches the editor, so it
     /// must not wait behind (or hold up) a slow enqueue, reload, or settings write.
     independent: bool,
+    /// Original submitted text when this action is a `park_prompt_enqueue` targeting the current
+    /// turn; ESC restores and drops it, and `/new` drops stale entries so they cannot block or
+    /// leak into the replacement session.
+    prompt_enqueue_text: Option<String>,
     future: ParkedFuture,
 }
 
@@ -399,10 +439,10 @@ impl crate::compaction_queue_transfer::TransferDependencies for CompactionQueueT
         message: &crate::compaction_queue_transfer::CompactionQueuedMessage,
     ) -> Result<(), String> {
         match self.host.clone() {
-            Some(host) => {
-                host.prompt(message.text.clone(), PromptOptions::default())
-                    .await
-            }
+            Some(host) => host
+                .prompt(message.text.clone(), PromptOptions::default())
+                .await
+                .map(|_| ()),
             None => self
                 .session
                 .prompt(&message.text, PromptOptions::default())
@@ -426,7 +466,6 @@ impl crate::compaction_queue_transfer::TransferDependencies for CompactionQueueT
                 },
             )
             .await
-            .map(|_| PromptDisposition::Started)
         } else {
             let session = self.session.clone();
             let text = message.text.clone();
@@ -713,7 +752,7 @@ enum AuthUiEvent {
     LogoutFinished {
         provider_name: String,
         auth_type: crate::components::oauth_selector::AuthSelectorAuthType,
-        result: Result<(), String>,
+        result: Result<Option<maho_ai::auth::types::OAuthRevocationResult>, String>,
     },
 }
 
@@ -1090,7 +1129,7 @@ pub struct InteractiveMode {
     keyword_turn_glow: bool,
     editor_host: Rc<dyn maho_tui::components::editor::EditorTuiHost>,
     hidden_thinking_label: String,
-    history_expansion: Vec<Box<dyn FnMut(bool)>>,
+    history_expansion: HistoryExpansions,
     question: Option<crate::components::ask_user_question::AskUserQuestionComponent>,
     async_question_widget: Option<crate::components::ask_user_async_widget::AskUserAsyncWidget>,
     queued_questions: std::collections::VecDeque<crate::interactive_extension_ui::UiRequest>,
@@ -1144,6 +1183,8 @@ pub struct InteractiveMode {
     lifecycle_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(u64, serde_json::Value)>>,
     /// senpi `sessionControlHost`: lets an extension expose this session on a control endpoint.
     session_control_host: crate::session_control_host::TuiSessionControlHost,
+    default_draft: Rc<std::cell::Cell<bool>>,
+    custom_draft: Rc<std::cell::Cell<bool>>,
     /// What the endpoint reads from this pane, and the actions it queues for it.
     session_control_surface: Arc<crate::session_control_surface::InteractiveControlSurface>,
     session_control_actions:
@@ -1350,10 +1391,6 @@ fn terminal_theme_for_scheme(
     }
 }
 const ANTHROPIC_SUBSCRIPTION_AUTH_WARNING: &str = "Anthropic subscription auth is active. Third-party harness usage draws from extra usage and is billed per token, not your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage. Disable this warning in /settings.";
-
-fn is_anthropic_subscription_auth_key(api_key: Option<&str>) -> bool {
-    api_key.is_some_and(|key| key.starts_with("sk-ant-oat"))
-}
 
 /// The renderer `UiRequest::Notify` selects for a notification kind: senpi
 /// `showExtensionNotify` (`interactive-mode.ts:4538`) dispatches error -> `showError`,
@@ -2898,9 +2935,9 @@ impl InteractiveMode {
             }));
         let in_flight_host = session_control_host.clone();
         let (session_control_surface, session_control_actions) =
-            crate::session_control_surface::InteractiveControlSurface::new(Box::new(move || {
-                in_flight_host.submission_in_flight()
-            }));
+            crate::session_control_surface::InteractiveControlSurface::new_for_mode(Box::new(
+                move || in_flight_host.submission_in_flight(),
+            ));
         drop(control_surface_slot.set(session_control_surface.clone()));
         let submission_tickets: Rc<
             RefCell<std::collections::VecDeque<crate::session_control_host::SubmissionTicket>>,
@@ -2908,9 +2945,14 @@ impl InteractiveMode {
         // senpi `sessionControlHost.attachEditor`: the change and submit edges.
         let change_host = session_control_host.clone();
         let change_images = pending_images.clone();
+        let default_draft = Rc::new(std::cell::Cell::new(
+            !editor.editor.get_text().trim().is_empty(),
+        ));
+        let changed = Rc::clone(&default_draft);
         editor.editor.on_change = Some(Box::new(move |text| {
-            change_host
-                .editor_changed(!change_images.borrow().is_empty() || !text.trim().is_empty());
+            let has_text = !text.trim().is_empty();
+            changed.set(has_text);
+            change_host.editor_changed(!change_images.borrow().is_empty() || has_text);
         }));
         let submit_host = session_control_host.clone();
         let submit_tickets = submission_tickets.clone();
@@ -3042,6 +3084,8 @@ impl InteractiveMode {
             lifecycle_subscription: None,
             lifecycle_rx: None,
             session_control_host,
+            default_draft,
+            custom_draft: Rc::default(),
             session_control_surface,
             session_control_actions,
             submission_tickets,
@@ -3186,7 +3230,7 @@ impl InteractiveMode {
             session_shown_tip_ids: std::collections::HashSet::new(),
             editor_host: host,
             hidden_thinking_label: "Thinking...".into(),
-            history_expansion: Vec::new(),
+            history_expansion: HistoryExpansions::default(),
             question: None,
             async_question_widget: None,
             question_reply: Rc::new(RefCell::new(None)),
@@ -4743,7 +4787,7 @@ impl InteractiveMode {
         self.assistant_cards.clear();
         self.tool_cards.clear();
         self.last_status = None;
-        self.history_expansion.clear();
+        self.history_expansion.ordered.clear();
         self.armin_animations.clear();
         self.daxnuts_animations.clear();
         // senpi: the rebuilt transcript re-derives continuity notices, so suppression state resets.
@@ -4758,12 +4802,11 @@ impl InteractiveMode {
     /// appends the latest summary below instead). Cache-miss notices are re-derived from the full
     /// entry list and compaction/branch-summary cost notices follow their summary.
     fn render_session_entries(&mut self, skip_compaction: bool) {
-        let (all_entries, entries) = self.session.with_session_manager(|manager| {
-            let all = manager.entries();
-            let context =
-                maho_core::session_manager::build_context_entries(&all, manager.leaf_id());
-            (all, context)
-        });
+        // A fork to a pre-compaction leaf can discard the compaction without clearing the
+        // trimmed flag. Keep entries() (the full disk history when trimmed) authoritative.
+        let (all_entries, entries) = self
+            .session
+            .with_session_manager(Self::local_replay_entries);
         self.history_cache_misses = self.collect_history_cache_misses(&all_entries);
         let mut messages = self.session.messages().into_iter();
         for entry in &entries {
@@ -4771,17 +4814,18 @@ impl InteractiveMode {
                 self.add_custom_entry_to_chat(entry);
                 continue;
             }
-            let count = maho_core::session_manager::session_entry_to_context_messages(entry).len();
-            if skip_compaction && entry["type"] == "compaction" {
-                messages.by_ref().take(count).for_each(drop);
+            if !Self::entry_projects_message(entry) {
                 continue;
             }
-            for message in messages.by_ref().take(count) {
+            let message = messages.next();
+            if skip_compaction && entry["type"] == "compaction" {
+                continue;
+            }
+            if let Some(message) = message {
                 self.add_history_message(&message);
             }
-            if count > 0
-                && let (Some(kind @ ("compaction" | "branch_summary")), Some(usage)) =
-                    (entry["type"].as_str(), entry.get("usage"))
+            if let (Some(kind @ ("compaction" | "branch_summary")), Some(usage)) =
+                (entry["type"].as_str(), entry.get("usage"))
             {
                 self.add_compaction_cost_notice(kind == "compaction", usage);
             }
@@ -4790,6 +4834,24 @@ impl InteractiveMode {
             self.add_history_message(&message);
         }
         self.history_cache_misses.clear();
+    }
+
+    fn local_replay_entries(
+        manager: &maho_core::session_manager::SessionManager,
+    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let all = manager.entries();
+        let context = maho_core::session_manager::build_context_entries(&all, manager.leaf_id());
+        (all, context)
+    }
+
+    /// Cardinality of `session_entry_to_context_messages` without constructing its sole message.
+    fn entry_projects_message(entry: &serde_json::Value) -> bool {
+        match entry["type"].as_str() {
+            Some("message") => entry.get("message").is_some(),
+            Some("configuration_update" | "custom_message" | "compaction") => true,
+            Some("branch_summary") => entry["summary"].as_str().is_some_and(|s| !s.is_empty()),
+            _ => false,
+        }
     }
 
     /// senpi `collectCacheMisses` (only when `showCacheMissNotices` is on), keyed by the assistant
@@ -4975,10 +5037,11 @@ impl InteractiveMode {
                 .collect();
             replaced_entry_card_index(&cards, insert_index, entry, replaces.as_ref())
         };
-        let expandable = component.clone();
-        self.history_expansion.push(Box::new(move |expanded| {
-            expandable.borrow_mut().set_expanded(expanded)
-        }));
+        let previous = replaced_index.and_then(|index| match &self.chat.children()[index] {
+            TranscriptChild::Entry(card) => Some(card),
+            _ => None,
+        });
+        self.history_expansion.register_entry(previous, &component);
         match (replaced_index, streaming_index) {
             (Some(index), _) => self.chat.children_mut()[index] = TranscriptChild::Entry(component),
             (None, Some(index)) => self
@@ -5263,46 +5326,16 @@ impl InteractiveMode {
 
     /// senpi's surface reads, published for the control endpoint (see `session_control_surface`).
     fn publish_control_surface(&self) {
-        let composer_hold = if !self.pending_images.borrow().is_empty() {
-            Some("attachment".to_owned())
-        } else if self.editor.editor.get_text().trim().is_empty() {
-            None
+        let draft = if self.custom_editor.is_some() {
+            self.custom_draft.get()
         } else {
-            Some("draft".to_owned())
+            self.default_draft.get()
         };
-        let pending_questions = self
-            .questions
-            .order()
-            .iter()
-            .filter_map(|id| {
-                self.questions.get(id).map(|entry| {
-                    let questions = entry
-                        .request
-                        .questions
-                        .iter()
-                        .map(|question| {
-                            serde_json::json!({
-                                "id": question.id,
-                                "header": question.header,
-                                "question": question.question,
-                                "multiSelect": question.multi_select,
-                                "options": question.options.iter().map(|option| serde_json::json!({
-                                    "label": option.label,
-                                    "description": option.description,
-                                })).collect::<Vec<_>>(),
-                            })
-                        })
-                        .collect();
-                    (id.clone(), questions)
-                })
-            })
-            .collect();
-        let blocking_question = self.question.is_some();
-        self.session_control_surface.publish(|published| {
-            published.composer_hold = composer_hold;
-            published.blocking_question = blocking_question;
-            published.pending_questions = pending_questions;
-        });
+        self.session_control_surface.publish_inputs(
+            draft,
+            !self.pending_images.borrow().is_empty(),
+            self.question.is_some(),
+        );
         self.session_control_host.note_buffered_elsewhere(
             !self.compaction_queue.borrow().queued.is_empty()
                 || !self.compaction_queue.borrow().in_flight.is_empty(),
@@ -5319,7 +5352,7 @@ impl InteractiveMode {
                     response,
                     reply,
                 } => {
-                    let pending = self.questions.get(&request_id).is_some();
+                    let pending = !reply.is_closed();
                     if pending {
                         self.finish_question(&request_id, response);
                     }
@@ -6222,7 +6255,10 @@ impl InteractiveMode {
 
     fn set_active_editor_text(&mut self, text: &str) {
         match &mut self.custom_editor {
-            Some(editor) => editor.set_text(text),
+            Some(editor) => {
+                editor.set_text(text);
+                self.custom_draft.set(!editor.get_text().trim().is_empty());
+            }
             None => self.editor.editor.set_text(text),
         }
     }
@@ -6249,6 +6285,13 @@ impl InteractiveMode {
         self.questions.set_composer_reply(None);
         let text = self.expanded_editor_text().trim().to_owned();
         if text.is_empty() {
+            return Ok(());
+        }
+        // Alt+Enter during a live turn normally sends extension commands straight to the
+        // session. Keep account add on the same consent-gated path as ordinary Enter.
+        if self.dispatch_chatgpt_account_command(&text)? {
+            self.editor.editor.add_to_history(&text);
+            self.set_active_editor_text("");
             return Ok(());
         }
         if self.host_is_compacting() {
@@ -6464,7 +6507,13 @@ impl InteractiveMode {
                 self.session.is_bash_running() || self.pending_bash.is_some(),
             ),
         };
-        if !self.agent_idle || self.host_is_streaming() || retrying {
+        if !self.agent_idle
+            || self.host_is_streaming()
+            || retrying
+            || self.pending_turn.is_some()
+            || self.provisional_working
+            || self.working_started_ms.is_some()
+        {
             self.abort_and_restore_queue();
             return;
         }
@@ -6484,10 +6533,7 @@ impl InteractiveMode {
             .as_ref()
             .map_or_else(|| self.editor.editor.get_text(), |editor| editor.get_text());
         if text.trim_start().starts_with('!') {
-            match &mut self.custom_editor {
-                Some(editor) => editor.set_text(""),
-                None => self.editor.editor.set_text(""),
-            }
+            self.set_active_editor_text("");
             return;
         }
         if !text.trim().is_empty() {
@@ -6538,9 +6584,7 @@ impl InteractiveMode {
         for component in &self.assistant_cards {
             component.borrow_mut().set_expanded(expanded);
         }
-        for update in &mut self.history_expansion {
-            update(expanded);
-        }
+        self.history_expansion.set_expanded(expanded);
         self.show_status(format!(
             "Tool output: {}",
             if expanded { "expanded" } else { "collapsed" }
@@ -6807,7 +6851,9 @@ impl InteractiveMode {
         options: PromptOptions,
     ) -> Result<PromptDisposition, String> {
         let (text, internal) = split_internal_command(text);
-        self.queue_tool_renderer_refresh();
+        if text.trim() != "/new" {
+            self.queue_tool_renderer_refresh();
+        }
         if !text.trim_start().starts_with('/')
             && !text.trim_start().starts_with('!')
             && let Some(request_id) = self.questions.composer_request_id().map(str::to_owned)
@@ -7242,11 +7288,9 @@ impl InteractiveMode {
         self.paint_turn_feedback(&text);
         self.pending_turn_submission = Some((text.clone(), options.unknown_command_as_text));
         let turn: TurnFuture = match self.session_host.clone() {
-            Some(host) => Box::pin(async move {
-                host.prompt(text, options)
-                    .await
-                    .map(|_| PromptDisposition::Started)
-            }),
+            // The disposition decides whether this submission's optimistic echo survives: only a
+            // turn that actually started keeps it; queued input renders as the pending rows.
+            Some(host) => Box::pin(async move { host.prompt(text, options).await }),
             None => {
                 let session = self.session.clone();
                 Box::pin(async move { session.prompt(&text, options).await })
@@ -7386,10 +7430,25 @@ impl InteractiveMode {
         F: Future<Output = T> + 'static,
         A: FnOnce(&mut InteractiveMode, T) + 'static,
     {
+        self.push_parked_action_tagged(work, apply, independent, None);
+    }
+
+    fn push_parked_action_tagged<T, F, A>(
+        &mut self,
+        work: F,
+        apply: A,
+        independent: bool,
+        prompt_enqueue_text: Option<String>,
+    ) where
+        T: 'static,
+        F: Future<Output = T> + 'static,
+        A: FnOnce(&mut InteractiveMode, T) + 'static,
+    {
         let painted = self.applying_parked;
         self.parked_actions.push_back(ParkedAction {
             painted,
             independent,
+            prompt_enqueue_text,
             future: Box::pin(async move {
                 let value = work.await;
                 Box::new(move |mode: &mut InteractiveMode| apply(mode, value)) as ParkedApply
@@ -7420,7 +7479,21 @@ impl InteractiveMode {
         self.request_remote_stats();
     }
 
+    fn clear_turn_ui_after_session_replacement(&mut self) {
+        self.take_provisional_user_echo();
+        self.provisional_working = false;
+        self.working_started_ms = None;
+        self.agent_idle = true;
+        self.keyword_turn_glow = false;
+        self.clear_status_indicator(None);
+        self.frame_dirty = true;
+    }
+
     fn park_new_session(&mut self) {
+        // Stale queued prompts for the old turn must neither block `/new` in the ordered park
+        // chain nor execute against the replacement session.
+        self.parked_actions
+            .retain(|action| action.prompt_enqueue_text.is_none());
         let host = self.session_host.clone();
         let session = self.session.clone();
         self.park_action(
@@ -7459,6 +7532,7 @@ impl InteractiveMode {
         match result {
             Ok(true) => {
                 self.reset_compaction_queue();
+                self.clear_turn_ui_after_session_replacement();
                 self.rebuild_history();
                 self.apply_theme_from_settings();
                 self.chat.add_component(Rc::new(RefCell::new(
@@ -7556,6 +7630,7 @@ impl InteractiveMode {
             SwitchTail::Replaced(snapshot) => {
                 self.install_remote_replacement(Some(snapshot));
                 self.reset_compaction_queue();
+                self.clear_turn_ui_after_session_replacement();
                 self.rebuild_history();
                 self.apply_theme_from_settings();
                 self.editor.editor.set_text("");
@@ -7570,6 +7645,7 @@ impl InteractiveMode {
             }
             SwitchTail::Local => {
                 self.reset_compaction_queue();
+                self.clear_turn_ui_after_session_replacement();
                 self.rebuild_history();
                 self.apply_theme_from_settings();
                 self.editor.editor.set_text("");
@@ -7735,6 +7811,7 @@ impl InteractiveMode {
             ForkTail::Local(result) => result.editor_text,
         };
         self.reset_compaction_queue();
+        self.clear_turn_ui_after_session_replacement();
         self.rebuild_history();
         self.apply_theme_from_settings();
         if cloned {
@@ -8216,32 +8293,100 @@ impl InteractiveMode {
         else {
             return;
         };
+        self.start_logout(provider.id, provider.name, provider.auth_type, None);
+    }
+
+    fn start_logout(
+        &mut self,
+        provider_id: String,
+        provider_name: String,
+        auth_type: crate::components::oauth_selector::AuthSelectorAuthType,
+        slot_id: Option<String>,
+    ) {
+        use maho_ai::auth::types::{AuthOperationOptions, LogoutOptions};
+        use maho_core::credential_accounts::CHATGPT_SUBSCRIPTION;
+
         let runtime = self.session.model_registry().model_runtime.clone();
         let sender = self.auth_ui_sender.clone();
-        let auth_type = provider.auth_type;
         tokio::spawn(async move {
             let abort = maho_ai::utils::abort::AbortController::new();
-            let options = maho_ai::auth::types::AuthOperationOptions {
-                signal: Some(abort.signal()),
+            let signal = Some(abort.signal());
+            let chatgpt = provider_id == CHATGPT_SUBSCRIPTION;
+            let operation = async {
+                if chatgpt {
+                    runtime
+                        .logout_with_revocation(
+                            &provider_id,
+                            LogoutOptions {
+                                signal,
+                                slot_id,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                } else {
+                    runtime
+                        .logout(
+                            &provider_id,
+                            slot_id.as_deref(),
+                            AuthOperationOptions { signal },
+                        )
+                        .await
+                        .map(|()| None)
+                }
             };
+            tokio::pin!(operation);
             let result = match tokio::time::timeout(
                 std::time::Duration::from_secs(15),
-                runtime.logout(&provider.id, None, options),
+                &mut operation,
             )
             .await
             {
                 Ok(result) => result.map_err(|error| error.to_string()),
                 Err(_) => {
+                    // Let a committed local clear return its unconfirmed result after aborting
+                    // remote I/O, rather than dropping the whole logout future.
                     abort.abort(None);
-                    Err("The operation was aborted due to timeout".to_owned())
+                    if chatgpt {
+                        operation.await.map_err(|error| error.to_string())
+                    } else {
+                        Err("The operation was aborted due to timeout".to_owned())
+                    }
                 }
             };
             let _ = sender.send(AuthUiEvent::LogoutFinished {
-                provider_name: provider.name,
+                provider_name,
                 auth_type,
                 result,
             });
         });
+    }
+
+    fn list_chatgpt_accounts(&mut self) {
+        use maho_core::credential_accounts::{CHATGPT_SUBSCRIPTION, get_credential_accounts};
+        use maho_core::credential_pool::state_store::{
+            CredentialSlotRepository, credential_pool_state_path,
+        };
+
+        let storage = self.session.model_registry().auth_storage.clone();
+        let repository =
+            CredentialSlotRepository::new(&credential_pool_state_path(&self.session.agent_dir()));
+        self.park_action(
+            async move {
+                get_credential_accounts(
+                    &storage,
+                    CHATGPT_SUBSCRIPTION,
+                    &|key| std::env::var(key).ok(),
+                    &repository,
+                    maho_ai::utils::diagnostics::now_ms().max(0) as u64,
+                )
+                .await
+            },
+            |mode, result| match result {
+                Ok(accounts) => mode.show_status(format_chatgpt_accounts(&accounts)),
+                Err(error) => mode.show_error(&error),
+            },
+        );
     }
 
     fn park_text_copy(&mut self, text: String, flash: CopyFlash) {
@@ -8318,6 +8463,7 @@ impl InteractiveMode {
                 if text_only {
                     if let Some(editor) = &mut self.custom_editor {
                         editor.insert_text_at_cursor(&text);
+                        self.custom_draft.set(!editor.get_text().trim().is_empty());
                     }
                 } else {
                     self.editor.editor.insert_text_at_cursor(&text);
@@ -8725,13 +8871,14 @@ impl InteractiveMode {
     /// parked future settles, in park order.
     fn park_prompt_enqueue(&mut self, text: String, options: PromptOptions) {
         let submitted = text.clone();
+        let enqueue_tag = text.clone();
         let host = self.session_host.clone();
         let session = self.session.clone();
-        self.park_action(
+        self.push_parked_action_tagged(
             async move {
                 match host {
                     Some(host) => host.prompt(text, options).await,
-                    None => session.prompt(&text, options).await.map(|_| ()),
+                    None => session.prompt(&text, options).await,
                 }
             },
             move |mode, result| {
@@ -8745,6 +8892,8 @@ impl InteractiveMode {
                     mode.drain_events();
                 }
             },
+            false,
+            Some(enqueue_tag),
         );
     }
 
@@ -8861,9 +9010,12 @@ impl InteractiveMode {
                     self.clear_provisional_turn_feedback();
                 }
                 // A submission that resolved without starting a turn emits no `AgentIdle`, so the
-                // working row painted for it would spin forever.
-                Ok(PromptDisposition::Handled) => self.clear_provisional_turn_feedback(),
-                Ok(PromptDisposition::Started | PromptDisposition::Queued) => {}
+                // working row painted for it would spin forever; a queued submission owns no turn
+                // here either, so its optimistic echo would never be replaced by a canonical card.
+                Ok(PromptDisposition::Handled | PromptDisposition::Queued) => {
+                    self.clear_provisional_turn_feedback()
+                }
+                Ok(PromptDisposition::Started) => {}
             }
         }
         let bash_result = self.pending_bash.as_mut().and_then(|(_, execution)| {
@@ -9018,11 +9170,23 @@ impl InteractiveMode {
     /// `wait_for_idle` here would deadlock behind a held provider.
     pub fn abort_and_restore_queue(&mut self) -> usize {
         let queued = self.host_clear_queue(true);
+        let mut parked_enqueues = Vec::new();
+        let mut remaining = std::collections::VecDeque::with_capacity(self.parked_actions.len());
+        while let Some(action) = self.parked_actions.pop_front() {
+            if let Some(text) = action.prompt_enqueue_text {
+                parked_enqueues.push(text);
+            } else {
+                remaining.push_back(action);
+            }
+        }
+        self.parked_actions = remaining;
         self.request_abort();
-        if !queued.is_empty() {
+        let restored_count = queued.len() + parked_enqueues.len();
+        if restored_count > 0 {
             let text = queued
                 .iter()
                 .map(|message| message.text.as_str())
+                .chain(parked_enqueues.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join("\n\n");
             let current = self.editor.editor.get_text();
@@ -9034,11 +9198,11 @@ impl InteractiveMode {
                     .join("\n\n"),
             );
         }
-        queued.len()
+        restored_count
     }
 
     /// Queue the abort request for `poll_turn` to drive. No `tokio::spawn`, so the mode keeps its
-    /// non-`Send` shape.
+    /// non-`Send` shape. Joins any still-settling prior abort instead of dropping it mid-flight.
     fn request_abort(&mut self) {
         let abort: AbortFuture = match self.session_host.clone() {
             Some(host) => Box::pin(async move {
@@ -9051,7 +9215,13 @@ impl InteractiveMode {
                 })
             }
         };
-        self.pending_abort = Some(abort);
+        let prior = self.pending_abort.take();
+        self.pending_abort = Some(match prior {
+            Some(prior) => Box::pin(async move {
+                tokio::join!(prior, abort);
+            }),
+            None => abort,
+        });
     }
 
     pub async fn steer(&self, text: &str) -> Result<(), String> {
@@ -9299,8 +9469,54 @@ impl InteractiveMode {
         self.last_status = Some((self.chat.children().len(), component, raw));
     }
 
+    fn dispatch_chatgpt_account_command(&mut self, text: &str) -> Result<bool, String> {
+        if let Some(args) = text.strip_prefix("/gpt-account")
+            && (args.is_empty() || args.starts_with(char::is_whitespace))
+            && self.is_extension_command(text)
+        {
+            use maho_core::credential_accounts::{CHATGPT_SUBSCRIPTION, selected_oauth_account};
+            let mut args = args.split_whitespace();
+            match args.next() {
+                None | Some("list") => {
+                    self.list_chatgpt_accounts();
+                    return Ok(true);
+                }
+                Some("add") => {
+                    // SAFETY-DIVERGENCE (SD-4): account add uses the same consent gate as /login.
+                    return self.dispatch_command("/login chatgpt-subscription");
+                }
+                Some("signout") => {
+                    if let Some(name) = args.next() {
+                        let registry = self.session.model_registry();
+                        match selected_oauth_account(
+                            &registry.auth_storage,
+                            CHATGPT_SUBSCRIPTION,
+                            name,
+                        ) {
+                            Ok(_) => self.start_logout(
+                                CHATGPT_SUBSCRIPTION.to_owned(),
+                                format!("ChatGPT Subscription OAuth account '{name}'"),
+                                crate::components::oauth_selector::AuthSelectorAuthType::OAuth,
+                                Some(name.to_owned()),
+                            ),
+                            Err(error) => self.show_error(&error),
+                        }
+                    } else {
+                        self.show_error("Usage: /gpt-account signout <id>");
+                    }
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
     fn dispatch_command(&mut self, text: &str) -> Result<bool, String> {
         let text = text.trim();
+        if self.dispatch_chatgpt_account_command(text)? {
+            return Ok(true);
+        }
         if text == "/login" || text.starts_with("/login ") {
             // senpi `handleLoginCommand`.
             let provider_ref = text
@@ -11866,11 +12082,8 @@ impl InteractiveMode {
         let sender = self.auth_ui_sender.clone();
         tokio::spawn(async move {
             let subscription = match runtime.check_auth("anthropic", None).await {
-                Ok(Some(check)) if check.auth_type == maho_ai::auth::types::AuthType::OAuth => true,
-                Ok(_) => {
-                    matches!(runtime.get_auth(&model.provider).await, Ok(Some(resolution)) if is_anthropic_subscription_auth_key(resolution.auth.api_key.as_deref()))
-                }
-                Err(_) => false,
+                Ok(Some(check)) => check.auth_type == maho_ai::auth::types::AuthType::OAuth,
+                Ok(None) | Err(_) => false,
             };
             if subscription {
                 let _ = sender.send(AuthUiEvent::AnthropicSubscriptionAuth);
@@ -12137,10 +12350,10 @@ impl InteractiveMode {
                     .send(AuthLifecycleEvent::LogoutCompleted {
                         provider_name: provider_name.clone(),
                         auth_type,
-                        outcome: result.clone(),
+                        outcome: result.as_ref().map(|_| ()).map_err(Clone::clone),
                     });
                 match result {
-                    Ok(()) => {
+                    Ok(revocation) => {
                         // senpi `updateAvailableProviderCount` after a successful logout.
                         self.footer_data.set_available_provider_count(
                             self.host_available_models()
@@ -12152,10 +12365,17 @@ impl InteractiveMode {
                         if let Some(footer) = &mut self.footer {
                             footer.invalidate();
                         }
-                        self.show_status(match auth_type {
-                        crate::components::oauth_selector::AuthSelectorAuthType::OAuth => format!("Logged out of {provider_name}"),
-                        crate::components::oauth_selector::AuthSelectorAuthType::ApiKey => format!("Removed stored API key for {provider_name}. Environment variables and models.json config are unchanged."),
-                    });
+                        let message = match auth_type {
+                            crate::components::oauth_selector::AuthSelectorAuthType::OAuth => {
+                                format!("Logged out of {provider_name}")
+                            }
+                            crate::components::oauth_selector::AuthSelectorAuthType::ApiKey => {
+                                format!(
+                                    "Removed stored API key for {provider_name}. Environment variables and models.json config are unchanged."
+                                )
+                            }
+                        };
+                        self.show_status(logout_status(message, revocation));
                     }
                     Err(error) => self.show_error(&format!("Logout failed: {error}")),
                 }
@@ -12442,6 +12662,7 @@ impl InteractiveMode {
                     ..Default::default()
                 }
             });
+        let now = self.status_indicator_now();
         let indicator = crate::components::status_indicator::StatusIndicator::retry(
             attempt as usize,
             max_attempts as usize,
@@ -12450,7 +12671,11 @@ impl InteractiveMode {
             trouble,
             &crate::components::keybinding_hints::key_text("app.interrupt"),
             self.theme.clone(),
-            self.status_indicator_now(),
+            now,
+        )
+        .with_retry_reason(
+            crate::provider_error_presentation::provider_error_reason(Some(error_message)),
+            now,
         );
         self.show_status_indicator(indicator);
     }
@@ -13224,6 +13449,13 @@ impl InteractiveMode {
                 if let Some(mut editor) = self.custom_editor.take() {
                     editor.dispose();
                 }
+                if let Some(editor) = &mut replacement {
+                    let draft = Rc::new(std::cell::Cell::new(!editor.get_text().trim().is_empty()));
+                    self.custom_draft = Rc::clone(&draft);
+                    editor.set_on_change(Some(Box::new(move |raw| {
+                        draft.set(!raw.trim().is_empty());
+                    })));
+                }
                 self.custom_editor = replacement;
             }
             UiRequest::SettingChanged(key, value) => match key.as_str() {
@@ -13762,6 +13994,10 @@ impl InteractiveMode {
         {
             self.collapse_shown_question();
         }
+        if reattaching || !self.questions.contains(&request_id) {
+            self.session_control_surface
+                .attach_question(&entry.request, self.questions.order());
+        }
         if let Some(existing) = self.questions.get_mut(&request_id) {
             if reattaching {
                 *existing = entry;
@@ -13930,6 +14166,7 @@ impl InteractiveMode {
     fn finish_question(&mut self, request_id: &str, response: maho_ext_api::QuestionResponse) {
         let was_shown = self.questions.shown_id() == Some(request_id);
         if let Some(mut entry) = self.questions.finish(request_id) {
+            self.session_control_surface.finish_question(request_id);
             for reply in entry.replies.drain(..) {
                 let _ = reply.send(response.clone());
             }
@@ -14571,11 +14808,16 @@ impl InteractiveMode {
                             maho_ai::types::StopReason::Aborted | maho_ai::types::StopReason::Error
                         )
                     {
+                        // A card that never ran says so instead of repeating the raw provider error
+                        // (senpi#5064): an error stop shows its classified notice once elsewhere.
+                        let unrun = crate::aborted_error_label::unrun_tool_call_text(
+                            &serde_json::to_value(assistant).unwrap_or(serde_json::Value::Null),
+                        );
                         for component in self.pending_tools.values() {
                             component.borrow_mut().update_result(
                                 ToolExecutionResult {
                                     content: vec![maho_tools::definition::ToolContent::text(
-                                        assistant.error_message.as_deref().unwrap_or("Error"),
+                                        unrun.clone(),
                                     )],
                                     details: None,
                                     is_error: true,
@@ -15089,7 +15331,7 @@ impl crate::replay_assistant_tools::ReplayToolHost for InteractiveMode {
     fn expanded(&self) -> bool {
         self.tools_expanded
     }
-    fn add_message(&mut self, message: maho_ai::types::AssistantMessage) {
+    fn add_message(&mut self, message: maho_ai::types::AssistantMessage, owns_turn_notice: bool) {
         let component = Rc::new(RefCell::new(AssistantMessageComponent::new(
             Some(serde_json::to_value(message).expect("assistant")),
             self.reveal.hide_thinking,
@@ -15103,6 +15345,11 @@ impl crate::replay_assistant_tools::ReplayToolHost for InteractiveMode {
         component
             .borrow_mut()
             .set_hidden_thinking_label(&self.hidden_thinking_label);
+        if owns_turn_notice {
+            component.borrow_mut().set_owns_turn_notice(true);
+        } else {
+            component.borrow_mut().set_provider_error_owned(true);
+        }
         self.chat.add_child(
             crate::components::exploration_transcript_container::TranscriptChild::Assistant(
                 component.clone(),
@@ -15336,6 +15583,68 @@ fn auth_type_order(auth_type: crate::components::oauth_selector::AuthSelectorAut
 }
 
 /// senpi `getLoginProviderCompletionOptions`.
+fn logout_status(
+    mut message: String,
+    revocation: Option<maho_ai::auth::types::OAuthRevocationResult>,
+) -> String {
+    if revocation == Some(maho_ai::auth::types::OAuthRevocationResult::RemoteRevocationUnconfirmed)
+    {
+        message.push_str(
+            " Remote revocation was not confirmed; disconnect the app in ChatGPT Settings.",
+        );
+    }
+    message
+}
+
+fn format_chatgpt_accounts(
+    accounts: &[maho_core::credential_accounts::CredentialAccountSummary],
+) -> String {
+    use maho_core::credential_accounts::ChatGptAccountRoute;
+
+    let mut lines = vec!["ChatGPT Subscription OAuth accounts:".to_owned()];
+    if accounts.is_empty() {
+        lines.push("  (none)".to_owned());
+    }
+    for account in accounts {
+        let label = match &account.display_name {
+            Some(display_name) => format!("{display_name} ({})", account.name),
+            None => account.name.clone(),
+        };
+        let health = if account.signed_out {
+            "signed out"
+        } else if account.plan_usage_enabled == Some(false) {
+            "plan usage not enabled: enable it or use an API key"
+        } else if account.unused {
+            "unused"
+        } else if account.blocked {
+            account
+                .blocked_reason
+                .map_or("blocked", |reason| reason.as_str())
+        } else {
+            "available"
+        };
+        let mut states = vec![label.as_str(), account.source.as_str(), health];
+        if account.pinned {
+            states.push("pinned");
+        }
+        if account.active {
+            states.push("active");
+        }
+        match account.route {
+            Some(ChatGptAccountRoute::Siwc) => states.push("SIWC"),
+            Some(ChatGptAccountRoute::Legacy) => states.push("legacy"),
+            None => {}
+        }
+        if !account.signed_out && account.plan_usage_enabled == Some(true) {
+            states.push("Using ChatGPT plan");
+        }
+        lines.push(format!("  {}", states.join(" | ")));
+    }
+    lines
+        .push("Manage usage: https://chatgpt.com/settings/usage (ChatGPT Settings > Usage)".into());
+    lines.join("\n")
+}
+
 fn get_login_provider_completion_options(
     provider_options: &[crate::components::oauth_selector::AuthSelectorProvider],
 ) -> Vec<LoginProviderCompletionOption> {
@@ -15971,6 +16280,11 @@ impl InteractiveMode {
             .custom_editor
             .as_ref()
             .map_or_else(|| self.editor.editor.get_text(), |editor| editor.get_text());
+        // A custom editor may implement set_on_change as a no-op. This is the raw
+        // text already acquired for the extension UI at the input boundary.
+        if self.custom_editor.is_some() {
+            self.custom_draft.set(!text.trim().is_empty());
+        }
         *self
             .extension_ui
             .editor_text
@@ -16257,6 +16571,77 @@ impl crate::unknown_command_feedback::UnknownCommandFeedbackTarget for Interacti
 mod tests {
     use super::*;
 
+    #[test]
+    fn chatgpt_logout_status_warns_only_when_remote_revocation_is_unconfirmed() {
+        use maho_ai::auth::types::OAuthRevocationResult;
+        let message = "Logged out of ChatGPT Subscription";
+        for revocation in [None, Some(OAuthRevocationResult::Revoked)] {
+            assert_eq!(logout_status(message.to_owned(), revocation), message);
+        }
+        let unconfirmed = logout_status(
+            message.to_owned(),
+            Some(OAuthRevocationResult::RemoteRevocationUnconfirmed),
+        );
+        assert!(unconfirmed.starts_with(message));
+        assert!(unconfirmed.contains("Remote revocation was not confirmed"));
+        assert!(unconfirmed.contains("disconnect the app in ChatGPT Settings"));
+    }
+
+    #[test]
+    fn local_replay_consumes_the_cardinality_of_the_core_projection() {
+        use maho_core::session_manager::session_entry_to_context_messages;
+        use serde_json::json;
+
+        for entry in [
+            json!(null),
+            json!({"type": null}),
+            json!({"type": "message"}),
+            json!({"type": "message", "message": null}),
+            json!({"type": "message", "message": {"role": "user"}}),
+            json!({"type": "message", "message": {"role": "toolResult", "content": null}}),
+            json!({"type": "message", "message": {"role": "assistant", "content": []}}),
+            json!({"type": "branch_summary"}),
+            json!({"type": "branch_summary", "summary": 2}),
+            json!({"type": "branch_summary", "summary": ""}),
+            json!({"type": "branch_summary", "summary": " "}),
+            json!({"type": "branch_summary", "summary": "digest"}),
+            json!({"type": "configuration_update"}),
+            json!({"type": "custom_message", "display": false}),
+            json!({"type": "compaction", "summary": ""}),
+            json!({"type": "custom"}),
+            json!({"type": "thinking_level_change"}),
+            json!({"type": "unknown"}),
+        ] {
+            let consumed = usize::from(InteractiveMode::entry_projects_message(&entry));
+            eprintln!(
+                "RP2_OWNER {}",
+                serde_json::json!({"tag": "projection", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"entry":entry,"count":consumed,"materialized":session_entry_to_context_messages(&entry)}})
+            );
+            assert_eq!(consumed, session_entry_to_context_messages(&entry).len());
+        }
+    }
+
+    #[test]
+    fn local_replay_matches_full_history_after_forking_a_trimmed_mirror() {
+        use maho_core::session_manager::{SessionManager, build_context_entries};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().expect("session directory");
+        let cwd = dir.path().to_str().expect("fixture path");
+        let mut manager = SessionManager::create(cwd, Some(cwd), None);
+        manager.append_message(json!({"role": "assistant", "content": []}));
+        let kept = manager.append_message(json!({"role": "user", "content": "kept"}));
+        let id = kept["id"].as_str().expect("kept id");
+        manager.append_compaction("digest", id, 9, None, None, None);
+        assert!(manager.entries_after(0).is_none());
+        assert!(manager.create_branched_session(id).expect("fork").is_some());
+        let expected = build_context_entries(&manager.entries(), manager.leaf_id());
+
+        let (_, replay) = InteractiveMode::local_replay_entries(&manager);
+
+        assert_eq!(replay, expected);
+    }
+
     // The three renderers paint distinct styles: `show_error` (`:11668`) paints
     // `theme.fg(ThemeColor::Error, "Error: {message}")`, `show_warning` (`:11556`)
     // `theme.fg(ThemeColor::Warning, "Warning: {message}")`, and `show_status` (`:8952`)
@@ -16370,6 +16755,84 @@ mod tests {
         assert_eq!(expandable.render(80).join("\n").trim(), "expanded");
         expandable.set_expanded(false);
         assert_eq!(expandable.render(80).join("\n").trim(), "collapsed");
+    }
+
+    #[test]
+    fn replacing_a_painted_card_releases_its_handle_without_reordering_other_updates() {
+        use crate::components::custom_entry::CustomEntryComponent;
+        use crate::components::exploration_transcript_container::{
+            ExplorationTranscriptContainer, TranscriptChild,
+        };
+        use crate::components::progressive_transcript_container::ProgressiveTranscriptOptions;
+        use maho_tui::components::text::Text;
+
+        let theme = Theme::builtin("dark", crate::theme::ColorMode::Truecolor).unwrap();
+        let mut chat = ExplorationTranscriptContainer::new(
+            ProgressiveTranscriptOptions {
+                tail_budget: 60,
+                warm_chunk_size: 100,
+                request_render: Rc::new(|| {}),
+            },
+            theme.clone(),
+        );
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        // Identical data, different allocations: value equality would retire the survivor too.
+        let card = |serial: u16| {
+            let calls = Rc::clone(&calls);
+            Rc::new(RefCell::new(CustomEntryComponent::new(
+                serde_json::json!({"customType":"test", "data":{"goalId":"same"}}),
+                Rc::new(move |_, expanded, _| {
+                    calls.borrow_mut().push((serial, expanded));
+                    let text = Text::with_padding("card", 0, 0);
+                    Ok(Some(Rc::new(RefCell::new(text))))
+                }),
+                theme.clone(),
+            )))
+        };
+        let mut history = HistoryExpansions::default();
+        let survivor = card(0);
+        let old = card(1);
+        let released = Rc::downgrade(&old);
+        history.register_entry(None, &survivor);
+        history.register_entry(None, &old);
+        let other = Rc::clone(&calls);
+        history.push(Box::new(move |expanded| {
+            other.borrow_mut().push((2, expanded));
+        }));
+        chat.add_child(TranscriptChild::Entry(survivor));
+        chat.add_child(TranscriptChild::Entry(old));
+        chat.render(80);
+
+        for serial in 3..=514 {
+            let next = card(serial);
+            let TranscriptChild::Entry(slot) = &mut chat.children_mut()[1] else {
+                panic!("expected occupied entry slot")
+            };
+            history.register_entry(Some(slot), &next);
+            *slot = next;
+        }
+        chat.render(80);
+        calls.borrow_mut().clear();
+        history.set_expanded(true);
+        history.set_expanded(false);
+
+        eprintln!(
+            "RP2_OWNER {}",
+            serde_json::json!({"tag": "weak", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"strong":released.strong_count(),"upgrade":released.upgrade().is_some(),"ordered":history.ordered.len(),"calls":*calls.borrow()}})
+        );
+        assert!(released.upgrade().is_none());
+        assert_eq!(history.ordered.len(), 3);
+        assert_eq!(
+            *calls.borrow(),
+            [
+                (0, true),
+                (2, true),
+                (514, true),
+                (0, false),
+                (2, false),
+                (514, false)
+            ]
+        );
     }
 
     #[test]

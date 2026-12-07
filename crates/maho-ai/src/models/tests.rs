@@ -17,7 +17,7 @@ fn builtin(provider: &str, id: &str) -> Model {
 #[test]
 fn catalog_matches_senpi_generated_counts_and_order() {
     assert_eq!(get_builtin_providers().len(), 43);
-    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 1986);
+    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 1999);
     assert_eq!(
         get_builtin_providers().first().copied(),
         Some("alibaba-token-plan")
@@ -33,6 +33,14 @@ fn catalog_matches_senpi_generated_counts_and_order() {
             "grok-4.6",
             "grok-4.7"
         ]
+    );
+    let longcat = builtin("opencode-go", "longcat-2.5");
+    assert_eq!(longcat.name, "LongCat-2.5");
+    assert_eq!(longcat.deprecated, None);
+    assert_eq!(builtin("opencode-go", "longcat-2.0").deprecated, Some(true));
+    assert_eq!(
+        builtin("opencode", "longcat-2.5-free").deprecated,
+        Some(true)
     );
 }
 
@@ -140,7 +148,7 @@ fn anthropic_claude_models_resolve_with_senpi_context_windows() {
         .into_iter()
         .filter(|m| m.id.starts_with("claude-"))
         .collect();
-    assert_eq!(claude.len(), 17);
+    assert_eq!(claude.len(), 18);
     let expected = [
         ("claude-fable-5", 1_000_000, 128_000),
         ("claude-fable-5-1", 1_000_000, 128_000),

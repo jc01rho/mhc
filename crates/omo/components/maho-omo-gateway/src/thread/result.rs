@@ -2,9 +2,10 @@
 //!
 //! Upstream counterpart: `thread/gateway/result.ts`.
 
-use super::errors::{ThreadToolFailure, thread_tool_failure};
+use super::errors::{ThreadToolFailure, pair_loop_guard_next_action, thread_tool_failure};
 use super::types::{
-    DeliveryRow, DeliveryState, GatewayDeliveryDelivery, GatewayDeliveryResult, GatewayEndpointKind,
+    DeliveryRow, DeliveryState, DeliveryWait, GatewayDeliveryDelivery, GatewayDeliveryResult,
+    GatewayEndpointKind,
 };
 
 /// How a refused row's reason maps onto the tool taxonomy.
@@ -22,9 +23,17 @@ pub fn refusal_mapping(reason: Option<&str>) -> (&'static str, &'static str) {
             "not_resumable",
             "The target did not take the message within its lifetime; send it again if it still matters.",
         ),
-        Some("binding_closed") => (
-            "invalid_arguments",
-            "The binding this message was queued under was detached or rebound; re-read the binding and send again.",
+        Some("sender_not_admitted") => (
+            "not_resumable",
+            "The sending device is no longer admitted to this account; sign it in again, then send again.",
+        ),
+        Some("target_closed") => (
+            "not_resumable",
+            "The thread was closed before it read this message; reopen it (tool.thread_create({ thread }) in an eval cell) and send again if it still matters.",
+        ),
+        Some("superseded") => (
+            "not_resumable",
+            "A newer message from the same sender with the same collapse_key replaced this one before the target read it; nothing to do.",
         ),
         _ => ("internal_error", "Call thread_list and check the target."),
     }
@@ -47,6 +56,20 @@ fn error(
     }
 }
 
+/// What a row the receiver admitted to its queue waits on, if anything: the hold it was kept under, or the approval its
+/// receiver was parked on (`admittedWait`). A row carries no stamped sender device here, so the wait names none.
+pub fn admitted_wait(row: &DeliveryRow) -> Option<DeliveryWait> {
+    let kind = if row.admission_kind.as_deref() == Some("held") {
+        Some("hold")
+    } else {
+        row.wait_kind.as_deref()
+    };
+    kind.map(|kind| DeliveryWait {
+        kind: kind.to_owned(),
+        device: None,
+    })
+}
+
 /// `resultFromRow`: the outcome the sender reads, read back from the target's row.
 pub fn result_from_row(
     row: &DeliveryRow,
@@ -54,6 +77,24 @@ pub fn result_from_row(
     endpoint_kind: Option<GatewayEndpointKind>,
     deduplicated: bool,
     offline: bool,
+) -> GatewayDeliveryResult {
+    result_from_row_with_wait(
+        row,
+        queue_position,
+        endpoint_kind,
+        deduplicated,
+        offline,
+        None,
+    )
+}
+
+pub fn result_from_row_with_wait(
+    row: &DeliveryRow,
+    queue_position: i64,
+    endpoint_kind: Option<GatewayEndpointKind>,
+    deduplicated: bool,
+    offline: bool,
+    session_wait: Option<DeliveryWait>,
 ) -> GatewayDeliveryResult {
     let effective_mode = row
         .mode_effective
@@ -67,8 +108,16 @@ pub fn result_from_row(
         effective_mode: effective_mode.clone(),
         endpoint_kind,
         deduplicated,
+        collapsed: false,
+        outcome: None,
     };
     if matches!(row.state, DeliveryState::Admitted | DeliveryState::Applied) {
+        if let Some(wait) = session_wait.or_else(|| admitted_wait(row)) {
+            return ok(GatewayDeliveryDelivery::Queued {
+                queue_position: queue_position.max(1),
+                waiting_on: Some(wait),
+            });
+        }
         return match row.admission_kind.as_deref() {
             Some("started") => ok(GatewayDeliveryDelivery::Started {
                 turn_id: (row.turn_epoch.unwrap_or(0)).to_string(),
@@ -78,6 +127,7 @@ pub fn result_from_row(
             }),
             _ => ok(GatewayDeliveryDelivery::Queued {
                 queue_position: queue_position.max(1),
+                waiting_on: None,
             }),
         };
     }
@@ -108,10 +158,12 @@ pub fn result_from_row(
     if offline {
         return ok(GatewayDeliveryDelivery::QueuedOffline {
             queue_position: queue_position.max(1),
+            reason: None,
         });
     }
     ok(GatewayDeliveryDelivery::Queued {
         queue_position: queue_position.max(1),
+        waiting_on: session_wait,
     })
 }
 
@@ -119,10 +171,12 @@ pub fn result_from_row(
 pub fn engine_next_action(code: &str) -> &'static str {
     match code {
         "loop_detected" => {
-            "Stop relaying here: a direct reply to the session that messaged you is a cycle. That session reads your answer with thread_read; a bound external thread gets it through thread_report, and its questions come back through thread_answer."
+            "Stop relaying here: a direct reply to the session that messaged you is a cycle. That session reads your answer with thread_read."
         }
         "overloaded" => "Wait before sending to this session again.",
-        "queue_full" => "Wait for the target to take its queued messages, then send again.",
+        "queue_full" => {
+            "Read details.reason: the target is not taking its queue. A steer has its own reserve; send repeats with one collapse_key so each replaces the last."
+        }
         "idempotency_conflict" => "Retry with a new idempotency_key.",
         "idempotency_in_progress" => "Wait for the earlier call to settle, then retry.",
         "idempotency_uncertain" => {
@@ -133,13 +187,35 @@ pub fn engine_next_action(code: &str) -> &'static str {
     }
 }
 
-/// The failure an engine reports for a code.
+/// What to do about a full backlog whose target nobody runs: nothing drains it until the target resumes (omo#14466).
+const QUEUE_FULL_NOT_RUNNING: &str = "The target is not running, so nothing takes its queue until it resumes. Resume it, or send again after details.frees_at, when its oldest queued message expires and frees a slot.";
+
+fn detail<'a>(details: Option<&'a serde_json::Value>, key: &str) -> Option<&'a serde_json::Value> {
+    details.and_then(|details| details.get(key))
+}
+
+/// The failure an engine reports for a code. A refusal whose details say how to recover gets the next action that
+/// reads them: the pair loop guard's wait, and the full backlog of a target nobody runs.
 pub fn engine_failure(
     code: &str,
     message: impl Into<String>,
     details: Option<serde_json::Value>,
 ) -> ThreadToolFailure {
-    thread_tool_failure(code, message, engine_next_action(code), details)
+    let next_action = match code {
+        "pair_loop_guard" => pair_loop_guard_next_action(
+            detail(details.as_ref(), "retry_after_ms")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+        ),
+        "queue_full"
+            if detail(details.as_ref(), "target_running").and_then(serde_json::Value::as_bool)
+                == Some(false) =>
+        {
+            QUEUE_FULL_NOT_RUNNING.to_owned()
+        }
+        _ => engine_next_action(code).to_owned(),
+    };
+    thread_tool_failure(code, message, next_action, details)
 }
 
 #[cfg(test)]
@@ -180,15 +256,54 @@ mod tests {
             claimed_at: None,
             attempt: 0,
             admission_kind: admission_kind.map(str::to_owned),
+            wait_kind: None,
             turn_epoch,
             root_id: "root".into(),
             hop: 1,
             created_at: 1,
             updated_at: 1,
             expires_at: 9,
-            binding_id: None,
-            binding_revision: None,
-            actor_user_id: None,
+            ledger_id: None,
+            verbatim_text: None,
+            verbatim_display_text: None,
+            collapse_key: None,
+        }
+    }
+
+    #[test]
+    fn a_turn_begun_on_an_idle_session_reports_the_start_lane() {
+        let mut started = row(DeliveryState::Admitted, Some("started"), Some(2));
+        started.mode_effective = Some(crate::thread::types::EffectiveLane::Start);
+        match result_from_row(&started, 1, None, false, false) {
+            GatewayDeliveryResult::Ok {
+                delivery,
+                effective_mode,
+                collapsed,
+                ..
+            } => {
+                assert_eq!(
+                    delivery,
+                    GatewayDeliveryDelivery::Started {
+                        turn_id: "2".into()
+                    }
+                );
+                assert_eq!(effective_mode, "start");
+                assert!(!collapsed);
+            }
+            other => panic!("expected ok, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_row_a_newer_collapse_key_repeat_replaced_reads_not_resumable() {
+        let mut superseded = row(DeliveryState::Refused, None, None);
+        superseded.reason = Some("superseded".into());
+        match result_from_row(&superseded, 0, None, true, false) {
+            GatewayDeliveryResult::Error { error } => {
+                assert_eq!(error.code.as_str(), "not_resumable");
+                assert!(error.message.contains("was refused: superseded"));
+            }
+            other => panic!("expected error, got {other:?}"),
         }
     }
 
@@ -231,10 +346,54 @@ mod tests {
         ) {
             GatewayDeliveryResult::Ok { delivery, .. } => assert_eq!(
                 delivery,
-                GatewayDeliveryDelivery::QueuedOffline { queue_position: 1 }
+                GatewayDeliveryDelivery::QueuedOffline {
+                    queue_position: 1,
+                    reason: None,
+                }
             ),
             other => panic!("expected ok, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn held_admission_and_session_wait_report_hold_before_started() {
+        let held = row(DeliveryState::Admitted, Some("held"), Some(0));
+        match result_from_row(&held, 1, None, false, false) {
+            GatewayDeliveryResult::Ok { delivery, .. } => assert_eq!(
+                delivery,
+                GatewayDeliveryDelivery::Queued {
+                    queue_position: 1,
+                    waiting_on: Some(DeliveryWait {
+                        kind: "hold".to_owned(),
+                        device: None,
+                    }),
+                }
+            ),
+            other => panic!("expected queued hold, got {other:?}"),
+        }
+
+        let started = row(DeliveryState::Admitted, Some("started"), Some(1));
+        let wait = DeliveryWait {
+            kind: "hold".to_owned(),
+            device: Some("dev-here".to_owned()),
+        };
+        match result_from_row_with_wait(&started, 1, None, false, false, Some(wait.clone())) {
+            GatewayDeliveryResult::Ok { delivery, .. } => assert_eq!(
+                delivery,
+                GatewayDeliveryDelivery::Queued {
+                    queue_position: 1,
+                    waiting_on: Some(wait),
+                }
+            ),
+            other => panic!("expected queued hold ahead of started, got {other:?}"),
+        }
+        assert!(matches!(
+            result_from_row(&started, 1, None, false, false),
+            GatewayDeliveryResult::Ok {
+                delivery: GatewayDeliveryDelivery::Started { .. },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -248,6 +407,41 @@ mod tests {
             }
             other => panic!("expected error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_row_its_closed_session_handed_back_reads_not_delivered() {
+        let mut returned = row(DeliveryState::Refused, Some("queued"), Some(1));
+        returned.reason = Some("target_closed".into());
+        match result_from_row(&returned, 0, None, false, false) {
+            GatewayDeliveryResult::Error { error } => {
+                assert_eq!(error.code.as_str(), "not_resumable");
+                assert!(error.message.contains("was refused: target_closed"));
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_names_its_recovery_gets_the_next_action_reading_it() {
+        let guard = engine_failure(
+            "pair_loop_guard",
+            "loop",
+            Some(serde_json::json!({ "retry_after_ms": 5_000 })),
+        );
+        assert_eq!(guard.next_action, pair_loop_guard_next_action(5_000));
+        let stopped = engine_failure(
+            "queue_full",
+            "full",
+            Some(serde_json::json!({ "target_running": false })),
+        );
+        assert_eq!(stopped.next_action, QUEUE_FULL_NOT_RUNNING);
+        let running = engine_failure(
+            "queue_full",
+            "full",
+            Some(serde_json::json!({ "target_running": true })),
+        );
+        assert_eq!(running.next_action, engine_next_action("queue_full"));
     }
 
     #[test]

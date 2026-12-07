@@ -8,13 +8,24 @@
 use device_service_core::local_api::client::WakeSetting;
 use device_service_core::local_api::transport::is_service_not_running;
 use device_service_core::local_api::{CommandOutcome, LocalApiClient, LocalApiError};
+use maho_thread_address_core::{
+    AddressRefusal, IdPrefixStep, KeyedRow, LadderMatch, LadderView, RefusalCode,
+    ResolveDeviceOptions, SilentDevice, SilentReason, devices_silent, match_thread, resolve_device,
+    row_address,
+};
 use serde_json::{Value, json};
 
-use crate::args::{Delivery, Parsed, SessionArgs, Target, WakeValue, parse};
+use crate::args::{Delivery, Parsed, STDIN_TEXT, SessionArgs, Target, WakeValue, parse};
 use crate::context::RemoteContext;
+use crate::device::{
+    candidate_lines, device_filter_target, enrich_listing_row, exit_code_of, non_empty,
+    refusal_details_json, refusal_message, roster, round_names, row_display_name, row_identity_key,
+    text as value_text, typed_device, unanswered_devices, unknown_device,
+};
 use crate::exit::{RemoteExit, UsageError};
 use crate::render::{
-    control_lines, device_lines, device_name, session_lines, status_lines, wake_lines,
+    control_lines, device_lines, device_name, escape_for_display, person_next_action,
+    session_lines, status_lines, wake_lines,
 };
 use crate::usage::{is_help_flag, is_verb, remote_usage, verb_usage};
 
@@ -75,13 +86,16 @@ pub async fn run_remote(ctx: &RemoteContext, args: &[String]) -> i32 {
     let parsed = match parse(args) {
         Ok(parsed) if is_verb(&parsed.command) => parsed,
         Ok(parsed) => {
-            ctx.err(&format!("mhc remote: unknown command {}", parsed.command));
+            ctx.err(&escape_for_display(&format!(
+                "mhc remote: unknown command {}",
+                parsed.command
+            )));
             ctx.err(&remote_usage());
             return RemoteExit::Usage.code();
         }
         Err(UsageError(message)) => {
             if !message.is_empty() {
-                ctx.err(&message);
+                ctx.err(&escape_for_display(&message));
             }
             ctx.err(&remote_usage());
             return RemoteExit::Usage.code();
@@ -121,9 +135,12 @@ pub fn report_failure(ctx: &RemoteContext, error: &LocalApiError, json: bool) ->
             .to_string(),
         );
     }
-    ctx.err(&format!("mhc remote: {}", error.reason));
+    ctx.err(&escape_for_display(&format!(
+        "mhc remote: {}",
+        error.reason
+    )));
     if let Some(action) = &error.action {
-        ctx.err(action);
+        ctx.err(&escape_for_display(&person_next_action(action)));
     }
     match error.code.as_str() {
         "unsupported" | "service_disabled" | "signed_out" | "host_not_answering" => {
@@ -199,7 +216,10 @@ async fn run_on(ctx: &RemoteContext, client: &LocalApiClient, parsed: &Parsed) -
         _ => match &parsed.session {
             Some(session) => return session_verb(ctx, client, session, json).await,
             None => {
-                ctx.err(&format!("mhc remote: unknown command {}", parsed.command));
+                ctx.err(&escape_for_display(&format!(
+                    "mhc remote: unknown command {}",
+                    parsed.command
+                )));
                 return RemoteExit::Usage.code();
             }
         },
@@ -254,48 +274,46 @@ fn local_unit_rows(ctx: &RemoteContext) -> Vec<(String, String)> {
     ]
 }
 
-fn device_id(row: &Value) -> String {
-    row.get("device")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
-}
-
-/// A device by id, by name (case-insensitive; an online one wins a tie), or by a unique id prefix.
-pub fn resolve_device<'a>(devices: &'a [Value], query: &str) -> Result<&'a Value, Vec<String>> {
-    if let Some(row) = devices.iter().find(|row| device_id(row) == query) {
-        return Ok(row);
+fn report_address_refusal(
+    ctx: &RemoteContext,
+    verb: &str,
+    refusal: &AddressRefusal,
+    typed_miss: Option<&str>,
+    json: bool,
+) -> i32 {
+    let message = match (&refusal.details, refusal.code) {
+        (
+            maho_thread_address_core::RefusalDetails::Silent {
+                reason: SilentReason::ListingIncomplete,
+                devices,
+                ..
+            },
+            _,
+        ) => format!(
+            "no session matched on answered devices; {} did not answer this round",
+            devices.join(", ")
+        ),
+        _ => refusal_message(refusal),
+    };
+    let details = refusal_details_json(refusal, typed_miss);
+    if json {
+        ctx.out(
+            &json!({
+                "kind": "error",
+                "code": refusal.code.as_str(),
+                "message": message,
+                "details": details,
+            })
+            .to_string(),
+        );
     }
-    let named: Vec<&Value> = devices
-        .iter()
-        .filter(|row| {
-            row.get("label")
-                .and_then(Value::as_str)
-                .is_some_and(|label| label.eq_ignore_ascii_case(query))
-        })
-        .collect();
-    if let [row] = named.as_slice() {
-        return Ok(*row);
+    ctx.err(&escape_for_display(&format!(
+        "mhc remote {verb}: {message}"
+    )));
+    for line in candidate_lines(refusal.code, &refusal.details) {
+        ctx.err(&line);
     }
-    if named.len() > 1 {
-        let online: Vec<&Value> = named
-            .iter()
-            .copied()
-            .filter(|row| row.get("online").and_then(Value::as_bool) == Some(true))
-            .collect();
-        if let [row] = online.as_slice() {
-            return Ok(*row);
-        }
-        return Err(named.iter().map(|row| device_id(row)).collect());
-    }
-    let prefixed: Vec<&Value> = devices
-        .iter()
-        .filter(|row| device_id(row).starts_with(query))
-        .collect();
-    match prefixed.as_slice() {
-        [row] if !query.is_empty() => Ok(*row),
-        _ => Err(Vec::new()),
-    }
+    exit_code_of(refusal.code)
 }
 
 async fn sessions(ctx: &RemoteContext, client: &LocalApiClient, parsed: &Parsed) -> i32 {
@@ -305,19 +323,17 @@ async fn sessions(ctx: &RemoteContext, client: &LocalApiClient, parsed: &Parsed)
         Err(error) => return report_failure(ctx, &error, json),
     };
     let mut filter = serde_json::Map::new();
-    if let Some(query) = &parsed.filter.device {
-        match resolve_device(&devices, query) {
-            Ok(row) => {
-                filter.insert("device".into(), row["device"].clone());
+    let filter_device = if let Some(query) = &parsed.filter.device {
+        match device_filter_target(&devices, query) {
+            Ok(id) => {
+                filter.insert("device".into(), Value::String(id.clone()));
+                Some(id)
             }
-            Err(_) => {
-                ctx.err(&format!(
-                    "mhc remote sessions: no device {query} on this account (see mhc remote devices)"
-                ));
-                return RemoteExit::Usage.code();
-            }
+            Err(refusal) => return report_address_refusal(ctx, "sessions", &refusal, None, json),
         }
-    }
+    } else {
+        None
+    };
     if let Some(project) = &parsed.filter.project {
         filter.insert("project".into(), Value::String(project.clone()));
     }
@@ -329,19 +345,42 @@ async fn sessions(ctx: &RemoteContext, client: &LocalApiClient, parsed: &Parsed)
         Ok(listing) => listing,
         Err(error) => return report_failure(ctx, &error, json),
     };
-    let unanswered: Vec<String> = listing
-        .incomplete
-        .iter()
-        .filter_map(|device| device.as_str().map(str::to_owned))
-        .collect();
+    if let (Some(query), Some(device_id)) = (&parsed.filter.device, &filter_device)
+        && let Some(refusal) = unknown_device(
+            device_id,
+            &devices,
+            &listing.rows,
+            &listing.incomplete,
+            &listing.devices,
+        )
+    {
+        if json {
+            let details = refusal_details_json(&refusal, Some(query));
+            ctx.out(
+                &json!({
+                    "kind": "error",
+                    "code": "not_found",
+                    "message": format!("No device {query} on this account."),
+                    "details": details,
+                })
+                .to_string(),
+            );
+        }
+        ctx.err(&escape_for_display(&format!(
+            "mhc remote sessions: no device {query} on this account (see mhc remote devices)"
+        )));
+        return RemoteExit::Usage.code();
+    }
+    let unanswered = unanswered_devices(&devices, &listing.incomplete, &listing.devices);
+    let rows: Vec<Value> = listing.rows.iter().map(enrich_listing_row).collect();
     let value = json!({
-        "rows": listing.rows,
+        "rows": rows,
         "devices": listing.devices,
         "incomplete": listing.incomplete,
         "complete": listing.complete,
     });
     show(ctx, json, &value, || {
-        session_lines(&listing.rows, &devices, &unanswered, ctx.now())
+        session_lines(&rows, &devices, &unanswered, ctx.now())
     })
 }
 
@@ -351,74 +390,221 @@ struct Resolved {
     session: String,
 }
 
+enum TargetFailure {
+    Address {
+        refusal: Box<AddressRefusal>,
+        typed_miss: Option<String>,
+    },
+    AmbiguousSession {
+        message: String,
+        candidates: Vec<Value>,
+    },
+    Plain {
+        code: i32,
+        error_code: &'static str,
+        message: String,
+    },
+}
+
+fn match_session_rows<'a>(rows: &'a [Value], query: &str) -> Vec<&'a Value> {
+    // Build one LadderView per listing row (upstream resolve.ts viewOf), then run thread-address-core's match_thread:
+    // exact id > listing key / row identity key > alias > name > unique 8+ hex id prefix.
+    // mhc's remote client has no account alias registry (grep "alias" in maho-omo-remote -> none), so no row carries
+    // aliases; the alias step therefore never answers here.
+    // The views borrow the ids, keys and names owned below, which live to the end of this function.
+    let mut ids: Vec<String> = Vec::with_capacity(rows.len());
+    let mut keys_storage: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+    let mut names: Vec<String> = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(non_empty(row, "durable_id").unwrap_or_default().to_owned());
+        let listing_key = value_text(row, "session_id");
+        let identity_key = row_identity_key(row);
+        let mut keys: Vec<String> = Vec::new();
+        if !listing_key.is_empty() {
+            keys.push(listing_key.to_owned());
+        }
+        if !identity_key.is_empty() && identity_key != listing_key {
+            keys.push(identity_key);
+        }
+        keys_storage.push(keys);
+        let unnamed = row.get("unnamed").and_then(Value::as_bool) == Some(true)
+            || non_empty(row, "title").is_none();
+        names.push(if unnamed {
+            String::new()
+        } else {
+            non_empty(row, "title").unwrap_or_default().to_owned()
+        });
+    }
+    let views: Vec<LadderView<'_>> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, _)| LadderView {
+            id: &ids[index],
+            keys: &keys_storage[index],
+            aliases: &[],
+            name: &names[index],
+        })
+        .collect();
+    let hit = match_thread(&views, query, |_| true, IdPrefixStep::On);
+    match hit {
+        LadderMatch::One { index, .. } => vec![&rows[index]],
+        LadderMatch::Many { indices, .. } => indices.iter().map(|&i| &rows[i]).collect(),
+        LadderMatch::NoMatch => Vec::new(),
+    }
+}
+
 async fn resolve_target(
     client: &LocalApiClient,
     target: &Target,
-) -> Result<Resolved, (i32, String)> {
+) -> Result<Resolved, TargetFailure> {
     let devices = client
         .devices()
         .await
-        .map_err(|error| (RemoteExit::Failed.code(), error.reason))?;
+        .map_err(|error| TargetFailure::Plain {
+            code: RemoteExit::Failed.code(),
+            error_code: "host_unavailable",
+            message: error.reason,
+        })?;
     if let Some(query) = &target.device {
-        return match resolve_device(&devices, query) {
-            Ok(row) => {
-                let device = row["device"].as_str().unwrap_or_default().to_owned();
-                Ok(Resolved {
-                    label: format!("{}/{}", device_name(&devices, &device), target.session),
-                    device,
-                    session: target.session.clone(),
+        return match typed_device(&devices, query) {
+            Ok(device) => Ok(Resolved {
+                label: format!("{}/{}", device_name(&devices, &device.id), target.session),
+                device: device.id,
+                session: target.session.clone(),
+            }),
+            Err(refusal) if refusal.reason == "no_device" => {
+                let listed = client
+                    .sessions_list(Some(json!({ "device": query })), Some(3))
+                    .await
+                    .ok();
+                if let Some(listing) = listed
+                    && round_names(query, &listing.rows, &listing.incomplete, &listing.devices)
+                {
+                    let session = listing
+                        .rows
+                        .iter()
+                        .find(|row| {
+                            value_text(row, "device") == query
+                                && (value_text(row, "session_id") == target.session
+                                    || value_text(row, "durable_id") == target.session)
+                        })
+                        .and_then(|row| row["session_id"].as_str())
+                        .unwrap_or(&target.session)
+                        .to_owned();
+                    return Ok(Resolved {
+                        label: format!("{query}/{session}"),
+                        device: query.clone(),
+                        session,
+                    });
+                }
+                Err(TargetFailure::Address {
+                    refusal,
+                    typed_miss: Some(query.clone()),
                 })
             }
-            Err(candidates) if !candidates.is_empty() => Err((
-                RemoteExit::Failed.code(),
-                format!(
-                    "ambiguous_target: {query} names more than one device: {}",
-                    candidates.join(", ")
-                ),
-            )),
-            Err(_) => Err((
-                RemoteExit::Usage.code(),
-                format!("no device {query} on this account (see mhc remote devices)"),
-            )),
+            Err(refusal) => Err(TargetFailure::Address {
+                refusal,
+                typed_miss: None,
+            }),
         };
     }
-    let listing = client
-        .sessions_list(None, Some(3))
-        .await
-        .map_err(|error| (RemoteExit::Failed.code(), error.reason))?;
-    let matches: Vec<&Value> = listing
-        .rows
-        .iter()
-        .filter(|row| {
-            row["session_id"] == target.session.as_str()
-                || row["durable_id"] == target.session.as_str()
-        })
-        .collect();
+    let listing =
+        client
+            .sessions_list(None, Some(3))
+            .await
+            .map_err(|error| TargetFailure::Plain {
+                code: RemoteExit::Failed.code(),
+                error_code: "host_unavailable",
+                message: error.reason,
+            })?;
+    let matches = match_session_rows(&listing.rows, &target.session);
     match matches.as_slice() {
         [row] => {
-            let device = row["device"].as_str().unwrap_or_default().to_owned();
-            let session = row["session_id"].as_str().unwrap_or_default().to_owned();
+            let device = value_text(row, "device").to_owned();
+            let session = value_text(row, "session_id").to_owned();
+            if let maho_thread_address_core::DeviceResolution::Refusal(refusal) = resolve_device(
+                &roster(&devices),
+                &device,
+                ResolveDeviceOptions {
+                    online: true,
+                    exact_id: true,
+                },
+            ) && refusal.code == RefusalCode::DeviceOffline
+            {
+                return Err(TargetFailure::Address {
+                    refusal: Box::new(refusal),
+                    typed_miss: None,
+                });
+            }
             Ok(Resolved {
                 label: format!("{}/{session}", device_name(&devices, &device)),
                 device,
                 session,
             })
         }
-        [] => Err((
-            RemoteExit::Failed.code(),
-            format!(
-                "no session {} on this account (see mhc remote sessions)",
-                target.session
-            ),
-        )),
-        many => Err((
-            RemoteExit::Failed.code(),
-            format!(
-                "ambiguous_target: {} names more than one session; name it as <device>/<session> ({} found)",
-                target.session,
-                many.len()
-            ),
-        )),
+        [] => {
+            let unanswered = unanswered_devices(&devices, &listing.incomplete, &listing.devices);
+            if !unanswered.is_empty() {
+                let silent: Vec<SilentDevice> = unanswered
+                    .into_iter()
+                    .map(|id| {
+                        let name = device_name(&devices, &id).to_owned();
+                        SilentDevice {
+                            id,
+                            name,
+                            reason: None,
+                        }
+                    })
+                    .collect();
+                return Err(TargetFailure::Address {
+                    refusal: Box::new(devices_silent(SilentReason::ListingIncomplete, &silent)),
+                    typed_miss: None,
+                });
+            }
+            Err(TargetFailure::Plain {
+                code: RemoteExit::Failed.code(),
+                error_code: "not_found",
+                message: format!(
+                    "no session {} on this account (see mhc remote sessions)",
+                    target.session
+                ),
+            })
+        }
+        many => {
+            let candidates: Vec<Value> = many
+                .iter()
+                .map(|row| {
+                    let dev_id = value_text(row, "device").to_owned();
+                    let session_id = value_text(row, "session_id").to_owned();
+                    let durable_id = non_empty(row, "durable_id").map(str::to_owned);
+                    let display = row_display_name(row);
+                    let thread = row_address(&KeyedRow {
+                        device: dev_id.clone(),
+                        durable_id,
+                        session_id,
+                    });
+                    let mut entry = json!({
+                        "thread": thread,
+                        "name": display.name,
+                        "device": device_name(&devices, &dev_id),
+                    });
+                    if display.unnamed
+                        && let Some(map) = entry.as_object_mut()
+                    {
+                        map.insert("unnamed".into(), Value::Bool(true));
+                    }
+                    entry
+                })
+                .collect();
+            Err(TargetFailure::AmbiguousSession {
+                message: format!(
+                    "ambiguous_target: {} names more than one session; name it as <device>/<session> ({} found)",
+                    target.session,
+                    many.len()
+                ),
+                candidates,
+            })
+        }
     }
 }
 
@@ -463,16 +649,77 @@ async fn session_verb(
     };
     let resolved = match resolve_target(client, target).await {
         Ok(resolved) => resolved,
-        Err((code, message)) => {
+        Err(TargetFailure::Address {
+            refusal,
+            typed_miss,
+        }) => {
+            return report_address_refusal(ctx, verb, &refusal, typed_miss.as_deref(), json);
+        }
+        Err(TargetFailure::AmbiguousSession {
+            message,
+            candidates,
+        }) => {
             if json {
                 ctx.out(
-                    &json!({ "kind": "error", "code": "not_found", "message": message })
-                        .to_string(),
+                    &json!({
+                        "kind": "error",
+                        "code": "ambiguous_target",
+                        "message": message,
+                        "details": { "candidates": candidates },
+                    })
+                    .to_string(),
                 );
             }
-            ctx.err(&format!("mhc remote {verb}: {message}"));
+            ctx.err(&escape_for_display(&format!(
+                "mhc remote {verb}: {message}"
+            )));
+            for candidate in &candidates {
+                if let Some(thread) = candidate.get("thread").and_then(Value::as_str) {
+                    let name = candidate.get("name").and_then(Value::as_str).unwrap_or("");
+                    let line = if name.is_empty() {
+                        format!("  {thread}")
+                    } else {
+                        format!("  {thread}  {name}")
+                    };
+                    ctx.err(&escape_for_display(&line));
+                }
+            }
+            return RemoteExit::Failed.code();
+        }
+        Err(TargetFailure::Plain {
+            code,
+            error_code,
+            message,
+        }) => {
+            if json {
+                ctx.out(
+                    &json!({ "kind": "error", "code": error_code, "message": message }).to_string(),
+                );
+            }
+            ctx.err(&escape_for_display(&format!(
+                "mhc remote {verb}: {message}"
+            )));
             return code;
         }
+    };
+    let record = if let SessionArgs::Send { text, delivery, .. } = session
+        && text == STDIN_TEXT
+    {
+        let stdin_text = ctx.read_stdin();
+        if stdin_text.is_empty() {
+            ctx.err(
+                "mhc remote send: stdin was empty; pipe the message text in, or pass it as an argument",
+            );
+            return RemoteExit::Usage.code();
+        }
+        let method = match delivery {
+            Delivery::Auto => "prompt",
+            Delivery::Steer => "steer",
+            Delivery::FollowUp => "follow_up",
+        };
+        json!({ "type": method, "message": stdin_text })
+    } else {
+        record
     };
     let attach = match client.attach(&resolved.device, &resolved.session).await {
         Ok(attach) => attach,
@@ -497,10 +744,10 @@ async fn session_verb(
                     .to_string(),
                 );
             }
-            ctx.err(&format!(
+            ctx.err(&escape_for_display(&format!(
                 "mhc remote close: {} {TURN_ACTIVE}; `mhc remote close {} --force` ends it anyway.",
                 resolved.label, resolved.label
-            ));
+            )));
             return RemoteExit::Failed.code();
         }
     }
@@ -513,7 +760,7 @@ async fn session_verb(
 }
 
 fn applied_line(verb: &str, session: &SessionArgs, label: &str, receipt: &Value) -> String {
-    match (verb, session) {
+    let raw = match (verb, session) {
         (
             "send",
             SessionArgs::Send {
@@ -526,6 +773,7 @@ fn applied_line(verb: &str, session: &SessionArgs, label: &str, receipt: &Value)
         ("send", _) => match receipt["disposition"].as_str() {
             Some("started") => format!("Sent to {label}: turn started."),
             Some("queued") => format!("Queued on {label}."),
+            Some("held") => format!("Queued on {label} (held)."),
             _ => format!("Sent to {label}."),
         },
         ("model", SessionArgs::Model { model, .. }) => format!("{label} now uses {model}."),
@@ -533,9 +781,9 @@ fn applied_line(verb: &str, session: &SessionArgs, label: &str, receipt: &Value)
             format!("Nothing was running on {label}.")
         }
         ("interrupt", _) => format!("Interrupted {label}."),
-        ("close", _) if receipt["closed"] == false => format!("{label} was not open."),
         _ => format!("Closed {label}."),
-    }
+    };
+    escape_for_display(&raw)
 }
 
 fn report_outcome(
@@ -546,6 +794,41 @@ fn report_outcome(
     outcome: &CommandOutcome,
     json: bool,
 ) -> i32 {
+    // omo#13905: the shared close body answers a session its device does not hold as ok with closed:false. For the CLI
+    // that is a failed close: a script must never read an id or route miss as success while the session may still run.
+    if verb == "close"
+        && outcome.state == "engine_applied"
+        && outcome
+            .receipt
+            .as_ref()
+            .and_then(|receipt| receipt.get("closed"))
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        let message = format!("{label} is not open on its device, so nothing was closed.");
+        let next_action = "Run mhc remote sessions to see the sessions each device holds, then close one by its address.";
+        if json {
+            ctx.out(
+                &json!({
+                    "kind": "error",
+                    "code": "not_found",
+                    "message": message,
+                    "next_action": next_action,
+                    "details": { "thread": label },
+                    "error": {
+                        "code": "not_found",
+                        "message": message,
+                        "next_action": next_action,
+                        "details": { "thread": label },
+                    },
+                })
+                .to_string(),
+            );
+        }
+        ctx.err(&escape_for_display(&format!("mhc remote close: {message}")));
+        ctx.err(next_action);
+        return RemoteExit::Failed.code();
+    }
     if json {
         ctx.out(
             &json!({
@@ -571,28 +854,36 @@ fn report_outcome(
             RemoteExit::Ok.code()
         }
         "engine_refused" => {
-            ctx.err(&match reason {
+            let line = match reason {
                 "route_unlisted" => format!(
                     "mhc remote {verb}: {label} is no longer listed on its device (it ended or moved); nothing was sent."
                 ),
                 "peer_unauthorized" => format!(
                     "mhc remote {verb}: remote control is off on that device (mhc remote control on, there)."
                 ),
+                "turn_conflict" | "not_steerable" => {
+                    format!("mhc remote {verb}: {label} refused the steer ({reason}).")
+                }
                 other => format!("mhc remote {verb}: {label} refused it ({other})."),
-            });
+            };
+            ctx.err(&escape_for_display(&line));
             RemoteExit::Failed.code()
         }
         "not delivered: never_sent" | "not confirmed" => {
-            ctx.err(&format!(
+            ctx.err(&escape_for_display(&format!(
                 "mhc remote {verb}: nothing was sent: the device holding {label} did not answer. Try again."
-            ));
+            )));
             RemoteExit::Unavailable.code()
         }
         _ => {
-            ctx.err(&format!(
+            ctx.err(&escape_for_display(&format!(
                 "mhc remote {verb}: the outcome is unknown ({reason}); check mhc remote sessions before sending again."
-            ));
+            )));
             RemoteExit::Failed.code()
         }
     }
 }
+
+#[cfg(test)]
+#[path = "verbs_resolve_tests.rs"]
+mod resolve_tests;

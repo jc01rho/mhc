@@ -19,6 +19,9 @@ pub trait FindOperations: Send + Sync {
 pub struct FindToolOptions {
     pub operations: Option<Arc<dyn FindOperations>>,
     pub filesystem_policy: Option<FilesystemPolicyChecker>,
+    /// The registered policies' walk-entry judgement (senpi#7687): entries below the root that it
+    /// excludes, and everything under an excluded directory, are never listed.
+    pub walk_policy: Option<FilesystemWalkPolicy>,
 }
 #[derive(Deserialize)]
 pub struct FindToolInput {
@@ -43,7 +46,9 @@ pub fn relativize_find_result_path(result: &str, root: &Path) -> String {
     text
 }
 pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> ToolDefinition {
-    let server_pinned = options.operations.is_some() || options.filesystem_policy.is_some();
+    let server_pinned = options.operations.is_some()
+        || options.filesystem_policy.is_some()
+        || options.walk_policy.is_some();
     let execute: ToolExecutor = Arc::new(move |call| {
         let cwd = cwd.clone();
         let options = options.clone();
@@ -63,6 +68,13 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                 options.filesystem_policy.as_ref(),
                 &root,
                 FilesystemOperation::Enumerate,
+                "find",
+            )
+            .await?;
+            call.signal.check()?;
+            let walk = resolve_walk_entry_filter(
+                options.walk_policy.as_ref(),
+                std::slice::from_ref(&root),
                 "find",
             )
             .await?;
@@ -107,7 +119,10 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                 if !inside_git {
                     command.arg("--no-require-git");
                 }
-                command.args(["--max-results", &limit.to_string()]);
+                // Excluded entries would take result slots, so a filtered walk is capped after filtering.
+                if walk.is_none() {
+                    command.args(["--max-results", &limit.to_string()]);
+                }
                 let mut pattern = input.pattern;
                 if pattern.contains('/') {
                     command.arg("--full-path");
@@ -144,6 +159,17 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .collect()
+            };
+            let results: Vec<String> = match &walk {
+                None => results,
+                Some(walk) => results
+                    .into_iter()
+                    .filter(|result| {
+                        let entry = lexical_walk_path(&root.join(result));
+                        !walk.excludes_below(&root, &entry)
+                    })
+                    .take(limit)
+                    .collect(),
             };
             if results.is_empty() {
                 return Ok(ToolResult::text("No files found matching pattern"));

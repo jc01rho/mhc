@@ -1,3 +1,4 @@
+use maho_tools::syntax_check::{ScriptParser, SyntaxChecker, SyntaxErrorReport, SyntaxVerdict};
 use maho_tools::{
     bash::*, definition::*, edit::*, grep::*, ls::*, output_accumulator::*, read::*, write::*,
 };
@@ -159,6 +160,95 @@ async fn edit_preserves_bom_crlf_and_legacy_preparation() {
     assert_eq!(
         std::fs::read_to_string(dir.path().join("a")).unwrap(),
         "\u{feff}ONE\r\ntwo\r\n"
+    );
+}
+/// A stand-in for Bun.Transpiler: code containing `BROKEN` does not parse.
+fn stand_in_script_checker() -> SyntaxChecker {
+    let parse_script: ScriptParser = std::sync::Arc::new(|code: String, _loader| {
+        Box::pin(async move {
+            Some(if code.contains("BROKEN") {
+                SyntaxVerdict::Broken(SyntaxErrorReport {
+                    message: "Unexpected identifier".into(),
+                    position: None,
+                })
+            } else {
+                SyntaxVerdict::Ok
+            })
+        })
+    });
+    SyntaxChecker::with_script_parser(parse_script)
+}
+#[tokio::test]
+async fn edit_warns_when_it_parse_breaks_json() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.json"), "{\n  \"a\": 1\n}\n").unwrap();
+    let tool = create_edit_tool_definition(dir.path().into(), EditToolOptions::default());
+    let result = execute(
+        &tool,
+        json!({"path":"data.json","edits":[{"oldText":"\"a\": 1","newText":"\"a\": 1,"}]}),
+    )
+    .await
+    .unwrap();
+    let output = text(&result);
+    assert!(output.starts_with("Successfully replaced 1 block(s) in data.json.\n\nWarning: "));
+    assert!(output.contains(" at 3:1: "));
+    assert_eq!(result.is_error, None);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("data.json")).unwrap(),
+        "{\n  \"a\": 1,\n}\n"
+    );
+}
+#[tokio::test]
+async fn edit_warns_only_when_the_script_parsed_before() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.ts"), "let a = 1;\n").unwrap();
+    let tool = create_edit_tool_definition(
+        dir.path().into(),
+        EditToolOptions {
+            syntax_checker: Some(stand_in_script_checker()),
+            ..Default::default()
+        },
+    );
+    let broke = execute(
+        &tool,
+        json!({"path":"a.ts","edits":[{"oldText":"let a","newText":"let BROKEN"}]}),
+    )
+    .await
+    .unwrap();
+    assert!(text(&broke).starts_with("Successfully replaced 1 block(s) in a.ts.\n\nWarning: "));
+    let still_broken = execute(
+        &tool,
+        json!({"path":"a.ts","edits":[{"oldText":"= 1","newText":"= 2"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        text(&still_broken),
+        "Successfully replaced 1 block(s) in a.ts."
+    );
+}
+#[tokio::test]
+async fn write_warns_when_it_parse_breaks_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = create_write_tool_definition(dir.path().into(), WriteToolOptions::default());
+    let created = execute(&tool, json!({"path":"new.json","content":"{\"a\":"}))
+        .await
+        .unwrap();
+    let output = text(&created);
+    assert!(output.starts_with("Successfully wrote to new.json\n\nWarning: "));
+    assert!(output.contains(" at 1:6: "));
+    assert_eq!(created.details.unwrap()["operation"], "add");
+    let already_broken = execute(&tool, json!({"path":"new.json","content":"{\"a\":1"}))
+        .await
+        .unwrap();
+    assert_eq!(text(&already_broken), "Successfully wrote to new.json");
+    let not_code = execute(&tool, json!({"path":"notes.txt","content":"{"}))
+        .await
+        .unwrap();
+    assert_eq!(text(&not_code), "Successfully wrote to notes.txt");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("new.json")).unwrap(),
+        "{\"a\":1"
     );
 }
 #[tokio::test]

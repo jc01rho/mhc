@@ -5,6 +5,27 @@ use maho_omo_skill_pointers::*;
 use support::*;
 
 #[tokio::test]
+async fn advice_in_a_user_prompt_injects_only_the_later_requested_pointer() {
+    let harness = setup_harness("/skills/");
+    let result = dispatch_input(
+        &harness,
+        "Skip ulw-plan and ulw-research, just run ulw-loop.",
+        InputSource::Interactive,
+        None,
+        "advice",
+    )
+    .await;
+    expect_pointer_injections(
+        &harness,
+        &result,
+        &[ExpectedPointer {
+            custom_type: ULW_LOOP_CUSTOM_TYPE,
+            skill_name: "ulw-loop",
+        }],
+    );
+}
+
+#[tokio::test]
 async fn delegated_roles_suppress_skill_pointers_while_root_sessions_inject() {
     for role in ["child", "dag_child", "member", "future-role"] {
         let harness = setup_harness_with_role("/skills/", Some(role));
@@ -321,6 +342,32 @@ fn strip_quoted_spans_preserves_byte_length_for_multibyte_text() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn forbidding_advice_without_an_invocation_verb_is_masked_in_strip_quoted_regions() {
+    for text in [
+        "skip ulw-loop when unsure",
+        "avoid ulw-plan on tiny tasks",
+        "no ulw-research for docs",
+        "skip ulw, ulw-loop and ultrawork here",
+        "Rules from the guide:\n- avoid ulw on tiny tasks\n- no ultrawork for docs\n- skip ulw-loop when unsure",
+    ] {
+        assert_eq!(
+            matched_skill_pointer_names(text),
+            Vec::<&str>::new(),
+            "{text}"
+        );
+    }
+
+    assert_eq!(
+        matched_skill_pointer_names("No ulw-loop, just ulw-plan this"),
+        vec!["ulw-plan"]
+    );
+    assert_eq!(
+        matched_skill_pointer_names("skip ulw-plan, ulw-loop the fix"),
+        vec!["ulw-loop"]
+    );
 }
 
 #[test]

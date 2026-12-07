@@ -444,6 +444,107 @@ async fn login_api_key_saves_credential_and_logout_removes_it() {
     );
 }
 
+struct UnconfirmedChatGptRevocation;
+
+#[async_trait::async_trait]
+impl maho_ai::auth::types::OAuthAuth for UnconfirmedChatGptRevocation {
+    fn name(&self) -> &str {
+        "Offline ChatGPT"
+    }
+
+    async fn login(
+        &self,
+        _: &maho_ai::auth::types::ProviderAuthInteraction,
+    ) -> anyhow::Result<maho_ai::auth::types::OAuthCredential> {
+        anyhow::bail!("this fixture cannot log in")
+    }
+
+    async fn refresh(
+        &self,
+        _: &maho_ai::auth::types::OAuthCredential,
+        _: &maho_ai::utils::abort::AbortSignal,
+    ) -> anyhow::Result<maho_ai::auth::types::OAuthCredential> {
+        anyhow::bail!("this fixture cannot refresh")
+    }
+
+    fn has_revoke(&self) -> bool {
+        true
+    }
+
+    async fn revoke(
+        &self,
+        _: &maho_ai::auth::types::OAuthCredential,
+        _: Option<maho_ai::auth::types::LogoutOptions>,
+    ) -> anyhow::Result<maho_ai::auth::types::OAuthRevocationResult> {
+        Ok(maho_ai::auth::types::OAuthRevocationResult::RemoteRevocationUnconfirmed)
+    }
+
+    async fn to_auth(
+        &self,
+        _: &maho_ai::auth::types::OAuthCredential,
+    ) -> anyhow::Result<maho_ai::auth::types::ModelAuth> {
+        Ok(Default::default())
+    }
+}
+
+#[tokio::test]
+async fn chatgpt_logout_selector_renders_unconfirmed_remote_revocation() {
+    use maho_core::credential_accounts::CHATGPT_SUBSCRIPTION;
+    use maho_interactive::interactive_mode::AuthLifecycleEvent;
+    use maho_tui::tui::Component;
+
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        CHATGPT_SUBSCRIPTION,
+        "faux-1",
+        false,
+    );
+    let mut runtime = session.model_registry().model_runtime.clone();
+    runtime
+        .register_provider(
+            CHATGPT_SUBSCRIPTION,
+            maho_core::provider_composer::ProviderConfigInput {
+                oauth: Some(std::sync::Arc::new(UnconfirmedChatGptRevocation)),
+                ..Default::default()
+            },
+        )
+        .expect("register fake revoker");
+    runtime
+        .credentials
+        .set(
+            CHATGPT_SUBSCRIPTION,
+            Some(serde_json::json!({
+                "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+                "expires": 4_102_444_800_000_u64, "route": "siwc"
+            })),
+        )
+        .expect("seed isolated auth");
+    let mut events = mode.subscribe_auth_lifecycle();
+    mode.enqueue_submission("/logout", None);
+    mode.dispatch_submission()
+        .await
+        .expect("open logout selector");
+    mode.poll_after_paint(std::task::Waker::noop());
+    mode.handle_input("\r");
+    mode.dispatch_submission().await.expect("submit provider");
+    mode.poll_after_paint(std::task::Waker::noop());
+    let outcome = next_auth_lifecycle_event(&mut mode, &mut events, |event| {
+        matches!(event, AuthLifecycleEvent::LogoutCompleted { .. })
+    })
+    .await;
+    assert!(matches!(
+        outcome,
+        AuthLifecycleEvent::LogoutCompleted {
+            outcome: Ok(()),
+            ..
+        }
+    ));
+    let rendered = mode.render(120).join("\n");
+    assert!(rendered.contains("Remote revocation was not confirmed"));
+    assert!(rendered.contains("disconnect the app in ChatGPT Settings"));
+}
+
 #[tokio::test]
 async fn login_cached_default_is_selected_before_catalog_refresh_completes() {
     use maho_interactive::interactive_mode::{AuthLifecycleEvent, AuthLifecycleOutcome};
@@ -4262,6 +4363,10 @@ async fn mounted_host_publishes_authoritative_remote_history_without_local_fallb
     sender.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().expect("the mount kept the sender").send((generation, Ok(vec![serde_json::json!({"role":"user","content":[{"type":"text","text":"remote-history"}],"timestamp":0})]))).expect("send history");
     mode.drain_events();
     let rendered = mode.render(80).join("\n");
+    eprintln!(
+        "RP2_OWNER {}",
+        serde_json::json!({"tag": "remote", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"generation":generation,"remote":rendered.matches("remote-history").count(),"local":rendered.matches("local-only").count()}})
+    );
     assert!(
         rendered.contains("remote-history"),
         "the published snapshot rebuilds the transcript: {rendered}"
@@ -4755,14 +4860,15 @@ async fn turn_and_session_mutations_route_to_the_mounted_host() {
             &self,
             _message: String,
             _options: maho_core::agent_session::PromptOptions,
-        ) -> SessionFuture<'_, Result<(), String>> {
+        ) -> SessionFuture<'_, Result<maho_core::agent_session::PromptDisposition, String>>
+        {
             let calls = self.calls.clone();
             Box::pin(async move {
                 calls
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push("prompt".into());
-                Ok(())
+                Ok(maho_core::agent_session::PromptDisposition::Started)
             })
         }
         fn abort(&self) -> SessionFuture<'_, Result<(), String>> {
@@ -5373,6 +5479,175 @@ async fn real_loop_steer_while_provider_held_queues_without_replacing_the_turn()
     );
 }
 
+/// A submission that only queues must paint the pending row and no sent bubble: the optimistic echo
+/// is withdrawn while the message waits, and the canonical card appears only once its turn runs.
+#[tokio::test]
+async fn real_loop_queued_submission_renders_only_as_a_pending_row() {
+    use maho_tui::tui::Component;
+    let mut gated = gated_native_mode();
+    gated.mode.handle_input("hi");
+    gated.mode.handle_input("\r");
+    pump_until(&mut gated, |gated| {
+        gated.entered.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    assert!(
+        gated.mode.has_pending_turn(),
+        "the first prompt is streaming"
+    );
+    // Submit a second message while the turn is in flight: it must queue, not echo as sent.
+    gated.mode.handle_input("queued-now");
+    gated.mode.handle_input("\r");
+    let waker = turn_waker(&gated);
+    gated.mode.pump_turn_with(&waker).await;
+    gated.mode.poll_after_paint(&waker);
+    let frame = gated.mode.render(80).join("\n");
+    assert!(
+        frame.contains("Steering: queued-now"),
+        "the queued message renders as a pending steering row: {frame}"
+    );
+    let plain = maho_tui::utils::strip_terminal_sequences(&frame);
+    assert!(
+        !plain.lines().any(|line| line.trim() == "queued-now"),
+        "the queued message must not paint a sent user bubble: {plain}"
+    );
+    let _ = gated.gate.send(true);
+    pump_until(&mut gated, |gated| !gated.mode.has_pending_turn()).await;
+    assert!(gated.mode.agent_idle);
+    let frame = gated.mode.render(80).join("\n");
+    assert!(
+        !frame.contains("Steering: queued-now"),
+        "the delivered message leaves the pending rows: {frame}"
+    );
+    assert!(
+        frame.contains("steered-reply"),
+        "the queued steer produced its own reply: {frame}"
+    );
+    let plain = maho_tui::utils::strip_terminal_sequences(&frame);
+    assert!(
+        plain.lines().any(|line| line.trim() == "queued-now"),
+        "the delivered message now paints its canonical user bubble: {plain}"
+    );
+}
+
+/// A mounted host that is mid-stream owns the turn, so `pending_turn` is empty and the mode starts
+/// a prompt future of its own. The host answers `Queued`: the optimistic echo `start_turn` painted
+/// must be withdrawn, leaving only the pending `Steering:` row until the message actually runs.
+#[tokio::test]
+async fn mounted_streaming_host_queued_submission_renders_only_as_a_pending_row() {
+    use maho_interactive::interactive_host_runtime::{
+        RemoteSessionState, SessionEventListener, SessionSubscription,
+    };
+    use maho_interactive::interactive_session::{
+        ForkOutcome, InteractiveSession, ReplacementOutcome, SessionFuture,
+    };
+    use maho_tui::tui::Component;
+    use std::sync::Arc;
+
+    struct StreamingQueuedHost;
+    impl InteractiveSession for StreamingQueuedHost {
+        fn session_id(&self) -> Option<String> {
+            None
+        }
+        fn session_file(&self) -> Option<String> {
+            None
+        }
+        fn cwd(&self) -> String {
+            String::new()
+        }
+        fn is_reconnecting(&self) -> bool {
+            false
+        }
+        fn is_fallback(&self) -> bool {
+            false
+        }
+        fn remote_state(&self) -> Option<RemoteSessionState> {
+            Some(RemoteSessionState {
+                is_streaming: true,
+                steering: vec!["queued-now".into()],
+                ..Default::default()
+            })
+        }
+        fn prompt(
+            &self,
+            _message: String,
+            _options: maho_core::agent_session::PromptOptions,
+        ) -> SessionFuture<'_, Result<maho_core::agent_session::PromptDisposition, String>>
+        {
+            Box::pin(async { Ok(maho_core::agent_session::PromptDisposition::Queued) })
+        }
+        fn subscribe_session_events(
+            &self,
+            _listener: SessionEventListener,
+        ) -> Option<SessionSubscription> {
+            None
+        }
+        fn request_remote_history(
+            &self,
+            _generation: u64,
+            _sender: tokio::sync::mpsc::UnboundedSender<(
+                u64,
+                Result<Vec<serde_json::Value>, String>,
+            )>,
+        ) {
+        }
+        fn new_session(
+            &self,
+            _parent_session: Option<String>,
+        ) -> SessionFuture<'_, Result<ReplacementOutcome, String>> {
+            Box::pin(async { Ok(ReplacementOutcome::Cancelled) })
+        }
+        fn switch_session(
+            &self,
+            _session_path: String,
+        ) -> SessionFuture<'_, Result<ReplacementOutcome, String>> {
+            Box::pin(async { Ok(ReplacementOutcome::Cancelled) })
+        }
+        fn fork(
+            &self,
+            _entry_id: String,
+            _include_entry: bool,
+        ) -> SessionFuture<'_, Result<ForkOutcome, String>> {
+            Box::pin(async {
+                Ok(ForkOutcome {
+                    outcome: ReplacementOutcome::Cancelled,
+                    editor_text: None,
+                })
+            })
+        }
+        fn dispose(&self) -> SessionFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    let (mut mode, _directory) = native_mode();
+    assert!(
+        !mode.has_pending_turn(),
+        "the mounted host, not the mode, owns the in-flight turn"
+    );
+    mode.set_session_host(Arc::new(StreamingQueuedHost));
+    mode.handle_input("queued-now");
+    mode.handle_input("\r");
+    let waker = std::task::Waker::noop();
+    mode.pump_turn_with(waker).await;
+    mode.poll_after_paint(waker);
+    assert!(
+        !mode.has_pending_turn(),
+        "the queued prompt settled without starting a turn"
+    );
+    let frame = mode.render(80).join("\n");
+    assert!(
+        frame.contains("Steering: queued-now"),
+        "the queued message renders as a pending steering row: {frame}"
+    );
+    let plain = maho_tui::utils::strip_terminal_sequences(&frame);
+    assert!(
+        !plain.lines().any(|line| line.trim() == "queued-now"),
+        "the queued message must not paint a sent user bubble: {plain}"
+    );
+    assert!(mode.agent_idle, "a queued submission leaves the agent idle");
+}
+
 #[tokio::test]
 async fn real_loop_pumps_startup_initial_prompt_without_freezing_the_first_frame() {
     use maho_tui::tui::Component;
@@ -5534,8 +5809,15 @@ async fn configured_resume_shortcut_opens_session_selector() {
         r#"{"app.session.resume":"ctrl+k"}"#,
     )
     .expect("configuration");
-    mode.handle_input_at("\x0b", 0);
-    assert!(mode.render(80).join("\n").contains("Resume Session"));
+    let input = "\x0b";
+    let before = mode.render(80).join("\n").matches("Resume Session").count();
+    mode.handle_input_at(input, 0);
+    let paint = mode.render(80).join("\n");
+    eprintln!(
+        "RP2_OWNER {}",
+        serde_json::json!({"tag": "picker", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"input":input.as_bytes(),"before":before,"after":paint.matches("Resume Session").count(),"binding":std::fs::read_to_string(directory.path().join("keybindings.json")).expect("read binding")}})
+    );
+    assert!(paint.contains("Resume Session"));
 }
 
 #[test]
@@ -5747,14 +6029,17 @@ impl maho_interactive::interactive_session::InteractiveSession for NeverReadyHos
         &self,
         _message: String,
         _options: maho_core::agent_session::PromptOptions,
-    ) -> maho_interactive::interactive_session::SessionFuture<'_, Result<(), String>> {
+    ) -> maho_interactive::interactive_session::SessionFuture<
+        '_,
+        Result<maho_core::agent_session::PromptDisposition, String>,
+    > {
         let entered = self.entered.clone();
         let polls = self.polls.clone();
         Box::pin(async move {
             entered.store(true, std::sync::atomic::Ordering::SeqCst);
             polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::future::pending::<()>().await;
-            Ok(())
+            Ok(maho_core::agent_session::PromptDisposition::Started)
         })
     }
     fn set_model(
@@ -6874,7 +7159,8 @@ async fn a_queued_unknown_command_is_reported_when_compaction_ends() {
             &self,
             message: String,
             _options: maho_core::agent_session::PromptOptions,
-        ) -> SessionFuture<'_, Result<(), String>> {
+        ) -> SessionFuture<'_, Result<maho_core::agent_session::PromptDisposition, String>>
+        {
             self.prompted
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7004,5 +7290,258 @@ async fn a_queued_unknown_command_is_reported_when_compaction_ends() {
             .iter()
             .all(|message| message.role() != "user"),
         "the refused command never reached the session"
+    );
+}
+
+#[tokio::test]
+async fn escape_cancels_working_prompt_during_before_agent_start_and_clears_working_row() {
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let entered_hook = entered.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:hung-before-start-interactive>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::BeforeAgentStart,
+        vec![std::sync::Arc::new(move |_event, _| {
+            let entered = entered_hook.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                std::future::pending::<
+                    Result<maho_ext_api::EventResult, maho_ext_api::ExtensionFailure>,
+                >()
+                .await
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            session.extension_context(mode.extension_ui.clone()),
+        ))
+        .await;
+
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    mode.enqueue_submission("hello world", None);
+    mode.pump_turn().await;
+    assert!(mode.has_pending_turn(), "turn is in flight");
+    assert!(
+        mode.working_frame(100.0).is_some(),
+        "Working.. row is painted immediately"
+    );
+
+    let waker = std::task::Waker::noop();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            mode.poll_after_paint(waker);
+            if futures::poll!(entered_wait.as_mut()).is_ready() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("prompt reached before_agent_start");
+
+    // User presses ESC while `Working..` is visible during pre-agent preparation.
+    mode.handle_filtered_runtime_input("\x1b", 200)
+        .await
+        .expect("escape input");
+    // Repeated ESC must not drop the in-flight abort future either.
+    mode.handle_filtered_runtime_input("\x1b", 210)
+        .await
+        .expect("second escape input");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            mode.poll_after_paint(waker);
+            if !mode.has_pending_turn() && mode.working_frame(300.0).is_none() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ESC must cancel pre-agent preparation and clear Working..");
+    assert!(
+        session.messages().is_empty(),
+        "cancelled prompt must never start a model turn"
+    );
+}
+
+#[tokio::test]
+async fn new_session_during_working_prompt_with_parked_steer_replaces_session_and_clears_working() {
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let entered_hook = entered.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:hung-before-start-new-interactive>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::BeforeAgentStart,
+        vec![std::sync::Arc::new(move |_event, _| {
+            let entered = entered_hook.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                std::future::pending::<
+                    Result<maho_ext_api::EventResult, maho_ext_api::ExtensionFailure>,
+                >()
+                .await
+            })
+        })],
+    );
+    let mut runner = maho_ext_host::ExtensionRunner::new(
+        vec![extension],
+        Default::default(),
+        Default::default(),
+        session.extension_context(mode.extension_ui.clone()),
+    );
+    runner.set_runtime_factory(std::sync::Arc::new(move |context| {
+        Box::pin(async move {
+            Ok(maho_ext_host::ExtensionRunner::new(
+                Vec::new(),
+                Default::default(),
+                Default::default(),
+                context,
+            ))
+        })
+    }));
+    session.set_extension_runner(runner).await;
+
+    let before_id = session.session_id();
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    mode.enqueue_submission("first prompt", None);
+    mode.pump_turn().await;
+    let waker = std::task::Waker::noop();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            mode.poll_after_paint(waker);
+            if futures::poll!(entered_wait.as_mut()).is_ready() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first prompt entered preparation");
+
+    // Submit a second message while Working.. (parks a `park_prompt_enqueue`), then `/new`.
+    mode.enqueue_submission("second steer message", None);
+    mode.pump_turn().await;
+    mode.enqueue_submission("/new", None);
+    mode.pump_turn().await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            mode.poll_after_paint(waker);
+            if session.session_id() != before_id
+                && !mode.has_pending_turn()
+                && !mode.has_parked_action_for_test()
+                && mode.working_frame(400.0).is_none()
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("/new must not hang behind parked steer or pre-agent prompt and must clear Working..");
+    assert!(
+        session.messages().is_empty(),
+        "stale steer message must not leak into the new session"
+    );
+}
+
+#[tokio::test]
+async fn escape_restores_unpolled_parked_prompt_enqueue_to_editor() {
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let entered_hook = entered.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:hung-before-start-restore>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::BeforeAgentStart,
+        vec![std::sync::Arc::new(move |_event, _| {
+            let entered = entered_hook.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                std::future::pending::<
+                    Result<maho_ext_api::EventResult, maho_ext_api::ExtensionFailure>,
+                >()
+                .await
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            session.extension_context(mode.extension_ui.clone()),
+        ))
+        .await;
+
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    mode.enqueue_submission("first", None);
+    mode.pump_turn().await;
+    let waker = std::task::Waker::noop();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            mode.poll_after_paint(waker);
+            if futures::poll!(entered_wait.as_mut()).is_ready() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first prompt entered preparation");
+
+    // Queue a second submission (parked, not yet painted/polled), then press ESC before paint.
+    mode.enqueue_submission("queued before escape", None);
+    mode.pump_turn().await;
+    assert!(mode.has_parked_action_for_test());
+
+    mode.handle_filtered_runtime_input("\x1b", 250)
+        .await
+        .expect("escape");
+    assert_eq!(
+        mode.editor.editor.get_text(),
+        "queued before escape",
+        "unpolled parked prompt must be restored to editor on ESC instead of firing after abort"
+    );
+    assert!(
+        !mode.has_parked_action_for_test(),
+        "restored parked prompt enqueue must be removed from parked_actions"
     );
 }

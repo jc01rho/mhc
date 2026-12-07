@@ -5,6 +5,8 @@ use crate::{
     types::{
         Action, PermissionDecision, PermissionError, Reply, ReplyInput, Request, Rule, Ruleset,
     },
+    walk_entry_policy::CanonicalIdentity,
+    wildcard,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -161,6 +163,69 @@ impl PermissionService {
             action: configured.action,
             rules: vec![configured],
         }
+    }
+    /// Whether any rule this service decides with (settings, CLI, persisted and this run's answers)
+    /// could deny one of `permissions`: a walk with none skips the per-entry check (senpi#7687).
+    pub fn has_deny_rule(&self, permissions: &[&str]) -> bool {
+        self.refresh_approved();
+        let approved = self.approved.borrow();
+        self.static_ruleset
+            .iter()
+            .chain(approved.iter())
+            .any(|rule| {
+                rule.action == Action::Deny
+                    && permissions
+                        .iter()
+                        .any(|permission| wildcard::matches(permission, &rule.permission))
+            })
+    }
+    /// The decision a direct call on a walked entry gets (TS `dispatchDecision` with
+    /// `identity.canonical`, senpi#7687): every spelling in `spellings` (the first is the entry as
+    /// walked) and the canonical identity are rule aliases of one target. On a case-folding volume a
+    /// configured rule spelled in another case than the entry on disk also decides, since the volume
+    /// opens the same entry under either case.
+    pub fn decide_walked(
+        &self,
+        permission: &str,
+        spellings: &[String],
+        canonical: Option<&CanonicalIdentity>,
+    ) -> Action {
+        let Some(walked) = spellings.first() else {
+            return Action::Ask;
+        };
+        let mut aliases = spellings.to_vec();
+        if let Some(canonical) = canonical
+            && !aliases.contains(&canonical.path)
+        {
+            aliases.push(canonical.path.clone());
+        }
+        let options = DecisionOptions {
+            rule_aliases: Some(aliases.clone()),
+            original_paths: None,
+        };
+        let action = self.decide(permission, walked, &options).action;
+        if action == Action::Deny {
+            return action;
+        }
+        if !canonical.is_some_and(|canonical| canonical.folds_case) {
+            return action;
+        }
+        let folded: Ruleset = self
+            .static_ruleset
+            .iter()
+            .map(|rule| Rule {
+                permission: rule.permission.clone(),
+                pattern: rule.pattern.to_lowercase(),
+                action: rule.action,
+            })
+            .collect();
+        let targets: Vec<String> = aliases.iter().map(|alias| alias.to_lowercase()).collect();
+        let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+        // A configured deny is final, as in `decide_target`; the folded view only adds denials.
+        if evaluate_patterns(permission, &targets, &[folded.as_slice()]).action == Action::Deny {
+            return Action::Deny;
+        }
+        action
     }
     pub fn ask(
         &mut self,

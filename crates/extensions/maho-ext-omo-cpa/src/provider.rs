@@ -304,6 +304,14 @@ impl ProviderRuntime {
             client: reqwest::Client::new(),
         }
     }
+
+    /// Keep the merged catalog beside the model store, so a restart reuses it instead of repeating
+    /// the four-endpoint fan-out. The cache keeps its shared state; only the fallback is attached.
+    pub fn with_catalog_snapshot(self, path: impl Into<PathBuf>) -> Self {
+        self.catalog
+            .set_snapshot(path, crate::catalog::snapshot_ttl_from_env());
+        self
+    }
 }
 
 /// Everything one tier's refresh lane closes over.
@@ -693,6 +701,18 @@ fn has_restorable_models(entry: &Value) -> bool {
 /// `~/.omo/agent/models-store.json`, or `<CODING_AGENT_DIR>/models-store.json`.
 pub fn default_models_store_path() -> PathBuf {
     crate::management_key::agent_dir().join("models-store.json")
+}
+
+/// The merged catalog snapshot that lets a restarted process skip the list requests.
+///
+/// It lives under the agent cache directory: `is_regenerable_entry` already allows `cache`, so the
+/// legacy `pi` directory copy does not read this file as user state.
+pub fn catalog_snapshot_path(models_store_path: &Path) -> PathBuf {
+    let agent_dir = models_store_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map_or_else(crate::management_key::agent_dir, Path::to_path_buf);
+    agent_dir.join("cache").join("cpa-catalog.json")
 }
 
 /// Read the connection that omo stored after `/login cliproxyapi`.
@@ -1120,6 +1140,12 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_catalog_snapshot_sits_in_the_agent_cache_directory() {
+        let path = catalog_snapshot_path(Path::new("/agent/models-store.json"));
+        assert_eq!(path, Path::new("/agent/cache/cpa-catalog.json"));
+    }
 
     fn catalog(entries: &[(&str, Option<&str>)]) -> Vec<CatalogModel> {
         entries

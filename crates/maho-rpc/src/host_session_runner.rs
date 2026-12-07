@@ -404,7 +404,7 @@ async fn act(
             )
         }
         HostSessionAction::Model { model, .. } => {
-            // set_model also persists the GLOBAL default. Smaller contexts may defer the switch.
+            // set_model is session-scoped (it does not persist the GLOBAL default). Smaller contexts may defer the switch.
             client.set_model(&model.provider, &model.id).await?;
             let state = client.get_state().await?;
             let current = match state.get("model").filter(|model| model.is_object()) {
@@ -1452,5 +1452,30 @@ mod tests {
             "/s",
         );
         assert_eq!(gone.payload["reason"], "transport_gone");
+        for code in [
+            "provider_credentials_missing",
+            "provider_credentials_expired",
+        ] {
+            let message = "No API key found for openai.";
+            let outcome = map_error(
+                &RpcClientError::Command(crate::rpc_client::RpcCommandError {
+                    message: message.into(),
+                    error_code: Some(code.into()),
+                    error_data: Some(json!({ "provider": "openai" })),
+                }),
+                "/rpc.sock",
+            );
+            assert_eq!(outcome.exit_code, 3);
+            assert_eq!(
+                outcome.payload,
+                json!({
+                    "action": "refuse",
+                    "reason": code,
+                    "detail": message,
+                    "socket": "/rpc.sock",
+                    "data": { "provider": "openai" },
+                })
+            );
+        }
     }
 }

@@ -14,6 +14,7 @@ pub fn resolve_preset(
     options.tuning_section = None;
     options.core_prompt = None;
     options.workstation_dialect = None;
+    options.shared_sections = Some(crate::contract::preset_shared_sections(Some(name)));
     let captured = std::cell::RefCell::new(Vec::new());
     let on_parts = options.on_parts;
     let observer = |parts: &[maho_ext_api::DynamicSystemPromptPart]| {
@@ -30,6 +31,9 @@ pub fn resolve_preset(
         PromptPresetName::Auto => unreachable!("auto presets do not render"),
         PromptPresetName::ClaudeFable5 => {
             crate::claude_fable_5::build_claude_fable5_prompt(options)
+        }
+        PromptPresetName::ClaudeFable52 => {
+            crate::claude_fable_5_2::build_claude_fable52_prompt(options)
         }
         PromptPresetName::ClaudeFable55 => {
             crate::claude_fable_5_5::build_claude_fable55_prompt(options)

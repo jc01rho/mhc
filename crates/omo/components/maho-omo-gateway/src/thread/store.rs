@@ -9,8 +9,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use rusqlite::Connection;
 use serde_json::Value;
 
+use super::backlog::TargetBacklog;
+use super::connection_lost::WalWatch;
 use super::constants::{GATEWAY_BUSY_TIMEOUT_MS, GATEWAY_LOCK_WAIT_MAX_MS};
 use super::extension_registrations::{list_session_ops, read_descriptor};
 use super::extension_session_ops::{SessionCallPhase, SessionCallRequest, session_call};
@@ -22,17 +25,17 @@ use super::store_extensions::{
     StoreExtensionRegistration, StoreExtensionResult,
 };
 use super::store_ops::{
-    DeliveryReceipt, DeliveryView, SqlAccess, StoreContext, StoreError, migrate, open_connection,
-    self_identity_now,
+    DeliveryView, ReceiptOutcomeRequest, SqlAccess, StoreContext, StoreError, in_checked_snapshot,
+    migrate, open_connection, self_identity_now,
 };
-use super::store_relay_ops::{
-    AnswerClaim, AnswerClaimRef, AnswerDelivered, BindInput, BindingRecord, BindingsFilter,
-    OutboxPage, PriorAnswer, RelayOutcome, ReportOpRequest, ReportOpResult,
+use super::store_tool_receipts::{
+    ReconcileRemoteReceiptRequest, RemoteReceipt, ToolReceiptBegin, ToolReceiptBeginRequest,
+    ToolReceiptReviseRequest, ToolReceiptScope, ToolReceiptSettleRequest,
 };
 use super::types::{
-    ClaimOutcome, ClaimRequest, DeliveryRow, EnqueueOutcome, EnqueueRequest, ExternalAuthor,
-    GatewayStoreConfig, GatewayStoreStats, ProcessIdentity, ReconcileOutcome, ReconcileRequest,
-    RecordOutcomeRequest, RefusalReason,
+    ClaimOutcome, ClaimRequest, DeliveryRow, EnqueueOutcome, EnqueueRequest, GatewayStoreConfig,
+    GatewayStoreStats, IntakeOutcome, IntakeRequest, ProcessIdentity, ReceiptOutcome,
+    ReconcileOutcome, ReconcileRequest, RecordOutcomeRequest, RefusalNotice, RefusalReason,
 };
 use crate::paths::gateway_database_path;
 
@@ -69,6 +72,7 @@ pub struct SqliteGatewayStore {
     config: GatewayStoreConfig,
     clock: Clock,
     after_commit_listeners: Mutex<Vec<super::store_api::ExtensionErrorListener>>,
+    wal: Mutex<WalWatch>,
 }
 
 fn poisoned<T>(_: std::sync::PoisonError<T>) -> StoreError {
@@ -76,12 +80,36 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> StoreError {
 }
 
 impl SqliteGatewayStore {
+    /// The connection, replaced first when another process removed or replaced its `-wal`/`-shm` files (omo
+    /// 7f068c4d32). The old connection closes before the fresh one opens: alone on the database it folds the frames
+    /// it committed into the database file, and while another connection is open its close removes no file.
     fn context(&self) -> Result<MutexGuard<'_, StoreContext>, StoreError> {
-        self.context.lock().map_err(poisoned)
+        let mut ctx = self.context.lock().map_err(poisoned)?;
+        let lost = self.wal.lock().map_err(poisoned)?.lost();
+        if lost.is_some() {
+            drop(std::mem::replace(
+                &mut ctx.conn,
+                Connection::open_in_memory()?,
+            ));
+            let path = gateway_database_path(Path::new(&self.config.agent_dir));
+            ctx.conn = open_connection(&path, self.config.busy_timeout_ms)?;
+            self.wal.lock().map_err(poisoned)?.reset();
+        }
+        Ok(ctx)
     }
 
     fn extensions(&self) -> Result<MutexGuard<'_, StoreExtensions>, StoreError> {
         self.extensions.lock().map_err(poisoned)
+    }
+
+    /// Runs one store op on the connection inside the read snapshot its schema check opens (omo#14622 review M4,
+    /// M7): a store another binary migrated past this one since it was opened is refused typed before the op reads.
+    pub(crate) fn checked<T>(
+        &self,
+        op: impl FnOnce(&StoreContext) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let ctx = self.context()?;
+        in_checked_snapshot(&ctx, || op(&ctx))
     }
 
     /// The registrations the current worker holds, restored on the next worker after one exits.
@@ -253,6 +281,8 @@ pub fn create_gateway_store(
     };
     let context = StoreContext::new(conn, config.clone(), identity);
     migrate(&context)?;
+    let mut wal = WalWatch::new(path);
+    wal.lost();
     Ok(Arc::new(SqliteGatewayStore {
         context: Mutex::new(context),
         extensions: Mutex::new(StoreExtensions::new()),
@@ -260,6 +290,7 @@ pub fn create_gateway_store(
         config,
         clock,
         after_commit_listeners: Mutex::new(Vec::new()),
+        wal: Mutex::new(wal),
     }))
 }
 
@@ -290,19 +321,23 @@ impl GatewayStoreApi for SqliteGatewayStore {
     }
 
     fn enqueue(&self, request: &EnqueueRequest) -> Result<EnqueueOutcome, StoreError> {
-        super::store_ops::enqueue(&*self.context()?, request)
+        self.checked(|ctx| super::store_ops::enqueue(ctx, request))
+    }
+
+    fn intake(&self, request: &IntakeRequest) -> Result<IntakeOutcome, StoreError> {
+        self.checked(|ctx| super::store_ops::intake(ctx, request))
     }
 
     fn reconcile(&self, request: &ReconcileRequest) -> Result<ReconcileOutcome, StoreError> {
-        super::store_ops::reconcile(&*self.context()?, request)
+        self.checked(|ctx| super::store_ops::reconcile(ctx, request))
     }
 
     fn claim(&self, request: &ClaimRequest) -> Result<ClaimOutcome, StoreError> {
-        super::store_ops::claim(&*self.context()?, request)
+        self.checked(|ctx| super::store_ops::claim(ctx, request))
     }
 
     fn record_outcome(&self, request: &RecordOutcomeRequest) -> Result<ClaimOutcome, StoreError> {
-        super::store_ops::record_outcome(&*self.context()?, request)
+        self.checked(|ctx| super::store_ops::record_outcome(ctx, request))
     }
 
     fn refuse_queued(
@@ -311,7 +346,16 @@ impl GatewayStoreApi for SqliteGatewayStore {
         delivery_id: &str,
         reason: RefusalReason,
     ) -> Result<bool, StoreError> {
-        super::store_ops::refuse_queued(&*self.context()?, now, delivery_id, reason)
+        self.checked(|ctx| super::store_ops::refuse_queued(ctx, now, delivery_id, reason))
+    }
+
+    fn refuse_returned(
+        &self,
+        now: i64,
+        delivery_id: &str,
+        reason: RefusalReason,
+    ) -> Result<bool, StoreError> {
+        self.checked(|ctx| super::store_ops::refuse_returned(ctx, now, delivery_id, reason))
     }
 
     fn complete_receipt(
@@ -321,13 +365,9 @@ impl GatewayStoreApi for SqliteGatewayStore {
         idempotency_key: &str,
         result: &Value,
     ) -> Result<bool, StoreError> {
-        super::store_ops::complete_receipt(
-            &*self.context()?,
-            now,
-            principal,
-            idempotency_key,
-            result,
-        )
+        self.checked(|ctx| {
+            super::store_ops::complete_receipt(ctx, now, principal, idempotency_key, result)
+        })
     }
 
     fn abandon_receipt(
@@ -337,42 +377,70 @@ impl GatewayStoreApi for SqliteGatewayStore {
         idempotency_key: &str,
         error_note: &str,
     ) -> Result<bool, StoreError> {
-        super::store_ops::abandon_receipt(
-            &*self.context()?,
-            now,
-            principal,
-            idempotency_key,
-            error_note,
-        )
+        self.checked(|ctx| {
+            super::store_ops::abandon_receipt(ctx, now, principal, idempotency_key, error_note)
+        })
     }
 
     fn delivery_view(&self, delivery_id: &str) -> Result<Option<DeliveryView>, StoreError> {
-        super::store_ops::delivery_view(&*self.context()?, delivery_id)
+        self.checked(|ctx| super::store_ops::delivery_view(ctx, delivery_id))
     }
 
-    fn delivery_receipt(
+    fn receipt_outcome(
+        &self,
+        request: &ReceiptOutcomeRequest,
+    ) -> Result<ReceiptOutcome, StoreError> {
+        self.checked(|ctx| super::store_ops::receipt_outcome(ctx, request))
+    }
+
+    fn refusal_notices(&self, now: i64) -> Result<Vec<RefusalNotice>, StoreError> {
+        self.checked(|ctx| super::store_ops::refusal_notices(ctx, now))
+    }
+
+    fn claim_refusal_notice(
+        &self,
+        now: i64,
+        notice: &RefusalNotice,
+        suppress: bool,
+    ) -> Result<bool, StoreError> {
+        self.checked(|ctx| super::store_ops::claim_refusal_notice(ctx, now, notice, suppress))
+    }
+
+    fn remote_receipt(
         &self,
         now: i64,
         principal: &str,
-        idempotency_key: &str,
-    ) -> Result<Option<DeliveryReceipt>, StoreError> {
-        super::store_ops::delivery_receipt(&*self.context()?, now, principal, idempotency_key)
+        delivery_id: &str,
+    ) -> Result<Option<RemoteReceipt>, StoreError> {
+        self.checked(|ctx| {
+            super::store_tool_receipts::remote_receipt(ctx, now, principal, delivery_id)
+        })
     }
 
-    fn recover_delivery(
+    fn reconcile_remote_receipt(
         &self,
-        now: i64,
-        principal: &str,
-        idempotency_key: &str,
-        args_hash: &str,
-    ) -> Result<Option<EnqueueOutcome>, StoreError> {
-        super::store_ops::recover_delivery(
-            &*self.context()?,
-            now,
-            principal,
-            idempotency_key,
-            args_hash,
-        )
+        request: &ReconcileRemoteReceiptRequest,
+    ) -> Result<ReceiptOutcome, StoreError> {
+        self.checked(|ctx| super::store_tool_receipts::reconcile_remote_receipt(ctx, request))
+    }
+
+    fn tool_receipt_begin(
+        &self,
+        request: &ToolReceiptBeginRequest,
+    ) -> Result<ToolReceiptBegin, StoreError> {
+        self.checked(|ctx| super::store_tool_receipts::tool_receipt_begin(ctx, request))
+    }
+
+    fn tool_receipt_settle(&self, request: &ToolReceiptSettleRequest) -> Result<bool, StoreError> {
+        self.checked(|ctx| super::store_tool_receipts::tool_receipt_settle(ctx, request))
+    }
+
+    fn tool_receipt_revise(&self, request: &ToolReceiptReviseRequest) -> Result<bool, StoreError> {
+        self.checked(|ctx| super::store_tool_receipts::tool_receipt_revise(ctx, request))
+    }
+
+    fn tool_receipt_release(&self, scope: &ToolReceiptScope) -> Result<bool, StoreError> {
+        self.checked(|ctx| super::store_tool_receipts::tool_receipt_release(ctx, scope))
     }
 
     fn list(
@@ -380,15 +448,23 @@ impl GatewayStoreApi for SqliteGatewayStore {
         target_durable_id: Option<&str>,
         root_id: Option<&str>,
     ) -> Result<Vec<DeliveryRow>, StoreError> {
-        super::store_ops::list_deliveries(&*self.context()?, target_durable_id, root_id)
+        self.checked(|ctx| super::store_ops::list_deliveries(ctx, target_durable_id, root_id))
     }
 
     fn is_referenced(&self, durable_id: &str) -> Result<bool, StoreError> {
-        super::store_ops::is_referenced(&*self.context()?, durable_id)
+        self.checked(|ctx| super::store_ops::is_referenced(ctx, durable_id))
+    }
+
+    fn backlogs(
+        &self,
+        durable_ids: &[String],
+    ) -> Result<BTreeMap<String, TargetBacklog>, StoreError> {
+        let now = self.now();
+        self.checked(|ctx| super::backlog::read_target_backlogs(ctx, durable_ids, now))
     }
 
     fn journal_mode(&self) -> Result<String, StoreError> {
-        super::store_ops::journal_mode(&*self.context()?)
+        self.checked(super::store_ops::journal_mode)
     }
 
     fn stats(&self) -> GatewayStoreStats {
@@ -398,166 +474,6 @@ impl GatewayStoreApi for SqliteGatewayStore {
             .unwrap_or_default()
     }
 
-    fn bind(&self, now: i64, input: &BindInput) -> Result<RelayOutcome<BindingRecord>, StoreError> {
-        super::store_relay_ops::bind_thread(&*self.context()?, now, input)
-    }
-
-    fn unbind(
-        &self,
-        now: i64,
-        binding_id: &str,
-        expected_revision: i64,
-    ) -> Result<RelayOutcome<(BindingRecord, bool, Vec<String>)>, StoreError> {
-        super::store_relay_ops::unbind_thread(&*self.context()?, now, binding_id, expected_revision)
-    }
-
-    fn rebind(
-        &self,
-        now: i64,
-        binding_id: &str,
-        expected_revision: i64,
-        session_durable_id: &str,
-    ) -> Result<RelayOutcome<(BindingRecord, Vec<String>)>, StoreError> {
-        super::store_relay_ops::rebind_thread(
-            &*self.context()?,
-            now,
-            binding_id,
-            expected_revision,
-            session_durable_id,
-        )
-    }
-
-    fn list_bindings(
-        &self,
-        now: i64,
-        filter: &BindingsFilter,
-        cursor: Option<&str>,
-        limit: Option<i64>,
-    ) -> Result<RelayOutcome<(Vec<BindingRecord>, Option<String>)>, StoreError> {
-        super::store_relay_ops::list_bindings(&*self.context()?, now, filter, cursor, limit)
-    }
-
-    fn binding_view(
-        &self,
-        now: i64,
-        binding_id: &str,
-    ) -> Result<Option<BindingRecord>, StoreError> {
-        super::store_relay_ops::binding_view(&*self.context()?, now, binding_id)
-    }
-
-    fn report(
-        &self,
-        now: i64,
-        request: &ReportOpRequest,
-    ) -> Result<RelayOutcome<ReportOpResult>, StoreError> {
-        super::store_relay_ops::report_event(&*self.context()?, now, request)
-    }
-
-    fn emit_completions(
-        &self,
-        now: i64,
-        session_durable_id: &str,
-        outcome: &str,
-        through_arm_seq: Option<i64>,
-    ) -> Result<Vec<(String, i64)>, StoreError> {
-        super::store_relay_ops::emit_completions(
-            &*self.context()?,
-            now,
-            session_durable_id,
-            outcome,
-            through_arm_seq,
-        )
-    }
-
-    fn pending_completion_arms(&self, durable_id: &str) -> Result<i64, StoreError> {
-        super::store_relay_ops::pending_completion_arms(&*self.context()?, durable_id)
-    }
-
-    fn latest_completion_arm(&self, durable_id: &str) -> Result<Option<i64>, StoreError> {
-        super::store_relay_ops::latest_completion_arm(&*self.context()?, durable_id)
-    }
-
-    fn read_outbox(
-        &self,
-        now: i64,
-        binding_id: &str,
-        after_cursor: Option<i64>,
-        limit: Option<i64>,
-    ) -> Result<RelayOutcome<OutboxPage>, StoreError> {
-        super::store_relay_ops::read_outbox(
-            &*self.context()?,
-            now,
-            binding_id,
-            after_cursor,
-            limit,
-            false,
-        )
-    }
-
-    fn ack_outbox(
-        &self,
-        now: i64,
-        binding_id: &str,
-        cursor: i64,
-        provider_message_id: Option<&str>,
-    ) -> Result<RelayOutcome<(i64, bool)>, StoreError> {
-        super::store_relay_ops::ack_outbox(
-            &*self.context()?,
-            now,
-            binding_id,
-            cursor,
-            provider_message_id,
-        )
-    }
-
-    fn claim_answer(
-        &self,
-        now: i64,
-        binding_id: &str,
-        reply_token: &str,
-        answer: &str,
-        answered_by: Option<&ExternalAuthor>,
-    ) -> Result<RelayOutcome<AnswerClaim>, StoreError> {
-        super::store_relay_ops::claim_answer(
-            &*self.context()?,
-            now,
-            binding_id,
-            reply_token,
-            answer,
-            answered_by,
-        )
-    }
-
-    fn release_answer(&self, claim: &AnswerClaimRef) -> Result<bool, StoreError> {
-        super::store_relay_ops::release_answer(&*self.context()?, claim)
-    }
-
-    fn confirm_answer(&self, delivered: &AnswerDelivered) -> Result<bool, StoreError> {
-        super::store_relay_ops::confirm_answer(&*self.context()?, delivered)
-    }
-
-    fn mark_prior_delivered(
-        &self,
-        claim: &AnswerClaimRef,
-        prior: &PriorAnswer,
-    ) -> Result<bool, StoreError> {
-        super::store_relay_ops::mark_prior_delivered(&*self.context()?, claim, prior)
-    }
-
-    fn close_question(
-        &self,
-        now: i64,
-        session_durable_id: &str,
-        ui_request_id: &str,
-    ) -> Result<i64, StoreError> {
-        super::store_relay_ops::close_question(
-            &*self.context()?,
-            now,
-            session_durable_id,
-            ui_request_id,
-        )
-    }
-
     fn register_incarnation(
         &self,
         durable_id: &str,
@@ -565,24 +481,26 @@ impl GatewayStoreApi for SqliteGatewayStore {
         endpoint_socket: Option<&str>,
         endpoint_kind: Option<&str>,
     ) -> Result<(), StoreError> {
-        super::store_relay_ops::register_incarnation(
-            &*self.context()?,
-            durable_id,
-            incarnation,
-            endpoint_socket,
-            endpoint_kind,
-        )
+        self.checked(|ctx| {
+            super::store_ownership::register_incarnation(
+                ctx,
+                durable_id,
+                incarnation,
+                endpoint_socket,
+                endpoint_kind,
+            )
+        })
     }
 
     fn clear_endpoint(&self, durable_id: &str, incarnation: &str) -> Result<(), StoreError> {
-        super::store_relay_ops::clear_endpoint(&*self.context()?, durable_id, incarnation)
+        self.checked(|ctx| super::store_ownership::clear_endpoint(ctx, durable_id, incarnation))
     }
 
     fn session_endpoint(
         &self,
         durable_id: &str,
     ) -> Result<Option<(String, String, String)>, StoreError> {
-        super::store_relay_ops::session_endpoint(&*self.context()?, durable_id)
+        self.checked(|ctx| super::store_ownership::session_endpoint(ctx, durable_id))
     }
 
     fn register_store_extension(
@@ -703,12 +621,14 @@ impl GatewayStoreApi for SqliteGatewayStore {
         record: &ThreadCreationRecord,
         now: i64,
     ) -> Result<(), StoreError> {
-        super::store_extension_session_ops::record_thread_creation(
-            &*self.context()?,
-            now,
-            &record.creator_durable_id,
-            &record.created_durable_id,
-        )
+        self.checked(|ctx| {
+            super::store_extension_session_ops::record_thread_creation(
+                ctx,
+                now,
+                &record.creator_durable_id,
+                &record.created_durable_id,
+            )
+        })
     }
 }
 

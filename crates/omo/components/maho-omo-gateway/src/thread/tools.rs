@@ -1,23 +1,25 @@
-//! The thread tools: what a model calls to reach another session or a bound conversation.
+//! The thread tools: what a model calls to reach another session.
 //!
 //! Upstream counterpart: `thread/tools.ts`. Every failure is data (`{ kind: "error", error }`), and a
 //! session op's tool is its own namespace (`ext_<extension>_<toolName>`).
 
 pub type ExecuteCallback = Arc<dyn Fn(&str, Value) -> BoxFuture<Value> + Send + Sync>;
+pub type ThreadSendAs = Arc<dyn Fn(String, Value) -> BoxFuture<Value> + Send + Sync>;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use super::adapter::BoxFuture;
-use super::control::locate::RemoteControlLocator;
+use super::addressing::{ResolveOptions, resolve_target, to_thread_address_entries};
+use super::control::locate::{RemoteControlLocator, send_address_book};
 use super::engine::{GatewayDeliverRequest, GatewayEngine};
 use super::errors::thread_tool_failure;
 use super::host_view::ThreadHost;
-use super::relay::{AnswerRequest, GatewayRelay, Keyed};
+use super::reply_permission::{ReplySender, consumed_senders_of};
+use super::reply_target::reply_target_mismatch;
 use super::store_api::GatewayStoreApi;
 use super::store_extensions::{DeclaredSessionOp, SessionCaller, StoreExtensionResult};
-use super::store_relay_ops::{BindInput, BindingsFilter, ReportOpRequest};
 use super::types::{GatewayDeliveryMode, GatewayDeliveryResult, GatewaySender};
 
 #[derive(Clone)]
@@ -40,7 +42,6 @@ impl std::fmt::Debug for ThreadTool {
 pub struct ThreadToolsOptions {
     pub store: Arc<dyn GatewayStoreApi>,
     pub engine: GatewayEngine,
-    pub relay: GatewayRelay,
     /// The calling session's durable id, resolved by the engine, never taken from a tool argument.
     pub caller_session_id: Arc<dyn Fn() -> String + Send + Sync>,
     pub caller_name: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
@@ -55,6 +56,12 @@ pub struct ThreadToolsOptions {
     pub sessions_directory: Option<PathBuf>,
     /// The account's other devices, asked for an address this device's book does not name.
     pub remote: Option<Arc<dyn RemoteControlLocator>>,
+    /// The agent sessions whose deliveries the caller's current run took in: a `thread_send` back to one is a reply
+    /// the run may always answer (#12886). Empty when no delivery was consumed.
+    pub caller_reply_targets: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// The senders of those deliveries, as each delivery stated them (decision 0027 section 6): the reply is approved
+    /// from that evidence alone and must resolve to that sender on `device` (amendment A4.3.1 of #13037).
+    pub caller_reply_senders: Arc<dyn Fn() -> Vec<ReplySender> + Send + Sync>,
 }
 
 fn error_result(error: impl serde::Serialize) -> Value {
@@ -88,21 +95,244 @@ fn delivery_result(result: GatewayDeliveryResult, link: String) -> Value {
             effective_mode,
             endpoint_kind: _,
             deduplicated,
-        } => ok_result(json!({
-            "thread": thread_id,
-            "link": link,
-            "delivery": delivery,
-            "message_seq": message_seq,
-            "deduplicated": deduplicated,
-            "delivery_id": delivery_id,
-            "effective_mode": effective_mode,
-        })),
+            collapsed,
+            outcome,
+        } => {
+            let mut result = json!({
+                "thread": thread_id,
+                "link": link,
+                "delivery": delivery,
+                "message_seq": message_seq,
+                "deduplicated": deduplicated,
+                "delivery_id": delivery_id,
+                "effective_mode": effective_mode,
+            });
+            // A collapse-key repeat the target already held an earlier message for: this text was not delivered
+            // (omo#14431).
+            if collapsed && let Some(object) = result.as_object_mut() {
+                object.insert("collapsed".into(), Value::Bool(true));
+            }
+            // What became of the delivery, answered on a retry of an earlier send (omo#14623).
+            if let Some(outcome) = outcome
+                && let Some(object) = result.as_object_mut()
+            {
+                object.insert(
+                    "outcome".into(),
+                    serde_json::to_value(outcome).unwrap_or(Value::Null),
+                );
+            }
+            ok_result(result)
+        }
         GatewayDeliveryResult::Error { error } => error_result(error),
     }
 }
 
 fn thread_link(thread_id: &str, title: &str) -> String {
     super::contracts_results::thread_link(thread_id, title)
+}
+
+/// `CollapseKey` (omo#14428, #14431): the caller-chosen key a repeating message is sent under.
+fn collapse_key_parameter() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200,
+        "description": "Caller-chosen key for a repeating message (an alert re-sent each minute): a send replaces this sender's earlier message with the same key that the target has not taken yet, and is answered deduplicated and collapsed: true with the earlier delivery_id when the target already holds that one (this text is then not delivered), so one key never leaves more than one undelivered message. Reaches sessions on this device only.",
+    })
+}
+
+pub(crate) async fn deliver_thread_send(
+    options: &ThreadToolsOptions,
+    caller_id: String,
+    caller_name: Option<String>,
+    call_id: &str,
+    args: Value,
+) -> Value {
+    let Some(thread) = args.get("thread").and_then(Value::as_str) else {
+        return invalid_arguments("thread must be a non-empty string");
+    };
+    let Some(message) = args.get("message").and_then(Value::as_str) else {
+        return invalid_arguments("message must be a non-empty string");
+    };
+    let mode = match args.get("delivery").and_then(Value::as_str) {
+        Some(mode) => match GatewayDeliveryMode::parse(mode) {
+            Some(mode) => Some(mode),
+            None => {
+                return invalid_arguments("delivery must be auto, steer or follow_up");
+            }
+        },
+        None => None,
+    };
+    let all_scope = args
+        .get("all_scope")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Decision 0027 section 6 / A4.3.1: a send approved as a reply to a consumed delivery's sender is delivered only
+    // when the address resolves to that sender, on that sender's device; otherwise it is refused by name, unsent.
+    let (target, all_scope) = match reply_delivery_target(options, thread, all_scope).await {
+        Ok(Some(resolved)) => resolved,
+        Ok(None) => (thread.to_owned(), all_scope),
+        Err(result) => return result,
+    };
+    let sender = GatewaySender::Session {
+        durable_id: caller_id,
+        name: caller_name,
+        turn_id: None,
+        cause_delivery_id: None,
+    };
+    let provenance = (options.caller_provenance)();
+    let provenance = Arc::new(provenance);
+    let engine = GatewayEngine::new(super::engine::GatewayEngineOptions {
+        sender_provenance: Some(Arc::new(move || (*provenance).clone())),
+        store: options.store.clone(),
+        endpoints: options.engine.options().endpoints.clone(),
+        resolve: options.engine.options().resolve.clone(),
+        now: options.engine.options().now.clone(),
+    });
+    let mut request = GatewayDeliverRequest::new(sender, target.as_str(), message);
+    request.mode = mode;
+    request.expected_turn_id = args.get("expected_turn_id").and_then(Value::as_i64);
+    request.all_scope = all_scope;
+    request.idempotency_key = Some(
+        args.get("idempotency_key")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| call_id.to_owned()),
+    );
+    request.collapse_key = args
+        .get("collapse_key")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let result = engine.deliver(request).await;
+    delivery_result(result, thread_link(&target, thread))
+}
+
+/// Decision 0027 section 6, enforcement half (amendment A4.3.1 of #13037): `Some(thread id, all_scope)` when the send
+/// is an approved reply to a consumed delivery's sender and the address resolves to that sender, `None` when it is no
+/// reply, or the typed refusal when the address resolves elsewhere.
+///
+/// The reply allowance grants the sender's scope (a send to it is answered without `all_scope` even from another
+/// workspace), and only that: a scoped refusal is widened only when the widened hit is the sender itself. A stated
+/// name no session carries any more is answered through the sender's recorded id, so a renamed sender still answers.
+async fn reply_delivery_target(
+    options: &ThreadToolsOptions,
+    thread: &str,
+    all_scope: bool,
+) -> Result<Option<(String, bool)>, Value> {
+    let targets = (options.caller_reply_targets)();
+    let senders = (options.caller_reply_senders)();
+    let consumed = consumed_senders_of(&targets, &senders, thread);
+    if consumed.is_empty() {
+        return Ok(None);
+    }
+    let here = if senders.iter().any(|sender| sender.device.is_some()) {
+        match options
+            .remote
+            .as_deref()
+            .and_then(RemoteControlLocator::remote_surface)
+        {
+            Some(surface) => match surface.sessions.this_device().await {
+                Some(here) => Some(here),
+                // A reply to a sender named by its device cannot be routed without this device's id: fail closed.
+                None => {
+                    let devices: Vec<&str> = senders
+                        .iter()
+                        .filter_map(|sender| sender.device.as_deref())
+                        .collect();
+                    return Err(error_result(thread_tool_failure(
+                        "host_unavailable",
+                        "This device's id could not be read, so a reply to a sender named by its device cannot be routed; nothing was sent.",
+                        "Retry when the device service is reachable.",
+                        Some(json!({ "devices": devices, "reason": "device_id_unavailable" })),
+                    )));
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    let here = here.as_deref();
+    let call = match super::control_tools::thread_call(options).await {
+        Ok(call) => call,
+        Err(result) => return Err(result),
+    };
+    let resolve_in = |scope: bool| {
+        let entries = to_thread_address_entries(&send_address_book(&call, thread, scope));
+        resolve_target(
+            &entries,
+            thread,
+            &ResolveOptions {
+                all_scope: scope,
+                caller_workspace_root: &call.caller_workspace_root,
+                ..ResolveOptions::default()
+            },
+        )
+    };
+    let mut resolved = resolve_in(all_scope);
+    // The reply grant widens a scoped refusal for the consumed sender: the widened hit must still be that sender.
+    let mut widened = false;
+    if matches!(&resolved, Err(failure) if failure.code.as_str() == "scope_denied")
+        && consumed.iter().any(|sender| sender.device.is_none())
+    {
+        resolved = resolve_in(true);
+        widened = true;
+    }
+    // A stated name no session on this device carries any more (the sender renamed itself): answer through its id.
+    if let Err(failure) = &resolved
+        && failure.code.as_str() == "not_found"
+        && let Some(sender) = consumed.first()
+        && sender.session_id != thread
+    {
+        let by_id = |scope: bool| {
+            let entries =
+                to_thread_address_entries(&send_address_book(&call, &sender.session_id, scope));
+            resolve_target(
+                &entries,
+                &sender.session_id,
+                &ResolveOptions {
+                    all_scope: scope,
+                    caller_workspace_root: &call.caller_workspace_root,
+                    ..ResolveOptions::default()
+                },
+            )
+        };
+        if let Ok((entry, _)) = by_id(true) {
+            resolved = Ok((entry, super::addressing::TargetResolution::Id));
+            widened = true;
+        }
+    }
+    match resolved {
+        Ok((entry, _)) => match reply_target_mismatch(&targets, &senders, thread, &entry, here) {
+            // The widened scope is what delivers: the engine re-resolves the target and would refuse it again.
+            Some(failure) => Err(error_result(failure)),
+            None => Ok(Some((entry.thread_id, all_scope || widened))),
+        },
+        Err(failure) => Err(error_result(*failure)),
+    }
+}
+
+pub fn create_thread_send_as(options: Arc<ThreadToolsOptions>) -> ThreadSendAs {
+    Arc::new(move |caller_id: String, args: Value| {
+        let options = options.clone();
+        Box::pin(async move {
+            let key = args
+                .get("idempotency_key")
+                .and_then(Value::as_str)
+                .unwrap_or(&caller_id);
+            let call_id = format!("send-as:{key}");
+            let caller_name = if caller_id == (options.caller_session_id)() {
+                options.caller_name.as_ref().and_then(|name| name())
+            } else {
+                None
+            };
+            let mut forwarded = args;
+            if let Some(obj) = forwarded.as_object_mut() {
+                obj.insert("idempotency_key".into(), Value::String(call_id.clone()));
+            }
+            deliver_thread_send(&options, caller_id, caller_name, &call_id, forwarded).await
+        })
+    })
 }
 
 /// Every thread tool this component owns. `thread_list` and `thread_read` read the address book and a
@@ -121,288 +351,120 @@ pub fn create_thread_tools(options: Arc<ThreadToolsOptions>) -> Vec<ThreadTool> 
         ),
     ] {
         let options = options.clone();
-        let tool_name = name.to_owned();
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {
+                "thread": { "type": "string", "minLength": 1 },
+                "message": { "type": "string", "minLength": 1 },
+                "delivery": { "type": "string", "enum": ["auto", "steer", "follow_up"] },
+                "expected_turn_id": { "type": "integer" },
+                "all_scope": { "type": "boolean" },
+                "idempotency_key": { "type": "string" },
+            },
+            "required": ["thread", "message"],
+            "additionalProperties": false,
+        });
+        // omo#14428: only thread_send takes a collapse key.
+        if name == "thread_send"
+            && let Some(properties) = parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+        {
+            properties.insert("collapse_key".into(), collapse_key_parameter());
+        }
         tools.push(ThreadTool {
             name: name.to_owned(),
             description: description.to_owned(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "thread": { "type": "string", "minLength": 1 },
-                    "message": { "type": "string", "minLength": 1 },
-                    "delivery": { "type": "string", "enum": ["auto", "steer", "follow_up"] },
-                    "expected_turn_id": { "type": "integer" },
-                },
-                "required": ["thread", "message"],
-                "additionalProperties": false,
-            }),
-            execute: Arc::new(move |call_id: &str, args: Value| {
-                let options = options.clone();
-                let tool_name = tool_name.clone();
-                let call_id = call_id.to_owned();
-                Box::pin(async move {
-                    let Some(thread) = args.get("thread").and_then(Value::as_str) else {
-                        return invalid_arguments("thread must be a non-empty string");
-                    };
-                    let Some(message) = args.get("message").and_then(Value::as_str) else {
-                        return invalid_arguments("message must be a non-empty string");
-                    };
-                    let mode = match args.get("delivery").and_then(Value::as_str) {
-                        Some(mode) => match GatewayDeliveryMode::parse(mode) {
-                            Some(mode) => Some(mode),
-                            None => {
-                                return invalid_arguments(
-                                    "delivery must be auto, steer or follow_up",
-                                );
-                            }
-                        },
-                        None => None,
-                    };
-                    let sender = GatewaySender::Session {
-                        durable_id: (options.caller_session_id)(),
-                        name: options.caller_name.as_ref().and_then(|name| name()),
-                        turn_id: None,
-                        cause_delivery_id: None,
-                    };
-                    // Forged provenance arguments never reach the envelope: the sender runtime's own
-                    // context is the only source.
-                    let provenance = (options.caller_provenance)();
-                    let provenance = Arc::new(provenance);
-                    let engine = GatewayEngine::new(super::engine::GatewayEngineOptions {
-                        sender_provenance: Some(Arc::new(move || (*provenance).clone())),
-                        store: options.store.clone(),
-                        endpoints: options.engine.options().endpoints.clone(),
-                        resolve: options.engine.options().resolve.clone(),
-                        now: options.engine.options().now.clone(),
-                    });
-                    let mut request = GatewayDeliverRequest::new(sender, thread, message);
-                    request.mode = mode;
-                    request.expected_turn_id = args.get("expected_turn_id").and_then(Value::as_i64);
-                    request.idempotency_key = Some(call_id.clone());
-                    let result = engine.deliver(request).await;
-                    let _ = &tool_name;
-                    delivery_result(result, thread_link(thread, thread))
-                })
-            }),
-        });
-    }
-
-    {
-        let options = options.clone();
-        tools.push(ThreadTool {
-            name: "thread_report".into(),
-            description: "Report an event to the conversation bound to this session.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "event": { "type": "string", "enum": ["milestone", "report", "question", "completion"] },
-                    "text": { "type": "string", "minLength": 1 },
-                    "binding_id": { "type": "string" },
-                    "request_id": { "type": "string" },
-                    "request_kind": { "type": "string", "enum": ["question", "select", "confirm", "input", "editor"] },
-                },
-                "required": ["event", "text"],
-                "additionalProperties": false,
-            }),
+            parameters,
             execute: Arc::new(move |call_id: &str, args: Value| {
                 let options = options.clone();
                 let call_id = call_id.to_owned();
                 Box::pin(async move {
-                    let (Some(event), Some(text)) = (args.get("event").and_then(Value::as_str), args.get("text").and_then(Value::as_str)) else {
-                        return invalid_arguments("event and text are required");
-                    };
-                    let request = ReportOpRequest {
-                        session_durable_id: (options.caller_session_id)(),
-                        binding_id: args.get("binding_id").and_then(Value::as_str).map(str::to_owned),
-                        origin_delivery_ids: Vec::new(),
-                        origin_local_input: false,
-                        event: event.to_owned(),
-                        text: text.to_owned(),
-                        ui_request_id: args.get("request_id").and_then(Value::as_str).map(str::to_owned),
-                        ui_request_kind: args.get("request_kind").and_then(Value::as_str).map(str::to_owned),
-                    };
-                    let _ = call_id;
-                    match options.relay.report(&request) {
-                        Ok(report) => ok_result(json!({
-                            "binding_id": report.binding_id,
-                            "revision": report.revision,
-                            "event": report.event,
-                            "cursor": report.cursor,
-                            "reply_token": report.reply_token,
-                            "armed": report.armed,
-                            "deduplicated": false,
-                        })),
-                        Err(error) => error_result(error),
-                    }
-                })
-            }),
-        });
-    }
-
-    {
-        let options = options.clone();
-        tools.push(ThreadTool {
-            name: "thread_bind".into(),
-            description: "Bind this session to a conversation thread.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "platform": { "type": "string" },
-                    "account_id": { "type": "string" },
-                    "chat_id": { "type": "string" },
-                    "thread_id": { "type": "string" },
-                    "ttl_seconds": { "type": "integer" },
-                },
-                "required": ["platform", "account_id", "chat_id"],
-                "additionalProperties": false,
-            }),
-            execute: Arc::new(move |_call_id: &str, args: Value| {
-                let options = options.clone();
-                Box::pin(async move {
-                    let mut input: BindInput = match serde_json::from_value(json!({
-                        "platform": args.get("platform").cloned().unwrap_or(Value::Null),
-                        "account_id": args.get("account_id").cloned().unwrap_or(Value::Null),
-                        "chat_id": args.get("chat_id").cloned().unwrap_or(Value::Null),
-                        "thread_id": args.get("thread_id").cloned(),
-                        "session_durable_id": (options.caller_session_id)(),
-                        "ttl_seconds": args.get("ttl_seconds").cloned(),
-                    })) {
-                        Ok(input) => input,
-                        Err(error) => return invalid_arguments(error.to_string()),
-                    };
-                    input.ttl_seconds = args.get("ttl_seconds").and_then(Value::as_i64);
-                    match options.relay.bind(&input) {
-                        Ok(binding) => {
-                            ok_result(json!({ "binding": binding, "deduplicated": false }))
-                        }
-                        Err(error) => error_result(error),
-                    }
-                })
-            }),
-        });
-    }
-
-    {
-        let options = options.clone();
-        tools.push(ThreadTool {
-            name: "thread_bindings".into(),
-            description: "List this session's conversation bindings.".into(),
-            parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-            execute: Arc::new(move |_call_id: &str, _args: Value| {
-                let options = options.clone();
-                Box::pin(async move {
-                    let filter = BindingsFilter { session_durable_id: Some((options.caller_session_id)()), ..Default::default() };
-                    match options.relay.bindings(&filter, None, None) {
-                        Ok((bindings, next_cursor)) => ok_result(json!({ "bindings": bindings, "next_cursor": next_cursor })),
-                        Err(error) => error_result(error),
-                    }
-                })
-            }),
-        });
-    }
-
-    {
-        let options = options.clone();
-        tools.push(ThreadTool {
-            name: "thread_outbox".into(),
-            description: "Read the rows this session reported to a binding.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "binding_id": { "type": "string" }, "after_cursor": { "type": "integer" }, "limit": { "type": "integer" } },
-                "required": ["binding_id"],
-                "additionalProperties": false,
-            }),
-            execute: Arc::new(move |_call_id: &str, args: Value| {
-                let options = options.clone();
-                Box::pin(async move {
-                    let Some(binding_id) = args.get("binding_id").and_then(Value::as_str) else {
-                        return invalid_arguments("binding_id is required");
-                    };
-                    match options.relay.outbox(binding_id, args.get("after_cursor").and_then(Value::as_i64), args.get("limit").and_then(Value::as_i64)) {
-                        Ok(page) => ok_result(json!(page)),
-                        Err(error) => error_result(error),
-                    }
-                })
-            }),
-        });
-    }
-
-    {
-        let options = options.clone();
-        tools.push(ThreadTool {
-            name: "thread_outbox_ack".into(),
-            description: "Marks outbox rows up to a cursor as posted to the chat, for when a connector confirms delivery.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "binding_id": { "type": "string", "minLength": 1 },
-                    "cursor": { "type": "integer", "minimum": 1 },
-                    "provider_message_id": { "type": "string", "minLength": 1, "maxLength": 256 },
-                },
-                "required": ["binding_id", "cursor"],
-                "additionalProperties": false,
-            }),
-            execute: Arc::new(move |_call_id: &str, args: Value| {
-                let options = options.clone();
-                Box::pin(async move {
-                    let (Some(binding_id), Some(cursor)) = (
-                        args.get("binding_id").and_then(Value::as_str),
-                        args.get("cursor").and_then(Value::as_i64).filter(|cursor| *cursor >= 1),
-                    ) else {
-                        return invalid_arguments("binding_id and a cursor of at least 1 are required");
-                    };
-                    let provider_message_id = args.get("provider_message_id").and_then(Value::as_str);
-                    match options.relay.ack(binding_id, cursor, provider_message_id) {
-                        Ok((acked_cursor, changed)) => ok_result(json!({
-                            "binding_id": binding_id,
-                            "acked_cursor": acked_cursor,
-                            "changed": changed,
-                        })),
-                        Err(error) => error_result(error),
-                    }
-                })
-            }),
-        });
-    }
-
-    {
-        let options = options.clone();
-        tools.push(ThreadTool {
-            name: "thread_answer".into(),
-            description: "Answer a question this session asked through a binding.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "binding_id": { "type": "string" }, "reply_token": { "type": "string" }, "answer": { "type": "string" } },
-                "required": ["binding_id", "reply_token", "answer"],
-                "additionalProperties": false,
-            }),
-            execute: Arc::new(move |_call_id: &str, args: Value| {
-                let options = options.clone();
-                Box::pin(async move {
-                    let (Some(binding_id), Some(reply_token), Some(answer)) = (
-                        args.get("binding_id").and_then(Value::as_str),
-                        args.get("reply_token").and_then(Value::as_str),
-                        args.get("answer").and_then(Value::as_str),
-                    ) else {
-                        return invalid_arguments("binding_id, reply_token and answer are required");
-                    };
-                    let request = AnswerRequest { binding_id: binding_id.to_owned(), reply_token: reply_token.to_owned(), answer: answer.to_owned(), author: None };
-                    match options.relay.answer(&request).await {
-                        Ok((claim, answered_by)) => ok_result(json!({
-                            "binding_id": binding_id,
-                            "cursor": claim.cursor,
-                            "session_durable_id": claim.session_durable_id,
-                            "answered_by": answered_by,
-                        })),
-                        Err(error) => error_result(error),
-                    }
+                    let caller_id = (options.caller_session_id)();
+                    let caller_name = options.caller_name.as_ref().and_then(|name| name());
+                    deliver_thread_send(&options, caller_id, caller_name, &call_id, args).await
                 })
             }),
         });
     }
 
     tools.extend(super::control_tools::create_control_tools(&options));
+    tools.push(super::create_tool::thread_create_tool(&options));
+    receipted(tools, &options)
+}
+
+/// Every tool but the two sends records its call under an idempotency key before it runs (`tool_receipts.rs`); a send owns
+/// its idempotency in the gateway engine's receipt, written in the delivery's own transaction.
+fn receipted(tools: Vec<ThreadTool>, options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool> {
+    let store: Arc<dyn super::tool_receipts::ToolReceiptStore> = Arc::new(options.store.clone());
+    let receipts = super::tool_receipts::ToolReceipts::new(store);
+    let caller = options.caller_session_id.clone();
+    let create_options = options.clone();
     tools
+        .into_iter()
+        .map(|tool| {
+            if tool.name == "thread_send" || tool.name == "thread_handoff" {
+                return tool;
+            }
+            let receipts = receipts.clone();
+            let caller = caller.clone();
+            let name = tool.name.clone();
+            if name == "thread_create" {
+                let create_options = create_options.clone();
+                return ThreadTool {
+                    execute: Arc::new(move |call_id: &str, args: Value| {
+                        let receipts = receipts.clone();
+                        let caller = caller.clone();
+                        let create_options = create_options.clone();
+                        let call_id = call_id.to_owned();
+                        Box::pin(async move {
+                            let caller_id = (caller)();
+                            let key = call_id.clone();
+                            let passed = args.clone();
+                            receipts
+                                .execute("thread_create", &key, &caller_id, args, move |retrying| {
+                                    let options = create_options.clone();
+                                    let call_id = call_id.clone();
+                                    let args = passed.clone();
+                                    Box::pin(async move {
+                                        super::create_tool::create_body(
+                                            options, call_id, args, retrying,
+                                        )
+                                        .await
+                                    })
+                                })
+                                .await
+                        })
+                    }),
+                    ..tool
+                };
+            }
+            let inner = tool.execute.clone();
+            ThreadTool {
+                execute: Arc::new(move |call_id: &str, args: Value| {
+                    let receipts = receipts.clone();
+                    let inner = inner.clone();
+                    let caller = caller.clone();
+                    let name = name.clone();
+                    let call_id = call_id.to_owned();
+                    Box::pin(async move {
+                        let caller_id = (caller)();
+                        let key = call_id.clone();
+                        let passed = args.clone();
+                        receipts
+                            .execute(&name, &key, &caller_id, args, move |_retrying| {
+                                let inner = inner.clone();
+                                let call_id = call_id.clone();
+                                let args = passed.clone();
+                                Box::pin(async move { (inner)(call_id.as_str(), args).await })
+                            })
+                            .await
+                    })
+                }),
+                ..tool
+            }
+        })
+        .collect()
 }
 
 /// The tools a session's registered extension ops add: `ext_<extension>_<toolName>`, each waiting on
@@ -545,7 +607,7 @@ impl ExtensionToolRegistration {
                     if self.reported.insert(tool.name.clone()) {
                         log(&format!(
                             "thread gateway: extension session tool {} was not registered: {why}",
-                            tool.name
+                            super::remote::ports::escape_for_display(&tool.name)
                         ));
                     }
                     false
@@ -555,14 +617,6 @@ impl ExtensionToolRegistration {
                 }
             })
             .collect()
-    }
-}
-
-/// The key a tool call's receipt is recorded under.
-pub fn call_key(principal: &str, call_id: &str) -> Keyed {
-    Keyed {
-        principal: principal.to_owned(),
-        idempotency_key: Some(call_id.to_owned()),
     }
 }
 
@@ -627,9 +681,43 @@ mod tests {
     }
 
     #[test]
-    fn a_call_key_keeps_the_idempotency_key() {
-        let keyed = call_key("session:sender", "call-1");
-        assert_eq!(keyed.idempotency_key.as_deref(), Some("call-1"));
+    fn a_skipped_extension_tool_is_logged_with_its_name_escaped() {
+        let tool = |name: &str| ThreadTool {
+            name: name.into(),
+            description: String::new(),
+            parameters: json!({}),
+            execute: Arc::new(|_, _| Box::pin(async { Value::Null })),
+        };
+        let mut registry = ExtensionToolRegistration::default();
+        let logs = std::sync::Mutex::new(Vec::new());
+        let log = |line: &str| logs.lock().unwrap().push(line.to_owned());
+        let unsafe_name = "ext_a\u{1b}[31m\u{202e}b";
+        let accepted = registry.session_start(
+            vec![
+                tool(unsafe_name),
+                tool(unsafe_name),
+                tool("ext_plain_zz_open"),
+            ],
+            &["ext_plain_zz_open".into()],
+            &log,
+        );
+        assert!(accepted.is_empty());
+        let logs = logs.into_inner().unwrap();
+        assert_eq!(logs.len(), 2);
+        for line in &logs {
+            assert!(
+                !line
+                    .chars()
+                    .any(|character| character.is_control() || character == '\u{202e}'),
+                "{line:?}"
+            );
+        }
+        assert!(
+            logs[0].contains("ext_a\\u001b[31m\\u202eb"),
+            "{:?}",
+            logs[0]
+        );
+        assert!(logs[1].contains("ext_plain_zz_open"), "{:?}", logs[1]);
     }
 
     #[test]

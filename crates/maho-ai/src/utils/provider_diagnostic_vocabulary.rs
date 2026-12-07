@@ -5,16 +5,36 @@ use crate::types::{
 
 pub use crate::types::PROVIDER_DIAGNOSTIC_MAX_BYTES;
 
+/// senpi's own token for a credential pool whose every account waits on a rate or usage limit (senpi#3975).
+pub const CREDENTIAL_POOL_BLOCKED_CODE: &str = "credential_pool_blocked";
+
+/// A credential pool whose every account is limited until `resets_at`, the soonest one being due back.
+pub fn credential_pool_blocked_diagnostic(resets_at: i64) -> Option<ProviderDiagnostic> {
+    crate::types::sanitize_provider_diagnostic(&ProviderDiagnostic {
+        category: Category::RateLimit,
+        http_status: None,
+        code: Some(CREDENTIAL_POOL_BLOCKED_CODE.to_owned()),
+        evidence: Evidence::StructuredCode,
+        resets_at: Some(resets_at),
+    })
+}
+
 pub fn category_for_provider_code(code: &str) -> Option<Category> {
     Some(match code {
-        "authentication_error" | "invalid_api_key" => Category::Auth,
-        "rate_limit_error" | "rate_limit_exceeded" => Category::RateLimit,
-        "insufficient_quota" | "usage_limit_reached" | "usage_not_included" => Category::Quota,
+        "authentication_error" | "invalid_api_key" | "account_pool_auth_blocked" => Category::Auth,
+        "rate_limit_error"
+        | "rate_limit_exceeded"
+        | "account_pool_blocked"
+        | "credential_pool_blocked" => Category::RateLimit,
+        "insufficient_quota"
+        | "exceeded_current_quota_error"
+        | "usage_limit_reached"
+        | "usage_not_included" => Category::Quota,
         "context_length_exceeded" => Category::ContextLimit,
         "invalid_request_error" => Category::InvalidRequest,
         "overloaded_error" | "api_error" | "timeout_error" => Category::ProviderUnavailable,
         "billing_error" | "permission_error" | "not_found_error" => Category::Unknown,
-        _ => return None,
+        _ => return super::siwc_errors::siwc_error_for_code(code).map(|(category, _, _)| category),
     })
 }
 
@@ -74,6 +94,20 @@ pub struct ProviderFailureFacts<'a> {
     pub code: Option<&'a str>,
 }
 
+/// senpi#4950: `error.type` values an OpenAI-compatible server uses for exactly one failure, so
+/// they stand in for a missing `error.code`. Coarse buckets such as `invalid_request_error` never do.
+pub const OPENAI_COMPATIBLE_PRECISE_TYPES: &[&str] =
+    &["exceeded_current_quota_error", "insufficient_quota"];
+
+/// The token to classify: the precise `error.code` when present, else a precise `error.type` from
+/// [`OPENAI_COMPATIBLE_PRECISE_TYPES`], else `None`.
+pub fn precise_provider_token<'a>(code: Option<&'a str>, kind: Option<&'a str>) -> Option<&'a str> {
+    match code {
+        Some(code) => Some(code),
+        None => kind.filter(|value| OPENAI_COMPATIBLE_PRECISE_TYPES.contains(value)),
+    }
+}
+
 pub fn classify_provider_failure(facts: ProviderFailureFacts<'_>) -> Option<ProviderDiagnostic> {
     let status = match facts.status {
         None | Some(serde_json::Value::Null) => None,
@@ -130,5 +164,59 @@ mod tests {
             code: Some("invalid_api_key"),
         });
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn a_blocked_pool_diagnostic_is_a_rate_limit_with_the_soonest_reset() {
+        let resets_at = 1_795_359_840_000;
+        let diagnostic = credential_pool_blocked_diagnostic(resets_at).expect("diagnostic");
+        assert_eq!(diagnostic.category, Category::RateLimit);
+        assert_eq!(
+            diagnostic.code.as_deref(),
+            Some(CREDENTIAL_POOL_BLOCKED_CODE)
+        );
+        assert_eq!(diagnostic.http_status, None);
+        assert_eq!(diagnostic.resets_at, Some(resets_at));
+        assert!(is_provider_code_status_compatible(
+            CREDENTIAL_POOL_BLOCKED_CODE,
+            429
+        ));
+    }
+
+    /// senpi#4950: a precise `error.type` stands in for a missing `error.code`, a coarse bucket
+    /// never does, and an explicit code always wins over the type.
+    #[test]
+    fn precise_error_type_stands_in_for_a_missing_code() {
+        let status = json!(429);
+        assert_eq!(
+            precise_provider_token(None, Some("exceeded_current_quota_error")),
+            Some("exceeded_current_quota_error")
+        );
+        assert_eq!(
+            precise_provider_token(None, Some("insufficient_quota")),
+            Some("insufficient_quota")
+        );
+        assert_eq!(
+            precise_provider_token(None, Some("invalid_request_error")),
+            None
+        );
+        assert_eq!(
+            precise_provider_token(Some("rate_limit_exceeded"), Some("insufficient_quota")),
+            Some("rate_limit_exceeded")
+        );
+        let classified = classify_provider_failure(ProviderFailureFacts {
+            status: Some(&status),
+            code: precise_provider_token(None, Some("exceeded_current_quota_error")),
+        })
+        .expect("quota classification");
+        assert_eq!(classified.category, Category::Quota);
+        assert!(is_provider_code_status_compatible(
+            "exceeded_current_quota_error",
+            429
+        ));
+        assert!(!is_provider_code_status_compatible(
+            "exceeded_current_quota_error",
+            400
+        ));
     }
 }

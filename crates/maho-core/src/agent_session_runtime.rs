@@ -4,7 +4,9 @@
 use crate::agent_session::AgentSession;
 use crate::agent_session_services::{AgentSessionRuntimeDiagnostic, MountedAgentSessionServices};
 use crate::session_cwd::assert_session_cwd_exists;
-use crate::session_holders::{SessionHolderEndpoint, hold_active_session, was_flushed};
+use crate::session_holders::{
+    SessionHolderEndpoint, hold_active_session, hold_runtime_session, was_flushed,
+};
 
 pub struct ExtensionModelRuntimeActions(pub std::sync::Mutex<crate::model_runtime::ModelRuntime>);
 impl maho_ext_api::ExtensionProviderActions for ExtensionModelRuntimeActions {
@@ -93,6 +95,7 @@ impl maho_ext_api::ExtensionProviderActions for ExtensionModelRuntimeActions {
             oauth: config.oauth,
             fallback_eligible: config.fallback_eligible,
             owns_account_selection: config.owns_account_selection,
+            local_only: config.local_only,
             refresh_models,
             retry_policy,
             ambient_auth: config.ambient_auth,
@@ -187,6 +190,8 @@ pub enum AgentSessionRuntimeError {
     ImportFileNotFound(SessionImportFileNotFoundError),
     /// senpi `MissingSessionCwdError` from `assertSessionCwdExists`.
     MissingSessionCwd(crate::session_cwd::MissingSessionCwdError),
+    /// senpi `SessionCwdNotDirectoryError` from `assertSessionCwdExists` (senpi#6686).
+    SessionCwdNotDirectory(crate::session_cwd::SessionCwdNotDirectoryError),
     /// Any other upstream `Error` (for example `Invalid entry ID for forking`).
     Other(String),
 }
@@ -196,6 +201,7 @@ impl std::fmt::Display for AgentSessionRuntimeError {
         match self {
             Self::ImportFileNotFound(error) => error.fmt(formatter),
             Self::MissingSessionCwd(error) => error.fmt(formatter),
+            Self::SessionCwdNotDirectory(error) => error.fmt(formatter),
             Self::Other(message) => formatter.write_str(message),
         }
     }
@@ -211,6 +217,11 @@ impl From<SessionImportFileNotFoundError> for AgentSessionRuntimeError {
 impl From<crate::session_cwd::MissingSessionCwdError> for AgentSessionRuntimeError {
     fn from(error: crate::session_cwd::MissingSessionCwdError) -> Self {
         Self::MissingSessionCwd(error)
+    }
+}
+impl From<crate::session_cwd::SessionCwdNotDirectoryError> for AgentSessionRuntimeError {
+    fn from(error: crate::session_cwd::SessionCwdNotDirectoryError) -> Self {
+        Self::SessionCwdNotDirectory(error)
     }
 }
 impl From<String> for AgentSessionRuntimeError {
@@ -362,6 +373,7 @@ pub struct AgentSessionRuntime {
     prompt_surface: Option<maho_ext_api::PromptSurface>,
     /// senpi `launchProfile.browserEngine` (`connected` / `builtin` / `none`); same caveat as `prompt_surface`.
     browser_engine: Option<String>,
+    session_env: Option<std::collections::BTreeMap<String, String>>,
     /// The hold on the active session's file; released when the session is replaced or disposed.
     session_hold: std::sync::Mutex<Option<crate::schedule::runner_lease::SessionHold>>,
     /// senpi `launchProfile.retryFallback`: re-applied to every replacement's settings.
@@ -409,6 +421,7 @@ impl AgentSessionRuntime {
             holder_endpoint: None,
             prompt_surface: None,
             browser_engine: None,
+            session_env: None,
             session_hold: std::sync::Mutex::new(None),
             retry_fallback: None,
             session_replace_listeners: std::sync::Mutex::new(Vec::new()),
@@ -551,7 +564,7 @@ impl AgentSessionRuntime {
     ) -> Result<(), String> {
         self.holder_endpoint = endpoint;
         let hold = self.session.with_session_manager(|manager| {
-            hold_active_session(manager, was_flushed(manager), self.holder_endpoint.as_ref())
+            hold_runtime_session(manager, self.holder_endpoint.as_ref())
         })?;
         *self.lock_hold() = hold;
         Ok(())
@@ -577,6 +590,15 @@ impl AgentSessionRuntime {
         self.browser_engine.as_deref()
     }
 
+    pub fn set_session_env(&mut self, env: std::collections::BTreeMap<String, String>) {
+        self.session.set_session_env(env.clone());
+        self.session_env = Some(env);
+    }
+
+    pub fn session_env(&self) -> Option<&std::collections::BTreeMap<String, String>> {
+        self.session_env.as_ref()
+    }
+
     /// senpi `setRetryFallback`: overlays the fallback policy on this session's settings in memory;
     /// later replacements (switch, new, fork) keep it.
     pub fn set_retry_fallback(&mut self, profile: &serde_json::Value) {
@@ -593,6 +615,20 @@ impl AgentSessionRuntime {
     /// senpi `releaseSessionHold`.
     pub fn release_session_hold(&self) {
         *self.lock_hold() = None;
+    }
+
+    /// A speculative host session becomes durable only when a caller claims its already-built runtime.
+    pub fn persist_session(&self) -> Result<(), String> {
+        self.session
+            .with_session_manager_mut(|manager| manager.enable_persistence())
+            .map_err(|error| error.to_string())?;
+        let mut guard = self.lock_hold();
+        if guard.is_none() {
+            *guard = self.session.with_session_manager(|manager| {
+                hold_active_session(manager, false, self.holder_endpoint.as_ref())
+            })?;
+        }
+        Ok(())
     }
 
     pub fn has_session_hold(&self) -> bool {
@@ -711,6 +747,12 @@ impl AgentSessionRuntime {
         )?;
         self.check_switch_target(&manager)?;
         assert_session_cwd_exists(&manager, &self.services.cwd)?;
+        if let Some(error) =
+            crate::session_cwd::session_cwd_not_directory(manager.cwd(), manager.session_file())
+                .await
+        {
+            return Err(error.into());
+        }
         let cwd = manager.cwd().to_owned();
         self.apply_replacement(manager, cwd, maho_ext_api::SessionReason::Resume)
             .await?;
@@ -944,6 +986,12 @@ impl AgentSessionRuntime {
         )?;
         self.check_switch_target(&manager)?;
         assert_session_cwd_exists(&manager, &self.services.cwd)?;
+        if let Some(error) =
+            crate::session_cwd::session_cwd_not_directory(manager.cwd(), manager.session_file())
+                .await
+        {
+            return Err(error.into());
+        }
         let cwd = manager.cwd().to_owned();
         self.apply_replacement(manager, cwd, maho_ext_api::SessionReason::Resume)
             .await?;
@@ -1194,6 +1242,9 @@ impl AgentSessionRuntime {
         }
         if let Some(engine) = &self.browser_engine {
             created.session.set_browser_engine(engine.clone());
+        }
+        if let Some(env) = &self.session_env {
+            created.session.set_session_env(env.clone());
         }
         created.session.set_extension_command_gate(command_gate);
         created.session.set_user_bash_denied(user_bash_denied);
@@ -2210,6 +2261,28 @@ mod tests {
             error,
             AgentSessionRuntimeError::MissingSessionCwd(_)
         ));
+        let file_cwd = dir.path().join("hostname");
+        std::fs::write(&file_cwd, "a file, not a folder\n").expect("file cwd");
+        let file_session = dir.path().join("stored-file.jsonl");
+        std::fs::write(
+            &file_session,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","version":3,"id":"file-cwd","timestamp":"2026-10-01T00:00:00.000Z","cwd":file_cwd})
+            ),
+        )
+        .expect("file session");
+        let not_dir = runtime
+            .switch_session(
+                &file_session.to_string_lossy(),
+                SwitchSessionOptions::default(),
+            )
+            .await
+            .expect_err("not directory cwd");
+        assert!(matches!(
+            not_dir,
+            AgentSessionRuntimeError::SessionCwdNotDirectory(_)
+        ));
         let cwd = runtime.cwd().to_owned();
         assert!(
             runtime
@@ -2946,6 +3019,73 @@ mod tests {
         assert_eq!(
             extract_user_message_text(&serde_json::json!("plain")),
             "plain"
+        );
+    }
+
+    // senpi rpc-session-registry.test.ts: "takes the replacement runtime's session hold before the
+    // switched runtime releases its own". The Rust runtime has no constructor parameter for a hold
+    // (senpi's `new AgentSessionRuntime(..., sessionHold)`); `set_holder_endpoint` and
+    // `apply_replacement` are the seams that take one, and one record per process is shared by both.
+    #[tokio::test]
+    async fn a_session_hold_is_shared_by_every_holder_and_outlives_only_until_the_last_one() {
+        let (_other_dir, _other_cwd, other_path) = other_project_session();
+        let manager = crate::session_manager::SessionManager::open(&other_path, None, None, None)
+            .expect("open the stored session");
+        let session_id = manager.session_id().to_owned();
+        let holders = crate::schedule::runner_lease::session_holders_dir(
+            std::path::Path::new(&other_path),
+            &session_id,
+        )
+        .expect("holders dir");
+        let record = holders.join(format!("{}.json", std::process::id()));
+        let count_records = || {
+            std::fs::read_dir(&holders)
+                .expect("holders")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                .count()
+        };
+
+        // A speculative runtime and the host that claims it ask for the same hold: one record, never two.
+        let first = hold_runtime_session(&manager, None)
+            .expect("hold")
+            .expect("a stored session is held");
+        let second = hold_runtime_session(&manager, None)
+            .expect("hold")
+            .expect("a stored session is held");
+        assert!(record.exists());
+        assert_eq!(count_records(), 1);
+
+        drop(first);
+        assert!(record.exists(), "one reference is still held");
+        drop(second);
+        drop(manager);
+        assert!(!record.exists());
+    }
+
+    #[tokio::test]
+    async fn a_switch_takes_the_replacement_hold_as_the_outgoing_one_is_released() {
+        let (_dir, mut runtime) = runtime_fixture().await;
+        assert!(
+            !runtime.has_session_hold(),
+            "an in-memory session is never held"
+        );
+        let (_other_dir, other_cwd, other_path) = other_project_session();
+
+        switch_into(&mut runtime, &other_cwd, &other_path).await;
+
+        assert!(runtime.has_session_hold());
+        let switched_id = runtime.session().session_id().to_owned();
+        let holders = crate::schedule::runner_lease::session_holders_dir(
+            std::path::Path::new(&other_path),
+            &switched_id,
+        )
+        .expect("holders dir");
+        assert!(
+            holders
+                .join(format!("{}.json", std::process::id()))
+                .exists(),
+            "the replacement session published its own holder record"
         );
     }
 }

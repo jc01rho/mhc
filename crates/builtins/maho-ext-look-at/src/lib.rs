@@ -1,9 +1,11 @@
 pub mod arguments;
 pub mod commands;
 pub mod image_input;
+pub mod image_placeholder;
 pub mod index;
 pub mod model_selector;
 pub mod prompts;
 pub mod render;
 pub mod runner;
 pub mod settings;
+pub mod tool_result_images;

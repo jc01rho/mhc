@@ -41,6 +41,10 @@ fn main() {
     // senpi `internal-role.ts`: a process the engine started as a tool child becomes one before anything else runs.
     maho_cli::internal_role::run_internal_role();
     maho_cli::open_file_limit::raise_open_file_limit();
+    // The build links rustls with both `ring` and `aws-lc-rs`, so rustls cannot pick a provider on its
+    // own and panics on the first TLS handshake that relies on the process default (the websocket
+    // transport). An `Err` only means a provider is already installed.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
     // back (Windows inherits every inheritable handle; see `private_stdio`). A failure only loses
     // that guarantee, so it is reported and startup continues.
@@ -93,10 +97,12 @@ fn root_metadata_output(argv: &[String], grok: bool) -> Result<Option<String>, S
             "install"
                 | "remove"
                 | "uninstall"
+                | "sync"
                 | "update"
                 | "list"
                 | "config"
                 | "remote"
+                | "account"
                 | "login"
                 | "whoami"
                 | "logout"
@@ -483,7 +489,18 @@ fn run() -> Result<(), String> {
             let requested = maho_cli::cli::auth_check::requested_provider(&parsed);
             let auth_path = agent.join("auth.json");
             let model_runtime = maho_core::model_runtime::ModelRuntime::create_sync(maho_core::model_runtime::CreateModelRuntimeOptions { models_path: None, auth_path: auth_path.exists().then_some(auth_path.clone()), ..Default::default() }).map_err(|error| error.to_string())?;
+            // deviation (docs/divergences.md P2-AUTH): senpi's check runtime holds only the catalog providers, so an
+            // extension-registered provider reports provider_not_found; this registers the builtin extension providers
+            // as doctor does, so check, doctor and a session agree.
+            let store = maho_cli::cli::credentials::AuthStorageCredentialStore::create(&auth_path.to_string_lossy()).into_shared();
+            let (model_runtime, failures) = maho_cli::cli::extension_providers::register_builtin_extension_providers(model_runtime, Some(store));
+            for (provider, error) in &failures {
+                let mut redactor = maho_ext_api::RedactedStream::default();
+                let safe = redactor.push_bytes(error.as_bytes()) + &redactor.finish_stream();
+                eprintln!("Failed to register auth provider {provider}: {safe}");
+            }
             let mut result = maho_cli::cli::auth_check::check_provider_auth(&parsed, &model_runtime, !command.no_refresh).await.unwrap_or(maho_cli::cli::auth_check::AuthCheckResult { status: maho_cli::cli::auth_check::AuthCheckStatus::Invalid, provider: requested, reason: Some(maho_cli::cli::auth_check::AuthCheckReason::InvalidState), auth_type: None });
+            maho_cli::cli::auth_check::mark_registration_failure(&mut result, &failures);
             let mut credential = None;
             if command.credentials && result.status == maho_cli::cli::auth_check::AuthCheckStatus::Ready {
                 match maho_cli::cli::auth_check::provider_credential(&model_runtime, &result.provider, !command.no_refresh).await {
@@ -1050,9 +1067,12 @@ fn register_ultrawork_keywords() {
 #[cfg(feature = "omo")]
 fn run_omo_entry(argv: &[String]) -> Option<Result<(), String>> {
     if let Some(verb) = argv.first().map(String::as_str)
-        && matches!(verb, "remote" | "login" | "whoami" | "logout")
+        && matches!(verb, "remote" | "account" | "login" | "whoami" | "logout")
     {
         return Some(run_remote_entry(verb, &argv[1..]));
+    }
+    if argv.first().is_some_and(|arg| arg == "sync") {
+        return Some(run_sync_entry(&argv[1..]));
     }
     if argv.first().is_some_and(|arg| arg == "ulw-loop") {
         let code = ulw_loop_core::cli::main_cli(argv);
@@ -1110,6 +1130,8 @@ fn run_remote_entry(verb: &str, args: &[String]) -> Result<(), String> {
     let code = runtime.block_on(async {
         if verb == "remote" {
             maho_omo_remote::run_remote(&context, args).await
+        } else if verb == "account" {
+            maho_omo_remote::run_account_cli(&context, args).await
         } else {
             maho_omo_remote::run_account_command(&context, verb, args).await
         }
@@ -1129,6 +1151,8 @@ fn omo_entry_unavailable(argv: &[String]) -> Option<i32> {
         "ulw-loop" => "mhc ulw-loop",
         "senpi-install" => "mhc senpi-install",
         "remote" => "mhc remote",
+        "account" => "mhc account",
+        "sync" => "mhc sync",
         "login" | "whoami" | "logout" => "mhc login, whoami and logout",
         "--memory-supervisor" | "--child-bootstrap" => "the memory supervisor",
         _ => return None,
@@ -1138,6 +1162,25 @@ fn omo_entry_unavailable(argv: &[String]) -> Option<i32> {
     ));
     Some(1)
 }
+/// `mhc sync ...` (omo `sync-cli.ts`, `sync-status-cli.ts`): a read-only report of this device's
+/// memory sync over the same sources `mhc remote` and `mhc login` read (omo#14437).
+#[cfg(feature = "omo")]
+fn run_sync_entry(args: &[String]) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let context = maho_omo_remote::RemoteContext::for_process(
+        std::path::PathBuf::from(maho_core::config::get_agent_dir()),
+        option_env!("MHC_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+    );
+    let code = runtime.block_on(maho_omo_remote::run_sync(&context, args));
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
 /// MIT profile entries for the agent home (`mhc home`), first-run setup (`mhc setup`) and project
 /// context files (`mhc init-deep`). `None` means argv names none of them.
 #[cfg(not(feature = "omo"))]

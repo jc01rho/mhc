@@ -25,8 +25,10 @@ use maho_rpc::session_status_subscriptions::parse_subscription;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub const TUI_RPC_COMMANDS: [&str; 12] = [
+pub const TUI_RPC_COMMANDS: [&str; 14] = [
     "open_session",
+    "park_session",
+    "claim_session",
     "get_snapshot",
     "subscribe_sessions",
     "unsubscribe_sessions",
@@ -78,6 +80,9 @@ pub async fn run_tui_rpc_command(
     match kind {
         "get_snapshot" => Answer(get_snapshot(context, connection, command)),
         "open_session" => open_session(context, connection, command),
+        "park_session" | "claim_session" => {
+            Answer(failure(command.get("id"), kind, "multi_session_disabled"))
+        }
         "subscribe_sessions" => subscribe(context, connection, command),
         "unsubscribe_sessions" => Answer(unsubscribe(context, connection, command)),
         "steer" | "follow_up" => Answer(admit_input(
@@ -256,6 +261,15 @@ fn attach_session(
             "session_identity_mismatch",
             "durableSessionId or expectedHostInstance does not name this terminal's session",
             "read list_sessions and get_protocol_info again, then attach with their ids",
+        ));
+    }
+    if command["takeover"] == true {
+        return TuiRpcAnswer::Answer(refusal(
+            id,
+            "attach_session",
+            "takeover_unsupported",
+            "only a headless engine with a takeover ledger takes sessions over",
+            "attach without takeover",
         ));
     }
     attachments.attach(connection);
@@ -647,35 +661,41 @@ fn admit_input(
         Ok(result) => result,
         Err(error) => return failure(command.get("id"), kind, &error),
     };
-    let admitted = |disposition: &'static str| {
+    let admitted = |disposition: &'static str, holds: Option<Value>| {
+        let mut payload = json!({"disposition": disposition});
+        if let Some(holds) = holds.as_ref().filter(|v| v.is_array()) {
+            payload["holds"] = holds.clone();
+        }
         let Some(client_message_id) = client_message_id else {
-            return answered(id, kind, json!({"disposition": disposition}));
+            return answered(id, kind, payload);
         };
+        let mut admission = json!({
+            "clientMessageId": client_message_id,
+            "durableSessionId": session.session_id(),
+            "disposition": disposition,
+        });
+        if let Some(holds) = holds.as_ref().filter(|v| v.is_array()) {
+            admission["holds"] = holds.clone();
+        }
         let receipt = TerminalInputReceipt {
             fingerprint: fingerprint.clone(),
             disposition,
-            admission: json!({
-                "clientMessageId": client_message_id,
-                "durableSessionId": session.session_id(),
-                "disposition": disposition,
-            }),
+            admission: admission.clone(),
         };
-        let admission = receipt.admission.clone();
         context
             .attachments
             .receipts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(client_message_id.to_owned(), receipt);
-        answered(
-            id,
-            kind,
-            json!({"disposition": disposition, "clientMessageId": client_message_id, "admission": admission}),
-        )
+        payload["clientMessageId"] = client_message_id.into();
+        payload["admission"] = admission;
+        answered(id, kind, payload)
     };
     match result["kind"].as_str().unwrap_or_default() {
-        "started" => admitted("started"),
-        "steered" | "queued" => admitted("queued"),
+        "started" => admitted("started", None),
+        "held" => admitted("held", result.get("holds").cloned()),
+        "steered" | "queued" => admitted("queued", None),
         "already_admitted" => {
             let mut data = json!({"disposition": "queued", "duplicate": true});
             if let Some(client_message_id) = client_message_id {
@@ -687,8 +707,8 @@ fn admit_input(
             id,
             kind,
             "held_draft",
-            "the user is composing in this terminal, so nothing was delivered",
-            "retry after the draft is sent or cleared",
+            "input the user submitted in this terminal has not reached the runtime yet, so nothing was delivered",
+            "retry once that input was taken",
         ),
         _ => refusal(
             id,

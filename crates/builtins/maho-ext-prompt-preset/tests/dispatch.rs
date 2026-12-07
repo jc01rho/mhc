@@ -18,6 +18,7 @@ fn options() -> BuildDynamicSystemPromptOptions<'static> {
         core_prompt: None,
         workstation_dialect: None,
         surface: maho_core::dynamic_prompt::PromptSurface::Terminal,
+        ..Default::default()
     }
 }
 #[test]
@@ -77,6 +78,7 @@ fn all_explicit_presets_dispatch_to_nonempty_prompts() {
     for preset in [
         ClaudeFable5,
         ClaudeFable51,
+        ClaudeFable52,
         ClaudeFable55,
         ClaudeOpus55,
         ClaudeSonnet55,

@@ -16,10 +16,10 @@ use super::errors::ThreadToolFailure;
 use super::provenance_resolver::{ProvenanceRuntime, resolve_provenance};
 use super::result::{engine_failure, result_from_row};
 use super::store_api::GatewayStoreApi;
-use super::store_relay_ops::hash_args;
+use super::store_ops::{ReceiptOutcomeRequest, hash_args};
 use super::types::{
-    DeliveryEnvelope, EnqueueOutcome, EnqueueRequest, EnvelopeOrigin, ExternalAuthor,
-    GatewayDeliveryMode, GatewayDeliveryResult, GatewaySender, Provenance, ReceiptRef,
+    DeliveryEnvelope, EnqueueOutcome, EnqueueRequest, EnvelopeOrigin, GatewayDeliveryMode,
+    GatewayDeliveryResult, GatewaySender, Provenance, ReceiptRef,
 };
 
 /// The endpoint serving a thread right now, or null when nothing answers for it.
@@ -48,6 +48,8 @@ pub struct GatewayDeliverRequest {
     pub expected_turn_id: Option<i64>,
     pub all_scope: bool,
     pub idempotency_key: Option<String>,
+    /// Replaces the sender's earlier undelivered delivery to this target under the same key (omo#14428).
+    pub collapse_key: Option<String>,
     pub root_id: Option<String>,
 }
 
@@ -61,6 +63,7 @@ impl GatewayDeliverRequest {
             expected_turn_id: None,
             all_scope: false,
             idempotency_key: None,
+            collapse_key: None,
             root_id: None,
         }
     }
@@ -89,7 +92,6 @@ struct SenderFacts {
     cause: Option<String>,
     actor: String,
     origin: EnvelopeOrigin,
-    binding: Option<super::types::BindingRef>,
 }
 
 fn sender_facts(sender: &GatewaySender, resolved: Provenance) -> SenderFacts {
@@ -121,7 +123,6 @@ fn sender_facts(sender: &GatewaySender, resolved: Provenance) -> SenderFacts {
             origin: EnvelopeOrigin::Session {
                 session: durable_id.clone(),
             },
-            binding: None,
         },
         GatewaySender::Cli { uid, user } => {
             let principal = format!("cli:{uid}");
@@ -136,48 +137,21 @@ fn sender_facts(sender: &GatewaySender, resolved: Provenance) -> SenderFacts {
                 origin: EnvelopeOrigin::Session {
                     session: user.clone(),
                 },
-                binding: None,
-            }
-        }
-        GatewaySender::External {
-            origin,
-            binding_id,
-            binding_revision,
-        } => {
-            let principal = format!("binding:{binding_id}");
-            // Each human in a bound thread gets their own pair bucket; a sender with no author shares the binding's.
-            let rate_principal = match &origin.author {
-                Some(author) => format!("{principal}#author:{}", author.platform_user_id),
-                None => principal.clone(),
-            };
-            SenderFacts {
-                provenance,
-                principal,
-                rate_principal,
-                node: format!("binding:{binding_id}"),
-                turn: None,
-                cause: None,
-                actor: origin.account_id.clone(),
-                origin: EnvelopeOrigin::External {
-                    external: origin.clone(),
-                },
-                binding: Some(super::types::BindingRef {
-                    binding_id: binding_id.clone(),
-                    revision: *binding_revision,
-                }),
             }
         }
     }
 }
 
-/// The arguments a delivery receipt is keyed by: a retry with the same ones replays, different ones conflict.
+/// The arguments a delivery receipt is keyed by: a retry with the same ones replays, different ones conflict. The hash
+/// keeps the `binding: null` and `author: null` every send carried before the binding removal (omo#14312), so a receipt
+/// written by the previous build still replays its unchanged retry instead of answering idempotency_conflict (omo#14623
+/// review M1).
 pub fn delivery_args_hash(
     target: &str,
     text: &str,
     mode: GatewayDeliveryMode,
     expected_turn_id: Option<i64>,
-    binding: Option<&super::types::BindingRef>,
-    author: Option<&ExternalAuthor>,
+    collapse_key: Option<&str>,
 ) -> String {
     let mut fields = serde_json::Map::new();
     fields.insert("target".into(), Value::String(target.to_owned()));
@@ -187,18 +161,14 @@ pub fn delivery_args_hash(
         "expected_turn_id".into(),
         expected_turn_id.map_or(Value::Null, Value::from),
     );
-    fields.insert(
-        "binding".into(),
-        binding.map_or(Value::Null, |binding| {
-            serde_json::to_value(binding).unwrap_or(Value::Null)
-        }),
-    );
-    fields.insert(
-        "author".into(),
-        author.map_or(Value::Null, |author| {
-            serde_json::to_value(author).unwrap_or(Value::Null)
-        }),
-    );
+    fields.insert("binding".into(), Value::Null);
+    fields.insert("author".into(), Value::Null);
+    if let Some(collapse_key) = collapse_key {
+        fields.insert(
+            "collapse_key".into(),
+            Value::String(collapse_key.to_owned()),
+        );
+    }
     hash_args(&Value::Object(fields))
 }
 
@@ -284,10 +254,6 @@ impl GatewayEngine {
             .idempotency_key
             .clone()
             .unwrap_or_else(|| format!("auto:{delivery_id}"));
-        let author = match &request.sender {
-            GatewaySender::External { origin, .. } => origin.author.as_ref(),
-            _ => None,
-        };
         let enqueue = EnqueueRequest {
             provenance: facts.provenance.clone(),
             now: self.now(),
@@ -304,7 +270,6 @@ impl GatewayEngine {
             body: request.text.clone(),
             mode,
             expected_turn_id: request.expected_turn_id,
-            binding: facts.binding.clone(),
             receipt: ReceiptRef {
                 idempotency_key: idempotency_key.clone(),
                 args_hash: delivery_args_hash(
@@ -312,15 +277,25 @@ impl GatewayEngine {
                     &request.text,
                     mode,
                     request.expected_turn_id,
-                    facts.binding.as_ref(),
-                    author,
+                    request.collapse_key.as_deref(),
                 ),
             },
             endpoint_kind: endpoint.as_ref().map(|endpoint| endpoint.kind),
+            collapse_key: request.collapse_key.clone(),
         };
         let outcome = match self.options.store.enqueue(&enqueue) {
             Ok(outcome) => outcome,
             Err(error) => return fail("internal_error", error.message(), None),
+        };
+        let settle = |result: GatewayDeliveryResult| {
+            let serialized = serde_json::to_value(&result).unwrap_or(Value::Null);
+            let _ = self.options.store.complete_receipt(
+                self.now(),
+                &facts.principal,
+                &idempotency_key,
+                &serialized,
+            );
+            result
         };
         match outcome {
             EnqueueOutcome::Busy => fail(
@@ -342,34 +317,77 @@ impl GatewayEngine {
                         delivery,
                         effective_mode,
                         endpoint_kind,
+                        collapsed,
                         ..
-                    }) => GatewayDeliveryResult::Ok {
+                    }) => {
+                        let receipt_outcome =
+                            match self.options.store.receipt_outcome(&ReceiptOutcomeRequest {
+                                now: self.now(),
+                                principal: facts.principal.clone(),
+                                delivery_id: delivery_id.clone(),
+                                target_durable_id: thread_id.clone(),
+                                session_path: None,
+                            }) {
+                                Ok(receipt_outcome) => receipt_outcome,
+                                Err(error) => return fail("internal_error", error.message(), None),
+                            };
+                        GatewayDeliveryResult::Ok {
+                            thread_id,
+                            delivery_id,
+                            message_seq,
+                            delivery,
+                            effective_mode,
+                            endpoint_kind,
+                            deduplicated: true,
+                            collapsed,
+                            outcome: Some(receipt_outcome),
+                        }
+                    }
+                    Ok(other) => other,
+                    Err(error) => fail("internal_error", error.to_string(), None),
+                }
+            }
+            EnqueueOutcome::Collapsed {
+                row,
+                queue_position,
+            } => {
+                // The target already holds this sender's earlier message under the collapse key: this text was not
+                // delivered, and the answer names the earlier delivery (omo#14431).
+                let absorbed = result_from_row(
+                    &row,
+                    queue_position,
+                    endpoint.as_ref().map(|endpoint| endpoint.kind),
+                    true,
+                    false,
+                );
+                settle(match absorbed {
+                    GatewayDeliveryResult::Ok {
                         thread_id,
                         delivery_id,
                         message_seq,
                         delivery,
                         effective_mode,
                         endpoint_kind,
-                        deduplicated: true,
+                        deduplicated,
+                        ..
+                    } => GatewayDeliveryResult::Ok {
+                        thread_id,
+                        delivery_id,
+                        message_seq,
+                        delivery,
+                        effective_mode,
+                        endpoint_kind,
+                        deduplicated,
+                        collapsed: true,
+                        outcome: None,
                     },
-                    Ok(other) => other,
-                    Err(error) => fail("internal_error", error.to_string(), None),
-                }
+                    other => other,
+                })
             }
             EnqueueOutcome::Inserted {
                 row,
                 queue_position,
             } => {
-                let settle = |result: GatewayDeliveryResult| {
-                    let serialized = serde_json::to_value(&result).unwrap_or(Value::Null);
-                    let _ = self.options.store.complete_receipt(
-                        self.now(),
-                        &facts.principal,
-                        &idempotency_key,
-                        &serialized,
-                    );
-                    result
-                };
                 let Some(endpoint) = endpoint else {
                     return settle(result_from_row(&row, queue_position, None, false, true));
                 };
@@ -464,36 +482,32 @@ pub fn refusal_reason(decision: &DeliveryDecision) -> Option<RefusalKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thread::types::GatewayDeliveryDelivery;
     use futures::executor::block_on;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, Ordering};
 
     #[test]
     fn a_delivery_receipt_hash_changes_with_its_arguments() {
-        let left = delivery_args_hash(
-            "receiver",
-            "hello",
-            GatewayDeliveryMode::Auto,
-            None,
-            None,
-            None,
-        );
-        let right = delivery_args_hash(
-            "receiver",
-            "hello",
-            GatewayDeliveryMode::Auto,
-            None,
-            None,
-            None,
-        );
+        let left = delivery_args_hash("receiver", "hello", GatewayDeliveryMode::Auto, None, None);
+        let right = delivery_args_hash("receiver", "hello", GatewayDeliveryMode::Auto, None, None);
         let other = delivery_args_hash(
             "receiver",
             "hello",
             GatewayDeliveryMode::FollowUp,
             None,
             None,
+        );
+        let keyed = delivery_args_hash(
+            "receiver",
+            "hello",
+            GatewayDeliveryMode::Auto,
             None,
+            Some("alert"),
         );
         assert_eq!(left, right);
         assert_ne!(left, other);
+        assert_ne!(left, keyed);
     }
 
     #[test]
@@ -535,6 +549,287 @@ mod tests {
                 assert_eq!(error.code.as_str(), "invalid_arguments")
             }
             other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    /// An engine whose every target is a known session with no live endpoint: each send is queued offline.
+    fn offline_engine(dir: &tempfile::TempDir, clock: Arc<AtomicI64>) -> GatewayEngine {
+        let store: Arc<dyn crate::thread::store_api::GatewayStoreApi> =
+            crate::thread::store::create_gateway_store(
+                crate::thread::store::GatewayStoreOptions::new(
+                    dir.path().to_string_lossy().into_owned(),
+                ),
+            )
+            .expect("store");
+        GatewayEngine::new(GatewayEngineOptions {
+            sender_provenance: Some(Arc::new(|| Provenance {
+                workspace: "w".into(),
+                project: "p".into(),
+                lane: None,
+                session: None,
+            })),
+            store,
+            endpoints: GatewayEndpointPort::inert(),
+            resolve: Arc::new(|target: &str, _all_scope: bool| {
+                let durable_id = target.to_owned();
+                Box::pin(async move {
+                    GatewayResolution::Ok(GatewayTarget {
+                        durable_id,
+                        endpoint: None,
+                        liveness: EndpointLiveness::Dead,
+                    })
+                })
+            }),
+            now: Some(Arc::new(move || clock.load(Ordering::Relaxed))),
+        })
+    }
+
+    fn send(
+        from: &str,
+        to: &str,
+        text: &str,
+        turn: Option<&str>,
+        key: Option<String>,
+    ) -> GatewayDeliverRequest {
+        let mut request = GatewayDeliverRequest::new(
+            GatewaySender::Session {
+                durable_id: from.into(),
+                name: None,
+                turn_id: turn.map(str::to_owned),
+                cause_delivery_id: None,
+            },
+            to,
+            text,
+        );
+        request.idempotency_key = key;
+        request
+    }
+
+    #[test]
+    fn one_sender_turn_reaches_forty_sessions() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let engine = offline_engine(&dir, Arc::new(AtomicI64::new(1_000_000)));
+        for index in 1..=40 {
+            let target = format!("G{index}");
+            match block_on(engine.deliver(send("F", &target, "fan", Some("turn-1"), None))) {
+                GatewayDeliveryResult::Ok { delivery, .. } => assert!(
+                    matches!(delivery, GatewayDeliveryDelivery::QueuedOffline { .. }),
+                    "{target}: {delivery:?}"
+                ),
+                other => panic!("{target}: expected delivered, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_ninth_burst_send_to_one_session_is_refused_pair_loop_guard_with_the_measured_burst() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let engine = offline_engine(&dir, clock.clone());
+        for index in 1..=8 {
+            let burst = send("A", "B", "burst", None, Some(format!("b{index}")));
+            let result = block_on(engine.deliver(burst));
+            assert!(
+                matches!(result, GatewayDeliveryResult::Ok { .. }),
+                "send {index}: {result:?}"
+            );
+        }
+        let ninth = send("A", "B", "burst 9", None, Some("b9".into()));
+        let error = match block_on(engine.deliver(ninth)) {
+            GatewayDeliveryResult::Error { error } => error,
+            other => panic!("expected the 9th send refused, got {other:?}"),
+        };
+        assert_eq!(error.code.as_str(), "pair_loop_guard");
+        assert_eq!(
+            error.details,
+            Some(
+                json!({ "guard": "pair_loop", "burst": 8, "window_ms": 40_000, "retry_after_ms": 5_000 })
+            )
+        );
+        assert!(error.message.contains("session:A"), "{}", error.message);
+        clock.fetch_add(5_000, Ordering::Relaxed);
+        let retried = block_on(engine.deliver(send("A", "B", "burst 9", None, Some("b9".into()))));
+        assert!(
+            matches!(retried, GatewayDeliveryResult::Ok { .. }),
+            "{retried:?}"
+        );
+    }
+
+    fn keyed_send(collapse_key: &str, idempotency_key: &str) -> GatewayDeliverRequest {
+        let mut request = send(
+            "notifier",
+            "lead",
+            "alert",
+            None,
+            Some(idempotency_key.into()),
+        );
+        request.mode = Some(GatewayDeliveryMode::FollowUp);
+        request.collapse_key = Some(collapse_key.into());
+        request
+    }
+
+    /// The delivery id, `deduplicated` and `collapsed` of a delivered answer.
+    fn delivered(result: GatewayDeliveryResult) -> (String, bool, bool) {
+        match result {
+            GatewayDeliveryResult::Ok {
+                delivery_id,
+                deduplicated,
+                collapsed,
+                ..
+            } => (delivery_id, deduplicated, collapsed),
+            other => panic!("expected delivered, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_repeat_the_target_already_took_answers_collapsed_with_the_earlier_delivery() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let engine = offline_engine(&dir, Arc::new(AtomicI64::new(1_000_000)));
+        let (first, _, first_collapsed) =
+            delivered(block_on(engine.deliver(keyed_send("alert", "k-1"))));
+        assert!(!first_collapsed);
+        let store = engine.options().store.clone();
+        let claimed = store
+            .claim(&crate::thread::types::ClaimRequest {
+                now: 1_000_000,
+                delivery_id: first.clone(),
+                self_identity: store.identity().expect("identity"),
+                lane: crate::thread::types::EffectiveLane::FollowUp,
+            })
+            .expect("claim");
+        assert!(
+            matches!(claimed, crate::thread::types::ClaimOutcome::Claimed { .. }),
+            "{claimed:?}"
+        );
+
+        let absorbed = delivered(block_on(engine.deliver(keyed_send("alert", "k-2"))));
+        assert_eq!(absorbed, (first.clone(), true, true));
+        let retried = delivered(block_on(engine.deliver(keyed_send("alert", "k-2"))));
+        assert_eq!(retried, (first, true, true));
+        assert_eq!(store.list(Some("lead"), None).expect("list").len(), 1);
+    }
+
+    #[test]
+    fn a_send_a_newer_repeat_superseded_replays_its_refusal_on_retry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let engine = offline_engine(&dir, Arc::new(AtomicI64::new(1_000_000)));
+        delivered(block_on(engine.deliver(keyed_send("alert", "k-1"))));
+        delivered(block_on(engine.deliver(keyed_send("alert", "k-2"))));
+        match block_on(engine.deliver(keyed_send("alert", "k-1"))) {
+            GatewayDeliveryResult::Error { error } => {
+                assert_eq!(error.code.as_str(), "not_resumable")
+            }
+            other => panic!("expected the refusal replayed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_send_to_a_target_its_engine_holds_answers_queued_waiting_on_the_hold() {
+        use super::super::adapter::{
+            AdmitResult, ExternalAdmissionKind, GatewayEndpointPort, GatewayEndpointRef,
+            GatewayWakeReply, RuntimePhase, SessionAdmissionGate, SessionRuntimePort,
+        };
+        use super::super::drain::{InboxDrain, InboxDrainOptions};
+        use super::super::store::{GatewayStoreOptions, create_gateway_store};
+        use super::super::types::{AdmissionLedger, GatewayEndpointKind};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = create_gateway_store(GatewayStoreOptions::new(
+            dir.path().to_string_lossy().into_owned(),
+        ))
+        .expect("store");
+        let drain = Arc::new(InboxDrain::new(InboxDrainOptions {
+            store: store.clone(),
+            runtime: SessionRuntimePort {
+                phase: Arc::new(|| RuntimePhase::Idle),
+                admission_gate: Arc::new(|| SessionAdmissionGate {
+                    can_admit: true,
+                    hold_reason: None,
+                    editor_revision: 1,
+                    turn_epoch: 0,
+                }),
+                admit_external_message: Arc::new(|_| {
+                    Ok(AdmitResult {
+                        kind: ExternalAdmissionKind::Held,
+                        turn_epoch: 0,
+                    })
+                }),
+                list_admitted_deliveries: Arc::new(AdmissionLedger::default),
+            },
+            durable_id: "held-target".into(),
+            session_path: Arc::new(|| None),
+            now: None,
+            log: None,
+            notify: None,
+            on_admitted: None,
+            admit_intake: None,
+            wake_gated: None,
+        }));
+        let drain_wake = drain.clone();
+        let engine = GatewayEngine::new(GatewayEngineOptions {
+            sender_provenance: Some(Arc::new(|| Provenance {
+                workspace: "w".into(),
+                project: "p".into(),
+                lane: None,
+                session: None,
+            })),
+            store,
+            endpoints: GatewayEndpointPort {
+                wake: Arc::new(move |_, ids| {
+                    let drain_wake = drain_wake.clone();
+                    Box::pin(async move {
+                        let res = drain_wake
+                            .drain(&super::super::adapter::DrainWakeEvent {
+                                reason: super::super::adapter::WakeReason::Inbox,
+                                delivery_ids: Some(ids),
+                            })
+                            .expect("drain");
+                        GatewayWakeReply {
+                            admitted: res.admitted,
+                            unroutable: None,
+                        }
+                    })
+                }),
+                release_session: None,
+                classify_liveness: None,
+            },
+            resolve: Arc::new(|_, _| {
+                Box::pin(async {
+                    GatewayResolution::Ok(GatewayTarget {
+                        durable_id: "held-target".into(),
+                        endpoint: Some(GatewayEndpointRef {
+                            kind: GatewayEndpointKind::RpcHost,
+                            socket: "/run/test.sock".into(),
+                            routing_id: Some("r-1".into()),
+                            durable_session_id: "held-target".into(),
+                        }),
+                        liveness: EndpointLiveness::Routable,
+                    })
+                })
+            }),
+            now: None,
+        });
+
+        let answer = block_on(engine.deliver(GatewayDeliverRequest::new(
+            GatewaySender::Session {
+                durable_id: "sender".into(),
+                name: None,
+                turn_id: None,
+                cause_delivery_id: None,
+            },
+            "held-target",
+            "are you there?",
+        )));
+        match answer {
+            GatewayDeliveryResult::Ok {
+                delivery:
+                    GatewayDeliveryDelivery::Queued {
+                        queue_position: 1,
+                        waiting_on: Some(wait),
+                    },
+                ..
+            } => assert_eq!(wait.kind, "hold"),
+            other => panic!("expected queued hold, got {other:?}"),
         }
     }
 }

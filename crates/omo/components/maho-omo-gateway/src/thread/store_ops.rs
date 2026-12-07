@@ -12,27 +12,39 @@ pub type AfterCommitCallback = Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use maho_omo_agent_home::{
+    PlatformFacts, StoreLocator, SystemPlatformFacts, account_homes, is_dev_build_runtime,
+    is_shared_agent_dir, is_shared_store_file, process_env,
+};
 use rusqlite::Connection;
 use rusqlite::types::Value as SqliteValue;
 use serde_json::Value;
 
+use super::address_book::find_disk_sessions;
+use super::backlog::{BacklogCheck, backlog_refusal};
 use super::constants::{
-    GATEWAY_RECEIPT_RETENTION_MS, MAX_CAUSAL_DELIVERIES, MAX_FANOUT_PER_TURN, MAX_HOPS,
-    PAIR_BUCKET_BURST, PAIR_BUCKET_REFILL_MS, QUEUED_TTL_MS, ROOT_LIFETIME_MS, TARGET_MAX_BYTES,
-    TARGET_MAX_MESSAGES, is_durable_id,
+    GATEWAY_RECEIPT_RETENTION_MS, MAX_CAUSAL_DELIVERIES, MAX_HOPS, PAIR_BUCKET_BURST,
+    PAIR_BUCKET_REFILL_MS, QUEUED_TTL_MS, RETENTION_SWEEP_BATCH, ROOT_LIFETIME_MS,
+    SESSION_CONTROL_DELIVERY_TYPE, is_durable_id,
 };
+use super::errors::pair_loop_guard_message;
 use super::provenance_record::is_provenance;
-use super::schema::{GATEWAY_MIGRATIONS, GATEWAY_NEEDS_FK_OFF, GatewaySchemaVersionError};
+use super::schema::{
+    GATEWAY_MIGRATIONS, GATEWAY_READER_FLOOR_KEY, GatewaySchemaVersionError, gateway_reader_floor,
+    gateway_table_rebuild,
+};
 use super::types::{
     ClaimOutcome, ClaimRequest, DeliveryRow, DeliveryState, DeliveryTransition, EffectiveLane,
-    EnqueueOutcome, EnqueueRequest, GatewayStoreConfig, GatewayStoreEvent, GatewayStoreStats,
-    OutcomeRecord, ProcessIdentity, ReconcileOutcome, ReconcileRequest, RecordOutcomeRequest,
-    RefusalReason, StoredDeliveryEnvelope,
+    EnqueueOutcome, EnqueueRequest, EnvelopeOrigin, GatewayDeliveryMode, GatewayStoreConfig,
+    GatewayStoreEvent, GatewayStoreStats, IntakeOutcome, IntakeRecord, IntakeRequest,
+    OutcomeRecord, ProcessIdentity, ReceiptOutcome, ReceiptRef, ReceiptRefusalReason,
+    ReconcileOutcome, ReconcileRequest, RecordOutcomeRequest, RefusalNotice, RefusalReason,
+    StoredDeliveryEnvelope,
 };
-use crate::paths::gateway_inbox_directory;
+use crate::paths::{gateway_database_path, gateway_inbox_directory, gateway_root_directory};
 
 pub type SqlRow = BTreeMap<String, Value>;
 pub type SqlParams = Vec<SqliteValue>;
@@ -49,6 +61,10 @@ pub enum StoreError {
     LockWait(String),
     #[error("{0}")]
     Schema(String),
+    /// A migration that would leave the store inconsistent or that this build must not run; the store stays where it
+    /// was.
+    #[error("{0}")]
+    Migration(String),
     #[error("{0}")]
     Message(String),
 }
@@ -64,6 +80,7 @@ impl StoreError {
         match self {
             Self::LockWait(_) => LOCK_WAIT_EXCEEDED_CODE,
             Self::Schema(_) => "gateway_schema_too_new",
+            Self::Migration(_) => "gateway_migration_failed",
             _ => "internal_error",
         }
     }
@@ -135,6 +152,7 @@ impl SqlAccess for StoreContext {
     }
 
     fn run(&self, sql: &str, params: &[SqliteValue]) -> Result<usize, StoreError> {
+        end_read_snapshot(self)?;
         let changed = self
             .conn
             .execute(sql, rusqlite::params_from_iter(params.iter()))?;
@@ -210,6 +228,8 @@ pub struct StoreContext {
     events: Mutex<Vec<GatewayStoreEvent>>,
     after_commit: AfterCommitCallback,
     after_rollback: AfterCommitCallback,
+    /// Whether an op's checked read snapshot is open on `conn` (omo#14622 review M7).
+    read_snapshot: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -243,6 +263,7 @@ impl StoreContext {
             events: Mutex::new(Vec::new()),
             after_commit: Mutex::new(None),
             after_rollback: Mutex::new(None),
+            read_snapshot: AtomicBool::new(false),
         }
     }
 
@@ -309,11 +330,18 @@ pub fn begin_immediate(
         ctx.exec("SAVEPOINT gateway_enqueue")?;
         return Ok(true);
     }
+    end_read_snapshot(ctx)?;
     let started = Instant::now();
     loop {
         match ctx.conn.execute_batch("BEGIN IMMEDIATE") {
             Ok(()) => {
                 ctx.stats.transactions.fetch_add(1, Ordering::Relaxed);
+                // A newer binary may have migrated the store after this one opened it (omo#14622 review M5): a
+                // store this binary no longer meets is refused under the lock, before anything is written.
+                if let Err(error) = schema_version(ctx) {
+                    rollback_quietly(ctx);
+                    return Err(error);
+                }
                 return Ok(true);
             }
             Err(error) if is_busy(&error) => {
@@ -346,6 +374,36 @@ pub fn rollback_quietly(ctx: &StoreContext) {
     } else {
         "ROLLBACK"
     });
+}
+
+/// Runs one store op inside the read snapshot its schema check opens (omo#14622 review M4, M7): a migration another
+/// process commits after the check stays invisible to the op's reads, so they never meet a schema the check did not
+/// accept. A write leaves the snapshot first (`begin_immediate`, `SqlAccess::run`) and is checked again under its
+/// write lock. An op that already runs inside a transaction checks the schema and runs as it is.
+pub fn in_checked_snapshot<T>(
+    ctx: &StoreContext,
+    body: impl FnOnce() -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    if !ctx.conn.is_autocommit() {
+        schema_version(ctx)?;
+        return body();
+    }
+    ctx.exec("BEGIN")?;
+    ctx.read_snapshot.store(true, Ordering::Relaxed);
+    let result = schema_version(ctx).and_then(|_| body());
+    let ended = end_read_snapshot(ctx);
+    let value = result?;
+    ended?;
+    Ok(value)
+}
+
+/// Ends the read snapshot an op opened, when it is still open; the snapshot only ever read, so its commit cannot
+/// meet a write conflict.
+fn end_read_snapshot(ctx: &StoreContext) -> Result<(), StoreError> {
+    if ctx.read_snapshot.swap(false, Ordering::Relaxed) && !ctx.conn.is_autocommit() {
+        ctx.conn.execute_batch("COMMIT")?;
+    }
+    Ok(())
 }
 
 /// Runs `body` inside the store's write transaction (or the joined outer one).
@@ -449,18 +507,26 @@ const DELIVERY_COLUMNS: &[&str] = &[
     "claimed_at",
     "attempt",
     "admission_kind",
+    "wait_kind",
     "turn_epoch",
     "root_id",
     "hop",
     "created_at",
     "updated_at",
     "expires_at",
-    "binding_id",
-    "binding_revision",
-    "actor_user_id",
+    "ledger_id",
+    "verbatim_text",
+    "verbatim_display_text",
+    "collapse_key",
 ];
 
 pub const OPEN_STATES: &str = "('queued', 'admitting', 'admitted')";
+
+/// The id the engine's ledger knows a row by: its ledger id when it was taken in from another device, else its row id
+/// (omo#13037).
+pub fn engine_key(row: &DeliveryRow) -> &str {
+    row.ledger_id.as_deref().unwrap_or(&row.delivery_id)
+}
 
 fn row_from_record(record: &SqlRow) -> DeliveryRow {
     let envelope: StoredDeliveryEnvelope = serde_json::from_str(&row_str(record, "envelope"))
@@ -489,13 +555,8 @@ fn row_from_record(record: &SqlRow) -> DeliveryRow {
             "mode_requested",
         ))
         .unwrap_or(super::types::GatewayDeliveryMode::Auto),
-        mode_effective: row_opt_str(record, "mode_effective").and_then(|lane| {
-            match lane.as_str() {
-                "steer" => Some(EffectiveLane::Steer),
-                "follow_up" => Some(EffectiveLane::FollowUp),
-                _ => None,
-            }
-        }),
+        mode_effective: row_opt_str(record, "mode_effective")
+            .and_then(|lane| EffectiveLane::parse(&lane)),
         expected_turn_id: row_opt_i64(record, "expected_turn_id"),
         state: DeliveryState::parse(&row_str(record, "state")).unwrap_or(DeliveryState::Queued),
         reason: row_opt_str(record, "reason"),
@@ -504,19 +565,21 @@ fn row_from_record(record: &SqlRow) -> DeliveryRow {
         claimed_at: row_opt_i64(record, "claimed_at"),
         attempt: row_i64(record, "attempt"),
         admission_kind: row_opt_str(record, "admission_kind"),
+        wait_kind: row_opt_str(record, "wait_kind").filter(|kind| kind == "approval"),
         turn_epoch: row_opt_i64(record, "turn_epoch"),
         root_id: row_str(record, "root_id"),
         hop: row_i64(record, "hop"),
         created_at: row_i64(record, "created_at"),
         updated_at: row_i64(record, "updated_at"),
         expires_at: row_i64(record, "expires_at"),
-        binding_id: row_opt_str(record, "binding_id"),
-        binding_revision: row_opt_i64(record, "binding_revision"),
-        actor_user_id: row_opt_str(record, "actor_user_id"),
+        ledger_id: row_opt_str(record, "ledger_id"),
+        verbatim_text: row_opt_str(record, "verbatim_text"),
+        verbatim_display_text: row_opt_str(record, "verbatim_display_text"),
+        collapse_key: row_opt_str(record, "collapse_key"),
     }
 }
 
-fn select_rows(
+pub(crate) fn select_rows(
     ctx: &StoreContext,
     where_clause: &str,
     params: &[SqliteValue],
@@ -612,15 +675,17 @@ fn insert_delivery(ctx: &StoreContext, row: &DeliveryRow) -> Result<(), StoreErr
             v_opt_i64(row.claimed_at),
             v_i64(row.attempt),
             v_opt_str(row.admission_kind.clone()),
+            v_opt_str(row.wait_kind.clone()),
             v_opt_i64(row.turn_epoch),
             v_str(&row.root_id),
             v_i64(row.hop),
             v_i64(row.created_at),
             v_i64(row.updated_at),
             v_i64(row.expires_at),
-            v_opt_str(row.binding_id.clone()),
-            v_opt_i64(row.binding_revision),
-            v_opt_str(row.actor_user_id.clone()),
+            v_opt_str(row.ledger_id.clone()),
+            v_opt_str(row.verbatim_text.clone()),
+            v_opt_str(row.verbatim_display_text.clone()),
+            v_opt_str(row.collapse_key.clone()),
         ],
     )?;
     Ok(())
@@ -654,67 +719,185 @@ pub fn hash_args(value: &Value) -> String {
     args_hash(value)
 }
 
+/// The reader floor the binary that migrated the store recorded with its version (omo#14382). Fails closed: a store
+/// without `gateway_meta`, or a value that is not a plain positive integer ("", " 14", "-1", "1e1", "14.0"), has none.
+fn stored_reader_floor(ctx: &StoreContext) -> Result<Option<i64>, StoreError> {
+    let tables = ctx
+        .one(
+            "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'gateway_meta'",
+            &[],
+        )?
+        .as_ref()
+        .map(|row| row_i64(row, "n"))
+        .unwrap_or(0);
+    if tables == 0 {
+        return Ok(None);
+    }
+    let found = ctx.one(
+        "SELECT value FROM gateway_meta WHERE key = ?",
+        &[v_str(GATEWAY_READER_FLOOR_KEY)],
+    )?;
+    Ok(found.and_then(|row| row.get("value").and_then(reader_floor_value)))
+}
+
+fn reader_floor_value(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number.as_i64().filter(|floor| *floor > 0),
+        Value::String(text) => {
+            let plain = text.bytes().next().is_some_and(|first| first != b'0')
+                && text.bytes().all(|byte| byte.is_ascii_digit());
+            if plain { text.parse().ok() } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// The store's schema version. A store newer than this binary stays usable when the binary that migrated it recorded
+/// a reader floor this binary meets (omo#14382); otherwise, or with no floor recorded, it is refused typed.
 pub fn schema_version(ctx: &StoreContext) -> Result<i64, StoreError> {
     let version = ctx
         .one("SELECT user_version FROM pragma_user_version()", &[])?
         .as_ref()
         .map(|row| row_i64(row, "user_version"))
         .unwrap_or(0);
-    if version > GATEWAY_MIGRATIONS.len() as i64 {
-        return Err(GatewaySchemaVersionError::new(
-            version,
-            GATEWAY_MIGRATIONS.len() as i64,
-            "Gateway",
-        )
-        .into());
+    let supported = GATEWAY_MIGRATIONS.len() as i64;
+    if version > supported && stored_reader_floor(ctx)?.is_none_or(|floor| floor > supported) {
+        return Err(GatewaySchemaVersionError::new(version, supported, "Gateway").into());
     }
     Ok(version)
 }
 
+/// An omob source build never moves the shared agent dir's store forward (omo#14382): every
+/// released session on the device reads that store, and a schema only an unreleased build knows
+/// would lock them out.
+fn source_build_migration_refusal(
+    ctx: &StoreContext,
+    version: i64,
+    env: &BTreeMap<String, String>,
+    facts: &dyn PlatformFacts,
+) -> Option<String> {
+    if !is_dev_build_runtime(env) {
+        return None;
+    }
+    let homes = account_homes(facts);
+    let stores: [StoreLocator; 2] = [gateway_root_directory, gateway_database_path];
+    let configured = Path::new(&ctx.config.agent_dir);
+    let opened = std::fs::canonicalize(gateway_database_path(configured)).ok();
+    let shared = is_shared_agent_dir(configured, homes.as_deref(), &stores)
+        || opened.as_deref().is_some_and(|file| {
+            is_shared_store_file(file, gateway_database_path, homes.as_deref())
+        });
+    if !shared {
+        return None;
+    }
+    Some(format!(
+        "a source build does not migrate a gateway store released sessions may share (the account's agent dir or its gateway store, or one whose account home cannot be read) from v{version} to v{}; run it with MAHO_CODING_AGENT_DIR set to an isolated agent dir",
+        GATEWAY_MIGRATIONS.len()
+    ))
+}
+
+fn write_reader_floor(ctx: &StoreContext, version: i64) -> Result<(), StoreError> {
+    ctx.run(
+        "INSERT INTO gateway_meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        &[
+            v_str(GATEWAY_READER_FLOOR_KEY),
+            v_str(gateway_reader_floor(version).to_string()),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Records this binary's reader floor on a store at exactly its schema that lacks it (one a binary from before the floor
+/// migrated); a store already carrying it takes no write lock.
+fn record_reader_floor(ctx: &StoreContext) -> Result<(), StoreError> {
+    let supported = GATEWAY_MIGRATIONS.len() as i64;
+    let floor = gateway_reader_floor(supported);
+    let missing = || -> Result<bool, StoreError> {
+        Ok(schema_version(ctx)? == supported && stored_reader_floor(ctx)? != Some(floor))
+    };
+    if !missing()? {
+        return Ok(());
+    }
+    transaction(ctx, "migrate", || {
+        if missing()? {
+            write_reader_floor(ctx, supported)?;
+        }
+        Ok(())
+    })
+}
+
 /// Applies pending migrations; a current store takes no write lock.
 pub fn migrate(ctx: &StoreContext) -> Result<(), StoreError> {
+    migrate_guarded(ctx, &process_env(), &SystemPlatformFacts)
+}
+
+pub fn migrate_guarded(
+    ctx: &StoreContext,
+    env: &BTreeMap<String, String>,
+    facts: &dyn PlatformFacts,
+) -> Result<(), StoreError> {
+    let opened = schema_version(ctx)?;
+    if opened < GATEWAY_MIGRATIONS.len() as i64
+        && let Some(refusal) = source_build_migration_refusal(ctx, opened, env, facts)
+    {
+        return Err(StoreError::Migration(refusal));
+    }
     loop {
         let version = schema_version(ctx)?;
         if version >= GATEWAY_MIGRATIONS.len() as i64 {
-            return Ok(());
+            return record_reader_floor(ctx);
         }
-        let needs_foreign_keys_off = GATEWAY_NEEDS_FK_OFF.contains(&(version as usize));
-        if needs_foreign_keys_off {
+        // A CHECK-widening rebuild (v7 `bindings`, v15 `deliveries`) must run with foreign_keys OFF, which SQLite only
+        // honors outside a transaction: a table drop would otherwise fire foreign-key actions from extension tables
+        // referencing the rebuilt table. The pragma is restored to its prior value afterwards.
+        let rebuilt = gateway_table_rebuild(version as usize);
+        let mut prior_foreign_keys = 1;
+        if rebuilt.is_some() {
+            prior_foreign_keys = ctx
+                .one("SELECT foreign_keys FROM pragma_foreign_keys", &[])?
+                .as_ref()
+                .map(|row| row_i64(row, "foreign_keys"))
+                .unwrap_or(1);
             ctx.exec("PRAGMA foreign_keys = OFF")?;
         }
         let applied = transaction(ctx, "migrate", || {
             let current = schema_version(ctx)?;
             if current != version {
-                return Ok(false);
+                return Ok(());
             }
             for statement in GATEWAY_MIGRATIONS[current as usize] {
                 ctx.exec(statement)?;
             }
-            if needs_foreign_keys_off {
+            if let Some(table) = rebuilt {
                 let violations = ctx.all("SELECT parent FROM pragma_foreign_key_check", &[])?;
-                if violations
-                    .iter()
-                    .any(|row| row_str(row, "parent") == "bindings")
-                {
-                    return Err(StoreError::Message(format!(
-                        "gateway schema {} would leave a foreign-key violation referencing bindings; staying at v{current}",
+                if violations.iter().any(|row| row_str(row, "parent") == table) {
+                    return Err(StoreError::Migration(format!(
+                        "gateway schema {} would leave a foreign-key violation referencing {table}; staying at v{current}",
                         current + 1
                     )));
                 }
             }
             ctx.exec(&format!("PRAGMA user_version = {}", current + 1))?;
-            Ok(true)
+            // The floor commits with the version it belongs to, so no reader ever sees a raised version with a stale
+            // floor.
+            write_reader_floor(ctx, current + 1)
         });
-        if needs_foreign_keys_off {
-            ctx.exec("PRAGMA foreign_keys = ON")?;
+        if rebuilt.is_some() {
+            ctx.exec(if prior_foreign_keys == 0 {
+                "PRAGMA foreign_keys = OFF"
+            } else {
+                "PRAGMA foreign_keys = ON"
+            })?;
         }
-        if !applied? {
-            return Ok(());
-        }
+        applied?;
     }
 }
 
-fn refused(code: &str, message: impl Into<String>, details: Option<Value>) -> EnqueueOutcome {
+pub(crate) fn refused(
+    code: &str,
+    message: impl Into<String>,
+    details: Option<Value>,
+) -> EnqueueOutcome {
     EnqueueOutcome::Refused {
         code: super::errors::ThreadErrorCode::parse(code)
             .unwrap_or_else(|| panic!("unknown thread error code: {code}")),
@@ -729,7 +912,6 @@ struct ReceiptRecord {
     delivery_id: Option<String>,
     owner_instance: String,
     result: Option<String>,
-    expires_at: i64,
 }
 
 fn select_receipt(
@@ -738,7 +920,7 @@ fn select_receipt(
     key: &str,
 ) -> Result<Option<ReceiptRecord>, StoreError> {
     let found = ctx.one(
-        "SELECT args_hash, status, delivery_id, owner_instance, result, expires_at FROM receipts WHERE principal = ? AND operation = 'deliver' AND idempotency_key = ?",
+        "SELECT args_hash, status, delivery_id, owner_instance, result FROM receipts WHERE principal = ? AND operation = 'deliver' AND idempotency_key = ?",
         &[v_str(principal), v_str(key)],
     )?;
     Ok(found.map(|row| ReceiptRecord {
@@ -747,7 +929,6 @@ fn select_receipt(
         delivery_id: row_opt_str(&row, "delivery_id"),
         owner_instance: row_str(&row, "owner_instance"),
         result: row_opt_str(&row, "result"),
-        expires_at: row_i64(&row, "expires_at"),
     }))
 }
 
@@ -839,10 +1020,20 @@ struct CausalPlacement {
 fn place_causally(
     ctx: &StoreContext,
     request: &EnqueueRequest,
+    inbound_hop: i64,
 ) -> Result<Result<CausalPlacement, EnqueueOutcome>, StoreError> {
     let placement = match &request.cause_delivery_id {
         Some(cause_id) => {
-            let cause = select_row(ctx, cause_id)?;
+            // The engine names a consumed delivery by its ledger key, so a row taken in from another device is found
+            // by that too (omo#13037).
+            let cause = select_rows(
+                ctx,
+                "delivery_id = ? OR ledger_id = ?",
+                &[v_str(cause_id), v_str(cause_id)],
+                None,
+            )?
+            .into_iter()
+            .next();
             let valid = cause.as_ref().is_some_and(|cause| {
                 cause.target_durable_id == request.sender_node
                     && matches!(
@@ -861,14 +1052,14 @@ fn place_causally(
             via.push(request.sender_node.clone());
             CausalPlacement {
                 root_id: cause.root_id.clone(),
-                hop: cause.hop + 1,
+                hop: cause.hop.max(inbound_hop) + 1,
                 via,
                 new_root: false,
             }
         }
         None => CausalPlacement {
             root_id: new_id("root"),
-            hop: 1,
+            hop: inbound_hop + 1,
             via: vec![request.sender_node.clone()],
             new_root: true,
         },
@@ -974,102 +1165,48 @@ pub fn closes_cycle(edges: &[(String, String)], from: &str, to: &str) -> bool {
     false
 }
 
-fn check_fanout(
-    ctx: &StoreContext,
-    request: &EnqueueRequest,
-) -> Result<Option<EnqueueOutcome>, StoreError> {
-    let Some(sender_turn) = &request.sender_turn else {
-        return Ok(None);
-    };
-    let targets: Vec<String> = ctx
-        .all(
-            "SELECT DISTINCT target_durable_id AS t FROM deliveries WHERE sender = ? AND sender_turn = ? AND state != 'refused'",
-            &[v_str(&request.sender_principal), v_str(sender_turn)],
-        )?
-        .iter()
-        .map(|row| row_str(row, "t"))
-        .collect();
-    if targets.contains(&request.target_durable_id) || (targets.len() as i64) < MAX_FANOUT_PER_TURN
-    {
-        return Ok(None);
-    }
-    Ok(Some(refused(
-        "overloaded",
-        format!("One turn may reach at most {MAX_FANOUT_PER_TURN} sessions."),
-        Some(serde_json::json!({ "budget": "fanout" })),
-    )))
-}
-
 fn take_pair_token(
     ctx: &StoreContext,
-    request: &EnqueueRequest,
+    sender: &str,
+    target_durable_id: &str,
+    now: i64,
 ) -> Result<Option<EnqueueOutcome>, StoreError> {
-    let sender = request
-        .rate_principal
-        .clone()
-        .unwrap_or_else(|| request.sender_principal.clone());
     let bucket = ctx.one(
         "SELECT tokens, updated_at FROM rate_buckets WHERE sender = ? AND target_durable_id = ?",
-        &[v_str(&sender), v_str(&request.target_durable_id)],
+        &[v_str(sender), v_str(target_durable_id)],
     )?;
     let tokens = match &bucket {
         None => PAIR_BUCKET_BURST,
         Some(bucket) => {
             let stored = bucket.get("tokens").and_then(Value::as_f64).unwrap_or(0.0);
             let updated = row_i64(bucket, "updated_at");
-            PAIR_BUCKET_BURST
-                .min(stored + ((request.now - updated).max(0) as f64) / PAIR_BUCKET_REFILL_MS)
+            PAIR_BUCKET_BURST.min(stored + ((now - updated).max(0) as f64) / PAIR_BUCKET_REFILL_MS)
         }
     };
+    // An empty bucket means the sender spent at least the whole burst on this target within the time the bucket
+    // takes to refill from empty: that is the burst the refusal reports, measured from the bucket it read.
     if tokens < 1.0 {
+        let burst = PAIR_BUCKET_BURST as i64;
+        let window_ms = (PAIR_BUCKET_BURST * PAIR_BUCKET_REFILL_MS) as i64;
         return Ok(Some(refused(
-            "overloaded",
-            "Too many deliveries to this session; wait before sending again.",
-            Some(
-                serde_json::json!({ "budget": "pair_rate", "retry_after_ms": ((1.0 - tokens) * PAIR_BUCKET_REFILL_MS).ceil() as i64 }),
-            ),
+            "pair_loop_guard",
+            pair_loop_guard_message(sender, target_durable_id, burst, window_ms),
+            Some(serde_json::json!({
+                "guard": "pair_loop",
+                "burst": burst,
+                "window_ms": window_ms,
+                "retry_after_ms": ((1.0 - tokens) * PAIR_BUCKET_REFILL_MS).ceil() as i64,
+            })),
         )));
     }
     ctx.run(
         "INSERT INTO rate_buckets (sender, target_durable_id, tokens, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(sender, target_durable_id) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at",
-        &[v_str(&sender), v_str(&request.target_durable_id), SqliteValue::Real(tokens - 1.0), v_i64(request.now)],
+        &[v_str(sender), v_str(target_durable_id), SqliteValue::Real(tokens - 1.0), v_i64(now)],
     )?;
     Ok(None)
 }
 
-fn check_binding(
-    ctx: &StoreContext,
-    request: &EnqueueRequest,
-) -> Result<Result<Option<i64>, EnqueueOutcome>, StoreError> {
-    let Some(binding) = &request.binding else {
-        return Ok(Ok(None));
-    };
-    let found = ctx.one(
-        "SELECT revision, status, session_durable_id, direction_inbound, expires_at FROM bindings WHERE binding_id = ?",
-        &[v_str(&binding.binding_id)],
-    )?;
-    let expires_at = found
-        .as_ref()
-        .and_then(|row| row_opt_str(row, "expires_at"))
-        .and_then(|text| parse_rfc3339_millis(&text));
-    let valid = found.as_ref().is_some_and(|row| {
-        row_str(row, "status") == "active"
-            && row_i64(row, "revision") == binding.revision
-            && row_str(row, "session_durable_id") == request.target_durable_id
-            && row_i64(row, "direction_inbound") == 1
-            && expires_at.is_none_or(|expires| expires > request.now)
-    });
-    if !valid {
-        return Ok(Err(refused(
-            "invalid_arguments",
-            "The binding is not active for this session at this revision.",
-            Some(serde_json::json!({ "binding": binding.binding_id })),
-        )));
-    }
-    Ok(Ok(expires_at))
-}
-
-/// A minimal RFC 3339 reader for the binding columns: `YYYY-MM-DDTHH:MM:SS[.fff]Z`.
+/// A minimal RFC 3339 reader: `YYYY-MM-DDTHH:MM:SS[.fff]Z`.
 pub fn parse_rfc3339_millis(text: &str) -> Option<i64> {
     let (date, rest) = text.split_once('T')?;
     let mut date_parts = date.split('-');
@@ -1140,6 +1277,16 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 /// The sender half of a delivery.
 pub fn enqueue(ctx: &StoreContext, request: &EnqueueRequest) -> Result<EnqueueOutcome, StoreError> {
+    enqueue_with_hop(ctx, request, 0)
+}
+
+/// `enqueue` with the hops this device's record already carries: a delivery taken in from another device continues a
+/// chain that began elsewhere, so its row starts that many hops in (omo#13037, `inbound_hop`).
+fn enqueue_with_hop(
+    ctx: &StoreContext,
+    request: &EnqueueRequest,
+    inbound_hop: i64,
+) -> Result<EnqueueOutcome, StoreError> {
     let provenance = serde_json::to_value(&request.provenance).unwrap_or(Value::Null);
     if !is_provenance(&provenance) {
         return Ok(refused(
@@ -1155,6 +1302,7 @@ pub fn enqueue(ctx: &StoreContext, request: &EnqueueRequest) -> Result<EnqueueOu
             None,
         ));
     }
+    let dead_claims = expired_dead_claims(ctx, &request.target_durable_id, request.now)?;
     if !begin_immediate(ctx, "enqueue", false)? {
         return Ok(EnqueueOutcome::Busy);
     }
@@ -1182,40 +1330,58 @@ pub fn enqueue(ctx: &StoreContext, request: &EnqueueRequest) -> Result<EnqueueOu
             committed = true;
             return Ok(outcome);
         }
-        let binding_expiry = match check_binding(ctx, request)? {
-            Ok(expiry) => expiry,
-            Err(refusal) => {
-                rollback_quietly(ctx);
-                return Ok(refusal);
-            }
-        };
-        let backlog = ctx.one(
-            &format!("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b FROM deliveries WHERE target_durable_id = ? AND state IN {OPEN_STATES}"),
-            &[v_str(&request.target_durable_id)],
+        // Expired queued rows of this target are refused first, so neither a collapse nor the cap counts them
+        // (omo#14466).
+        let expired = refuse_expired_queued(
+            ctx,
+            request.now,
+            RETENTION_SWEEP_BATCH,
+            &request.target_durable_id,
         )?;
-        let bytes = request.body.len() as i64;
-        let pending_messages = backlog.as_ref().map(|row| row_i64(row, "n")).unwrap_or(0);
-        let pending_bytes = backlog.as_ref().map(|row| row_i64(row, "b")).unwrap_or(0);
-        if pending_messages >= TARGET_MAX_MESSAGES
-            || pending_bytes + bytes > TARGET_MAX_BYTES as i64
-        {
-            rollback_quietly(ctx);
-            return Ok(refused(
-                "queue_full",
-                "The target's delivery backlog is full.",
-                Some(
-                    serde_json::json!({ "max_messages": TARGET_MAX_MESSAGES, "max_bytes": TARGET_MAX_BYTES }),
-                ),
-            ));
+        let collapse = collapse_earlier(ctx, request)?;
+        if let Some(absorbing) = collapse.absorbing {
+            // The absorbed send keeps its own receipt, which the engine completes: a retry under its key replays
+            // this answer.
+            insert_prepared_receipt(ctx, request, &absorbing.delivery_id)?;
+            let position = queue_position(ctx, &absorbing)?;
+            ctx.exec(commit_sql)?;
+            committed = true;
+            for gone in &expired {
+                unlink_marker(ctx, &gone.target_durable_id, &gone.delivery_id);
+            }
+            return Ok(EnqueueOutcome::Collapsed {
+                row: Box::new(absorbing),
+                queue_position: position,
+            });
         }
-        let placement = match place_causally(ctx, request)? {
+        let bytes = request.body.len() as i64;
+        if let Some(full) = backlog_refusal(
+            ctx,
+            &BacklogCheck {
+                target: &request.target_durable_id,
+                mode: request.mode,
+                bytes,
+                now: request.now,
+                dead_claims: &dead_claims,
+                target_running: request.endpoint_kind.is_some(),
+            },
+        )? {
+            rollback_quietly(ctx);
+            return Ok(full);
+        }
+        let placement = match place_causally(ctx, request, inbound_hop)? {
             Ok(placement) => placement,
             Err(refusal) => {
                 rollback_quietly(ctx);
                 return Ok(refusal);
             }
         };
-        if let Some(budget) = check_fanout(ctx, request)?.or(take_pair_token(ctx, request)?) {
+        let sender = request
+            .rate_principal
+            .as_deref()
+            .unwrap_or(&request.sender_principal);
+        if let Some(budget) = take_pair_token(ctx, sender, &request.target_durable_id, request.now)?
+        {
             rollback_quietly(ctx);
             return Ok(budget);
         }
@@ -1255,39 +1421,20 @@ pub fn enqueue(ctx: &StoreContext, request: &EnqueueRequest) -> Result<EnqueueOu
             claimed_at: None,
             attempt: 0,
             admission_kind: None,
+            wait_kind: None,
             turn_epoch: None,
             root_id: placement.root_id.clone(),
             hop: placement.hop,
             created_at: request.now,
             updated_at: request.now,
-            expires_at: QUEUED_TTL_MS
-                .saturating_add(request.now)
-                .min(binding_expiry.unwrap_or(i64::MAX)),
-            binding_id: request
-                .binding
-                .as_ref()
-                .map(|binding| binding.binding_id.clone()),
-            binding_revision: request.binding.as_ref().map(|binding| binding.revision),
-            actor_user_id: request
-                .origin
-                .external()
-                .and_then(|origin| origin.author.as_ref())
-                .and_then(|author| author.user_id.clone()),
+            expires_at: request.now.saturating_add(QUEUED_TTL_MS),
+            ledger_id: None,
+            verbatim_text: None,
+            verbatim_display_text: None,
+            collapse_key: request.collapse_key.clone(),
         };
         insert_delivery(ctx, &row)?;
-        ctx.run(
-            "INSERT INTO receipts (principal, operation, idempotency_key, args_hash, status, delivery_id, owner_instance, created_at, updated_at, expires_at) VALUES (?, 'deliver', ?, ?, 'prepared', ?, ?, ?, ?, ?)",
-            &[
-                v_str(&request.sender_principal),
-                v_str(&request.receipt.idempotency_key),
-                v_str(&request.receipt.args_hash),
-                v_str(&row.delivery_id),
-                v_str(&ctx.config.instance_id),
-                v_i64(request.now),
-                v_i64(request.now),
-                v_i64(request.now + GATEWAY_RECEIPT_RETENTION_MS),
-            ],
-        )?;
+        insert_prepared_receipt(ctx, request, &row.delivery_id)?;
         marker = Some(create_marker(
             ctx,
             &row.target_durable_id,
@@ -1297,6 +1444,14 @@ pub fn enqueue(ctx: &StoreContext, request: &EnqueueRequest) -> Result<EnqueueOu
         let position = queue_position(ctx, &row)?;
         ctx.exec(commit_sql)?;
         committed = true;
+        // The markers of rows this enqueue refused (expired, superseded) go only once those refusals committed: a
+        // rolled-back enqueue leaves every queued row its wake.
+        for gone in &expired {
+            unlink_marker(ctx, &gone.target_durable_id, &gone.delivery_id);
+        }
+        for superseded in &collapse.superseded {
+            unlink_marker(ctx, &request.target_durable_id, superseded);
+        }
         Ok(EnqueueOutcome::Inserted {
             row: Box::new(row),
             queue_position: position,
@@ -1311,6 +1466,97 @@ pub fn enqueue(ctx: &StoreContext, request: &EnqueueRequest) -> Result<EnqueueOu
     outcome
 }
 
+/// What a collapse key did to the sender's earlier undelivered deliveries under it (omo#14428).
+struct Collapse {
+    /// The earlier delivery the session's runtime already took: it absorbs this send.
+    absorbing: Option<DeliveryRow>,
+    /// The earlier deliveries still waiting in the gateway, refused `superseded`; their markers go once this send's
+    /// transaction commits.
+    superseded: Vec<String>,
+}
+
+/// A delivery under a collapse key replaces its sender's earlier undelivered one under that key (omo#14428, #14431): a
+/// row still waiting in the gateway is refused `superseded` and its receipt replays that refusal; a row the session's
+/// runtime already took absorbs the repeat (the runtime cannot give it back), so one key never leaves more than one
+/// undelivered message.
+fn collapse_earlier(ctx: &StoreContext, request: &EnqueueRequest) -> Result<Collapse, StoreError> {
+    let Some(collapse_key) = &request.collapse_key else {
+        return Ok(Collapse {
+            absorbing: None,
+            superseded: Vec::new(),
+        });
+    };
+    let earlier = select_rows(
+        ctx,
+        &format!(
+            "target_durable_id = ? AND sender = ? AND collapse_key = ? AND state IN {OPEN_STATES}"
+        ),
+        &[
+            v_str(&request.target_durable_id),
+            v_str(&request.sender_principal),
+            v_str(collapse_key),
+        ],
+        Some("seq"),
+    )?;
+    if let Some(taken) = earlier
+        .iter()
+        .find(|row| row.state != DeliveryState::Queued)
+    {
+        return Ok(Collapse {
+            absorbing: Some(taken.clone()),
+            superseded: Vec::new(),
+        });
+    }
+    for row in &earlier {
+        transition(
+            ctx,
+            row,
+            DeliveryState::Refused,
+            request.now,
+            Some(RefusalReason::Superseded),
+        )?;
+        // A retry of the superseded send replays its refusal, not the queued answer it got when it was sent.
+        if let Some(refused_row) = select_row(ctx, &row.delivery_id)? {
+            let result = super::result::result_from_row(&refused_row, 0, None, true, false);
+            let result_value = serde_json::to_value(&result).unwrap_or(Value::Null);
+            ctx.run(
+                "UPDATE receipts SET status = 'completed', result = ?, updated_at = ? WHERE operation = 'deliver' AND delivery_id = ?",
+                &[
+                    v_str(result_value.to_string()),
+                    v_i64(request.now),
+                    v_str(&row.delivery_id),
+                ],
+            )?;
+        }
+    }
+    Ok(Collapse {
+        absorbing: None,
+        superseded: earlier.into_iter().map(|row| row.delivery_id).collect(),
+    })
+}
+
+/// The sender's delivery receipt, prepared: the engine completes it with the answer it reads back.
+fn insert_prepared_receipt(
+    ctx: &StoreContext,
+    request: &EnqueueRequest,
+    delivery_id: &str,
+) -> Result<(), StoreError> {
+    ctx.run(
+        "INSERT INTO receipts (principal, operation, idempotency_key, args_hash, status, delivery_id, owner_instance, created_at, updated_at, expires_at) VALUES (?, 'deliver', ?, ?, 'prepared', ?, ?, ?, ?, ?)",
+        &[
+            v_str(&request.sender_principal),
+            v_str(&request.receipt.idempotency_key),
+            v_str(&request.receipt.args_hash),
+            v_str(delivery_id),
+            v_str(&ctx.config.instance_id),
+            v_i64(request.now),
+            v_i64(request.now),
+            v_i64(request.now + GATEWAY_RECEIPT_RETENTION_MS),
+        ],
+    )?;
+    Ok(())
+}
+
 fn delete_expired_receipt(
     ctx: &StoreContext,
     principal: &str,
@@ -1323,7 +1569,7 @@ fn delete_expired_receipt(
     )
 }
 
-fn claim_fingerprint(row: &DeliveryRow) -> String {
+pub(crate) fn claim_fingerprint(row: &DeliveryRow) -> String {
     let admitted = row
         .admitted_by
         .as_ref()
@@ -1332,7 +1578,7 @@ fn claim_fingerprint(row: &DeliveryRow) -> String {
     format!("{admitted}#{}", row.attempt)
 }
 
-const CLEARED_CLAIM: &str = "admitted_by = NULL, claimed_at = NULL, mode_effective = NULL, admission_kind = NULL, turn_epoch = NULL";
+const CLEARED_CLAIM: &str = "admitted_by = NULL, claimed_at = NULL, mode_effective = NULL, admission_kind = NULL, wait_kind = NULL, turn_epoch = NULL";
 
 fn transition(
     ctx: &StoreContext,
@@ -1417,7 +1663,20 @@ pub fn reconcile(
         )? {
             let to;
             if row.state == DeliveryState::Queued {
-                if row.expires_at <= request.now {
+                // A row taken in from another device that the session's ledger already wrote under its ledger key
+                // reached the session live: it is settled applied, so the drain never admits it twice (omo#13037).
+                let written = row
+                    .ledger_id
+                    .as_ref()
+                    .is_some_and(|ledger_id| emitted.contains(&ledger_id));
+                if written {
+                    transition(ctx, &row, DeliveryState::Applied, request.now, None)?;
+                    transitions.push(DeliveryTransition {
+                        delivery_id: row.delivery_id.clone(),
+                        from: row.state,
+                        to: DeliveryState::Applied,
+                    });
+                } else if row.expires_at <= request.now {
                     transition(
                         ctx,
                         &row,
@@ -1435,9 +1694,10 @@ pub fn reconcile(
             }
             match &row.admitted_by {
                 Some(claimant) if same_process(claimant, &request.self_identity) => {
-                    to = if emitted.contains(&&row.delivery_id) {
+                    let key = engine_key(&row);
+                    to = if emitted.iter().any(|id| id.as_str() == key) {
                         DeliveryState::Applied
-                    } else if pending.contains(&&row.delivery_id) {
+                    } else if pending.iter().any(|id| id.as_str() == key) {
                         DeliveryState::Admitted
                     } else {
                         DeliveryState::Queued
@@ -1493,12 +1753,72 @@ pub fn reconcile(
 }
 
 /// Whether another process's claim can be let go: its pid is gone, or its start time moved.
-fn claimant_is_dead(claimant: &ProcessIdentity) -> bool {
+pub(crate) fn claimant_is_dead(claimant: &ProcessIdentity) -> bool {
     if claimant.pid <= 0 {
         return false;
     }
     let alive = Path::new(&format!("/proc/{}", claimant.pid)).exists();
     !alive
+}
+
+/// Rows of `target` past their lifetime that a runtime took and then died holding (omo#14466). No process can still
+/// write them, so they do not count against the target's backlog; the target's own `reconcile` settles each one when
+/// it runs again. Read before the write lock: the claim fingerprint lets the count notice a row reclaimed in between.
+fn expired_dead_claims(
+    ctx: &StoreContext,
+    target: &str,
+    now: i64,
+) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut found = BTreeMap::new();
+    for row in select_rows(
+        ctx,
+        "target_durable_id = ? AND state IN ('admitting', 'admitted') AND admitted_by IS NOT NULL AND expires_at <= ?",
+        &[v_str(target), v_i64(now)],
+        None,
+    )? {
+        if row.admitted_by.as_ref().is_some_and(claimant_is_dead) {
+            found.insert(row.delivery_id.clone(), claim_fingerprint(&row));
+        }
+    }
+    Ok(found)
+}
+
+/// A queued row past its lifetime that an enqueue refused `expired` without the target's drain (omo#14466).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredQueued {
+    pub delivery_id: String,
+    pub target_durable_id: String,
+}
+
+/// Settles `target`'s queued rows past their lifetime as `refused`/`expired`, at most `limit` of them, so a target
+/// that stopped taking its queue frees its slots as its rows expire instead of answering `queue_full` until it runs
+/// again. A row taken in from another device (`ledger_id` set) is left to the target's `reconcile`, which first checks
+/// whether the same delivery already reached the session. Answers what it refused; the caller unlinks their inbox
+/// markers once its transaction commits.
+pub fn refuse_expired_queued(
+    ctx: &StoreContext,
+    now: i64,
+    limit: i64,
+    target: &str,
+) -> Result<Vec<ExpiredQueued>, StoreError> {
+    let expired: Vec<ExpiredQueued> = ctx
+        .all(
+            "SELECT delivery_id, target_durable_id FROM deliveries WHERE state = 'queued' AND ledger_id IS NULL AND expires_at <= ? AND target_durable_id = ? LIMIT ?",
+            &[v_i64(now), v_str(target), v_i64(limit)],
+        )?
+        .iter()
+        .map(|row| ExpiredQueued {
+            delivery_id: row_str(row, "delivery_id"),
+            target_durable_id: row_str(row, "target_durable_id"),
+        })
+        .collect();
+    for row in &expired {
+        ctx.run(
+            "UPDATE deliveries SET state = 'refused', reason = 'expired', updated_at = ? WHERE delivery_id = ? AND state = 'queued'",
+            &[v_i64(now), v_str(&row.delivery_id)],
+        )?;
+    }
+    Ok(expired)
 }
 
 pub fn claim(ctx: &StoreContext, request: &ClaimRequest) -> Result<ClaimOutcome, StoreError> {
@@ -1570,15 +1890,26 @@ pub fn record_outcome(
             )?,
             OutcomeRecord::Admitted {
                 admission_kind,
+                wait_kind,
                 turn_epoch,
+                mode_effective,
             }
             | OutcomeRecord::Applied {
                 admission_kind,
+                wait_kind,
                 turn_epoch,
+                mode_effective,
             } => {
                 ctx.run(
-                    "UPDATE deliveries SET admission_kind = ?, turn_epoch = ?, updated_at = ? WHERE delivery_id = ?",
-                    &[v_str(admission_kind.clone()), v_i64(*turn_epoch), v_i64(request.now), v_str(&row.delivery_id)],
+                    "UPDATE deliveries SET admission_kind = ?, wait_kind = ?, turn_epoch = ?, mode_effective = COALESCE(?, mode_effective), updated_at = ? WHERE delivery_id = ?",
+                    &[
+                        v_str(admission_kind.clone()),
+                        v_opt_str(wait_kind.as_deref()),
+                        v_i64(*turn_epoch),
+                        v_opt_str(mode_effective.map(EffectiveLane::as_str)),
+                        v_i64(request.now),
+                        v_str(&row.delivery_id),
+                    ],
                 )?;
                 let to = if matches!(&request.outcome, OutcomeRecord::Applied { .. }) {
                     DeliveryState::Applied
@@ -1608,6 +1939,31 @@ pub fn refuse_queued(
             return Ok(false);
         };
         if row.state != DeliveryState::Queued {
+            return Ok(false);
+        }
+        transition(ctx, &row, DeliveryState::Refused, now, Some(reason))?;
+        unlink_marker(ctx, &row.target_durable_id, &row.delivery_id);
+        Ok(true)
+    })
+}
+
+/// omo#14313: a delivery the engine took in (`admitting`/`admitted`) and handed back unread when its session was
+/// closed gracefully. The row is refused with `reason`, so its sender reads it as not delivered instead of admitted.
+/// An `applied` row (the session read it) is never touched. Answers whether this call refused it.
+pub fn refuse_returned(
+    ctx: &StoreContext,
+    now: i64,
+    delivery_id: &str,
+    reason: RefusalReason,
+) -> Result<bool, StoreError> {
+    transaction(ctx, "refuse_returned", || {
+        let Some(row) = select_row(ctx, delivery_id)? else {
+            return Ok(false);
+        };
+        if !matches!(
+            row.state,
+            DeliveryState::Admitting | DeliveryState::Admitted
+        ) {
             return Ok(false);
         }
         transition(ctx, &row, DeliveryState::Refused, now, Some(reason))?;
@@ -1648,93 +2004,628 @@ pub fn abandon_receipt(
     })
 }
 
-/// The stored result of a completed receipt, and the row facts its arguments hash was taken over.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeliveryReceipt {
-    pub args_hash: String,
-    pub completed: bool,
-    pub result: Value,
-    pub target_durable_id: String,
-    pub binding_revision: Option<i64>,
-}
-
-pub fn delivery_receipt(
-    ctx: &StoreContext,
-    now: i64,
-    principal: &str,
-    idempotency_key: &str,
-) -> Result<Option<DeliveryReceipt>, StoreError> {
-    let Some(receipt) = select_receipt(ctx, principal, idempotency_key)? else {
-        return Ok(None);
-    };
-    if receipt.expires_at <= now {
-        return Ok(None);
+/// Takes in a record another device's service attested, for a session on this device that is not running (#13037 design
+/// 5.5). Every refusal happens before the commit; an accepted record is the enqueue transaction's row, receipt and
+/// inbox marker in one commit, its receipt completed with the answer so a repeat from the same device replays it.
+///
+/// The receipt is keyed by the attested device alone, like the ledger id, so the session a record claims cannot turn a
+/// repeated delivery id into a second delivery. A repeat whose receipt expired but whose row is still stored answers from
+/// that row (`answer_from_ledger_row`), which is what the receipt's argument hash would have answered.
+pub fn intake(ctx: &StoreContext, request: &IntakeRequest) -> Result<IntakeOutcome, StoreError> {
+    let record = &request.record;
+    let device = &request.attested_device;
+    if !is_durable_id(device)
+        || !is_durable_id(&record.delivery_id)
+        || !is_durable_id(&record.session_id)
+        || !(1..=i64::MAX).contains(&record.chain_count)
+    {
+        return Ok(intake_refused(
+            "invalid_arguments",
+            "The intake record is malformed.",
+            None,
+        ));
     }
-    let Some(delivery_id) = receipt.delivery_id.clone() else {
-        return Ok(None);
+    let sender_session = (record.sender.kind == "agent")
+        .then_some(record.sender.session_id.as_deref())
+        .flatten();
+    let Some(sender_session) = sender_session.filter(|session| is_durable_id(session)) else {
+        return Ok(intake_refused(
+            "unsupported",
+            "Only an agent sender can reach a session that is not running.",
+            Some(serde_json::json!({ "reason": "sender_not_allowed" })),
+        ));
     };
-    let Some(row) = select_row(ctx, &delivery_id)? else {
-        return Ok(None);
-    };
-    let completed = receipt.status == "completed" && receipt.result.is_some();
-    Ok(Some(DeliveryReceipt {
-        args_hash: receipt.args_hash,
-        completed,
-        result: if completed {
-            serde_json::from_str(receipt.result.as_deref().unwrap_or("null")).unwrap_or(Value::Null)
-        } else {
-            Value::Null
+    if record.deliver_as != "followUp" {
+        return Ok(intake_refused(
+            "turn_conflict",
+            "A session that is not running has no turn to steer.",
+            Some(serde_json::json!({ "target": record.session_id })),
+        ));
+    }
+    if request.target_session_kind != "interactive" {
+        return Ok(intake_refused(
+            "not_resumable",
+            "A child or worker session is not started for a delivery.",
+            Some(serde_json::json!({ "reason": "not_wakeable" })),
+        ));
+    }
+    if let Some(limit) = request.chain_count_limit
+        && record.chain_count > limit
+    {
+        return Ok(intake_refused(
+            "unsupported",
+            "The delivery's chain is over this machine's chain limit.",
+            Some(serde_json::json!({
+                "reason": "chain_count_limit",
+                "chain_count": record.chain_count,
+                "limit": limit,
+            })),
+        ));
+    }
+    let ledger_id = format!("device:{device}/{}", record.delivery_id);
+    let principal = format!("device:{device}");
+    let actor = record
+        .sender
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(sender_session)
+        .to_owned();
+    let enqueue_request = EnqueueRequest {
+        provenance: request.provenance.clone(),
+        now: request.now,
+        delivery_id: new_id("delivery"),
+        target_durable_id: record.session_id.clone(),
+        sender_principal: principal.clone(),
+        rate_principal: Some(principal.clone()),
+        sender_node: format!("{principal}#session:{sender_session}"),
+        sender_turn: None,
+        cause_delivery_id: None,
+        claimed_root_id: None,
+        origin: EnvelopeOrigin::Session {
+            session: sender_session.to_owned(),
         },
-        target_durable_id: row.target_durable_id,
-        binding_revision: row.binding_revision,
-    }))
+        actor,
+        body: record.text.clone(),
+        mode: GatewayDeliveryMode::FollowUp,
+        expected_turn_id: None,
+        receipt: ReceiptRef {
+            idempotency_key: record.delivery_id.clone(),
+            args_hash: hash_args(&serde_json::json!({
+                "target": record.session_id,
+                "text": record.text,
+                "display_text": record.display_text,
+                "deliver_as": record.deliver_as,
+                "chain_count": record.chain_count,
+            })),
+        },
+        endpoint_kind: None,
+        collapse_key: None,
+    };
+    // A repeat whose receipt expired but whose row is still stored answers from that row: the receipt's argument hash
+    // would have answered the same, so the ledger key alone decides it.
+    if let Some(row) = ledger_row(ctx, &ledger_id)? {
+        return answer_from_ledger_row(ctx, &row, record, &ledger_id);
+    }
+    // The ledger row is looked up above, in the same snapshot, so the unique index is never met here; if another writer
+    // raced it, intake still answers from the row rather than let the raw constraint error out.
+    let outcome = match enqueue_with_hop(ctx, &enqueue_request, record.chain_count - 1) {
+        Ok(outcome) => outcome,
+        Err(StoreError::Sql(error)) if is_ledger_conflict(&error) => {
+            return match ledger_row(ctx, &ledger_id)? {
+                Some(row) => answer_from_ledger_row(ctx, &row, record, &ledger_id),
+                None => Err(StoreError::Sql(error)),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    match outcome {
+        EnqueueOutcome::Inserted {
+            row,
+            queue_position,
+        }
+        | EnqueueOutcome::Collapsed {
+            row,
+            queue_position,
+        } => {
+            let answer = intake_answer(record, &row, &ledger_id, queue_position);
+            mark_intake(
+                ctx,
+                request.now,
+                &IntakeMark {
+                    principal: principal.as_str(),
+                    idempotency_key: record.delivery_id.as_str(),
+                    delivery_id: row.delivery_id.as_str(),
+                    ledger_id: ledger_id.as_str(),
+                    record,
+                    answer: &answer,
+                },
+            )?;
+            Ok(IntakeOutcome::Queued {
+                delivery_id: record.delivery_id.clone(),
+                row_id: row.delivery_id.clone(),
+                ledger_id,
+                queue_position,
+                deduplicated: false,
+            })
+        }
+        EnqueueOutcome::Replay { result } => {
+            let parsed = serde_json::from_value::<IntakeOutcome>(result.clone()).unwrap_or(
+                IntakeOutcome::Refused {
+                    code: super::errors::ThreadErrorCode::parse("internal_error")
+                        .expect("a known code"),
+                    message: "The intake receipt held no answer.".to_owned(),
+                    details: None,
+                },
+            );
+            Ok(match parsed {
+                IntakeOutcome::Queued {
+                    delivery_id,
+                    row_id,
+                    ledger_id,
+                    queue_position,
+                    ..
+                } => IntakeOutcome::Queued {
+                    delivery_id,
+                    row_id,
+                    ledger_id,
+                    queue_position,
+                    deduplicated: true,
+                },
+                other => other,
+            })
+        }
+        EnqueueOutcome::Refused {
+            code,
+            message,
+            details,
+        } => {
+            // A prepared receipt of this key means an earlier intake committed its row and then stopped before it marked
+            // it: the row is this record's, so it is marked now and the repeat answers as the first one would.
+            if details.as_ref().is_none_or(Value::is_null)
+                && code.as_str() == "idempotency_in_progress"
+                && let Some(delivery_id) =
+                    receipt_delivery_id(ctx, &principal, &record.delivery_id)?
+                && let Some(row) = select_row(ctx, &delivery_id)?
+            {
+                let position = queue_position(ctx, &row)?;
+                let answer = intake_answer(record, &row, &ledger_id, position);
+                mark_intake(
+                    ctx,
+                    request.now,
+                    &IntakeMark {
+                        principal: principal.as_str(),
+                        idempotency_key: record.delivery_id.as_str(),
+                        delivery_id: row.delivery_id.as_str(),
+                        ledger_id: ledger_id.as_str(),
+                        record,
+                        answer: &answer,
+                    },
+                )?;
+                return Ok(IntakeOutcome::Queued {
+                    delivery_id: record.delivery_id.clone(),
+                    row_id: row.delivery_id.clone(),
+                    ledger_id,
+                    queue_position: position,
+                    deduplicated: true,
+                });
+            }
+            Ok(IntakeOutcome::Refused {
+                code,
+                message,
+                details,
+            })
+        }
+        EnqueueOutcome::Busy => Ok(IntakeOutcome::Busy),
+    }
 }
 
-pub fn recover_delivery(
+/// The row an earlier intake stored under this ledger key, if it is still there.
+fn ledger_row(ctx: &StoreContext, ledger_id: &str) -> Result<Option<DeliveryRow>, StoreError> {
+    Ok(
+        select_rows(ctx, "ledger_id = ?", &[v_str(ledger_id)], None)?
+            .into_iter()
+            .next(),
+    )
+}
+
+fn is_ledger_conflict(error: &rusqlite::Error) -> bool {
+    let rusqlite::Error::SqliteFailure(failure, message) = error else {
+        return false;
+    };
+    failure.code == rusqlite::ErrorCode::ConstraintViolation
+        && message
+            .as_deref()
+            .is_some_and(|message| message.contains("deliveries.ledger_id"))
+}
+
+fn receipt_delivery_id(
     ctx: &StoreContext,
-    now: i64,
     principal: &str,
     idempotency_key: &str,
-    args_hash: &str,
-) -> Result<Option<EnqueueOutcome>, StoreError> {
-    transaction(ctx, "recover_delivery", || {
-        let Some(receipt) = select_receipt(ctx, principal, idempotency_key)? else {
-            return Ok(None);
-        };
-        if receipt.expires_at <= now {
-            return Ok(None);
+) -> Result<Option<String>, StoreError> {
+    let found = ctx.one(
+        "SELECT delivery_id FROM receipts WHERE principal = ? AND operation = 'deliver' AND idempotency_key = ?",
+        &[v_str(principal), v_str(idempotency_key)],
+    )?;
+    Ok(found
+        .as_ref()
+        .map(|row| row_str(row, "delivery_id"))
+        .filter(|delivery_id| !delivery_id.is_empty()))
+}
+
+/// A repeat of a delivery whose row is still stored after its receipt expired: answered from that row as the first
+/// answer was, with `deduplicated` set, when it carries what the row holds; any other content is an
+/// `idempotency_conflict`, as the receipt's argument hash would have answered.
+fn answer_from_ledger_row(
+    ctx: &StoreContext,
+    row: &DeliveryRow,
+    record: &IntakeRecord,
+    ledger_id: &str,
+) -> Result<IntakeOutcome, StoreError> {
+    let same = row.target_durable_id == record.session_id
+        && row.verbatim_text.as_deref() == Some(record.text.as_str())
+        && row.verbatim_display_text.as_deref() == Some(record.display_text.as_str())
+        && row.hop == record.chain_count
+        && row.envelope.origin.session_id()
+            == (record.sender.kind == "agent")
+                .then_some(record.sender.session_id.as_deref())
+                .flatten();
+    if !same {
+        return Ok(intake_refused(
+            "idempotency_conflict",
+            "This delivery id was already taken in with other content.",
+            Some(serde_json::json!({ "ledger_id": ledger_id })),
+        ));
+    }
+    Ok(IntakeOutcome::Queued {
+        delivery_id: record.delivery_id.clone(),
+        row_id: row.delivery_id.clone(),
+        ledger_id: ledger_id.to_owned(),
+        queue_position: queue_position(ctx, row)?,
+        deduplicated: true,
+    })
+}
+
+/// Marks the row this intake stored with its ledger key and verbatim text, and completes the receipt with the answer in
+/// the same commit, so a repeat from the same device replays it.
+struct IntakeMark<'a> {
+    principal: &'a str,
+    idempotency_key: &'a str,
+    delivery_id: &'a str,
+    ledger_id: &'a str,
+    record: &'a IntakeRecord,
+    answer: &'a Value,
+}
+
+fn mark_intake(ctx: &StoreContext, now: i64, mark: &IntakeMark<'_>) -> Result<(), StoreError> {
+    transaction(ctx, "intake_mark", || {
+        ctx.run(
+            "UPDATE deliveries SET ledger_id = ?, verbatim_text = ?, verbatim_display_text = ?, updated_at = ? WHERE delivery_id = ?",
+            &[
+                v_str(mark.ledger_id),
+                v_str(&mark.record.text),
+                v_str(&mark.record.display_text),
+                v_i64(now),
+                v_str(mark.delivery_id),
+            ],
+        )?;
+        ctx.run(
+            "UPDATE receipts SET status = 'completed', result = ?, updated_at = ? WHERE principal = ? AND operation = 'deliver' AND idempotency_key = ? AND status = 'prepared' AND owner_instance = ?",
+            &[
+                v_str(mark.answer.to_string()),
+                v_i64(now),
+                v_str(mark.principal),
+                v_str(mark.idempotency_key),
+                v_str(&ctx.config.instance_id),
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+fn intake_answer(
+    record: &IntakeRecord,
+    row: &DeliveryRow,
+    ledger_id: &str,
+    queue_position: i64,
+) -> Value {
+    serde_json::json!({
+        "kind": "queued",
+        "delivery_id": record.delivery_id,
+        "row_id": row.delivery_id,
+        "ledger_id": ledger_id,
+        "queue_position": queue_position,
+        "deduplicated": false,
+    })
+}
+
+fn intake_refused(code: &str, message: &str, details: Option<Value>) -> IntakeOutcome {
+    IntakeOutcome::Refused {
+        code: super::errors::ThreadErrorCode::parse(code)
+            .unwrap_or_else(|| panic!("unknown thread error code: {code}")),
+        message: message.to_owned(),
+        details,
+    }
+}
+
+/// What a retained delivery receipt reports of its row, as application evidence (omo#14623). The caller holds the write
+/// lock: a queued row past its lifetime that no claim ever touched is settled `expired` here, and an unresolved claim
+/// never expires by time alone.
+fn current_receipt_outcome(
+    ctx: &StoreContext,
+    row: &DeliveryRow,
+    now: i64,
+) -> Result<ReceiptOutcome, StoreError> {
+    Ok(match row.state {
+        DeliveryState::Applied => ReceiptOutcome::Applied,
+        DeliveryState::Admitted => ReceiptOutcome::Admitted,
+        DeliveryState::Admitting | DeliveryState::Uncertain => ReceiptOutcome::OutcomeUnavailable,
+        DeliveryState::Refused => {
+            match row.reason.as_deref().and_then(ReceiptRefusalReason::parse) {
+                Some(reason) => ReceiptOutcome::Refused { reason },
+                None => ReceiptOutcome::OutcomeUnavailable,
+            }
         }
-        let request = EnqueueRequest {
-            provenance: super::types::Provenance {
-                workspace: "unclassified".into(),
-                project: "recover".into(),
-                lane: None,
-                session: None,
-            },
-            now,
-            delivery_id: receipt.delivery_id.clone().unwrap_or_default(),
-            target_durable_id: String::new(),
-            sender_principal: principal.to_owned(),
-            rate_principal: None,
-            sender_node: String::new(),
-            sender_turn: None,
-            cause_delivery_id: None,
-            claimed_root_id: None,
-            origin: super::types::EnvelopeOrigin::Session {
-                session: String::new(),
-            },
-            actor: String::new(),
-            body: String::new(),
-            mode: super::types::GatewayDeliveryMode::Auto,
-            expected_turn_id: None,
-            binding: None,
-            receipt: super::types::ReceiptRef {
-                idempotency_key: idempotency_key.to_owned(),
-                args_hash: args_hash.to_owned(),
-            },
-            endpoint_kind: None,
+        DeliveryState::Queued => {
+            if row.expires_at > now {
+                ReceiptOutcome::Pending
+            } else if row.attempt != 0 || row.admitted_by.is_some() {
+                // A local message cannot reach an engine without a claim. If a previous claim existed, only
+                // reconciliation with its application evidence can establish non-delivery.
+                ReceiptOutcome::OutcomeUnavailable
+            } else {
+                transition(
+                    ctx,
+                    row,
+                    DeliveryState::Refused,
+                    now,
+                    Some(RefusalReason::Expired),
+                )?;
+                unlink_marker(ctx, &row.target_durable_id, &row.delivery_id);
+                ReceiptOutcome::Refused {
+                    reason: ReceiptRefusalReason::Expired,
+                }
+            }
+        }
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptOutcomeRequest {
+    pub now: i64,
+    /// Authenticated principal, never the session claimed in a relayed message body.
+    pub principal: String,
+    pub delivery_id: String,
+    pub target_durable_id: String,
+    /// Receiver-owned path resolved by the local consumer; never a wire field.
+    pub session_path: Option<String>,
+}
+
+/// Whether the session file holds the custom message the engine wrote for `delivery_id` (`sessionHasToken`).
+fn session_has_token(
+    session_path: Option<&str>,
+    delivery_id: &str,
+) -> Result<bool, std::io::Error> {
+    let Some(path) = session_path else {
+        return Ok(false);
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text
+        .lines()
+        .filter(|line| line.contains(delivery_id))
+        .any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|entry| {
+                entry["type"] == "custom_message"
+                    && entry["customType"] == SESSION_CONTROL_DELIVERY_TYPE
+                    && entry["details"]["delivery_id"] == delivery_id
+            })
+        }))
+}
+
+/// Bounded refusal-only candidates. A claim (`claim_refusal_notice`), after authorization, owns each notice once.
+pub fn refusal_notices(ctx: &StoreContext, now: i64) -> Result<Vec<RefusalNotice>, StoreError> {
+    let sql = format!(
+        "SELECT {} FROM deliveries WHERE state = 'refused' AND reason IN ('expired', 'not_steerable', 'turn_conflict', 'target_closed') AND ledger_id IS NOT NULL AND updated_at > ? AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.operation = 'outcome_notice' AND r.delivery_id = deliveries.delivery_id) ORDER BY updated_at LIMIT 32",
+        DELIVERY_COLUMNS.join(", ")
+    );
+    let mut notices = Vec::new();
+    for record in ctx.all(&sql, &[v_i64(now - GATEWAY_RECEIPT_RETENTION_MS)])? {
+        let row = row_from_record(&record);
+        let ReceiptOutcome::Refused { reason } = current_receipt_outcome(ctx, &row, now)? else {
+            continue;
         };
-        Ok(Some(classify_receipt(ctx, &request, &receipt)?))
+        let Some(device) = row.sender.strip_prefix("device:") else {
+            continue;
+        };
+        let super::types::EnvelopeOrigin::Session { session } = &row.envelope.origin else {
+            continue;
+        };
+        let prefix = format!("{}/", row.sender);
+        let Some(delivery_id) = row
+            .ledger_id
+            .as_deref()
+            .and_then(|ledger| ledger.strip_prefix(prefix.as_str()))
+        else {
+            continue;
+        };
+        notices.push(RefusalNotice {
+            row_id: row.delivery_id.clone(),
+            delivery_id: delivery_id.to_owned(),
+            device: device.to_owned(),
+            session: session.clone(),
+            target_durable_id: row.target_durable_id.clone(),
+            reason,
+        });
+    }
+    Ok(notices)
+}
+
+/// Uses the existing durable pair bucket and receipt retention; a lost notice is repaired by query.
+pub fn claim_refusal_notice(
+    ctx: &StoreContext,
+    now: i64,
+    notice: &RefusalNotice,
+    suppress: bool,
+) -> Result<bool, StoreError> {
+    transaction(ctx, "claim_outcome_notice", || {
+        let Some(row) = select_row(ctx, &notice.row_id)? else {
+            return Ok(false);
+        };
+        let expected_sender = format!("device:{}", notice.device);
+        let expected_ledger = format!("device:{}/{}", notice.device, notice.delivery_id);
+        if row.state != DeliveryState::Refused
+            || row.reason.as_deref() != Some(notice.reason.as_str())
+            || row.sender != expected_sender
+            || row.ledger_id.as_deref() != Some(expected_ledger.as_str())
+            || row.target_durable_id != notice.target_durable_id
+            || row.envelope.origin.session_id() != Some(notice.session.as_str())
+        {
+            return Ok(false);
+        }
+        let key = format!("outcome-notice:{}", notice.device);
+        let held = ctx.one(
+            "SELECT delivery_id FROM receipts WHERE principal = ? AND operation = 'outcome_notice' AND idempotency_key = ?",
+            &[v_str(&key), v_str(&notice.row_id)],
+        )?;
+        if held.is_some() {
+            return Ok(false);
+        }
+        if !suppress && take_pair_token(ctx, "outcome-notice", &notice.device, now)?.is_some() {
+            return Ok(false);
+        }
+        ctx.run(
+            "INSERT INTO receipts (principal, operation, idempotency_key, args_hash, status, delivery_id, owner_instance, created_at, updated_at, expires_at) VALUES (?, 'outcome_notice', ?, ?, 'completed', ?, ?, ?, ?, ?)",
+            &[
+                v_str(&key),
+                v_str(&notice.row_id),
+                v_str(notice.reason.as_str()),
+                v_str(&notice.row_id),
+                v_str(&ctx.config.instance_id),
+                v_i64(now),
+                v_i64(now),
+                v_i64(now + GATEWAY_RECEIPT_RETENTION_MS),
+            ],
+        )?;
+        Ok(true)
+    })
+}
+
+/// Query-only. It writes no receipt, admission, marker, or wake, even after retention.
+pub fn receipt_outcome(
+    ctx: &StoreContext,
+    request: &ReceiptOutcomeRequest,
+) -> Result<ReceiptOutcome, StoreError> {
+    let key = if request.principal.starts_with("device:") {
+        format!("{}/{}", request.principal, request.delivery_id)
+    } else {
+        request.delivery_id.clone()
+    };
+    let find = || -> Result<Option<DeliveryRow>, StoreError> {
+        Ok(select_rows(
+            ctx,
+            "sender = ? AND target_durable_id = ? AND (delivery_id = ? OR ledger_id = ?)",
+            &[
+                v_str(&request.principal),
+                v_str(&request.target_durable_id),
+                v_str(&key),
+                v_str(&key),
+            ],
+            None,
+        )?
+        .into_iter()
+        .next())
+    };
+    let Some(before) = find()? else {
+        // A live RPC admission bypasses intake. Its engine-stamped, device-scoped transcript ID is still
+        // authoritative application evidence; absence proves neither expiry nor admission.
+        if request.principal.starts_with("device:")
+            && let Some(path) = request.session_path.as_deref()
+        {
+            return Ok(match session_has_token(Some(path), &key) {
+                Ok(true) => ReceiptOutcome::Applied,
+                Ok(false) | Err(_) => ReceiptOutcome::OutcomeUnavailable,
+            });
+        }
+        return Ok(ReceiptOutcome::OutcomeUnavailable);
+    };
+    let remember = |row: &DeliveryRow,
+                    outcome: ReceiptOutcome|
+     -> Result<ReceiptOutcome, StoreError> {
+        if !request.principal.starts_with("session:") {
+            return Ok(outcome);
+        }
+        let encoded = serde_json::to_string(&outcome).unwrap_or_default();
+        ctx.run(
+            "UPDATE receipts SET result = json_set(result, '$.outcome', json(?)), updated_at = ? WHERE principal = ? AND operation = 'deliver' AND delivery_id = ? AND status = 'completed' AND expires_at > ? AND json_extract(result, '$.kind') = 'ok' AND COALESCE(json_extract(result, '$.outcome'), '') != ?",
+            &[
+                v_str(&encoded),
+                v_i64(request.now),
+                v_str(&request.principal),
+                v_str(&row.delivery_id),
+                v_i64(request.now),
+                v_str(&encoded),
+            ],
+        )?;
+        Ok(outcome)
+    };
+    // A terminal fact needs no filesystem observation and is immutable.
+    if matches!(
+        before.state,
+        DeliveryState::Applied | DeliveryState::Refused
+    ) {
+        return transaction(ctx, "receipt_outcome", || {
+            let Some(row) = find()? else {
+                return Ok(ReceiptOutcome::OutcomeUnavailable);
+            };
+            let outcome = current_receipt_outcome(ctx, &row, request.now)?;
+            remember(&row, outcome)
+        });
+    }
+    let paths: Vec<String> = match request.session_path.as_deref() {
+        Some(path) => vec![path.to_owned()],
+        None => find_disk_sessions(
+            &Path::new(&ctx.config.agent_dir).join("sessions"),
+            &before.target_durable_id,
+            true,
+            &[],
+        )
+        .into_iter()
+        .filter(|session| session.durable_id == before.target_durable_id)
+        .map(|session| session.session_path)
+        .collect(),
+    };
+    let mut written = false;
+    if let [path] = paths.as_slice() {
+        match session_has_token(Some(path.as_str()), engine_key(&before)) {
+            Ok(found) => written = found,
+            Err(_) => return Ok(ReceiptOutcome::OutcomeUnavailable),
+        }
+    }
+    transaction(ctx, "receipt_outcome", || {
+        let Some(row) = find()? else {
+            return Ok(ReceiptOutcome::OutcomeUnavailable);
+        };
+        if matches!(row.state, DeliveryState::Applied | DeliveryState::Refused) {
+            let outcome = current_receipt_outcome(ctx, &row, request.now)?;
+            return remember(&row, outcome);
+        }
+        if row.state != before.state || claim_fingerprint(&row) != claim_fingerprint(&before) {
+            return Ok(ReceiptOutcome::OutcomeUnavailable);
+        }
+        if written {
+            transition(ctx, &row, DeliveryState::Applied, request.now, None)?;
+            unlink_marker(ctx, &row.target_durable_id, &row.delivery_id);
+            return remember(&row, ReceiptOutcome::Applied);
+        }
+        let outcome = current_receipt_outcome(ctx, &row, request.now)?;
+        remember(&row, outcome)
     })
 }
 
@@ -1783,15 +2674,7 @@ pub fn is_referenced(ctx: &StoreContext, durable_id: &str) -> Result<bool, Store
     if open > 0 {
         return Ok(true);
     }
-    let bindings = ctx
-        .one(
-            "SELECT COUNT(*) AS n FROM bindings WHERE session_durable_id = ? AND status = 'active'",
-            &[v_str(durable_id)],
-        )?
-        .as_ref()
-        .map(|row| row_i64(row, "n"))
-        .unwrap_or(0);
-    Ok(bindings > 0 || !marker_names(ctx, durable_id).is_empty())
+    Ok(!marker_names(ctx, durable_id).is_empty())
 }
 
 pub fn journal_mode(ctx: &StoreContext) -> Result<String, StoreError> {
@@ -1874,5 +2757,219 @@ mod tests {
         assert!(closes_cycle(&edges, "b", "a"));
         assert!(!closes_cycle(&edges, "a", "c"));
         assert!(!closes_cycle(&[], "a", "b"));
+    }
+
+    fn file_context(dir: &tempfile::TempDir) -> StoreContext {
+        let mut config = StoreContext::test_config();
+        config.agent_dir = dir.path().to_string_lossy().into_owned();
+        let path = crate::paths::gateway_database_path(dir.path());
+        let ctx = StoreContext::new(
+            open_connection(&path, config.busy_timeout_ms).expect("open the store"),
+            config,
+            StoreContext::test_identity(),
+        );
+        migrate(&ctx).expect("migrate");
+        ctx
+    }
+
+    /// Another process's connection to the same store, as a newer binary would hold it.
+    fn other_process(dir: &tempfile::TempDir) -> Connection {
+        open_connection(&crate::paths::gateway_database_path(dir.path()), 50)
+            .expect("second connection")
+    }
+
+    /// A newer binary's migration this one cannot read: it records no reader floor this binary meets (omo#14382).
+    fn migrate_past_this_binary(connection: &Connection) {
+        connection
+            .execute_batch(&format!(
+                "DELETE FROM gateway_meta WHERE key = 'reader_floor'; PRAGMA user_version = {}",
+                GATEWAY_MIGRATIONS.len() + 1
+            ))
+            .expect("a newer binary migrates the store");
+    }
+
+    fn user_version(ctx: &StoreContext) -> Result<i64, StoreError> {
+        Ok(ctx
+            .one("SELECT user_version FROM pragma_user_version()", &[])?
+            .map(|row| row_i64(&row, "user_version"))
+            .unwrap_or(0))
+    }
+
+    #[test]
+    fn a_write_lock_on_a_store_another_binary_migrated_is_refused_and_released() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = file_context(&dir);
+        migrate_past_this_binary(&other_process(&dir));
+        let error = begin_immediate(&ctx, "test", false).expect_err("refused under the lock");
+        assert_eq!(error.code(), "gateway_schema_too_new");
+        assert!(
+            ctx.conn.is_autocommit(),
+            "the refused write lock is released"
+        );
+    }
+
+    #[test]
+    fn an_op_reads_inside_the_snapshot_its_schema_check_opened() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = file_context(&dir);
+        let other = other_process(&dir);
+        let seen = in_checked_snapshot(&ctx, || {
+            migrate_past_this_binary(&other);
+            user_version(&ctx)
+        })
+        .expect("the op runs on the store it checked");
+        assert_eq!(seen, GATEWAY_MIGRATIONS.len() as i64);
+        assert!(ctx.conn.is_autocommit(), "the snapshot ends with its op");
+        let error = in_checked_snapshot(&ctx, || user_version(&ctx))
+            .expect_err("the next op meets the newer store");
+        assert_eq!(error.code(), "gateway_schema_too_new");
+        assert!(
+            ctx.conn.is_autocommit(),
+            "a refused op leaves no snapshot open"
+        );
+    }
+
+    struct AccountFacts {
+        home: String,
+    }
+
+    impl PlatformFacts for AccountFacts {
+        fn platform(&self) -> maho_omo_agent_home::Platform {
+            maho_omo_agent_home::Platform::Linux
+        }
+        fn uid(&self) -> Option<u32> {
+            Some(1000)
+        }
+        fn env(&self, _name: &str) -> Option<String> {
+            None
+        }
+        fn read_file(&self, _path: &str) -> Option<String> {
+            Some(format!("me:x:1000:1000::{}:/bin/sh\n", self.home))
+        }
+        fn is_file(&self, _path: &str) -> bool {
+            false
+        }
+        fn run(&self, _command: &str, _args: &[&str]) -> Option<String> {
+            None
+        }
+    }
+
+    struct Account {
+        _dir: tempfile::TempDir,
+        home: std::path::PathBuf,
+        facts: AccountFacts,
+        source_build: BTreeMap<String, String>,
+    }
+
+    fn account() -> Account {
+        let dir = tempfile::tempdir().expect("account home");
+        let home = std::fs::canonicalize(dir.path()).expect("canonical home");
+        let payload = home.join("payload");
+        std::fs::create_dir_all(&payload).expect("payload dir");
+        std::fs::write(
+            payload.join("package.json"),
+            r#"{"version":"0.0.0","omoBuild":{"command":"omob"}}"#,
+        )
+        .expect("dev build manifest");
+        let source_build = BTreeMap::from([(
+            "OMO_PACKAGE_DIR".to_owned(),
+            payload.to_string_lossy().into_owned(),
+        )]);
+        let facts = AccountFacts {
+            home: home.to_string_lossy().into_owned(),
+        };
+        Account {
+            _dir: dir,
+            home,
+            facts,
+            source_build,
+        }
+    }
+
+    fn unmigrated_context(agent_dir: &Path) -> StoreContext {
+        let mut config = StoreContext::test_config();
+        config.agent_dir = agent_dir.to_string_lossy().into_owned();
+        let path = crate::paths::gateway_database_path(agent_dir);
+        StoreContext::new(
+            open_connection(&path, config.busy_timeout_ms).expect("open the store"),
+            config,
+            StoreContext::test_identity(),
+        )
+    }
+
+    #[test]
+    fn a_source_build_refuses_to_migrate_the_shared_agent_dirs_store() {
+        let account = account();
+        let ctx = unmigrated_context(&account.home.join(".omo").join("agent"));
+        let error = migrate_guarded(&ctx, &account.source_build, &account.facts)
+            .expect_err("a source build must not migrate the shared store");
+        assert_eq!(error.code(), "gateway_migration_failed");
+        assert_eq!(user_version(&ctx).expect("user_version"), 0);
+    }
+
+    #[test]
+    fn a_release_build_migrates_the_shared_agent_dirs_store() {
+        let account = account();
+        let ctx = unmigrated_context(&account.home.join(".omo").join("agent"));
+        migrate_guarded(&ctx, &BTreeMap::new(), &account.facts).expect("release migrates");
+        assert_eq!(
+            user_version(&ctx).expect("user_version"),
+            GATEWAY_MIGRATIONS.len() as i64
+        );
+    }
+
+    #[test]
+    fn a_source_build_migrates_an_isolated_agent_dirs_store() {
+        let account = account();
+        let ctx = unmigrated_context(&account.home.join("isolated-agent"));
+        migrate_guarded(&ctx, &account.source_build, &account.facts)
+            .expect("an isolated store may be migrated");
+        assert_eq!(
+            user_version(&ctx).expect("user_version"),
+            GATEWAY_MIGRATIONS.len() as i64
+        );
+    }
+
+    #[test]
+    fn a_source_build_opens_a_shared_store_that_is_already_current() {
+        let account = account();
+        let ctx = unmigrated_context(&account.home.join(".omo").join("agent"));
+        migrate_guarded(&ctx, &BTreeMap::new(), &account.facts).expect("release migrates");
+        migrate_guarded(&ctx, &account.source_build, &account.facts)
+            .expect("a current store needs no migration");
+    }
+
+    #[test]
+    fn a_source_build_with_unreadable_account_homes_treats_every_store_as_shared() {
+        let account = account();
+        let ctx = unmigrated_context(&account.home.join("isolated-agent"));
+        let blank = AccountFacts {
+            home: String::new(),
+        };
+        let error = migrate_guarded(&ctx, &account.source_build, &blank)
+            .expect_err("a store that cannot be proven isolated is shared");
+        assert_eq!(error.code(), "gateway_migration_failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_build_refuses_an_isolated_dir_whose_database_links_to_the_shared_one() {
+        let account = account();
+        let shared = account.home.join(".omo").join("agent");
+        let shared_database = crate::paths::gateway_database_path(&shared);
+        drop(open_connection(&shared_database, 50).expect("shared database"));
+        let isolated = account.home.join("isolated-agent");
+        std::fs::create_dir_all(crate::paths::gateway_root_directory(&isolated))
+            .expect("isolated gateway dir");
+        std::os::unix::fs::symlink(
+            &shared_database,
+            crate::paths::gateway_database_path(&isolated),
+        )
+        .expect("link the database");
+        let ctx = unmigrated_context(&isolated);
+        let error = migrate_guarded(&ctx, &account.source_build, &account.facts)
+            .expect_err("the linked database is the shared one");
+        assert_eq!(error.code(), "gateway_migration_failed");
+        assert_eq!(user_version(&ctx).expect("user_version"), 0);
     }
 }

@@ -41,6 +41,38 @@
       },
       "additionalProperties": false
     },
+    "operator_alerts": {
+      "type": "object",
+      "properties": {
+        "error_streak": {
+          "type": "object",
+          "properties": {
+            "threshold": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991.0
+            },
+            "realert_minutes": {
+              "type": "number",
+              "minimum": 0
+            },
+            "threads": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "webhook_url_env": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "side_panel": {
       "type": "object",
       "properties": {
@@ -1203,21 +1235,21 @@
               "type": "integer",
               "exclusiveMinimum": 0,
               "default": 262144
-            },
-            "completion_transport_limit": {
-              "type": "integer",
-              "minimum": 1000,
-              "maximum": 64000,
-              "default": 8000
-            },
-            "completion_batch_limit": {
-              "type": "integer",
-              "exclusiveMinimum": 0,
-              "default": 24000
             }
           },
           "required": [],
           "additionalProperties": false
+        },
+        "completion_transport_limit": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 64000,
+          "default": 8000
+        },
+        "completion_batch_limit": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 24000
         }
       },
       "required": [],
@@ -2468,11 +2500,51 @@
         "type": "string"
       }
     },
+    "keyword_detector": {
+      "type": "object",
+      "properties": {
+        "enabled_expansions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "ultrawork",
+              "team",
+              "hyperplan",
+              "hyperplan-ultrawork"
+            ]
+          }
+        },
+        "disabled_keywords": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "ultrawork",
+              "team",
+              "hyperplan",
+              "hyperplan-ultrawork"
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "exclude_models": {
       "type": "array",
       "items": {
         "type": "string"
       }
+    },
+    "model_policy": {
+      "type": "object",
+      "properties": {
+        "block_fable": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
     },
     "[opencode]": {
       "type": "object",
@@ -2517,6 +2589,38 @@
           },
           "additionalProperties": false
         },
+        "operator_alerts": {
+          "type": "object",
+          "properties": {
+            "error_streak": {
+              "type": "object",
+              "properties": {
+                "threshold": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991.0
+                },
+                "realert_minutes": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "threads": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "webhook_url_env": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
         "side_panel": {
           "type": "object",
           "properties": {
@@ -3591,6 +3695,15 @@
                 }
               },
               "additionalProperties": false
+            },
+            "completion_transport_limit": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 64000
+            },
+            "completion_batch_limit": {
+              "type": "integer",
+              "exclusiveMinimum": 0
             }
           },
           "additionalProperties": false
@@ -4669,11 +4782,51 @@
             "type": "string"
           }
         },
+        "keyword_detector": {
+          "type": "object",
+          "properties": {
+            "enabled_expansions": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "ultrawork",
+                  "team",
+                  "hyperplan",
+                  "hyperplan-ultrawork"
+                ]
+              }
+            },
+            "disabled_keywords": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "ultrawork",
+                  "team",
+                  "hyperplan",
+                  "hyperplan-ultrawork"
+                ]
+              }
+            }
+          },
+          "additionalProperties": false
+        },
         "exclude_models": {
           "type": "array",
           "items": {
             "type": "string"
           }
+        },
+        "model_policy": {
+          "type": "object",
+          "properties": {
+            "block_fable": {
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
         }
       },
       "additionalProperties": false
@@ -4717,6 +4870,38 @@
           },
           "additionalProperties": false
         },
+        "operator_alerts": {
+          "type": "object",
+          "properties": {
+            "error_streak": {
+              "type": "object",
+              "properties": {
+                "threshold": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991.0
+                },
+                "realert_minutes": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "threads": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "webhook_url_env": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
         "side_panel": {
           "type": "object",
           "properties": {
@@ -5791,6 +5976,15 @@
                 }
               },
               "additionalProperties": false
+            },
+            "completion_transport_limit": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 64000
+            },
+            "completion_batch_limit": {
+              "type": "integer",
+              "exclusiveMinimum": 0
             }
           },
           "additionalProperties": false
@@ -6869,11 +7063,51 @@
             "type": "string"
           }
         },
+        "keyword_detector": {
+          "type": "object",
+          "properties": {
+            "enabled_expansions": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "ultrawork",
+                  "team",
+                  "hyperplan",
+                  "hyperplan-ultrawork"
+                ]
+              }
+            },
+            "disabled_keywords": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "ultrawork",
+                  "team",
+                  "hyperplan",
+                  "hyperplan-ultrawork"
+                ]
+              }
+            }
+          },
+          "additionalProperties": false
+        },
         "exclude_models": {
           "type": "array",
           "items": {
             "type": "string"
           }
+        },
+        "model_policy": {
+          "type": "object",
+          "properties": {
+            "block_fable": {
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
         }
       },
       "additionalProperties": false
@@ -6917,6 +7151,38 @@
           },
           "additionalProperties": false
         },
+        "operator_alerts": {
+          "type": "object",
+          "properties": {
+            "error_streak": {
+              "type": "object",
+              "properties": {
+                "threshold": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991.0
+                },
+                "realert_minutes": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "threads": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "webhook_url_env": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
         "side_panel": {
           "type": "object",
           "properties": {
@@ -7991,6 +8257,15 @@
                 }
               },
               "additionalProperties": false
+            },
+            "completion_transport_limit": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 64000
+            },
+            "completion_batch_limit": {
+              "type": "integer",
+              "exclusiveMinimum": 0
             }
           },
           "additionalProperties": false
@@ -9069,11 +9344,51 @@
             "type": "string"
           }
         },
+        "keyword_detector": {
+          "type": "object",
+          "properties": {
+            "enabled_expansions": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "ultrawork",
+                  "team",
+                  "hyperplan",
+                  "hyperplan-ultrawork"
+                ]
+              }
+            },
+            "disabled_keywords": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "ultrawork",
+                  "team",
+                  "hyperplan",
+                  "hyperplan-ultrawork"
+                ]
+              }
+            }
+          },
+          "additionalProperties": false
+        },
         "exclude_models": {
           "type": "array",
           "items": {
             "type": "string"
           }
+        },
+        "model_policy": {
+          "type": "object",
+          "properties": {
+            "block_fable": {
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
         }
       },
       "additionalProperties": false
@@ -9115,6 +9430,38 @@
                   ],
                   "additionalProperties": false
                 }
+              }
+            },
+            "additionalProperties": false
+          },
+          "operator_alerts": {
+            "type": "object",
+            "properties": {
+              "error_streak": {
+                "type": "object",
+                "properties": {
+                  "threshold": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991.0
+                  },
+                  "realert_minutes": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "threads": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "webhook_url_env": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                  }
+                },
+                "additionalProperties": false
               }
             },
             "additionalProperties": false
@@ -10193,6 +10540,15 @@
                   }
                 },
                 "additionalProperties": false
+              },
+              "completion_transport_limit": {
+                "type": "integer",
+                "minimum": 1000,
+                "maximum": 64000
+              },
+              "completion_batch_limit": {
+                "type": "integer",
+                "exclusiveMinimum": 0
               }
             },
             "additionalProperties": false
@@ -11271,11 +11627,51 @@
               "type": "string"
             }
           },
+          "keyword_detector": {
+            "type": "object",
+            "properties": {
+              "enabled_expansions": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "ultrawork",
+                    "team",
+                    "hyperplan",
+                    "hyperplan-ultrawork"
+                  ]
+                }
+              },
+              "disabled_keywords": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "ultrawork",
+                    "team",
+                    "hyperplan",
+                    "hyperplan-ultrawork"
+                  ]
+                }
+              }
+            },
+            "additionalProperties": false
+          },
           "exclude_models": {
             "type": "array",
             "items": {
               "type": "string"
             }
+          },
+          "model_policy": {
+            "type": "object",
+            "properties": {
+              "block_fable": {
+                "type": "boolean"
+              }
+            },
+            "required": [],
+            "additionalProperties": false
           },
           "[opencode]": {
             "type": "object",
@@ -11320,6 +11716,38 @@
                 },
                 "additionalProperties": false
               },
+              "operator_alerts": {
+                "type": "object",
+                "properties": {
+                  "error_streak": {
+                    "type": "object",
+                    "properties": {
+                      "threshold": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991.0
+                      },
+                      "realert_minutes": {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      "threads": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      },
+                      "webhook_url_env": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              },
               "side_panel": {
                 "type": "object",
                 "properties": {
@@ -12394,6 +12822,15 @@
                       }
                     },
                     "additionalProperties": false
+                  },
+                  "completion_transport_limit": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 64000
+                  },
+                  "completion_batch_limit": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
                   }
                 },
                 "additionalProperties": false
@@ -13472,11 +13909,51 @@
                   "type": "string"
                 }
               },
+              "keyword_detector": {
+                "type": "object",
+                "properties": {
+                  "enabled_expansions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "ultrawork",
+                        "team",
+                        "hyperplan",
+                        "hyperplan-ultrawork"
+                      ]
+                    }
+                  },
+                  "disabled_keywords": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "ultrawork",
+                        "team",
+                        "hyperplan",
+                        "hyperplan-ultrawork"
+                      ]
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
               "exclude_models": {
                 "type": "array",
                 "items": {
                   "type": "string"
                 }
+              },
+              "model_policy": {
+                "type": "object",
+                "properties": {
+                  "block_fable": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
               }
             },
             "additionalProperties": false
@@ -13520,6 +13997,38 @@
                 },
                 "additionalProperties": false
               },
+              "operator_alerts": {
+                "type": "object",
+                "properties": {
+                  "error_streak": {
+                    "type": "object",
+                    "properties": {
+                      "threshold": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991.0
+                      },
+                      "realert_minutes": {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      "threads": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      },
+                      "webhook_url_env": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              },
               "side_panel": {
                 "type": "object",
                 "properties": {
@@ -14594,6 +15103,15 @@
                       }
                     },
                     "additionalProperties": false
+                  },
+                  "completion_transport_limit": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 64000
+                  },
+                  "completion_batch_limit": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
                   }
                 },
                 "additionalProperties": false
@@ -15672,11 +16190,51 @@
                   "type": "string"
                 }
               },
+              "keyword_detector": {
+                "type": "object",
+                "properties": {
+                  "enabled_expansions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "ultrawork",
+                        "team",
+                        "hyperplan",
+                        "hyperplan-ultrawork"
+                      ]
+                    }
+                  },
+                  "disabled_keywords": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "ultrawork",
+                        "team",
+                        "hyperplan",
+                        "hyperplan-ultrawork"
+                      ]
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
               "exclude_models": {
                 "type": "array",
                 "items": {
                   "type": "string"
                 }
+              },
+              "model_policy": {
+                "type": "object",
+                "properties": {
+                  "block_fable": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
               }
             },
             "additionalProperties": false
@@ -15720,6 +16278,38 @@
                 },
                 "additionalProperties": false
               },
+              "operator_alerts": {
+                "type": "object",
+                "properties": {
+                  "error_streak": {
+                    "type": "object",
+                    "properties": {
+                      "threshold": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991.0
+                      },
+                      "realert_minutes": {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      "threads": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      },
+                      "webhook_url_env": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              },
               "side_panel": {
                 "type": "object",
                 "properties": {
@@ -16794,6 +17384,15 @@
                       }
                     },
                     "additionalProperties": false
+                  },
+                  "completion_transport_limit": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 64000
+                  },
+                  "completion_batch_limit": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
                   }
                 },
                 "additionalProperties": false
@@ -17872,11 +18471,51 @@
                   "type": "string"
                 }
               },
+              "keyword_detector": {
+                "type": "object",
+                "properties": {
+                  "enabled_expansions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "ultrawork",
+                        "team",
+                        "hyperplan",
+                        "hyperplan-ultrawork"
+                      ]
+                    }
+                  },
+                  "disabled_keywords": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "ultrawork",
+                        "team",
+                        "hyperplan",
+                        "hyperplan-ultrawork"
+                      ]
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
               "exclude_models": {
                 "type": "array",
                 "items": {
                   "type": "string"
                 }
+              },
+              "model_policy": {
+                "type": "object",
+                "properties": {
+                  "block_fable": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
               }
             },
             "additionalProperties": false

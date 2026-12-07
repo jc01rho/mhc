@@ -689,7 +689,8 @@ pub fn deep_merge_settings(base: &Settings, overrides: &Settings) -> Settings {
 }
 
 /// senpi `ASK_USER_DEFAULT_TIMEOUT_MINUTES` / `ASK_USER_MIN_TIMEOUT_MINUTES` / `ASK_USER_MAX_TIMEOUT_MINUTES`.
-pub const ASK_USER_DEFAULT_TIMEOUT_MINUTES: f64 = 30.0;
+// owner, 2026-12-07: "30분씩 기다리지말고 10분으로" - the ask-user question wait default is 10 minutes now.
+pub const ASK_USER_DEFAULT_TIMEOUT_MINUTES: f64 = 10.0;
 pub const ASK_USER_MIN_TIMEOUT_MINUTES: f64 = 1.0;
 pub const ASK_USER_MAX_TIMEOUT_MINUTES: f64 = 120.0;
 
@@ -926,18 +927,23 @@ impl SettingsManager {
         self.trust_epoch
     }
 
-    /// senpi `getTodoFirstTurnPlan`: `remind` and `off` are honored; anything else is `force`.
-    pub fn get_todo_first_turn_plan(&self) -> &'static str {
+    /// senpi `getTodoFirstTurnPlan`: the user's `todo.firstTurnPlan`, else `fallback`.
+    pub fn get_todo_first_turn_plan_with_fallback(&self, fallback: &'static str) -> &'static str {
         match self
             .settings
             .get("todo")
             .and_then(|todo| todo.get("firstTurnPlan"))
             .and_then(Value::as_str)
         {
+            Some("force") => "force",
             Some("remind") => "remind",
             Some("off") => "off",
-            _ => "force",
+            _ => fallback,
         }
+    }
+
+    pub fn get_todo_first_turn_plan(&self) -> &'static str {
+        self.get_todo_first_turn_plan_with_fallback("force")
     }
 
     /// senpi `getAskUserSettings`.
@@ -3526,7 +3532,7 @@ mod tests {
             SettingsManager::in_memory(Settings::new(), false).get_ask_user_settings(),
             AskUserSettings {
                 enabled: true,
-                timeout_minutes: 30.0,
+                timeout_minutes: 10.0,
                 bell: true
             }
         );

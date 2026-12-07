@@ -47,7 +47,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct TerminalInputReceipt {
     /// What was sent: a retry with the same id and different content is a conflict, as on a host.
     pub fingerprint: String,
-    /// `started` or `queued`.
+    /// `started`, `queued`, or `held`.
     pub disposition: &'static str,
     /// `{clientMessageId, durableSessionId, disposition}`.
     pub admission: Value,
@@ -85,6 +85,7 @@ impl TerminalStatusSource {
             kind: "interactive",
             cwd: session.with_session_manager(|manager| manager.cwd().to_owned()),
             attachments: i64::try_from(attachments).unwrap_or(i64::MAX),
+            last_activity_at: None,
             durable_session_id: Some(session.session_id()),
             session_path: session.session_file(),
             name: session.session_name(),

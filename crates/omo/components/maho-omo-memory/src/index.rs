@@ -34,6 +34,9 @@ pub struct MemoryComponent {
     options: MemoryComponentOptions,
     sync_runner: Mutex<Option<Arc<dyn crate::sync_runner::SyncRunner>>>,
     pub sessions: Mutex<BTreeMap<String, MemorySessionState>>,
+    /// The session this component last started (upstream `activeSession.current`); cleared when it
+    /// shuts down. The filesystem policy resolves its bound identity through it on every call.
+    active_session: Mutex<Option<String>>,
     pub supervisor: MemoryModuleSupervisor,
 }
 pub type MemoryHookFuture<'a> =
@@ -69,8 +72,24 @@ impl MemoryComponent {
             sync_runner: Mutex::new(options.sync_runner.clone()),
             options,
             sessions: Mutex::new(BTreeMap::new()),
+            active_session: Mutex::new(None),
             supervisor: Default::default(),
         })
+    }
+    /// The identity the active session is bound to right now; `None` before it binds, after it shut
+    /// down, and for a resume-conflict or memory-disabled session (none of which bind).
+    pub fn bound_context(&self) -> Option<MemoryIdentityContext> {
+        let active = self
+            .active_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&active)?
+            .context
+            .clone()
     }
     pub(crate) fn settings(&self) -> Result<serde_json::Value, String> {
         let config = (self.options.load_config)()?;
@@ -108,6 +127,9 @@ impl MemoryComponent {
         hooks: MemoryComponentHooks,
         register_static: impl FnOnce(&mut ExtensionApi),
     ) -> Result<bool, String> {
+        if let Some(root) = crate::reflection_fork_guard::fork_root(&self.options.env) {
+            crate::reflection_fork_guard::register_reflection_fork_guard(api, root);
+        }
         let boot = self.settings()?;
         if !self.enabled(&boot) {
             return Ok(false);
@@ -189,6 +211,16 @@ impl MemoryComponent {
             sweep_now,
             7 * 24 * 60 * 60 * 1000,
         );
+        // Pin omo#15257: registered once at load, because the host composes the policies its file
+        // tools enforce before session_start. It reads the active session's binding on every call
+        // and denies both memory areas under the memory root while nothing is bound.
+        let this = self.clone();
+        crate::policy_guard::register_memory_filesystem_policy(
+            Some(&mut *api),
+            Arc::new(move || this.bound_context()),
+            &sweep_root,
+        )
+        .map_err(|error| format!("memory filesystem policy registration failed: {error}"))?;
         register_static(api);
         let this = self.clone();
         let subscription = Arc::new(Mutex::new(Some(api.events.on(
@@ -236,6 +268,8 @@ impl MemoryComponent {
                 let mut sessions=this.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(previous)=sessions.get_mut(id){this.release(previous);}
                 sessions.insert(id.into(),MemorySessionState{enabled,context:None,memory_status_attempted:false,restart_notified:false,sync_repo:None,ui:Some(context.ui.clone())});
+                // The policy now judges by this session: unbound (memory denied) until it binds below.
+                *this.active_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(id.into());
                 if !enabled{return Ok(None);}
                 let session_cwd=context.cwd.clone();
                 let identity=if memory_core::identity::is_auto_agent_value(settings["agent"].as_str()) { memory_core::identity::resolve_auto_identity(&session_cwd,&this.options.env,if settings["auto_identity"]=="git" { memory_core::identity::AutoIdentityMode::Git } else { memory_core::identity::AutoIdentityMode::Path }) } else { memory_core::identity::resolve::resolve_memory_identity(settings["agent"].as_str(),&session_cwd,&this.options.env) }.map_err(|error|error.to_string())?;
@@ -312,6 +346,15 @@ impl MemoryComponent {
                             this.release(&mut state);
                             pending
                         });
+                    {
+                        let mut active = this
+                            .active_session
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if active.as_deref() == Some(context.session_manager.session_id()) {
+                            *active = None;
+                        }
+                    }
                     if let Some(pending) = sync_release {
                         let _ = pending.await;
                     }
@@ -348,6 +391,50 @@ mod tests {
                 "true".into()
             )])));
         }
+    }
+    #[test]
+    fn bound_context_follows_the_active_session_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let component = MemoryComponent::new(MemoryComponentOptions {
+            env: Default::default(),
+            cwd: "/project".into(),
+            now: Arc::new(|| 0.0),
+            disabled: Arc::new(|| false),
+            sync_runner: None,
+            load_config: Arc::new(|| Ok(serde_json::json!({}))),
+        });
+        let state = |context| MemorySessionState {
+            enabled: true,
+            context,
+            memory_status_attempted: false,
+            restart_notified: false,
+            sync_repo: None,
+            ui: None,
+        };
+        let identity = MemoryIdentityContext::new(
+            "own".into(),
+            memory_core::identity::layout::build_identity_paths(root.path(), "own"),
+            crate::binding::create_memory_binding("own", "repo", 0.0),
+        );
+        component
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("bound".into(), state(Some(identity.clone())));
+        component
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("conflict".into(), state(None));
+        // No session started yet: unbound even though the map holds a binding.
+        assert!(component.bound_context().is_none());
+        *component.active_session.lock().unwrap() = Some("conflict".into());
+        assert!(component.bound_context().is_none());
+        *component.active_session.lock().unwrap() = Some("bound".into());
+        assert_eq!(
+            component.bound_context().map(|context| context.identity),
+            Some(identity.identity)
+        );
     }
     #[test]
     fn disabled_boot_loads_once_without_registering() {

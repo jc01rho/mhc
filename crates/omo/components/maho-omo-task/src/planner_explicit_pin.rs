@@ -8,9 +8,10 @@
 
 use senpi_task::{
     host::SenpiModelRegistry,
-    model_exclusion::excluded_model_pattern,
+    model_exclusion::{blocked_model_refusal, excluded_model_pattern},
     state::{ResolvedModelRecord, ResolvedModelSource},
 };
+use serde_json::Value;
 
 /// `NO_REGISTRY_MESSAGE`: the one wording every fail-closed path shares.
 pub const NO_REGISTRY_MESSAGE: &str =
@@ -66,34 +67,11 @@ pub struct PinDecorators {
 
 /// `splitModelDecorators`: the base id plus its `:thinking-level` and `:service-tier` suffixes.
 pub fn split_model_decorators(pin: &str) -> PinDecorators {
-    let mut base = pin.trim().to_string();
-    let mut thinking_level = None;
-    let mut service_tier = None;
-    // The suffixes are `:level` and `:tier`, in that order, and neither may contain a further colon.
-    while let Some((head, tail)) = base.rsplit_once(':') {
-        if tail.is_empty() || head.is_empty() || tail.contains('/') {
-            break;
-        }
-        let tail_lower = tail.to_ascii_lowercase();
-        if matches!(tail_lower.as_str(), "priority" | "standard" | "flex") {
-            if service_tier.is_none() {
-                service_tier = Some(tail.to_string());
-                base = head.to_string();
-                continue;
-            }
-            break;
-        }
-        if thinking_level.is_none() {
-            thinking_level = Some(tail.to_string());
-            base = head.to_string();
-            continue;
-        }
-        break;
-    }
+    let decorators = senpi_task::senpi::split_model_decorators(pin.trim(), false);
     PinDecorators {
-        base,
-        thinking_level,
-        service_tier,
+        base: decorators.base,
+        thinking_level: decorators.thinking_level,
+        service_tier: decorators.service_tier,
     }
 }
 
@@ -147,6 +125,28 @@ pub fn resolve_explicit_pin(
             "The task model pin \"{pin}\" resolves to {canonical}, which exclude_models in omo.json keeps out (\"{pattern}\")."
         ),
     })
+}
+
+/// [`resolve_explicit_pin`] under the omo config's Fable execution gate: a pin the gate blocks is
+/// refused with the setting named, exactly like an excluded pin.
+pub fn resolve_gated_explicit_pin(
+    pin: &str,
+    registry: Option<&dyn SenpiModelRegistry>,
+    resolve_default_route: Option<&ResolveDefaultRoute>,
+    exclude_models: Option<&[String]>,
+    config: &Value,
+) -> ExplicitPinResolution {
+    let resolution = resolve_explicit_pin(pin, registry, resolve_default_route, exclude_models);
+    let ExplicitPinResolution::Resolved { canonical, .. } = &resolution else {
+        return resolution;
+    };
+    match blocked_model_refusal(canonical, config) {
+        Some(message) => ExplicitPinResolution::Error(ExplicitPinError {
+            code: ExplicitPinCode::ModelUnavailable,
+            message,
+        }),
+        None => resolution,
+    }
 }
 
 fn resolve_live_pin(
@@ -248,6 +248,47 @@ mod tests {
     }
 
     #[test]
+    fn a_fable_pin_is_refused_while_the_execution_gate_is_on_and_resolves_once_it_is_off() {
+        let registry = Registry {
+            models: ["anthropic/claude-fable-5-2"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        };
+        match resolve_gated_explicit_pin(
+            "anthropic/claude-fable-5-2",
+            Some(&registry),
+            None,
+            None,
+            &json!({}),
+        ) {
+            ExplicitPinResolution::Error(error) => {
+                assert_eq!(error.code, ExplicitPinCode::ModelUnavailable);
+                assert!(
+                    error.message.contains("model_policy.block_fable"),
+                    "{}",
+                    error.message
+                );
+            }
+            ExplicitPinResolution::Resolved { .. } => {
+                panic!("a Fable pin must be refused while the gate is on")
+            }
+        }
+        match resolve_gated_explicit_pin(
+            "anthropic/claude-fable-5-2",
+            Some(&registry),
+            None,
+            None,
+            &json!({ "model_policy": { "block_fable": false } }),
+        ) {
+            ExplicitPinResolution::Resolved { canonical, .. } => {
+                assert_eq!(canonical, "anthropic/claude-fable-5-2");
+            }
+            ExplicitPinResolution::Error(error) => panic!("unexpected refusal: {}", error.message),
+        }
+    }
+
+    #[test]
     fn an_excluded_pin_is_a_typed_refusal_naming_the_pattern() {
         let patterns = vec!["openai/gpt-5*".to_string()];
         match resolve_explicit_pin("openai/gpt-5", Some(&registry()), None, Some(&patterns)) {
@@ -317,6 +358,27 @@ mod tests {
                 assert_eq!(error.code, ExplicitPinCode::InvalidTarget)
             }
             ExplicitPinResolution::Resolved { .. } => panic!("a tier suffix is refused"),
+        }
+    }
+
+    #[test]
+    fn a_colon_model_id_is_never_mistaken_for_a_thinking_level() {
+        let registry = Registry {
+            models: ["openrouter/model:exacto"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        };
+        match resolve_explicit_pin("openrouter/model:exacto:high", Some(&registry), None, None) {
+            ExplicitPinResolution::Resolved {
+                canonical,
+                thinking_level,
+                ..
+            } => {
+                assert_eq!(canonical, "openrouter/model:exacto");
+                assert_eq!(thinking_level.as_deref(), Some("high"));
+            }
+            ExplicitPinResolution::Error(error) => panic!("unexpected refusal: {}", error.message),
         }
     }
 }

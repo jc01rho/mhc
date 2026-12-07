@@ -23,10 +23,11 @@
 //! (d) STAMPS: `last_injection`/`last_batch` go back to their pre-wake values only while they still
 //!     hold what this wake wrote. A wake that wrote ABSENCE restores nothing, or a fingerprint that a
 //!     `resume` deliberately cleared would be resurrected.
-//! (e) STREAK: `consecutive_wakes`/`last_wake` rewind only if no activity was noted since the wake.
+//! (e) STREAK: the session-wide wake streak rewinds only if no activity was noted since the wake.
 use crate::monitor_overflow::{MonitorOverflow, OverflowBook};
 use crate::monitor_registry::MonitorEvent;
 use crate::monitor_wake_pacing::WakePacer;
+use crate::monitor_wake_streak::WakeStreak;
 use std::collections::BTreeMap;
 
 /// Events one wake removed for one monitor, with the index of that monitor's first event in the
@@ -56,8 +57,7 @@ pub(crate) struct WakeUndo {
     /// (d) Each monitor's `last_batch` before the wake, and what the wake wrote (`None`: removed).
     pub(crate) last_batch: Vec<(String, Option<String>, Option<String>)>,
     /// (e) The streak before the wake.
-    pub(crate) consecutive_wakes: usize,
-    pub(crate) last_wake: Option<f64>,
+    pub(crate) streak: WakeStreak,
     /// (e) The queue's activity stamp when the wake was taken.
     pub(crate) activity: u64,
 }
@@ -69,8 +69,7 @@ pub(crate) struct WakeUndoTarget<'a> {
     pub(crate) pacer: &'a mut WakePacer,
     pub(crate) last_injection: &'a mut BTreeMap<String, f64>,
     pub(crate) last_batch: &'a mut BTreeMap<String, String>,
-    pub(crate) consecutive_wakes: &'a mut usize,
-    pub(crate) last_wake: &'a mut Option<f64>,
+    pub(crate) streak: &'a mut WakeStreak,
     pub(crate) activity: u64,
 }
 
@@ -176,8 +175,7 @@ impl WakeUndo {
         }
         // (e)
         if target.activity == self.activity {
-            *target.consecutive_wakes = self.consecutive_wakes;
-            *target.last_wake = self.last_wake;
+            *target.streak = self.streak;
         }
     }
 }

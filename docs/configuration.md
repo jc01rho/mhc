@@ -28,6 +28,44 @@ whether every category resolves to an available model.
 If you keep a separate agent directory (for example `MAHO_CODING_AGENT_DIR=~/.maho/agent`),
 `mhc import-omo` copies settings, models, keybindings, auth and sessions over from `~/.omo/agent`.
 
+## MCP servers declared by a skill
+
+In a skill's `mcp.json` sidecar or `SKILL.md` frontmatter, `timeout` sets the deadline
+for each MCP request, in milliseconds. Use a positive number no greater than
+`2147483647`; an invalid value leaves the default in effect. If the declaration also
+sets the native `requestTimeoutMs`, that setting takes precedence in the built-in MCP service.
+The request deadline does not extend the connection deadline.
+
+Use `type: "sse"` for a legacy server that advertises a message endpoint on a GET
+event stream. The client posts messages to that same-origin endpoint and reads replies
+from the stream. For Streamable HTTP servers, use `type: "http"` or just `url`.
+These skill settings do not grant access to environment variables or credentials.
+
+## Ultrawork keyword activation
+
+In either native build profile, add this to your user or project `omo.jsonc` to stop `ulw`,
+`ultrawork`, and their mass aliases from activating ultrawork automatically:
+
+```jsonc
+{
+  "keyword_detector": {
+    "disabled_keywords": ["ultrawork"]
+  }
+}
+```
+
+- `disabled_keywords` is a denylist. It wins even if the same mode is in `enabled_expansions`.
+- `enabled_expansions` is an optional allowlist. Omit it to keep the default, or use `[]` to allow
+  no expansions. If set, it must include `ultrawork` for the keyword to activate the mode.
+- The shared lists also accept `team`, `hyperplan`, and `hyperplan-ultrawork`; those entries do
+  not activate separate modes in mhc.
+
+The settings may also appear under `"[native]"` and in a named profile. Later config layers
+replace each list they specify, not the entire `keyword_detector` object. The launch flag
+`--ultrawork-disabled` can still disable activation regardless of the lists; the OmO build
+also has `--omo-senpi-ultrawork-disabled`. These settings do not block ordinary prompt
+delivery or explicit skill invocation.
+
 ## Session retention
 
 Sessions are kept forever by default. Set `sessionRetentionDays` in `settings.json` to a whole number
@@ -51,6 +89,37 @@ The following settings can be configured in `~/.omo/agent/settings.json` (or `.o
 | `providerRiskConsent` | object | `{}` | Map of provider IDs (or `<provider>:rotation`) to ISO timestamp strings recording user risk consent for first-party-impersonating providers or multi-account rotation. Recorded via `/login <provider>` interactively or `mhc auth consent <provider>`. |
 | `sessionRetentionDays` | integer | unset | Days to retain idle session transcripts before automatic pruning at startup (1 to 36500). Unset means keep forever. |
 | `enableInstallTelemetry` | boolean | `false` | Opt-in flag to enable install telemetry. When false (default), no install telemetry is sent. |
+
+## Claude Fable execution gate
+
+mhc ships the Claude Fable models the way upstream does: catalog rows, prompt presets, and the Fable
+rungs in the builtin category, agent and model-profile chains (the `architect` category defaults to
+Claude Fable 5.2 at `xhigh`). By default none of them runs. The gate is one omo.json(c) setting:
+
+```jsonc
+{
+  "model_policy": {
+    "block_fable": true // the default; set false to let Fable models run
+  }
+}
+```
+
+While it is on:
+
+- A routing chain (task categories, builtin agents, model profiles, round-robin `models`, and the
+  runtime retry chain) treats a Fable rung like a model whose provider has no login and moves to the
+  next rung. A chain made only of Fable rungs, such as the builtin `architect` category, is
+  unavailable until the gate is off or `categories.architect.model` names another model.
+- A direct selection is refused with a one-line message naming `model_policy.block_fable`: `/model`
+  and model cycling, a task `model` pin, a `model_profile` pin, and an omo.json `model` that points
+  at a Fable id.
+- A request that still reaches a Fable model (for example a session started with `--model` on one,
+  or a model whose `upstream_model_id` names a Fable id) fails before any provider is contacted, with
+  the same message.
+
+The setting follows the usual omo.json(c) layering (user, project, `[senpi]`, profile). mhc reads it
+when it loads the omo config at session start and on each live reload. The MIT build
+(`--no-default-features`) does not read `model_policy`; there the gate is always on.
 
 ## Environment variables
 

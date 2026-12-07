@@ -27,6 +27,7 @@ pub mod service;
 pub mod settings;
 pub mod storage;
 pub mod types;
+pub mod walk_entry_policy;
 pub mod wildcard;
 
 use maho_ext_api::{
@@ -42,6 +43,8 @@ struct SessionPolicy {
     registry: parsers::ParserRegistry,
     preset_bound: bool,
     initial_approved: usize,
+    /// The session's working directory: walked entries are also judged relative to it (senpi#7687).
+    cwd: std::path::PathBuf,
 }
 type PolicyState = Arc<Mutex<Option<SessionPolicy>>>;
 type PresetRetirement = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
@@ -199,6 +202,19 @@ impl Extension for PermissionSystem {
         api.register_flag("permission-preset",FlagType::String{default:None},Some("Set permission preset (guarded, full-access, workspace, accept-edits, auto, read-only, or ask)".into()));
         let state: PolicyState = Arc::new(Mutex::new(None));
         let counter = Arc::new(AtomicU64::new(0));
+        // senpi#7687: deny rules reach every entry grep, find, glob and ls walk; before session_start
+        // attaches the service, every walked entry is left out.
+        let walk_state = Arc::clone(&state);
+        api.register_filesystem_policy(walk_entry_policy::create_walk_entry_policy(Arc::new(
+            move |judge: &mut dyn FnMut(
+                &service::PermissionService,
+                Option<&std::path::Path>,
+            ) -> bool| {
+                lock_state(&walk_state)
+                    .as_ref()
+                    .map(|policy| judge(&policy.service, Some(policy.cwd.as_path())))
+            },
+        )));
         // senpi createDispatchAuthorizer: tools that dispatch a prepared operation re-check live permission at dispatch.
         let policy_state = Arc::clone(&state);
         let ask_state = Arc::clone(&state);
@@ -265,7 +281,7 @@ impl Extension for PermissionSystem {
                 let mut registry = parsers::create_builtin_parser_registry_in(&ctx.agent_dir);
                 let rt = runtime.clone();
                 registry.set_definition_resolver(Arc::new(move |name: &str| rt.live_tool_definition(name)));
-                *lock_state(&state)=Some(SessionPolicy{service:service::PermissionService::new(rules.clone(),approved,events::PermissionEventEmitter{bus}).with_store_paths(&ctx.agent_dir,&ctx.cwd),registry,preset_bound,initial_approved});
+                *lock_state(&state)=Some(SessionPolicy{service:service::PermissionService::new(rules.clone(),approved,events::PermissionEventEmitter{bus}).with_store_paths(&ctx.agent_dir,&ctx.cwd),registry,preset_bound,initial_approved,cwd:ctx.cwd.clone()});
                 let previous=retirement.lock().expect("dispatch retirement lock").replace(dispatch::register_dispatch_authorizer(&ctx.session_manager,authorizer));
                 if let Some(previous)=previous{previous.retire();}
                 Ok(EventResult::None)

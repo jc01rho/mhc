@@ -30,7 +30,7 @@ pub enum Endpoint {
 }
 
 /// Which list supplied `inputModalities`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ModalitySource {
     Gemini,
     Codex,
@@ -40,7 +40,7 @@ pub enum ModalitySource {
 ///
 /// Every enrichment field is nullable: CPA omits them for part of the catalog and a missing value
 /// must stay missing rather than become a guess.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CatalogModel {
     pub id: String,
     pub owned_by: Option<String>,

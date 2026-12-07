@@ -14,14 +14,18 @@ use super::adapter::BoxFuture;
 use super::contracts_state::ThreadState;
 use super::control::locate::{LocatedControl, ThreadCall, book_of, locate_control};
 use super::control::operations::{
-    archive_not_live, archive_on, close_not_live, close_thread, error_json, interrupt_thread,
-    not_live, set_model_on, set_thinking_level_on,
+    archive_not_live, archive_on, close_not_live, close_options, close_thread_with_options,
+    error_json, interrupt_thread, not_live, ok_json, set_model_on, set_thinking_level_on,
 };
 use super::control::port::{ControlError, ControlResult};
 use super::control::rename::rename_thread;
 use super::errors::thread_tool_failure;
-use super::read_ops::{list_threads, read_thread, scan_listed_sessions};
+use super::read_ops::{
+    ScannedSessions, list_threads, read_thread, scan_listed_sessions, with_backlog,
+};
 use super::reader::THREAD_READ_MAX_BYTES;
+use super::remote::cross_device::list_across;
+use super::remote::receipt::read_receipt;
 use super::store_ops::rfc3339;
 use super::tools::{ThreadTool, ThreadToolsOptions};
 
@@ -32,9 +36,17 @@ const ADDRESS: &str = "Recipient thread: the thread value of a thread_list row (
 const SELF_OR_THREAD: &str = "Thread to act on. Omit or pass self for this session. Accepts the thread value of a thread_list row (tool.thread_list() in an eval cell) or a unique name. A miss names the thread value to pass.";
 const ALL_SCOPE: &str = "Address threads in every workspace on this machine instead of only the caller's workspace; left unset, an exact id from another workspace returns scope_denied.";
 const ROUTE_TO_TASK: &str = "; to spawn a child task instead, use task.";
+const DELIVERY_ID_MAX_CHARS: usize = 128;
+const IDEMPOTENCY_KEY: &str = "Caller-chosen key that makes a retried call return the earlier result instead of repeating the side effect; reusing the key with different arguments returns idempotency_conflict.";
 
-/// A transport failure as the call's answer.
+/// A transport failure as the call's answer, carrying the message it was thrown with so the call's receipt settles
+/// uncertain under it, as a throw's does upstream.
 pub fn transport_failure(message: &str) -> Value {
+    let answer = mapped_transport_failure(message);
+    super::tool_receipts::thrown(answer, message)
+}
+
+fn mapped_transport_failure(message: &str) -> Value {
     if let Some(socket) = message.strip_prefix("host_unavailable:") {
         return error_json(thread_tool_failure(
             "host_unavailable",
@@ -145,7 +157,11 @@ fn list_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
                     .collect();
                 match parsed {
                     Some(parsed) => Some(parsed),
-                    None => return invalid("state lists running, idle, inactive or archived."),
+                    None => {
+                        return invalid(
+                            "state lists opening, running, idle, inactive or archived.",
+                        );
+                    }
                 }
             }
             Some(_) => return invalid("state must be a non-empty list of thread states."),
@@ -154,13 +170,29 @@ fn list_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
             Ok(call) => call,
             Err(result) => return result,
         };
-        let (scanned, truncated) = match &call.sessions_directory {
+        let scanned = match &call.sessions_directory {
             Some(directory) => {
                 scan_listed_sessions(directory, all_scope, &call.caller_workspace_root)
             }
-            None => (Vec::new(), false),
+            None => ScannedSessions {
+                sessions: Vec::new(),
+                unread: Vec::new(),
+            },
         };
-        list_threads(&call, &scanned, truncated, all_scope, states.as_deref())
+        let listed = list_threads(
+            &call.view,
+            &call.now,
+            &call.caller_workspace_root,
+            &scanned,
+            all_scope,
+            states.as_deref(),
+        );
+        let with_bl = with_backlog(options.store.as_ref(), listed);
+        let surface = call
+            .remote
+            .as_deref()
+            .and_then(|remote| remote.remote_surface());
+        ok_json(&list_across(surface, with_bl, all_scope, states.as_deref()).await)
     })
 }
 
@@ -180,6 +212,24 @@ fn read_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
                 }
             },
         };
+        match args.get("delivery_id") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(id))
+                if (1..=DELIVERY_ID_MAX_CHARS).contains(&id.chars().count()) =>
+            {
+                return read_receipt(
+                    options.store.as_ref(),
+                    &(options.caller_session_id)(),
+                    thread,
+                    id,
+                );
+            }
+            Some(_) => {
+                return invalid(format!(
+                    "delivery_id must be a string of 1 to {DELIVERY_ID_MAX_CHARS} characters."
+                ));
+            }
+        }
         let call = match thread_call(&options).await {
             Ok(call) => call,
             Err(result) => return result,
@@ -219,6 +269,24 @@ fn interrupt_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Va
 fn close_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> {
     Box::pin(async move {
         let thread = text(&args, "thread").unwrap_or("self");
+        let wait_ms = match args.get("wait_ms") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_i64() {
+                Some(ms) if (1..=600_000).contains(&ms) => Some(ms),
+                _ => return invalid("wait_ms must be an integer from 1 to 600000."),
+            },
+        };
+        let opts = close_options(flag(&args, "force"), flag(&args, "graceful"), wait_ms);
+        if opts.graceful && opts.force {
+            return invalid(
+                "graceful and force exclude each other: a graceful close lets the turn end, a forced one stops it.",
+            );
+        }
+        if opts.wait_ms.is_some() && !opts.graceful {
+            return invalid(
+                "wait_ms only bounds a graceful close: a close without graceful does not wait for the turn.",
+            );
+        }
         let call = match thread_call(&options).await {
             Ok(call) => call,
             Err(result) => return result,
@@ -229,7 +297,7 @@ fn close_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value>
                 thread_id, device, ..
             } => close_not_live(&thread_id, device.as_deref()),
             LocatedControl::Control(control) => {
-                finish(close_thread(control.as_ref(), flag(&args, "force").unwrap_or(false)).await)
+                finish(close_thread_with_options(control.as_ref(), opts).await)
             }
         }
     })
@@ -352,9 +420,10 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                     "state": {
                         "type": "array",
                         "minItems": 1,
-                        "items": { "type": "string", "enum": ["running", "idle", "inactive", "archived"] },
-                        "description": "Thread states to list: running, idle, inactive (no engine holds it) or archived; the default lists every state but archived.",
+                        "items": { "type": "string", "enum": ["opening", "running", "idle", "inactive", "archived"] },
+                        "description": "Thread states to list: opening (not yet ready for controls), running, idle, inactive (no engine holds it) or archived; the default lists every state but archived.",
                     },
+                    "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
                 }),
                 &[],
             ),
@@ -367,9 +436,11 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
             object(
                 json!({
                     "thread": { "type": "string", "description": ADDRESS },
+                    "delivery_id": { "type": "string", "minLength": 1, "maxLength": DELIVERY_ID_MAX_CHARS, "description": "Query only the outcome of your original delivery to this exact thread ID. Reads no conversation, sends no message and wakes no session; after evidence expires answers outcome_unavailable." },
                     "cursor": { "type": "string", "description": "Opaque cursor from an earlier thread_read (tool.thread_read() in an eval cell) to page the older messages of a truncated read; a transcript that moved past it returns cursor_stale." },
                     "max_bytes": { "type": "integer", "minimum": 1, "maximum": THREAD_READ_MAX_BYTES, "description": "Byte budget for the returned transcript slice, default 131072 and capped at 1048576; a longer transcript returns truncated with next_cursor." },
                     "all_scope": { "type": "boolean", "description": ALL_SCOPE },
+                    "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
                 }),
                 &["thread"],
             ),
@@ -384,6 +455,7 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                     "thread": { "type": "string", "description": ADDRESS },
                     "turn_id": { "type": "string", "description": "Running turn to stop, defaulting to the newest running turn; interrupting an idle thread returns success with interrupted false." },
                     "all_scope": { "type": "boolean", "description": ALL_SCOPE },
+                    "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
                 }),
                 &["thread"],
             ),
@@ -398,6 +470,9 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                     "thread": { "type": "string", "minLength": 1, "description": SELF_OR_THREAD },
                     "all_scope": { "type": "boolean", "description": ALL_SCOPE },
                     "force": { "type": "boolean", "description": "Close even when the thread has messages it has not read yet; they are dropped and listed in dropped_deliveries." },
+                    "graceful": { "type": "boolean", "description": "Let the running turn end instead of stopping it; new messages are refused and unread ones go back to their senders. Monitors, loops and the goal stop cleanly. Also closes a terminal's thread, which then exits." },
+                    "wait_ms": { "type": "integer", "minimum": 1, "maximum": 600_000, "description": "How long a graceful close waits for the turn (default 30000, cut to what the call has left)." },
+                    "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
                 }),
                 &[],
             ),
@@ -413,6 +488,7 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                     "name": { "type": "string", "minLength": 1, "maxLength": 200, "description": "New display label for the thread; the thread keeps its id as its address, and a label already used by another visible thread returns name_conflict." },
                     "alias": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Alias for the thread. With no account alias registry it becomes the thread's local name instead (unless name is set) and the result carries alias_scope \"local\"." },
                     "all_scope": { "type": "boolean", "description": ALL_SCOPE },
+                    "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
                 }),
                 &[],
             ),
@@ -425,9 +501,10 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
             object(
                 json!({
                     "thread": { "type": "string", "description": ADDRESS },
-                    "model": { "type": "string", "minLength": 1, "description": "Model to switch the thread to, as provider/id, an exact model id, or a case-insensitive fragment of the id or display name resolved against the session's model catalog; no match returns model_not_found with the available list, several matches return model_ambiguous with candidates." },
+                    "model": { "type": "string", "minLength": 1, "description": "Model to switch the thread to, as provider/id, an exact model id, or a case-insensitive fragment of the id or display name, resolved against the target's catalog. Append a thinking level such as :max to apply it after switching. No match returns model_not_found with the available list; an absent provider adds details.reason = provider_not_configured and lists the target's available providers. Several matches return model_ambiguous with candidates." },
                     "provider": { "type": "string", "description": "Restricts resolution to one provider when the fragment alone would match models from several providers." },
                     "all_scope": { "type": "boolean", "description": ALL_SCOPE },
+                    "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
                 }),
                 &["thread", "model"],
             ),
@@ -443,6 +520,7 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                     "level": { "type": "string", "enum": THINKING_LEVELS, "description": "Thinking level to apply; a level the thread's active model cannot run returns thinking_level_unsupported with the supported list and leaves the thread unchanged." },
                     "scope": { "type": "string", "enum": ["session", "turn"], "description": "session (default) or turn; either changes only this thread's level and never the level the device remembers for the model." },
                     "all_scope": { "type": "boolean", "description": ALL_SCOPE },
+                    "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
                 }),
                 &["thread", "level"],
             ),
@@ -457,6 +535,7 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                     "thread": { "type": "string", "description": ADDRESS },
                     "archived": { "type": "boolean", "description": "true (the default) archives the thread, so thread_list (tool.thread_list() in an eval cell) hides it unless state includes archived; false unarchives it." },
                     "all_scope": { "type": "boolean", "description": ALL_SCOPE },
+                    "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
                 }),
                 &["thread"],
             ),

@@ -75,7 +75,9 @@ The MIT profile mounts these from MIT crates written from the specs in `docs/cle
   `omo-ultrawork:directive` message (XML wrapper `<omo-ultrawork-directive>`), answers re-mentions
   with a short notice, re-arms after compaction or a contract revision change, adds the mass block
   and the todo sizing reminder, and is turned off by the `ultrawork-disabled` flag. The default
-  (`omo`) build mounts the same crate in its component list.
+  (`omo`) build mounts the same crate in its component list and gives GPT-family and DeepSeek Flash
+  models the SUL GPT ultrawork prompt from `crates/omo/maho-omo`; the MIT profile keeps the core
+  contract for every model.
 - `<builtin:task>` (`maho-task`, task model ported from MIT oh-my-pi @ f59bbac): subagent
   delegation tools `task` (one task or a `tasks` batch with a shared `context`; `agent`,
   `category`, `model`, `name`, `background`), `task_output` (result or status, optional bounded
@@ -261,7 +263,9 @@ The MIT profile mounts these from MIT crates written from the specs in `docs/cle
     registry.
 - MCP: the client is the senpi port `maho-ext-mcp`, mounted in every build (stdio and streamable
   HTTP, `<agent dir>/mcp.json` and trusted-project `.omo/mcp.json`, tools named
-  `mcp_<server>_<tool>`, `/mcp enable|disable`). `<builtin:mcp-builtins>` (`maho-mcp-builtins`,
+  `mcp_<server>_<tool>`, `/mcp enable|disable`). Skill declarations can also select legacy
+  HTTP+SSE explicitly with `type: "sse"`; this does not change the global `mcp.json` transport.
+  `<builtin:mcp-builtins>` (`maho-mcp-builtins`,
   from `docs/cleanroom/specs/mcp.md`) declares two remote servers on it, `context7`
   (`https://mcp.context7.com/mcp`, bearer token from `CONTEXT7_API_KEY` when set) and `grep_app`
   (`https://mcp.grep.app`), lazy and without OAuth. They are not declared with

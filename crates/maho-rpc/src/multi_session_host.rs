@@ -194,11 +194,15 @@ pub struct HostCore {
     drain: std::sync::Mutex<crate::session_command_router::HandoffDrain>,
     /// Sessions a drain has already claimed, so a later sweep never parks one twice.
     handoff_closed: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    drain_held_sessions: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// In-flight parks, so the drain exit waits for them (senpi `handoffParks`).
     handoff_parks: std::sync::atomic::AtomicUsize,
     /// Set when the host runs every session in its own worker process (senpi `createHostCore` selects
     /// `WorkerSessionRegistry` when a `workerConfiguration` is passed); `None` is the in-process registry.
     workers: Option<std::sync::Arc<crate::worker_session_registry::WorkerSessionRegistry>>,
+    warm: Option<crate::host_warm::HostWarm>,
+    session_owner: Option<String>,
+    session_takeover: Option<std::sync::Arc<dyn crate::attach_ledger::AttachLedger>>,
     /// Who each connection speaks for (senpi `SessionCommandRouter.connectionRoles`, senpi#3811).
     connection_roles: crate::session_binding::SharedConnectionRoles,
     /// `<daemonDir>` the handoff-parked record lives under (senpi `handoverParkedDir`); set once a socket host
@@ -232,6 +236,8 @@ pub struct HostCore {
     handover_answering: std::sync::atomic::AtomicUsize,
     /// Woken whenever a `begin_handover` answer was delivered.
     handover_answered: tokio::sync::Notify,
+    inherited_handover: std::sync::Mutex<Option<crate::host_handover_reopen::InheritedHandover>>,
+    parks: std::sync::OnceLock<crate::host_park_ledger::HostParkLedger<String>>,
 }
 /// senpi `HostCoreGate`'s state: the idle handover, this host's endpoint (a `begin_handover` naming another agent
 /// dir is refused), and the runtime build id `get_protocol_info` reports.
@@ -282,6 +288,15 @@ impl OpenRefusal {
             data: Some(data),
         }
     }
+}
+/// An `open_session { forkFrom }` this host cannot fork (omo #13031). The code is also the wire `error`, which is where a
+/// client reads the reason.
+fn fork_refusal(source: &str, code: &str, detail: String) -> OpenRefusal {
+    OpenRefusal::with_data(
+        format!("{code}: {source}"),
+        code,
+        serde_json::json!({ "reason": code, "forkFrom": source, "detail": detail }),
+    )
 }
 /// A sessionless request in flight, until dropped.
 struct SessionlessGuard<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -379,8 +394,12 @@ impl HostCore {
             handoff_enabled: std::sync::atomic::AtomicBool::new(false),
             drain: std::sync::Mutex::new(crate::session_command_router::HandoffDrain::default()),
             handoff_closed: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            drain_held_sessions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             handoff_parks: std::sync::atomic::AtomicUsize::new(0),
             workers: None,
+            warm: None,
+            session_owner: None,
+            session_takeover: None,
             connection_roles: Default::default(),
             handover_parked_dir: std::sync::OnceLock::new(),
             active_requests: Default::default(),
@@ -394,7 +413,44 @@ impl HostCore {
             sessionless_requests: std::sync::atomic::AtomicUsize::new(0),
             handover_answering: std::sync::atomic::AtomicUsize::new(0),
             handover_answered: tokio::sync::Notify::new(),
+            inherited_handover: std::sync::Mutex::new(None),
+            parks: std::sync::OnceLock::new(),
         }
+    }
+    fn parks(self: &std::sync::Arc<Self>) -> &crate::host_park_ledger::HostParkLedger<String> {
+        self.parks.get_or_init(|| {
+            let weak = std::sync::Arc::downgrade(self);
+            crate::host_park_ledger::HostParkLedger::new(move |session_id: String| {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    if let Some(core) = weak.upgrade() {
+                        core.close_parked_session(&session_id).await;
+                    }
+                })
+            })
+        })
+    }
+    async fn close_parked_session(&self, session_id: &str) {
+        if let Some(binding) = self.bindings.lock().await.remove(session_id) {
+            binding.cancel_pending_extension_ui_requests();
+        }
+        {
+            let mut registry = self.registry.lock().await;
+            let _ = registry.mark_close(session_id, true);
+            let _ = registry
+                .close_marked(session_id, self.options.close_grace_ms)
+                .await;
+        }
+        self.forget_session(session_id);
+    }
+    pub fn set_inherited_handover(
+        &self,
+        state: Option<crate::host_handover_reopen::InheritedHandover>,
+    ) {
+        *self
+            .inherited_handover
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
     }
     /// Installs the conditional idle handover (senpi `runSocketHost` `canHandOver`): the operation judges idleness
     /// over this core and performs the successor launch with this host's successor enrollment channel
@@ -740,6 +796,21 @@ impl HostCore {
         self.workers = Some(std::sync::Arc::new(workers));
         self
     }
+    pub fn with_warm(mut self, warm: crate::host_warm::HostWarm) -> Self {
+        self.warm = Some(warm);
+        self
+    }
+    pub fn with_session_owner(mut self, owner: impl Into<String>) -> Self {
+        self.session_owner = Some(owner.into());
+        self
+    }
+    pub fn with_session_takeover(
+        mut self,
+        ledger: std::sync::Arc<dyn crate::attach_ledger::AttachLedger>,
+    ) -> Self {
+        self.session_takeover = Some(ledger);
+        self
+    }
     pub fn uses_worker_runtime(&self) -> bool {
         self.workers.is_some()
     }
@@ -832,9 +903,11 @@ impl HostCore {
             RECLAIM_SESSION_CAPABILITY,
             AUTO_TITLE_SESSIONS_CAPABILITY,
             MEDIA_PLACEHOLDERS_CAPABILITY,
+            ACCOUNT_RESET_CAPABILITY,
             crate::rpc_types::STEER_WHEN_IDLE_CAPABILITY,
             crate::rpc_types::QUEUED_MESSAGE_REVISION_CAPABILITY,
             crate::rpc_types::USER_ACTIVITY_CAPABILITY,
+            crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
             SESSION_HELD_CAPABILITY,
             RESUME_SESSION_CAPABILITY,
             ATTENDED_CAPABILITY,
@@ -848,9 +921,11 @@ impl HostCore {
             SESSION_KIND_CAPABILITY,
             AUTO_TITLE_PER_SESSION_CAPABILITY,
             DURABLE_SESSION_ID_CAPABILITY,
+            SESSION_ENV_CAPABILITY,
             crate::host_capabilities::UNLOAD_SESSION_CAPABILITY,
             crate::host_capabilities::UNLOAD_REFUSE_DELIVERIES_CAPABILITY,
             crate::host_capabilities::FIND_SESSION_CAPABILITY,
+            crate::host_capabilities::OPEN_SESSION_FORK_CAPABILITY,
             DETACH_CONNECTION_CAPABILITY,
             MEMORY_WRITE_DENY_CAPABILITY,
             MEMORY_WRITE_DENY_EFFECTS_CAPABILITY,
@@ -868,6 +943,20 @@ impl HostCore {
             if !capabilities.iter().any(|existing| existing == capability) {
                 capabilities.push(capability.to_owned());
             }
+        }
+        if self.warm.is_some()
+            && !capabilities
+                .iter()
+                .any(|capability| capability == WARM_CAPABILITY)
+        {
+            capabilities.push(WARM_CAPABILITY.into());
+        }
+        if self.workers.is_none()
+            && !capabilities
+                .iter()
+                .any(|capability| capability == crate::custom_capability::PARK_CLAIM_CAPABILITY)
+        {
+            capabilities.push(crate::custom_capability::PARK_CLAIM_CAPABILITY.into());
         }
         if self.handover.get().is_some() {
             capabilities
@@ -930,6 +1019,8 @@ impl HostCore {
                         kind: entry.identity.kind,
                         cwd: &entry.cwd,
                         attachments: entry.close.attachments,
+                        last_activity_at: (entry.last_command_at > 0.)
+                            .then_some(entry.last_command_at),
                         durable_session_id: entry.durable_session_id.clone(),
                         session_path: entry.session_path.clone(),
                         context: &entry.identity.context,
@@ -938,31 +1029,39 @@ impl HostCore {
                     StatusRuntime::Worker(std::sync::Arc::clone(&entry.worker)),
                 )
             }),
-            None => self.registry.lock().await.get(session_id).map(|entry| {
-                // A switch replaces the session in place, so its live cwd is the session's, not the runtime's.
-                let cwd = entry.runtime.as_ref().map_or_else(
-                    || entry.profile.runtime.cwd.clone(),
-                    |runtime| runtime.session().cwd(),
-                );
-                (
-                    entry_view(RegistryEntryFields {
-                        state: entry.close.state,
-                        kind: entry.identity.kind,
-                        cwd: &cwd,
-                        attachments: entry.close.attachments,
-                        durable_session_id: entry.durable_session_id.clone(),
-                        session_path: entry.session_path.clone(),
-                        context: &entry.identity.context,
-                        overlay: entry.context_overlay.as_ref(),
-                    }),
-                    entry
-                        .runtime
-                        .as_ref()
-                        .map_or(StatusRuntime::None, |runtime| {
-                            StatusRuntime::Session(std::sync::Arc::clone(runtime))
+            None => self
+                .registry
+                .lock()
+                .await
+                .get(session_id)
+                .filter(|entry| !entry.speculative)
+                .map(|entry| {
+                    // A switch replaces the session in place, so its live cwd is the session's, not the runtime's.
+                    let cwd = entry.runtime.as_ref().map_or_else(
+                        || entry.profile.runtime.cwd.clone(),
+                        |runtime| runtime.session().cwd(),
+                    );
+                    (
+                        entry_view(RegistryEntryFields {
+                            state: entry.close.state,
+                            kind: entry.identity.kind,
+                            cwd: &cwd,
+                            attachments: entry.close.attachments,
+                            last_activity_at: (entry.last_command_at > 0.)
+                                .then_some(entry.last_command_at),
+                            durable_session_id: entry.durable_session_id.clone(),
+                            session_path: entry.session_path.clone(),
+                            context: &entry.identity.context,
+                            overlay: entry.context_overlay.as_ref(),
                         }),
-                )
-            }),
+                        entry
+                            .runtime
+                            .as_ref()
+                            .map_or(StatusRuntime::None, |runtime| {
+                                StatusRuntime::Session(std::sync::Arc::clone(runtime))
+                            }),
+                    )
+                }),
         };
         let fanout = self
             .fanout
@@ -1077,6 +1176,10 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .forget_session(session_id);
+        self.drain_held_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
         self.default_writer.forget_session(session_id);
     }
     /// Starts the drain this host parks itself with (senpi `SessionCommandRouter.beginDrain`).
@@ -1085,6 +1188,9 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .begin();
+        if let Some(parks) = self.parks.get() {
+            parks.stop().await;
+        }
         let _ = self.drain_sweep().await;
     }
     /// One drain pass (senpi `sweepDrain`): park every open session whose work has settled, then
@@ -1099,7 +1205,7 @@ impl HostCore {
         {
             return false;
         }
-        let (active_open, open) = {
+        let (active_open, open, unattended) = {
             let rows = self.list_rows(true).await;
             let active_open = rows.iter().any(|row| row["status"] == "opening");
             let open = rows
@@ -1107,9 +1213,38 @@ impl HostCore {
                 .filter(|row| row["status"] == "open")
                 .filter_map(|row| row["sessionId"].as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
-            (active_open, open)
+            let held = self
+                .drain_held_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let unattended = crate::session_drain_hold::unattended_turn_targets(&rows, &held);
+            (active_open, open, unattended)
         };
         if !active_open {
+            if !unattended.is_empty() {
+                let mut sessions = Vec::new();
+                {
+                    let registry = self.registry.lock().await;
+                    let mut held = self
+                        .drain_held_sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for handle in unattended {
+                        if let Some(session) = registry
+                            .get(&handle)
+                            .and_then(|entry| entry.runtime.as_ref())
+                            .map(|runtime| runtime.session().clone())
+                            && held.insert(handle)
+                        {
+                            sessions.push(session);
+                        }
+                    }
+                }
+                for session in sessions {
+                    session.hold_automatic_turns();
+                }
+            }
             for handle in &open {
                 if self
                     .handoff_closed
@@ -1160,7 +1295,8 @@ impl HostCore {
             }
         }
         let size = self.session_count().await;
-        let parks = self.handoff_parks.load(std::sync::atomic::Ordering::SeqCst);
+        let parks = self.handoff_parks.load(std::sync::atomic::Ordering::SeqCst)
+            + self.parks.get().map_or(0, |p| p.size());
         let step = {
             self.drain
                 .lock()
@@ -1173,9 +1309,25 @@ impl HostCore {
     /// attachment drained, the runtime disposed and the path reservation freed before this resolves, and sealed
     /// `session_closed { reason: "released" }` naming the file. `false` when another close already owns the entry.
     async fn tear_down_released(&self, session_id: &str, session_path: &str) -> bool {
+        let mut recorded_paths = std::collections::BTreeSet::from([session_path.to_owned()]);
         if let Some(workers) = &self.workers {
+            if let Some(paths) = workers.with_entry(session_id, |entry| {
+                [
+                    entry.session_path.clone(),
+                    entry.profile.session_path.clone(),
+                ]
+            }) {
+                recorded_paths.extend(paths.into_iter().flatten());
+            }
             if workers.force_close(session_id).is_none() {
                 return false;
+            }
+            // The file is another runtime's now: drop its handover-parked record entry as an explicit close does,
+            // or the next host on this endpoint would reopen it (senpi#6444).
+            if let Some(dir) = self.handover_parked_dir.get() {
+                for path in &recorded_paths {
+                    crate::host_handover_parked::clear_handover_parked_session(dir, path).await;
+                }
             }
             if let Some(worker) = workers.worker(session_id) {
                 worker.cancel_pending_extension_ui_requests();
@@ -1190,8 +1342,27 @@ impl HostCore {
                 if entry.close.state != crate::session_registry::RpcSessionState::Open {
                     return false;
                 }
+                recorded_paths.extend(
+                    [
+                        entry.session_path.clone(),
+                        entry.profile.session_path.clone(),
+                        entry
+                            .runtime
+                            .as_ref()
+                            .and_then(|runtime| runtime.session().session_file()),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                );
                 entry.close.attachments = 0;
                 entry.close.state = crate::session_registry::RpcSessionState::Closing;
+            }
+            // The file is another runtime's now: drop its handover-parked record entry as an explicit close does,
+            // or the next host on this endpoint would reopen it (senpi#6444).
+            if let Some(dir) = self.handover_parked_dir.get() {
+                for path in &recorded_paths {
+                    crate::host_handover_parked::clear_handover_parked_session(dir, path).await;
+                }
             }
             if let Some(binding) = self.bindings.lock().await.remove(session_id) {
                 binding.cancel_pending_extension_ui_requests();
@@ -1480,7 +1651,7 @@ impl HostCore {
     ) {
         // A typed open failure (`invalid_session_context`) carries its machine code in `errorCode`.
         let error = message.into();
-        let error_code = (command == "open_session")
+        let error_code = matches!(command, "open_session" | "park_session" | "claim_session")
             .then(|| crate::rpc_input_validation::open_session_error_code(&error))
             .flatten()
             .map(str::to_owned);
@@ -1618,6 +1789,65 @@ impl HostCore {
             .unwrap_or_else(|error| {
                 serde_json::json!({"id":value["id"],"type":"response","command":"move_session","success":false,"error":"move_failed","errorCode":"move_failed","errorData":{"detail":error.to_string()}})
             });
+            let mut answer = answer;
+            if value["op"] == "import"
+                && answer["success"] == true
+                && let Some(open_arg) = value.get("open")
+                && let Some(landed_path) =
+                    answer["data"]["session_path"].as_str().map(str::to_owned)
+                && let Some(import_cwd) = value["cwd"].as_str().map(str::to_owned)
+            {
+                let mut open_val = match open_arg {
+                    serde_json::Value::Object(obj) => serde_json::Value::Object(obj.clone()),
+                    _ => serde_json::json!({}),
+                };
+                open_val["type"] = "open_session".into();
+                open_val["sessionPath"] = landed_path.into();
+                open_val["cwd"] = import_cwd.into();
+                if self.is_draining() {
+                    answer["data"]["open_error"] = serde_json::json!({
+                        "error": crate::rpc_types::RPC_ERROR_HOST_DRAINING,
+                    });
+                } else {
+                    match serde_json::from_value::<crate::rpc_types::RpcCommand>(open_val) {
+                        Ok(open_cmd) => {
+                            let _barrier = self.open_barrier(
+                                connection,
+                                value.get("id").and_then(serde_json::Value::as_str),
+                            );
+                            match self
+                                .open_session_inner(connection, &open_cmd.body, None)
+                                .await
+                            {
+                                Ok(open_data) => {
+                                    if let (Some(ans_obj), Some(open_obj)) =
+                                        (answer["data"].as_object_mut(), open_data.as_object())
+                                    {
+                                        for (k, v) in open_obj {
+                                            ans_obj.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                }
+                                Err(refusal) => {
+                                    let mut err_obj =
+                                        serde_json::json!({ "error": refusal.message });
+                                    if let Some(code) = refusal.code {
+                                        err_obj["errorCode"] = code.into();
+                                    }
+                                    if let Some(data) = refusal.data {
+                                        err_obj["errorData"] = data;
+                                    }
+                                    answer["data"]["open_error"] = err_obj;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            answer["data"]["open_error"] =
+                                serde_json::json!({ "error": err.to_string() });
+                        }
+                    }
+                }
+            }
             self.respond_record(connection, "", answer);
             return Ok(());
         }
@@ -1721,8 +1951,12 @@ impl HostCore {
             return Ok(());
         }
         let _settled = HandoverObserve(self.handover.get().map(|gate| &gate.handover));
-        // A warm holds no session and no path, so it stays out of the accounting a drain or idle window waits on.
-        let warm = matches!(command.body, crate::rpc_types::RpcCommandBody::Warm { .. });
+        // A warm or park_session holds no session and no path, so it stays out of the accounting a drain or idle window waits on.
+        let warm = matches!(
+            command.body,
+            crate::rpc_types::RpcCommandBody::Warm { .. }
+                | crate::rpc_types::RpcCommandBody::ParkSession { .. }
+        );
         let _sessionless = (command.session_id.is_none() && !warm).then(|| {
             self.sessionless_requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1735,6 +1969,8 @@ impl HostCore {
             crate::rpc_types::RpcCommandBody::AttachSession {
                 durable_session_id,
                 expected_host_instance,
+                takeover,
+                holder,
             } => {
                 let session_id = command.session_id.clone().unwrap_or_default();
                 match self
@@ -1743,16 +1979,16 @@ impl HostCore {
                         &session_id,
                         durable_session_id,
                         expected_host_instance,
+                        takeover,
+                        holder,
                     )
                     .await
                 {
-                    Ok(()) => self.success(
+                    Ok(reply) => self.success(
                         connection,
                         command.id.clone(),
                         "attach_session",
-                        Some(crate::session_attachment_commands::attach_reply(
-                            &session_id,
-                        )),
+                        Some(reply),
                         Some(session_id),
                     ),
                     Err((code, data)) => self.refuse(
@@ -1944,7 +2180,7 @@ impl HostCore {
                     &value,
                     crate::host_warm::WarmHost {
                         draining: self.is_draining(),
-                        warm: None,
+                        warm: self.warm.as_ref(),
                         cwd: &self.options.cwd,
                         host_context: None,
                     },
@@ -2005,13 +2241,153 @@ impl HostCore {
                     let memory = session_memory(&kernels, row["sessionId"].as_str().unwrap_or(""));
                     row["memory"] = memory;
                 }
+                let mut data = serde_json::json!({"sessions":sessions});
+                if let Some(handover) = *self
+                    .inherited_handover
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    data["handover"] = serde_json::json!({
+                        "pending": handover.pending,
+                        "predecessor_draining": handover.predecessor_draining,
+                    });
+                }
                 self.success(
                     connection,
                     command.id.clone(),
                     "list_sessions",
-                    Some(serde_json::json!({"sessions":sessions})),
+                    Some(data),
                     None,
                 );
+            }
+            crate::rpc_types::RpcCommandBody::ParkSession { cwd, kind, context } => {
+                if self.workers.is_some() {
+                    self.error(
+                        connection,
+                        command.id.clone(),
+                        "park_session",
+                        "park_claim_unsupported",
+                        None,
+                    );
+                    return Ok(());
+                }
+                if self.is_draining() {
+                    self.error(
+                        connection,
+                        command.id.clone(),
+                        "park_session",
+                        crate::rpc_types::RPC_ERROR_HOST_DRAINING,
+                        None,
+                    );
+                    return Ok(());
+                }
+                match self
+                    .park_speculative_session(cwd.as_deref(), kind.as_ref(), context.as_ref())
+                    .await
+                {
+                    Ok(state) => {
+                        if self.is_draining() {
+                            self.error(
+                                connection,
+                                command.id.clone(),
+                                "park_session",
+                                crate::rpc_types::RPC_ERROR_HOST_DRAINING,
+                                None,
+                            );
+                        } else {
+                            self.success(
+                                connection,
+                                command.id.clone(),
+                                "park_session",
+                                Some(serde_json::json!({ "state": state.as_str() })),
+                                None,
+                            );
+                        }
+                    }
+                    Err(OpenRefusal {
+                        code: Some(code),
+                        data: Some(data),
+                        ..
+                    }) => {
+                        self.refuse(
+                            connection,
+                            command.id.clone(),
+                            "park_session",
+                            &code,
+                            data,
+                            None,
+                        );
+                    }
+                    Err(refusal) => {
+                        self.error(
+                            connection,
+                            command.id.clone(),
+                            "park_session",
+                            refusal.message,
+                            None,
+                        );
+                    }
+                }
+            }
+            crate::rpc_types::RpcCommandBody::ClaimSession { .. } => {
+                if self.workers.is_some() {
+                    self.error(
+                        connection,
+                        command.id.clone(),
+                        "claim_session",
+                        "park_claim_unsupported",
+                        None,
+                    );
+                    return Ok(());
+                }
+                if self.is_draining() {
+                    self.error(
+                        connection,
+                        command.id.clone(),
+                        "claim_session",
+                        crate::rpc_types::RPC_ERROR_HOST_DRAINING,
+                        None,
+                    );
+                    return Ok(());
+                }
+                let _barrier = self.open_barrier(connection, command.id.as_deref());
+                match self
+                    .claim_speculative_session(connection, &command, &value)
+                    .await
+                {
+                    Ok(data) => {
+                        self.success(
+                            connection,
+                            command.id.clone(),
+                            "claim_session",
+                            Some(data),
+                            None,
+                        );
+                    }
+                    Err(OpenRefusal {
+                        code: Some(code),
+                        data: Some(data),
+                        ..
+                    }) => {
+                        self.refuse(
+                            connection,
+                            command.id.clone(),
+                            "claim_session",
+                            &code,
+                            data,
+                            None,
+                        );
+                    }
+                    Err(refusal) => {
+                        self.error(
+                            connection,
+                            command.id.clone(),
+                            "claim_session",
+                            refusal.message,
+                            None,
+                        );
+                    }
+                }
             }
             crate::rpc_types::RpcCommandBody::OpenSession { .. } => {
                 // senpi router `handle`: a draining host parks every session itself and admits no open.
@@ -2200,6 +2576,32 @@ impl HostCore {
                                 Some(session_id),
                             );
                             return Ok(());
+                        }
+                        if let Some(dir) = self.handover_parked_dir.get() {
+                            let paths = {
+                                let registry = self.registry.lock().await;
+                                registry
+                                    .get(&session_id)
+                                    .map(|entry| {
+                                        [
+                                            entry.session_path.clone(),
+                                            entry.profile.session_path.clone(),
+                                            entry.runtime.as_ref().and_then(|runtime| {
+                                                runtime.session().session_file()
+                                            }),
+                                        ]
+                                    })
+                                    .into_iter()
+                                    .flatten()
+                                    .flatten()
+                                    .collect::<std::collections::BTreeSet<_>>()
+                            };
+                            for path in &paths {
+                                crate::host_handover_parked::clear_handover_parked_session(
+                                    dir, path,
+                                )
+                                .await;
+                            }
                         }
                         if let Some(binding) = self.bindings.lock().await.remove(&session_id) {
                             binding.dispose().await;
@@ -2535,6 +2937,7 @@ impl HostCore {
     ) -> Result<serde_json::Value, OpenRefusal> {
         let crate::rpc_types::RpcCommandBody::OpenSession {
             session_path,
+            fork_from,
             cwd,
             provider,
             model_id,
@@ -2551,6 +2954,7 @@ impl HostCore {
             browser_engine,
             retry_fallback,
             spawned_by,
+            env,
         } = body
         else {
             return Err(OpenRefusal::plain(
@@ -2642,11 +3046,41 @@ impl HostCore {
                 "provider and modelId must be given together".to_owned(),
             ));
         }
+        if fork_from.is_some() && (session_path.is_some() || attach_only) {
+            return Err(invalid(
+                "forkFrom opens a new session copied from another; sessionPath and expectedHostInstance name a session to open as it is"
+                    .to_owned(),
+            ));
+        }
         if let Some(reason) =
             crate::rpc_input_validation::retry_fallback_error(retry_fallback.as_ref())
         {
             return Err(invalid(reason));
         }
+        if let Some(reason) =
+            crate::session_caller_env::session_env_error_from_process(env.as_ref())
+        {
+            return Err(OpenRefusal {
+                message: format!(
+                    "{}: {reason}",
+                    crate::rpc_types::RPC_ERROR_INVALID_SESSION_ENV
+                ),
+                code: Some(crate::rpc_types::RPC_ERROR_INVALID_SESSION_ENV.to_owned()),
+                data: None,
+            });
+        }
+        let parent_session_env = match spawned_by
+            .get("parentSessionId")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(parent_id) => self.parent_session_env(parent_id).await,
+            None => None,
+        };
+        let requested_env = crate::session_caller_env::parse_session_env(env.as_ref());
+        let session_env = crate::session_caller_env::inherited_session_env(
+            parent_session_env.as_ref(),
+            requested_env.as_ref(),
+        );
         let parsed_kind = kind
             .as_ref()
             .and_then(serde_json::Value::as_str)
@@ -2671,9 +3105,32 @@ impl HostCore {
                 crate::rpc_types::RPC_ERROR_INVALID_SESSION_CONTEXT
             )));
         }
-        let profile = crate::session_registry::RpcSessionLaunchProfile {
+        // omo #13031 (`open_session_fork`): the source is one of this host's sessions, named by its durable id and found
+        // the way `find_session` finds it; a fork that names no folder starts in the source's.
+        let fork_source = match fork_from.as_deref() {
+            Some(source) => {
+                let hosted = self.list_rows(true).await;
+                let found = crate::host_session_find::find_fork_source(
+                    self.options.agent_dir.as_path(),
+                    source,
+                    &hosted,
+                )
+                .await
+                .map_err(|refusal| fork_refusal(source, refusal.code, refusal.detail))?;
+                Some(found)
+            }
+            None => None,
+        };
+        let fork_cwd = fork_source
+            .as_ref()
+            .map(|(_, source_cwd)| source_cwd.clone())
+            .filter(|source_cwd| !source_cwd.is_empty());
+        let mut profile = crate::session_registry::RpcSessionLaunchProfile {
             runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
-                cwd: cwd.clone().unwrap_or_else(|| self.options.cwd.clone()),
+                cwd: cwd
+                    .clone()
+                    .or(fork_cwd)
+                    .unwrap_or_else(|| self.options.cwd.clone()),
                 permission_preset: permission_preset.clone(),
                 creation_model: provider.clone().zip(model_id.clone()),
                 initial_thinking_level: thinking_level.clone(),
@@ -2697,6 +3154,7 @@ impl HostCore {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
             retry_fallback: retry_fallback.clone(),
+            session_env,
             holder_endpoint: Some(maho_core::session_holders::SessionHolderEndpoint {
                 host_instance: Some(instance_id.to_owned()),
                 host_socket: None,
@@ -2707,11 +3165,40 @@ impl HostCore {
             // senpi `open`: `{ ...profile, spawnedBy: ancestry }` once validated.
             spawned_by: serde_json::from_value(spawned_by.clone()).ok(),
             session_start_reason: None,
+            speculative: false,
         };
         let retain = retain_on_disconnect.unwrap_or(false);
+        // senpi#6686: a folder that exists but is a file (or a socket) is refused, typed, before anything is opened
+        // or created. A missing folder, or one this host cannot stat, keeps today's answer from the registry.
+        let open_cwd = profile.runtime.cwd.clone();
+        if tokio::fs::metadata(&open_cwd)
+            .await
+            .is_ok_and(|metadata| !metadata.is_dir())
+        {
+            return Err(OpenRefusal::with_data(
+                crate::rpc_types::RPC_ERROR_SESSION_CWD_NOT_DIRECTORY,
+                crate::rpc_types::RPC_ERROR_SESSION_CWD_NOT_DIRECTORY,
+                serde_json::json!({"cwd": open_cwd}),
+            ));
+        }
+        let forked = match (fork_from.as_deref(), fork_source) {
+            (Some(source), Some((source_path, _))) => {
+                let path = self
+                    .fork_session_file(source, source_path, &profile)
+                    .await?;
+                profile.session_path = Some(path.clone());
+                Some(path)
+            }
+            _ => None,
+        };
         let opened = self
             .open_admitted(connection, profile, retain, overlay, attach_only)
             .await;
+        if opened.is_err()
+            && let Some(path) = forked.as_deref()
+        {
+            self.discard_unopened_fork(path).await;
+        }
         // senpi `open`: a successful open of a path drops any park record for it, so a later successor does not
         // reopen a session a client already took back.
         if opened.is_ok()
@@ -2720,6 +3207,430 @@ impl HostCore {
             crate::host_handover_parked::clear_handover_parked_session(dir, path).await;
         }
         opened
+    }
+    /// The new session file an `open_session { forkFrom }` opens (omo #13031): the source's entries copied under a new
+    /// header (senpi `SessionManager.forkFrom`, as its `session-move/copy.ts` writes a copy) into the folder this host
+    /// keeps the open's cwd sessions in, under the open's durable id when it names one. A source whose file holds no
+    /// session to copy is refused `fork_source_not_found`.
+    async fn fork_session_file(
+        &self,
+        source: &str,
+        source_path: String,
+        profile: &crate::session_registry::RpcSessionLaunchProfile,
+    ) -> Result<String, OpenRefusal> {
+        // Checked here, not left to the session manager, which panics on an id it would not accept.
+        crate::session_registry::validate_profile_paths(profile)
+            .map_err(|error| OpenRefusal::from_registry(&error))?;
+        let cwd = profile.runtime.cwd.clone();
+        let agent_dir = self.options.agent_dir.to_string_lossy().into_owned();
+        let options = maho_core::session_manager::NewSessionOptions {
+            id: profile.durable_session_id.clone(),
+            ..Default::default()
+        };
+        let forked = tokio::task::spawn_blocking(move || {
+            let dir = maho_core::session_manager::get_default_session_dir_path(&cwd, &agent_dir);
+            maho_core::session_manager::SessionManager::fork_from(
+                &source_path,
+                &cwd,
+                Some(&dir),
+                Some(options),
+            )
+            .and_then(|manager| {
+                manager
+                    .session_file()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Cannot fork: the fork has no session file".to_owned())
+            })
+        })
+        .await
+        .map_err(|error| OpenRefusal::plain(error.to_string()))?;
+        forked.map_err(|detail| {
+            fork_refusal(
+                source,
+                crate::host_session_find::RPC_ERROR_FORK_SOURCE_NOT_FOUND,
+                detail,
+            )
+        })
+    }
+    /// A fork whose open was refused started nothing on this host: its file goes, so a retry under the same durable id
+    /// forks again instead of leaving a second file that carries it. A file a session holds after all is kept.
+    async fn discard_unopened_fork(&self, path: &str) {
+        let key = crate::session_path_key::canonical_session_path(std::path::Path::new(path));
+        let held = self.list_rows(true).await.iter().any(|row| {
+            row["sessionPath"].as_str().is_some_and(|hosted| {
+                crate::session_path_key::canonical_session_path(std::path::Path::new(hosted)) == key
+            })
+        });
+        if !held && let Err(error) = tokio::fs::remove_file(path).await {
+            eprintln!("senpi rpc host: an unopened fork's session file {path} was kept: {error}");
+        }
+    }
+    fn speculative_profile_key(
+        cwd: &str,
+        kind: Option<maho_ext_api::SessionKind>,
+        context: &Option<std::collections::BTreeMap<String, String>>,
+    ) -> String {
+        let kind_str = match kind {
+            Some(maho_ext_api::SessionKind::Worker) => "worker",
+            _ => "interactive",
+        };
+        let entries: Vec<(&str, &str)> = context
+            .as_ref()
+            .map(|ctx| ctx.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect())
+            .unwrap_or_default();
+        serde_json::json!([cwd, kind_str, entries]).to_string()
+    }
+    async fn validate_speculative_base(
+        &self,
+        cwd: Option<&str>,
+        kind: Option<&serde_json::Value>,
+        context: Option<&serde_json::Value>,
+    ) -> Result<
+        (
+            String,
+            Option<maho_ext_api::SessionKind>,
+            Option<std::collections::BTreeMap<String, String>>,
+        ),
+        OpenRefusal,
+    > {
+        let Some(open_cwd) = cwd.map(str::to_owned).filter(|s| !s.is_empty()) else {
+            return Err(OpenRefusal::plain("invalid_path"));
+        };
+        if !std::path::Path::new(&open_cwd).has_root() {
+            return Err(OpenRefusal::plain("invalid_path"));
+        }
+        if let Some(err) = crate::rpc_input_validation::session_kind_error(kind) {
+            return Err(OpenRefusal::plain(format!(
+                "{}: {err}",
+                crate::rpc_types::RPC_ERROR_INVALID_SESSION_KIND
+            )));
+        }
+        if let Some(err) = crate::rpc_input_validation::session_context_error(context) {
+            return Err(OpenRefusal {
+                message: format!(
+                    "{}: {err}",
+                    crate::rpc_types::RPC_ERROR_INVALID_SESSION_CONTEXT
+                ),
+                code: Some(crate::rpc_types::RPC_ERROR_INVALID_SESSION_CONTEXT.to_owned()),
+                data: None,
+            });
+        }
+        let parsed_kind = kind
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| match s {
+                "worker" => Some(maho_ext_api::SessionKind::Worker),
+                "interactive" => Some(maho_ext_api::SessionKind::Interactive),
+                _ => None,
+            });
+        let parsed_context = context.and_then(|c| {
+            c.as_object().map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect::<std::collections::BTreeMap<String, String>>()
+            })
+        });
+        if let Some(error) =
+            crate::rpc_input_validation::session_policy_error(parsed_context.as_ref())
+        {
+            return Err(OpenRefusal::plain(format!(
+                "{}: {error}",
+                crate::rpc_types::RPC_ERROR_INVALID_SESSION_CONTEXT
+            )));
+        }
+        if tokio::fs::metadata(&open_cwd)
+            .await
+            .is_ok_and(|metadata| !metadata.is_dir())
+        {
+            return Err(OpenRefusal::with_data(
+                crate::rpc_types::RPC_ERROR_SESSION_CWD_NOT_DIRECTORY,
+                crate::rpc_types::RPC_ERROR_SESSION_CWD_NOT_DIRECTORY,
+                serde_json::json!({"cwd": open_cwd}),
+            ));
+        }
+        Ok((open_cwd, parsed_kind, parsed_context))
+    }
+    async fn build_speculative_park(
+        &self,
+        cwd: String,
+        kind: Option<maho_ext_api::SessionKind>,
+        context: Option<std::collections::BTreeMap<String, String>>,
+    ) -> Result<String, String> {
+        let instance_id = crate::protocol_identity::host_instance_id();
+        let profile = crate::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd,
+                ..Default::default()
+            },
+            session_kind: kind,
+            session_context: context,
+            holder_endpoint: Some(maho_core::session_holders::SessionHolderEndpoint {
+                host_instance: Some(instance_id.to_owned()),
+                host_socket: None,
+                host_daemon_dir: std::env::var(crate::host_daemon_paths::HOST_DAEMON_DIR_ENV)
+                    .ok()
+                    .filter(|dir| !dir.is_empty()),
+            }),
+            speculative: true,
+            ..Default::default()
+        };
+        let handle = {
+            let mut registry = self.registry.lock().await;
+            match registry.admit_open_with_policy(
+                profile.clone(),
+                false,
+                crate::connection_handler::now_ms(),
+                false,
+            ) {
+                Ok(crate::session_registry::OpenAdmission::Create(handle)) => handle,
+                Ok(_) => return Err("park_open_failed".into()),
+                Err(error) => return Err(error.to_string()),
+            }
+        };
+        let created = {
+            let mut registry = self.registry.lock().await;
+            let runtime_profile = registry.take_runtime_profile(&handle).unwrap_or(profile);
+            registry
+                .create_admitted_runtime(&handle, (self.options.create_runtime)(runtime_profile))
+                .await
+        };
+        if let Err(error) = created {
+            return Err(error.to_string());
+        }
+        Ok(handle)
+    }
+    async fn park_speculative_session(
+        self: &std::sync::Arc<Self>,
+        cwd: Option<&str>,
+        kind: Option<&serde_json::Value>,
+        context: Option<&serde_json::Value>,
+    ) -> Result<crate::host_park_ledger::ParkOutcome, OpenRefusal> {
+        let (open_cwd, parsed_kind, parsed_context) =
+            self.validate_speculative_base(cwd, kind, context).await?;
+        let key = Self::speculative_profile_key(&open_cwd, parsed_kind, &parsed_context);
+        let core = std::sync::Arc::clone(self);
+        self.parks()
+            .park(&key, move || {
+                Box::pin(async move {
+                    core.build_speculative_park(open_cwd, parsed_kind, parsed_context)
+                        .await
+                })
+            })
+            .await
+            .map_err(OpenRefusal::plain)
+    }
+    async fn claim_speculative_session(
+        self: &std::sync::Arc<Self>,
+        connection: Option<&str>,
+        command: &crate::rpc_types::RpcCommand,
+        raw: &serde_json::Value,
+    ) -> Result<serde_json::Value, OpenRefusal> {
+        let crate::rpc_types::RpcCommandBody::ClaimSession {
+            cwd,
+            session_path,
+            provider,
+            model_id,
+            thinking_level,
+            permission_preset,
+            retain_on_disconnect,
+            expected_host_instance,
+            kind,
+            context,
+            auto_title,
+            durable_session_id,
+            attended,
+            prompt_surface,
+            browser_engine,
+            retry_fallback,
+            spawned_by,
+            env,
+        } = &command.body
+        else {
+            return Err(OpenRefusal::plain(
+                crate::rpc_types::RPC_ERROR_INVALID_LAUNCH_PROFILE,
+            ));
+        };
+        let miss = || Ok(serde_json::json!({ "claimed": false }));
+        if session_path.is_some()
+            || durable_session_id.is_some()
+            || expected_host_instance.is_some()
+            || attended.as_ref() == Some(&serde_json::Value::Bool(false))
+            || raw.get("retry").is_some()
+            || (provider.is_some() != model_id.is_some())
+            || !spawned_by.is_null()
+            || env.is_some()
+            || auto_title.is_some()
+            || retry_fallback.is_some()
+        {
+            return miss();
+        }
+        let invalid = |reason: String| {
+            OpenRefusal::plain(format!(
+                "{}: {reason}",
+                crate::rpc_types::RPC_ERROR_INVALID_LAUNCH_PROFILE
+            ))
+        };
+        if let Some(att) = attended.as_ref()
+            && att != &serde_json::Value::Bool(false)
+        {
+            return Err(invalid("attended must be false or omitted".to_owned()));
+        }
+        if let Some(reason) =
+            crate::rpc_input_validation::prompt_surface_error(prompt_surface.as_ref())
+        {
+            return Err(invalid(reason.to_owned()));
+        }
+        if let Some(reason) =
+            crate::rpc_input_validation::browser_engine_error(browser_engine.as_ref())
+        {
+            return Err(invalid(reason.to_owned()));
+        }
+        let (open_cwd, parsed_kind, parsed_context) = self
+            .validate_speculative_base(cwd.as_deref(), kind.as_ref(), context.as_ref())
+            .await?;
+        let key = Self::speculative_profile_key(&open_cwd, parsed_kind, &parsed_context);
+        let Some(handle) = self.parks().take(&key) else {
+            return miss();
+        };
+        let mut success = false;
+        let outcome = async {
+            let runtime = {
+                let registry = self.registry.lock().await;
+                registry
+                    .get(&handle)
+                    .filter(|e| {
+                        e.speculative
+                            && e.close.state == crate::session_registry::RpcSessionState::Open
+                    })
+                    .and_then(|e| e.runtime.clone())
+            };
+            let Some(runtime) = runtime else {
+                return miss();
+            };
+            if let (Some(prov), Some(mid)) = (provider.as_deref(), model_id.as_deref()) {
+                let set_cmd = crate::rpc_types::RpcCommand {
+                    id: None,
+                    session_id: Some(handle.clone()),
+                    body: crate::rpc_types::RpcCommandBody::SetModel {
+                        provider: prov.to_owned(),
+                        model_id: mid.to_owned(),
+                    },
+                };
+                if let Some(resp) =
+                    crate::connection_handler::handle_session_command(runtime.session(), &set_cmd)
+                        .await
+                    && let crate::rpc_types::RpcResponseResult::Error { error, .. } = resp.result
+                {
+                    return Err(OpenRefusal::plain(error));
+                }
+            }
+            if let Some(level) = thinking_level.as_deref() {
+                let set_cmd = crate::rpc_types::RpcCommand {
+                    id: None,
+                    session_id: Some(handle.clone()),
+                    body: crate::rpc_types::RpcCommandBody::SetThinkingLevel {
+                        level: level.to_owned(),
+                        scope: None,
+                    },
+                };
+                if let Some(resp) =
+                    crate::connection_handler::handle_session_command(runtime.session(), &set_cmd)
+                        .await
+                    && let crate::rpc_types::RpcResponseResult::Error { error, .. } = resp.result
+                {
+                    return Err(OpenRefusal::plain(error));
+                }
+            }
+            {
+                let mut registry = self.registry.lock().await;
+                if let Some(entry) = registry.get_mut(&handle) {
+                    let attach_profile = crate::session_registry::RpcSessionLaunchProfile {
+                        runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                            permission_preset: permission_preset.clone(),
+                            ..Default::default()
+                        },
+                        prompt_surface: prompt_surface
+                            .as_ref()
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        browser_engine: browser_engine
+                            .as_ref()
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        ..Default::default()
+                    };
+                    crate::session_registry_attach::apply_attached_profile(entry, &attach_profile);
+                }
+                if self.is_draining() {
+                    return miss();
+                }
+                registry
+                    .claim_park(
+                        &handle,
+                        retain_on_disconnect.unwrap_or(false),
+                        crate::connection_handler::now_ms(),
+                    )
+                    .map_err(|err| OpenRefusal::from_registry(&err))?;
+            }
+            if self.is_draining() {
+                return miss();
+            }
+            let state = self.session_state(&handle).await;
+            self.attach_connection(connection, &handle)
+                .await
+                .map_err(|error| OpenRefusal::plain(error.to_string()))?;
+            self.publish_status(&handle, "open", "client", false).await;
+            success = true;
+            Ok(serde_json::json!({
+                "sessionId": handle,
+                "state": state,
+            }))
+        }
+        .await;
+        if !success {
+            self.close_parked_session(&handle).await;
+        }
+        self.parks().finish(&key);
+        if success {
+            let core = std::sync::Arc::clone(self);
+            self.parks().replace(&key, move || {
+                Box::pin(async move {
+                    core.build_speculative_park(open_cwd, parsed_kind, parsed_context)
+                        .await
+                })
+            });
+        }
+        outcome
+    }
+    async fn parent_session_env(
+        &self,
+        parent_session_id: &str,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        if let Some(workers) = &self.workers {
+            let rows = workers.list_sessions(true);
+            let row = rows.iter().find(|row| {
+                row["durableSessionId"].as_str() == Some(parent_session_id)
+                    || row["sessionId"].as_str() == Some(parent_session_id)
+            })?;
+            let sid = row["sessionId"].as_str()?;
+            return workers
+                .with_entry(sid, |entry| {
+                    (entry.close.state == crate::session_registry::RpcSessionState::Open)
+                        .then(|| entry.profile.session_env.clone())
+                        .flatten()
+                })
+                .flatten();
+        }
+        let registry = self.registry.lock().await;
+        let rows = registry.list_sessions(true);
+        let row = rows.iter().find(|row| {
+            row["durableSessionId"].as_str() == Some(parent_session_id)
+                || row["sessionId"].as_str() == Some(parent_session_id)
+        })?;
+        let sid = row["sessionId"].as_str()?;
+        let entry = registry.get(sid)?;
+        (entry.close.state == crate::session_registry::RpcSessionState::Open)
+            .then(|| entry.profile.session_env.clone())
+            .flatten()
     }
     async fn open_admitted(
         &self,
@@ -3155,6 +4066,22 @@ impl HostCore {
                 .await;
             self.success(connection, id, "close_session", None, Some(session_id));
             return;
+        }
+        if let Some(dir) = self.handover_parked_dir.get() {
+            let paths = workers
+                .with_entry(&session_id, |entry| {
+                    [
+                        entry.session_path.clone(),
+                        entry.profile.session_path.clone(),
+                    ]
+                })
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect::<std::collections::BTreeSet<_>>();
+            for path in &paths {
+                crate::host_handover_parked::clear_handover_parked_session(dir, path).await;
+            }
         }
         if let Some(worker) = workers.worker(&session_id) {
             worker.dispose();
@@ -3982,12 +4909,14 @@ impl HostCore {
     }
     /// senpi `attachSession`.
     async fn attach_session(
-        &self,
+        self: &std::sync::Arc<Self>,
         connection: Option<&str>,
         session_id: &str,
         durable_session_id: &serde_json::Value,
         expected_host_instance: &serde_json::Value,
-    ) -> Result<(), (&'static str, serde_json::Value)> {
+        takeover: &serde_json::Value,
+        holder: &serde_json::Value,
+    ) -> Result<serde_json::Value, (&'static str, serde_json::Value)> {
         if self.is_draining() {
             return Err((
                 crate::rpc_types::RPC_ERROR_SESSION_BUSY_LIFECYCLE,
@@ -4020,13 +4949,95 @@ impl HostCore {
                 serde_json::json!({"reason":"no_connection"}),
             ));
         };
+        if takeover == &serde_json::Value::Bool(true) {
+            let Some(ledger) = self
+                .session_takeover
+                .as_ref()
+                .filter(|_| self.session_owner.as_deref() == Some("machine"))
+            else {
+                return Err((
+                    crate::attach_takeover::RPC_ERROR_TAKEOVER_UNSUPPORTED,
+                    crate::attach_takeover::takeover_unsupported_detail(),
+                ));
+            };
+            let Some(holder_id) = holder.as_str().filter(|id| !id.is_empty()) else {
+                return Err((
+                    crate::attach_takeover::RPC_ERROR_TAKEOVER_HOLDER_REQUIRED,
+                    serde_json::json!({}),
+                ));
+            };
+            let durable_id = durable_session_id.as_str().unwrap_or_default();
+            let record = ledger
+                .take_over(durable_id, holder_id)
+                .await
+                .map_err(|reason| {
+                    (
+                        crate::attach_takeover::RPC_ERROR_TAKEOVER_FAILED,
+                        serde_json::json!({"reason": reason}),
+                    )
+                })?;
+            if self.is_draining() {
+                return Err((
+                    crate::rpc_types::RPC_ERROR_SESSION_BUSY_LIFECYCLE,
+                    crate::session_attachment_commands::draining_refusal_detail(),
+                ));
+            }
+            if !self
+                .fanout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_registered(owner)
+            {
+                return Err((
+                    crate::rpc_types::RPC_ERROR_SESSION_NOT_ATTACHED,
+                    serde_json::json!({"reason":"no_connection"}),
+                ));
+            }
+            if !self
+                .live_identity(session_id)
+                .await
+                .is_some_and(|(open, _, _)| open)
+            {
+                return Err(unknown());
+            }
+            self.attach_live(owner, session_id)
+                .await
+                .map_err(|code| (code, serde_json::json!({})))?;
+            let taken = self
+                .attachments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take_other_holds(session_id, owner);
+            let released_record = crate::attach_takeover::session_released_record(session_id);
+            for (other, holds) in &taken {
+                self.release_owner_attachment(other, session_id).await;
+                let still_connected = self
+                    .fanout
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_registered(other);
+                if still_connected {
+                    self.respond_record(Some(other), "", released_record.clone());
+                }
+                for _ in 0..*holds {
+                    let _ = self.release_disconnect_attachment(session_id).await;
+                }
+            }
+            self.publish_status(session_id, "attach", "client", false)
+                .await;
+            return Ok(crate::attach_takeover::takeover_reply(
+                session_id,
+                &record,
+                taken.len(),
+            ));
+        }
         self.attach_live(owner, session_id)
             .await
             .map_err(|code| (code, serde_json::json!({})))?;
         // senpi `attach`: every live attachment is published.
         self.publish_status(session_id, "attach", "client", false)
             .await;
-        Ok(())
+        Ok(crate::session_attachment_commands::attach_reply(session_id))
     }
     /// senpi `releaseAttachment`: gives up one of the caller's attachments; the session ends only when that was the
     /// last one, and a turn in flight runs to settlement first (`deferred: true`). A drain owns every outstanding
@@ -4567,14 +5578,25 @@ impl crate::session_unload::SessionUnloadPort for HostUnloadPort<'_> {
                 })
                 .ok_or_else(|| crate::rpc_types::RPC_ERROR_UNKNOWN_SESSION.to_owned());
         }
+        let pending_requests = self
+            .release
+            .core
+            .bindings
+            .lock()
+            .await
+            .get(session_id)
+            .map(|binding| binding.pending_requests());
         let mut registry = self.release.core.registry.lock().await;
         let entry = registry
             .get_for_command(session_id, "unload_session", now)
             .map_err(|error| error.code)?;
         let session = entry.runtime.as_ref().map(|runtime| {
-            std::sync::Arc::new(crate::session_release_adapter::AgentSessionRelease::new(
-                runtime.session().clone(),
-            )) as std::sync::Arc<dyn crate::session_unload::UnloadableSession>
+            std::sync::Arc::new(
+                crate::session_release_adapter::AgentSessionRelease::with_pending_requests(
+                    runtime.session().clone(),
+                    pending_requests,
+                ),
+            ) as std::sync::Arc<dyn crate::session_unload::UnloadableSession>
         });
         Ok(crate::session_unload::UnloadEntry {
             open: entry.close.state == crate::session_registry::RpcSessionState::Open,
@@ -5341,6 +6363,120 @@ mod handoff_tests {
         core.begin_drain().await;
         assert!(core.drain_sweep().await);
     }
+    #[test]
+    fn the_drain_holds_automatic_turns_of_unattended_sessions_only() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let temp = tempfile::tempdir().unwrap();
+                        let (core, gate, mut calls, _disposed) = gated_core(temp.path());
+                        let mut gone = peer(&core, "gone");
+                        let mut live = peer(&core, "live");
+                        let cwd = temp.path().to_string_lossy().into_owned();
+                        let child_path =
+                            temp.path().join("child.jsonl").to_string_lossy().into_owned();
+                        let top_path = temp.path().join("top.jsonl").to_string_lossy().into_owned();
+                        core.handle(
+                            Some("gone"),
+                            &serde_json::json!({
+                                "id": "o-child",
+                                "type": "open_session",
+                                "cwd": cwd,
+                                "sessionPath": child_path,
+                                "retain_on_disconnect": true
+                            })
+                            .to_string(),
+                        )
+                        .await
+                        .unwrap();
+                        let unattended = reply_to(&mut gone, "o-child").await["data"]["sessionId"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                        core.handle(
+                            Some("live"),
+                            &serde_json::json!({
+                                "id": "o-top",
+                                "type": "open_session",
+                                "cwd": cwd,
+                                "sessionPath": top_path
+                            })
+                            .to_string(),
+                        )
+                        .await
+                        .unwrap();
+                        let attended = reply_to(&mut live, "o-top").await["data"]["sessionId"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                        let child_prompt = serde_json::json!({
+                            "id": "p-child",
+                            "type": "prompt",
+                            "sessionId": unattended,
+                            "message": "hi"
+                        })
+                        .to_string();
+                        let top_prompt = serde_json::json!({
+                            "id": "p-top",
+                            "type": "prompt",
+                            "sessionId": attended,
+                            "message": "hi"
+                        })
+                        .to_string();
+                        let c1 = std::sync::Arc::clone(&core);
+                        let t1 = tokio::spawn(async move { c1.handle(Some("gone"), &child_prompt).await });
+                        let c2 = std::sync::Arc::clone(&core);
+                        let t2 = tokio::spawn(async move { c2.handle(Some("live"), &top_prompt).await });
+                        for _ in 0..2 {
+                            tokio::time::timeout(std::time::Duration::from_secs(10), calls.recv())
+                                .await
+                                .expect("both turns reach the provider")
+                                .expect("the provider stays alive");
+                        }
+                        core.release_connection("gone").await;
+                        core.unregister_connection("gone");
+                        {
+                            let registry = core.registry.lock().await;
+                            assert_eq!(registry.get(&unattended).unwrap().close.attachments, 0);
+                            assert_eq!(registry.get(&attended).unwrap().close.attachments, 1);
+                        }
+
+                        core.begin_drain().await;
+
+                        let (unattended_held, attended_held) = {
+                            let registry = core.registry.lock().await;
+                            let has_drain_hold = |id: &str| {
+                                registry
+                                    .get(id)
+                                    .and_then(|entry| entry.runtime.as_ref())
+                                    .is_some_and(|runtime| {
+                                        runtime.session().holds().iter().any(|hold| {
+                                            hold.key
+                                                == maho_core::host_restart_continuation::HOST_DRAIN_HOLD_KEY
+                                        })
+                                    })
+                            };
+                            (has_drain_hold(&unattended), has_drain_hold(&attended))
+                        };
+                        assert!(unattended_held);
+                        assert!(!attended_held);
+                        assert!(core.has_session(&unattended).await);
+                        assert!(core.has_session(&attended).await);
+
+                        gate.send(true).unwrap();
+                        let _ = t1.await.unwrap();
+                        let _ = t2.await.unwrap();
+                    });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
     fn peer(core: &HostCore, id: &str) -> tokio::io::BufReader<tokio::io::DuplexStream> {
         let (write, read) = tokio::io::duplex(64 * 1024);
         core.register_connection(
@@ -5745,6 +6881,104 @@ mod handoff_tests {
                 .any(|capability| capability == "find_session")
         );
     }
+    // omo #13031 (`open_session_fork`): `forkFrom` names a session of this host by its durable id; the open copies its file
+    // into a new one under the open's durable id and opens that, leaving the source as it was. A source no file of this
+    // host carries is refused typed, a fork cannot also name a file to open, and the capability is advertised.
+    #[tokio::test]
+    async fn open_session_fork_from_opens_a_copy_of_a_session_this_host_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        let folder = std::path::PathBuf::from(
+            maho_core::session_manager::get_default_session_dir_path(&cwd, &cwd),
+        );
+        std::fs::create_dir_all(&folder).unwrap();
+        let source_id = "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9e5";
+        let fork_id = "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9f1";
+        let unknown_id = "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9d7";
+        let source = folder.join(format!("2026-11-11T00-00-00-000Z_{source_id}.jsonl"));
+        let header = serde_json::json!({"type":"session","version":3,"id":source_id,"timestamp":"2026-11-11T00:00:00.000Z","cwd":cwd});
+        let message = serde_json::json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-11-11T00:00:01.000Z","message":{"role":"user","content":"remember 42","timestamp":1}});
+        let source_text = format!("{header}\n{message}\n");
+        std::fs::write(&source, &source_text).unwrap();
+
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"o","type":"open_session","forkFrom":source_id,"durableSessionId":fork_id})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let fork = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.to_string_lossy()
+                    .ends_with(&format!("_{fork_id}.jsonl"))
+            })
+            .expect("the fork is a new file in the source's folder");
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&fork)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries[0]["type"], "session");
+        assert_eq!(entries[0]["id"], fork_id);
+        assert!(
+            entries[0]["parentSession"]
+                .as_str()
+                .is_some_and(|parent| parent.ends_with(&format!("_{source_id}.jsonl"))),
+            "{}",
+            entries[0]
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["message"]["content"] == "remember 42")
+        );
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), source_text);
+        let rows = core.list_rows(true).await;
+        assert!(
+            rows.iter().any(|row| row["durableSessionId"] == fork_id),
+            "{rows:?}"
+        );
+
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"n","type":"open_session","forkFrom":unknown_id}).to_string(),
+        )
+        .await
+        .unwrap();
+        let refused = reply_to(&mut client, "n").await;
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(refused["error"], "fork_source_not_local");
+        assert_eq!(refused["errorCode"], "fork_source_not_local");
+        assert_eq!(refused["errorData"]["forkFrom"], unknown_id);
+
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"b","type":"open_session","forkFrom":source_id,"sessionPath":source})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let both = reply_to(&mut client, "b").await;
+        assert_eq!(both["success"], false, "{both}");
+        assert!(
+            both["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("invalid_launch_profile")),
+            "{both}"
+        );
+        assert!(
+            core.advertised_capabilities()
+                .iter()
+                .any(|capability| capability == "open_session_fork")
+        );
+    }
     #[test]
     fn open_child_sessions_count_rows_naming_the_session_as_parent_or_root() {
         let rows = [
@@ -5856,6 +7090,129 @@ mod handoff_tests {
         drop(first);
         assert!(core.opens_by_connection.lock().unwrap().is_empty());
     }
+    // senpi#6444 / senpi#6449: `release_session` (for `move` or `takeover`) and `close_session` drop the
+    // session's entry in the endpoint's handover-parked record so the next host on the same endpoint never
+    // reopens a file handed to another runtime or explicitly closed, while a refused release keeps it.
+    #[tokio::test]
+    async fn a_released_or_closed_session_leaves_no_handover_parked_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let daemon_dir = temp.path().join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        core.set_handover_parked_dir(daemon_dir.clone());
+        let mut client = peer(&core, "c");
+        let cwd = temp.path().to_string_lossy().into_owned();
+
+        for (index, command_fn, expected_success, expected_kept) in [
+            (
+                1,
+                (|session_id: String| {
+                    serde_json::json!({
+                        "id": "rel-move",
+                        "type": "release_session",
+                        "sessionId": session_id,
+                        "reason": "move",
+                        "moveId": "move-6444",
+                        "target": "laptop"
+                    })
+                }) as fn(String) -> serde_json::Value,
+                true,
+                0usize,
+            ),
+            (
+                2,
+                |session_id: String| {
+                    serde_json::json!({
+                        "id": "rel-takeover",
+                        "type": "release_session",
+                        "sessionId": session_id,
+                        "reason": "takeover"
+                    })
+                },
+                true,
+                0usize,
+            ),
+            (
+                3,
+                |session_id: String| {
+                    serde_json::json!({
+                        "id": "close-last",
+                        "type": "close_session",
+                        "sessionId": session_id
+                    })
+                },
+                true,
+                0usize,
+            ),
+            (
+                4,
+                |session_id: String| {
+                    serde_json::json!({
+                        "id": "rel-unknown",
+                        "type": "release_session",
+                        "sessionId": session_id,
+                        "reason": "archive"
+                    })
+                },
+                false,
+                1usize,
+            ),
+        ] {
+            let path = temp
+                .path()
+                .join(format!("s-{index}.jsonl"))
+                .to_string_lossy()
+                .into_owned();
+            let open_id = format!("open-{index}");
+            core.handle(
+                Some("c"),
+                &serde_json::json!({
+                    "id": open_id,
+                    "type": "open_session",
+                    "cwd": cwd,
+                    "sessionPath": path,
+                    "retain_on_disconnect": true
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+            let session_id = reply_to(&mut client, &open_id).await["data"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            crate::host_handover_parked::record_handover_parked_session(
+                &daemon_dir,
+                &crate::host_handover_parked::HandoverParkedEntry {
+                    session_path: path.clone(),
+                    retain_on_disconnect: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir)
+                    .await
+                    .len(),
+                1
+            );
+
+            let cmd = command_fn(session_id);
+            let cmd_id = cmd["id"].as_str().unwrap().to_owned();
+            core.handle(Some("c"), &cmd.to_string()).await.unwrap();
+            let answer = reply_to(&mut client, &cmd_id).await;
+            assert_eq!(answer["success"], expected_success);
+            assert_eq!(
+                crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir)
+                    .await
+                    .len(),
+                expected_kept
+            );
+            crate::host_handover_parked::clear_handover_parked_session(&daemon_dir, &path).await;
+        }
+    }
+
     #[tokio::test]
     async fn reclaim_seals_session_closed_to_attached_connections_only() {
         let temp = tempfile::tempdir().unwrap();
@@ -6045,6 +7402,7 @@ done"#
                         kind: maho_ext_api::SessionKind::Interactive,
                         cwd: "/w",
                         attachments: 1,
+                        last_activity_at: None,
                         durable_session_id: Some("d1".into()),
                         session_path: None,
                         context: &std::collections::BTreeMap::new(),
@@ -6315,11 +7673,37 @@ pub async fn run_multi_session_host_with_signals(
     listen: Option<String>,
     signals: HostShutdownSignals,
 ) -> std::io::Result<()> {
+    run_multi_session_host_inner(core, listen, signals, None).await
+}
+
+/// Serve a host and notify the caller once its endpoint is bound and published.
+pub async fn run_multi_session_host_with_signals_and_ready(
+    core: std::sync::Arc<HostCore>,
+    listen: Option<String>,
+    signals: HostShutdownSignals,
+    ready: tokio::sync::oneshot::Sender<()>,
+) -> std::io::Result<()> {
+    run_multi_session_host_inner(core, listen, signals, Some(ready)).await
+}
+
+async fn run_multi_session_host_inner(
+    core: std::sync::Arc<HostCore>,
+    listen: Option<String>,
+    signals: HostShutdownSignals,
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
+) -> std::io::Result<()> {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = signals;
         match listen.as_deref() {
-            None | Some("stdio://") => run_stdio_host(core).await,
+            None | Some("stdio://") => {
+                if let Some(ready) = ready
+                    && ready.send(()).is_err()
+                {
+                    eprintln!("senpi rpc host: readiness observer dropped");
+                }
+                run_stdio_host(core).await
+            }
             Some(_) => Err(std::io::Error::other(
                 "rpc host sockets are not supported on this platform yet",
             )),
@@ -6331,9 +7715,14 @@ pub async fn run_multi_session_host_with_signals(
             None | Some("stdio://") => {
                 // A stdio host serves no socket: it publishes claims only into a told daemon directory.
                 core.install_endpoint_reservations(None).await;
+                if let Some(ready) = ready
+                    && ready.send(()).is_err()
+                {
+                    eprintln!("senpi rpc host: readiness observer dropped");
+                }
                 run_stdio_host(core).await
             }
-            Some(path) => run_socket_host(core, path.to_owned(), signals).await,
+            Some(path) => run_socket_host(core, path.to_owned(), signals, ready).await,
         }
     }
 }
@@ -6358,6 +7747,15 @@ async fn run_stdio_host(core: std::sync::Arc<HostCore>) -> std::io::Result<()> {
     let mut empty_exit =
         tokio::spawn(async move { idle_core.run_idle_policy(policy, || true, stopped).await });
     let mut empty_exit_done = false;
+    let _ = crate::host_boot_extensions::warm_at_boot_for_private_fds(
+        core.warm.as_ref(),
+        crate::host_warm::HostWarmProfile {
+            cwd: core.options.cwd.clone(),
+            session_kind: None,
+            session_context: None,
+        },
+        std::sync::Arc::new(|message| eprintln!("senpi rpc host: {message}")),
+    );
     let result = loop {
         let count = tokio::select! {
             result=poll_host_commands(&mut commands),if !commands.is_empty()=>{if let Err(error)=result{break Err(std::io::Error::other(error));}continue;},
@@ -6538,6 +7936,7 @@ async fn run_socket_host(
     core: std::sync::Arc<HostCore>,
     listen: String,
     signals: HostShutdownSignals,
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> std::io::Result<()> {
     #[cfg(unix)]
     let path = crate::host_ensure::normalize_socket_path(&listen).to_owned();
@@ -6730,10 +8129,21 @@ async fn run_socket_host(
                     >
             };
             let still_serving = || !core.is_draining();
+            let progress_core = core.clone();
+            let on_progress =
+                move |state: Option<crate::host_handover_reopen::InheritedHandover>| {
+                    progress_core.set_inherited_handover(state);
+                };
+            let paths = crate::host_daemon_paths::create_host_daemon_paths(
+                &host_socket,
+                &core.options.agent_dir,
+            );
             let holder = crate::host_handover_reopen::ReopenHolder {
                 host_instance: crate::protocol_identity::host_instance_id().to_owned(),
                 host_socket: Some(host_socket),
                 should_reopen: Some(&still_serving),
+                paths: Some(paths),
+                on_progress: Some(&on_progress),
             };
             crate::host_handover_reopen::reopen_handover_parked_sessions(
                 &store,
@@ -6743,7 +8153,19 @@ async fn run_socket_host(
             .await;
         });
     }
-    let mut listener = HostListener::bind(&path, secret.as_deref().map(Vec::as_slice))?;
+    let mut listener = if handoff_public_socket.is_none() {
+        crate::host_bare_endpoint_registration::bind_registered_endpoint(
+            crate::host_bare_endpoint_registration::BareEndpointRegistration {
+                agent_dir: &core.options.agent_dir,
+                socket: &path,
+                log: &|message| eprintln!("senpi rpc host: {message}"),
+            },
+            || HostListener::bind(&path, secret.as_deref().map(Vec::as_slice)),
+        )
+        .await?
+    } else {
+        HostListener::bind(&path, secret.as_deref().map(Vec::as_slice))?
+    };
     let bound = crate::socket_ownership::stat_socket_identity(std::path::Path::new(&path))?;
     // A key record that cannot be published safely ends this host: held connections are refused, never served
     // keyless (senpi `transport.publish(() => shutdown(1))`).
@@ -6791,6 +8213,20 @@ async fn run_socket_host(
         crate::child_reaper::start_host_child_reaper(&env, std::env::consts::OS, |message| {
             eprintln!("senpi rpc host: {message}")
         });
+    let _ = crate::host_boot_extensions::warm_at_boot_for_private_fds(
+        core.warm.as_ref(),
+        crate::host_warm::HostWarmProfile {
+            cwd: core.options.cwd.clone(),
+            session_kind: None,
+            session_context: None,
+        },
+        std::sync::Arc::new(|message| eprintln!("senpi rpc host: {message}")),
+    );
+    if let Some(ready) = ready
+        && ready.send(()).is_err()
+    {
+        eprintln!("senpi rpc host: readiness observer dropped");
+    }
     loop {
         tokio::select! {
             biased;
@@ -6958,9 +8394,15 @@ async fn serve_socket_connection(
         let tag = connection.clone();
         commands.push(Box::pin(async move { core.handle(Some(&tag), &line).await }) as HostCommand);
     }
-    drop(commands);
-    core.release_retained_attachments(&connection).await;
+    // senpi `runSocketHost` `detach`: the socket and its writer go at once, but every command the
+    // connection sent was started as `void handle(line)` and still settles (a `prompt` runs its whole
+    // turn inside its command), and the connection's attachments are released only after that.
+    drop(lines);
     core.unregister_connection(&connection);
+    while !commands.is_empty() {
+        let _ = poll_host_commands(&mut commands).await;
+    }
+    core.release_retained_attachments(&connection).await;
     // A socket that dies without close_session still owns its sessions' attachments and path
     // reservations (senpi `detach` -> `router.releaseConnection`).
     core.release_connection(&connection).await;
@@ -6995,6 +8437,81 @@ mod tests {
         ));
         (core, client_read, directory)
     }
+    /// senpi `runSocketHost` runs every line as `void handle(line)`: a command still in flight when its
+    /// socket closes settles anyway. A host `prompt` runs its whole turn inside its command, so a
+    /// client that disconnects after `started` (`host session open --prompt`) must not cancel the turn.
+    #[tokio::test]
+    async fn a_command_in_flight_settles_after_its_socket_closes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        type Signal = std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>;
+        let directory = tempfile::tempdir().unwrap();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (settled_tx, settled) = tokio::sync::oneshot::channel();
+        let entered_tx: Signal = std::sync::Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let settled_tx: Signal = std::sync::Arc::new(std::sync::Mutex::new(Some(settled_tx)));
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let held = release.clone();
+        let create_runtime: HostRuntimeFactory = std::sync::Arc::new(
+            move |_profile: crate::session_registry::RpcSessionLaunchProfile| {
+                let (entered_tx, settled_tx, held) =
+                    (entered_tx.clone(), settled_tx.clone(), held.clone());
+                Box::pin(async move {
+                    if let Some(entered) = entered_tx.lock().unwrap().take() {
+                        let _ = entered.send(());
+                    }
+                    held.notified().await;
+                    if let Some(settled) = settled_tx.lock().unwrap().take() {
+                        let _ = settled.send(());
+                    }
+                    Err("held open settled".to_owned())
+                })
+            },
+        );
+        let core = std::sync::Arc::new(HostCore::new(
+            HostCoreOptions {
+                agent_dir: directory.path().to_owned(),
+                cwd: directory.path().to_string_lossy().into_owned(),
+                create_runtime,
+                capabilities: vec![],
+                close_grace_ms: 10_000,
+            },
+            std::sync::Arc::new(crate::session_event_writer::SessionWriterActor::new(
+                tokio::io::sink(),
+            )),
+        ));
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve_socket_connection(
+            core,
+            "socket-1".into(),
+            Box::new(server),
+        ));
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":directory.path()});
+        client
+            .write_all(format!("{open}\n").as_bytes())
+            .await
+            .unwrap();
+        let bound = std::time::Duration::from_secs(10);
+        tokio::time::timeout(bound, entered)
+            .await
+            .expect("the open reaches the runtime factory")
+            .expect("entered");
+        // The host sees EOF and lets the socket go; reading EOF here proves it got past the read loop.
+        client.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(bound, client.read_to_end(&mut rest))
+            .await
+            .expect("the host closes the socket")
+            .unwrap();
+        release.notify_one();
+        tokio::time::timeout(bound, settled)
+            .await
+            .expect("bounded")
+            .expect("the in-flight open settled instead of being dropped with its socket");
+        tokio::time::timeout(bound, served)
+            .await
+            .expect("the connection finishes once its commands settled")
+            .unwrap();
+    }
     #[tokio::test]
     async fn open_session_rejects_lone_provider_or_model_id() {
         let (core, _, _directory) = test_core();
@@ -7016,6 +8533,34 @@ mod tests {
             "invalid_launch_profile: provider and modelId must be given together"
         );
     }
+    #[tokio::test]
+    async fn open_session_rejects_a_cwd_that_is_a_file_before_creating_anything() {
+        let (core, _, directory) = test_core();
+        let file_cwd = directory.path().join("hostname");
+        std::fs::write(&file_cwd, "a file, not a folder\n").expect("file cwd");
+        let command: crate::rpc_types::RpcCommand = serde_json::from_value(serde_json::json!({
+            "type":"open_session",
+            "cwd":file_cwd.to_string_lossy(),
+            "sessionPath":directory.path().join("file-cwd.jsonl").to_string_lossy()
+        }))
+        .unwrap();
+        let refusal = core
+            .open_session_inner(None, &command.body, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            refusal.code.as_deref(),
+            Some(crate::rpc_types::RPC_ERROR_SESSION_CWD_NOT_DIRECTORY)
+        );
+        assert_eq!(
+            refusal.data.unwrap()["cwd"],
+            serde_json::json!(file_cwd.to_string_lossy())
+        );
+        assert!(core.registry.lock().await.list_sessions(true).is_empty());
+        assert!(!directory.path().join("file-cwd.jsonl").exists());
+    }
+
     #[tokio::test]
     async fn open_session_rejects_explicit_null_host_instance() {
         let (core, _, _directory) = test_core();

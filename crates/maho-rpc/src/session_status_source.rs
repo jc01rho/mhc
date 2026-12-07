@@ -68,6 +68,7 @@ pub fn session_runtime_view(
         follow_up: session.get_follow_up_messages().len(),
         // The host's pending question frames are counted by the fanout (`SessionStatusDelivery`).
         pending_questions: 0,
+        waiting: session.retry_wait(),
     }
 }
 
@@ -85,6 +86,9 @@ pub fn worker_runtime_view(state: &Value) -> SessionStatusRuntimeView {
         steering: count("steering"),
         follow_up: count("followUp"),
         pending_questions: count("pendingQuestions"),
+        waiting: state
+            .get("retryWait")
+            .and_then(|value| serde_json::from_value(value.clone()).ok()),
     }
 }
 
@@ -94,6 +98,8 @@ pub struct RegistryEntryFields<'a> {
     pub kind: maho_ext_api::SessionKind,
     pub cwd: &'a str,
     pub attachments: i64,
+    /// The registry's `lastCommandAt`; `None` while the entry has never seen activity (senpi#6415).
+    pub last_activity_at: Option<f64>,
     pub durable_session_id: Option<String>,
     pub session_path: Option<String>,
     pub context: &'a BTreeMap<String, String>,
@@ -108,6 +114,7 @@ pub fn entry_view(fields: RegistryEntryFields<'_>) -> SessionStatusEntryView {
         kind,
         cwd,
         attachments,
+        last_activity_at,
         durable_session_id,
         session_path,
         context,
@@ -126,6 +133,7 @@ pub fn entry_view(fields: RegistryEntryFields<'_>) -> SessionStatusEntryView {
         },
         cwd: cwd.to_owned(),
         attachments,
+        last_activity_at,
         durable_session_id,
         session_path,
         name: None,
@@ -202,6 +210,7 @@ mod tests {
                 kind: maho_ext_api::SessionKind::Worker,
                 cwd: "/w",
                 attachments: 0,
+                last_activity_at: Some(1_700_000_000_000.),
                 durable_session_id: None,
                 session_path: None,
                 context: &context,

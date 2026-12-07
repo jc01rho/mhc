@@ -19,20 +19,6 @@ use memory_core::retention::{
 };
 
 use crate::cli::doctor_memory_runtime::doctor_memory_runtime_lines;
-
-const DEFAULT_CATEGORIES: &[&str] = &[
-    "architect",
-    "artistry",
-    "deep-high",
-    "deep-low",
-    "quick",
-    "ultrabrain",
-    "unspecified-high",
-    "unspecified-low",
-    "visual-engineering",
-    "writing",
-];
-
 fn severity(line: &str) -> bool {
     line.starts_with("FAIL ")
 }
@@ -137,7 +123,101 @@ fn trust_lines(cwd: &Path, env: &BTreeMap<String, String>, agent_dir: &str) -> V
     }
 }
 
+fn ast_grep_lines() -> Vec<String> {
+    // Use the MCP server's resolver so doctor reports the binary ast-grep tools will use.
+    match omo_utils::ast_grep::resolve_sg_binary_sync(
+        &omo_utils::ast_grep::SgResolverOptions::default(),
+    ) {
+        omo_utils::ast_grep::SgResolution::Found { path, tier } => {
+            let layer = match tier {
+                omo_utils::ast_grep::SgResolutionTier::EnvOverride => "environment override",
+                omo_utils::ast_grep::SgResolutionTier::OmoRuntime => "OMO runtime",
+                omo_utils::ast_grep::SgResolutionTier::SkillBin => "skill bin",
+                omo_utils::ast_grep::SgResolutionTier::Path => "PATH",
+                omo_utils::ast_grep::SgResolutionTier::Homebrew => "Homebrew",
+            };
+            vec![format!("PASS ast-grep: {path} (found via {layer})")]
+        }
+        omo_utils::ast_grep::SgResolution::NotFound { error } => {
+            // Missing ast-grep only disables its tools; it does not prevent the session working.
+            let mut lines = vec![
+                "WARN ast-grep: binary unavailable; install ast-grep or configure OMO_AST_GREP_SG_PATH"
+                    .to_owned(),
+            ];
+            lines.extend(
+                error
+                    .hints
+                    .into_iter()
+                    .map(|hint| format!("  ast-grep hint: {hint}")),
+            );
+            lines
+        }
+    }
+}
+
+fn diagnostic_runtime(
+    agent_dir: &Path,
+    credentials: maho_core::auth_storage::AuthStorageData,
+) -> Result<maho_core::model_runtime::ModelRuntime, maho_ai::models::ModelsError> {
+    maho_core::model_runtime::ModelRuntime::create_sync(
+        maho_core::model_runtime::CreateModelRuntimeOptions {
+            models_path: Some(agent_dir.join("models.json")),
+            auth_path: Some(agent_dir.join("auth.json")),
+            agent_dir: Some(agent_dir.to_path_buf()),
+            credentials: Some(std::sync::Arc::new(
+                maho_core::auth_storage::AuthStorage::in_memory(credentials),
+            )),
+            ..Default::default()
+        },
+    )
+}
+
 fn category_lines(config: &serde_json::Value, agent_dir: &str) -> Vec<String> {
+    let auth_path = Path::new(agent_dir).join("auth.json");
+    // The engine's store reads auth.json with `parse_auth_document`, so pooled entries whose tokens live only in
+    // `accounts[]` count as connected exactly as they do for a session.
+    let credentials = if auth_path.exists() {
+        match std::fs::read_to_string(&auth_path)
+            .ok()
+            .and_then(|content| {
+                maho_core::auth_store_load_error::parse_auth_document(&content).ok()
+            }) {
+            Some(data) => maho_core::auth_storage::repair_poisoned_pool_slots(&data).0,
+            None => return vec!["FAIL credentials: invalid auth storage".to_owned()],
+        }
+    } else {
+        Default::default()
+    };
+    let runtime = match diagnostic_runtime(Path::new(agent_dir), credentials) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            return vec![format!(
+                "FAIL task categories: could not construct model runtime: {error}"
+            )];
+        }
+    };
+    let (runtime, failures) =
+        super::extension_providers::register_builtin_extension_providers(runtime, None);
+    let registration_failures = failures
+        .into_iter()
+        .map(|(provider, error)| {
+            format!("WARN task categories: could not register provider {provider}: {error}")
+        })
+        .collect::<Vec<_>>();
+    let available = runtime
+        .get_models(None)
+        .into_iter()
+        .filter(|model| runtime.get_provider_auth_status(&model.provider).configured)
+        .map(|model| serde_json::json!(model))
+        .collect::<Vec<_>>();
+    category_coverage(config, available, registration_failures)
+}
+
+fn category_coverage(
+    config: &serde_json::Value,
+    available: Vec<serde_json::Value>,
+    registration_failures: Vec<String>,
+) -> Vec<String> {
     struct Registry(Vec<serde_json::Value>);
     impl senpi_task::host::SenpiModelRegistry for Registry {
         fn get_available(&self) -> Result<serde_json::Value, senpi_task::host::HostError> {
@@ -182,48 +262,6 @@ fn category_lines(config: &serde_json::Value, agent_dir: &str) -> Vec<String> {
             }
         })
     }
-    let auth_path = Path::new(agent_dir).join("auth.json");
-    let credentials = if auth_path.exists() {
-        match maho_core::auth_storage::ReadOnlyAuthStorage::new(&auth_path.to_string_lossy()) {
-            Ok(storage) => storage.data().clone(),
-            Err(_) => return vec!["FAIL credentials: invalid auth storage".to_owned()],
-        }
-    } else {
-        Default::default()
-    };
-    let mut runtime = match maho_core::model_runtime::ModelRuntime::create_sync(
-        maho_core::model_runtime::CreateModelRuntimeOptions {
-            models_path: Some(Path::new(agent_dir).join("models.json")),
-            credentials: Some(std::sync::Arc::new(
-                maho_core::auth_storage::AuthStorage::in_memory(credentials),
-            )),
-            ..Default::default()
-        },
-    ) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            return vec![format!(
-                "FAIL task categories: could not construct model runtime: {error}"
-            )];
-        }
-    };
-    let mut registration_failures = Vec::new();
-    for provider in ["claude-sdk-oauth", "cursor-cli-oauth"] {
-        if let Err(error) = runtime.register_provider(
-            provider,
-            maho_core::provider_composer::ProviderConfigInput::default(),
-        ) {
-            registration_failures.push(format!(
-                "WARN task categories: could not register provider {provider}: {error}"
-            ));
-        }
-    }
-    let available = runtime
-        .get_models(None)
-        .into_iter()
-        .filter(|model| runtime.get_provider_auth_status(&model.provider).configured)
-        .map(|model| serde_json::json!(model))
-        .collect::<Vec<_>>();
     let available_model_names = available
         .iter()
         .filter_map(|model| {
@@ -237,9 +275,9 @@ fn category_lines(config: &serde_json::Value, agent_dir: &str) -> Vec<String> {
     let registry = Registry(available);
     let mut usable = Vec::new();
     let mut unavailable = Vec::new();
-    let mut names = DEFAULT_CATEGORIES
+    let mut names = senpi_task::category::BUILTIN_CATEGORY_DEFAULTS
         .iter()
-        .map(|name| (*name).to_owned())
+        .map(|definition| definition.name.to_owned())
         .collect::<std::collections::BTreeSet<_>>();
     if let Some(custom) = config
         .get("categories")
@@ -316,6 +354,7 @@ pub fn doctor_lines(cwd: &Path, env: &BTreeMap<String, String>, agent_dir: &str)
     lines.extend(trust_lines(cwd, env, agent_dir));
     lines.extend(category_lines(&loaded.config, agent_dir));
     lines.extend(doctor_memory_runtime_lines(cwd, env, &loaded.config));
+    lines.extend(ast_grep_lines());
     lines
 }
 
@@ -540,4 +579,45 @@ pub fn run_doctor(args: &[String]) -> Result<i32, String> {
     } else {
         0
     })
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::{category_coverage, diagnostic_runtime};
+    use serde_json::json;
+
+    #[test]
+    fn doctor_counts_all_ten_builtins_and_only_exact_gpt_lanes() {
+        let report = |id| {
+            category_coverage(
+                &json!({}),
+                vec![json!({"provider":"openai", "id": id})],
+                vec![],
+            )
+        };
+        assert_eq!(
+            report("gpt-6.2-astra")[0],
+            "WARN task categories: 2 of 10 usable with your connected providers (deep-high, ultrabrain)"
+        );
+        assert_eq!(
+            report("gpt-6.2-sol")[0],
+            "WARN task categories: 2 of 10 usable with your connected providers (deep-low, unspecified-low)"
+        );
+        assert!(report("gpt-6.2-sol-fast")[0].starts_with("WARN task categories: 0 of 10 "));
+    }
+
+    #[tokio::test]
+    async fn diagnostic_runtime_resolves_credentials_relative_to_the_selected_auth_file() {
+        let agent = tempfile::tempdir().expect("agent");
+        let auth_path = agent.path().join("auth.json");
+        let document = json!({"openai":{"type":"api_key","key":{"$file":"key.txt"}}});
+        let auth = serde_json::to_string(&document).unwrap();
+        std::fs::write(&auth_path, &auth).unwrap();
+        std::fs::write(agent.path().join("key.txt"), "fixture-key").unwrap();
+        let credentials = maho_core::auth_store_load_error::parse_auth_document(&auth).unwrap();
+        let runtime = diagnostic_runtime(agent.path(), credentials).unwrap();
+        let resolved = runtime.get_auth("openai").await.unwrap().unwrap();
+        assert_eq!(resolved.auth.api_key.as_deref(), Some("fixture-key"));
+        assert_eq!(std::fs::read_to_string(auth_path).unwrap(), auth);
+    }
 }

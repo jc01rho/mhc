@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -732,6 +733,37 @@ pub(crate) fn load_entries_from_file_prepared(
         return Vec::new();
     }
     entries
+}
+
+/// Visits the entries of `session_file` in file order, header included, reading the file a page at a time
+/// (senpi#3968), so a whole-history read of a trimmed mirror never holds every parsed entry of a long session.
+/// `visit` returns `Break` to stop reading.
+fn visit_persisted_entries(session_file: &str, visit: &mut dyn FnMut(Value) -> ControlFlow<()>) {
+    crate::session_entry_file::visit_session_entry_pages(
+        session_file,
+        crate::session_entry_file::SESSION_ENTRY_PAGE_BYTES,
+        &mut |page| {
+            for entry in page {
+                if visit(entry).is_break() {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    );
+}
+
+/// The first entry of `session_file` that `matches` accepts; the read stops at its page.
+fn find_persisted_entry(session_file: &str, matches: impl Fn(&Value) -> bool) -> Option<Value> {
+    let mut found = None;
+    visit_persisted_entries(session_file, &mut |entry| {
+        if matches(&entry) {
+            found = Some(entry);
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    found
 }
 
 fn read_session_header(file_path: &str) -> Option<Value> {
@@ -2349,6 +2381,29 @@ impl SessionManager {
         input_source: Option<maho_ext_api::InputSource>,
         recovery_owner: Option<&crate::session_recovery_identity::RecoveryCarrier>,
     ) -> Value {
+        let entry = self.owned_message_entry(message, input_source);
+        self.append_entry_owned_by(entry.clone(), recovery_owner);
+        entry
+    }
+
+    /// MessageEnd needs this entry's identity even when its disk write was refused.
+    pub(crate) fn append_owned_message_id(
+        &mut self,
+        message: Value,
+        input_source: Option<maho_ext_api::InputSource>,
+        recovery_owner: Option<&crate::session_recovery_identity::RecoveryCarrier>,
+    ) -> Option<String> {
+        let entry = self.owned_message_entry(message, input_source);
+        let id = entry.get("id").and_then(Value::as_str).map(str::to_owned);
+        self.append_entry_owned_by(entry, recovery_owner);
+        id
+    }
+
+    fn owned_message_entry(
+        &self,
+        message: Value,
+        input_source: Option<maho_ext_api::InputSource>,
+    ) -> Value {
         let mut entry = self.base_entry("message");
         entry.insert("message".to_owned(), message);
         if let Some(source) = input_source {
@@ -2359,9 +2414,7 @@ impl SessionManager {
             };
             entry.insert("inputSource".to_owned(), Value::from(name));
         }
-        let entry = Value::Object(entry);
-        self.append_entry_owned_by(entry.clone(), recovery_owner);
-        entry
+        Value::Object(entry)
     }
 
     pub fn append_thinking_level_change(
@@ -2709,6 +2762,38 @@ impl SessionManager {
         self.persist
     }
 
+    /// Give an unclaimed in-memory session its first file without rebuilding or changing its identity.
+    pub fn enable_persistence(&mut self) -> std::io::Result<()> {
+        if self.persist {
+            return Ok(());
+        }
+        let dir = get_default_session_dir_path(&self.cwd, &get_agent_dir());
+        std::fs::create_dir_all(&dir)?;
+        let timestamp = self
+            .file_entries
+            .first()
+            .and_then(|entry| entry.get("timestamp"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .replace([':', '.'], "-");
+        let path = Path::new(&dir)
+            .join(format!("{timestamp}_{}.jsonl", self.session_id))
+            .to_string_lossy()
+            .into_owned();
+        crate::session_write_reservation::reserve_session_write(&path);
+        self.session_dir = dir;
+        self.session_file = Some(path);
+        self.persist = true;
+        self.writer_token
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .persisted = true;
+        crate::session_write_reservation::register_session_writer(&self.writer_owner());
+        self.sync_session_file_ownership();
+        Ok(())
+    }
+
     pub fn is_flushed(&self) -> bool {
         self.flushed
     }
@@ -2759,6 +2844,9 @@ impl SessionManager {
         else {
             return std::borrow::Cow::Borrowed(entry);
         };
+        if !crate::session_resident_store::contains_resident_token(&materialized) {
+            return std::borrow::Cow::Owned(materialized);
+        }
         let missing = std::cell::Cell::new(false);
         let recovered = self.resident_store.materialize_with(
             &materialized,
@@ -2783,13 +2871,13 @@ impl SessionManager {
             }),
         );
         // The resident store is a bounded cache; the JSONL stays authoritative for an evicted blob.
-        if missing.get() && self.session_file.is_some() {
+        if missing.get()
+            && let Some(session_file) = &self.session_file
+        {
             let id = entry.get("id");
-            if let Some(persisted) = self
-                .load_full_history_entries()
-                .into_iter()
-                .find(|candidate| id.is_some() && candidate.get("id") == id)
-            {
+            if let Some(persisted) = find_persisted_entry(session_file, |candidate| {
+                id.is_some() && candidate.get("id") == id
+            }) {
                 return persisted;
             }
         }
@@ -2895,12 +2983,15 @@ impl SessionManager {
     /// form, where strings of 32 KiB and more are tokens: it must read only short identifying fields
     /// (`type`, `customType`, `id`, `message.role`).
     pub fn for_each_entry(&self, keep: &dyn Fn(&Value) -> bool, visit: &mut dyn FnMut(Value)) {
-        if self.mirror_trimmed && self.session_file.is_some() {
-            for entry in self.load_full_history_entries() {
+        if self.mirror_trimmed
+            && let Some(session_file) = &self.session_file
+        {
+            visit_persisted_entries(session_file, &mut |entry| {
                 if entry_type(&entry) != "session" && keep(&entry) {
                     visit(self.resident_store.materialize(&entry));
                 }
-            }
+                ControlFlow::Continue(())
+            });
             return;
         }
         for entry in &self.file_entries {
@@ -2936,12 +3027,15 @@ impl SessionManager {
     /// resident entries keep their spilled-string tokens. For readers that never look at large
     /// string content (types, roles, usage), so a footer refresh does not rehydrate the history.
     pub fn visit_history_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
-        if self.mirror_trimmed && self.session_file.is_some() {
-            for entry in self.load_full_history_entries() {
+        if self.mirror_trimmed
+            && let Some(session_file) = &self.session_file
+        {
+            visit_persisted_entries(session_file, &mut |entry| {
                 if entry_type(&entry) != "session" {
                     visit(&entry);
                 }
-            }
+                ControlFlow::Continue(())
+            });
             return;
         }
         for entry in &self.file_entries {
@@ -2964,12 +3058,13 @@ impl SessionManager {
         {
             return Some(self.materialize_entry(entry));
         }
-        if self.mirror_trimmed && self.session_file.is_some() {
-            return self
-                .load_full_history_entries()
-                .into_iter()
-                .find(|candidate| candidate.get("id").and_then(Value::as_str) == Some(id))
-                .map(|persisted| self.resident_store.materialize(&persisted));
+        if self.mirror_trimmed
+            && let Some(session_file) = &self.session_file
+        {
+            return find_persisted_entry(session_file, |candidate| {
+                candidate.get("id").and_then(Value::as_str) == Some(id)
+            })
+            .map(|persisted| self.resident_store.materialize(&persisted));
         }
         None
     }
@@ -4356,6 +4451,66 @@ mod tests {
     }
 
     #[test]
+    fn message_id_identifies_the_written_bytes_with_or_without_a_journal() {
+        use crate::session_transcript_journal::TranscriptTransition;
+        for journaled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().to_str().unwrap();
+            let mut manager = SessionManager::create(cwd, Some(cwd), None);
+            let seed = manager.append_message(json!({"role":"assistant","content":[]}));
+            if journaled {
+                assert!(!manager.begin_transcript_journal().is_empty());
+            }
+            let carrier = crate::session_recovery_identity::RecoveryCarrier {
+                message_id: "message-owner".into(),
+                epoch: "owner-epoch".into(),
+                durable_entry_id: None,
+            };
+            let body = json!({"role":"user","content":"appended","timestamp":9});
+            let id = manager
+                .append_owned_message_id(
+                    body.clone(),
+                    Some(maho_ext_api::InputSource::Rpc),
+                    Some(&carrier),
+                )
+                .unwrap();
+            let disk = std::fs::read_to_string(manager.session_file().unwrap()).unwrap();
+            let line = disk.lines().next_back().unwrap();
+            let entry: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(entry["id"], id);
+            assert_eq!(entry["parentId"], seed["id"]);
+            assert_ne!(entry["id"], entry["parentId"]);
+            assert_eq!(entry["inputSource"], "rpc");
+            assert_eq!(entry["message"], body);
+            let transitions = manager.drain_transcript();
+            eprintln!(
+                "RP2_OWNER {}",
+                serde_json::json!({"tag": "append", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"disk":line,"id":id,"parent":seed["id"],"journaled":journaled,"transitions":transitions}})
+            );
+            if journaled {
+                let [
+                    TranscriptTransition::Append {
+                        id: journal_id,
+                        entry: Some(bytes),
+                        owning_message_id,
+                        recovery_epoch,
+                        ..
+                    },
+                ] = transitions.as_slice()
+                else {
+                    panic!("expected one journaled append");
+                };
+                assert_eq!(journal_id, &id);
+                assert_eq!(bytes, line);
+                assert_eq!(owning_message_id.as_ref(), Some(&carrier.message_id));
+                assert_eq!(recovery_epoch.as_ref(), Some(&carrier.epoch));
+            } else {
+                assert!(transitions.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn the_transcript_journal_records_appends_leaves_and_replacements() {
         use crate::session_transcript_journal::TranscriptTransition;
         let mut manager = SessionManager::in_memory("/tmp", None, None);
@@ -5277,6 +5432,165 @@ mod tests {
     }
 
     #[test]
+    fn write_materialization_borrows_plain_entries() {
+        let manager = SessionManager::in_memory("/tmp", None, None);
+        let entry = json!({"message": {"content": ["plain"]}});
+        assert!(matches!(
+            manager.materialize_for_write(&entry),
+            std::borrow::Cow::Borrowed(value) if std::ptr::eq(value, &entry)
+        ));
+    }
+
+    #[test]
+    fn memory_only_write_retains_unresolvable_tokens_alongside_recovered_text() {
+        use crate::session_resident_store::RESIDENT_STRING_PREFIX;
+
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        let literal = format!("{RESIDENT_STRING_PREFIX}not-a-hash");
+        let text = "x".repeat(32 * 1024);
+        let entry = manager.append_message(json!({"role":"user","content":[literal, text]}));
+        let materialized = manager.materialize_for_write(manager.file_entries.last().expect("row"));
+        assert_eq!(materialized.as_ref(), &entry);
+    }
+
+    #[test]
+    fn missing_memory_only_blob_cannot_be_repaired_from_disk() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({"role":"user","content":"q".repeat(32768)}));
+        let row = manager.file_entries.last().expect("row");
+        let text = row["message"]["content"].as_str().expect("token");
+        assert!(text.starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX));
+        manager.resident_store.clear_in_memory();
+        assert_eq!(manager.materialize_for_write(row).as_ref(), row);
+    }
+
+    #[test]
+    fn write_materialization_preserves_append_and_load_byte_boundaries() {
+        use crate::session_resident_store::RESIDENT_STRING_PREFIX;
+        for size in [1023, 1024, 32767, 32768, 4 * 1024 * 1024] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().to_str().expect("dir");
+            let mut manager = SessionManager::create(dir, Some(dir), None);
+            manager.persist_header_now().expect("flush");
+            let entry = manager.append_message(json!({"role":"user","content":"x".repeat(size)}));
+            let tokenized = |m: &SessionManager| {
+                m.file_entries.last().expect("row")["message"]["content"]
+                    .as_str()
+                    .expect("text")
+                    .starts_with(RESIDENT_STRING_PREFIX)
+            };
+            assert_eq!(tokenized(&manager), size >= 32768);
+            let file = manager.session_file().expect("file").to_owned();
+            drop(manager);
+            let reopened = SessionManager::open(&file, Some(dir), None, None).expect("reopen");
+            assert_eq!(tokenized(&reopened), size >= 1024);
+            let row = reopened.file_entries.last().expect("row");
+            assert_eq!(reopened.materialize_for_write(row).as_ref(), &entry);
+        }
+    }
+
+    #[test]
+    fn spilled_entry_rewrites_and_journals_the_authoritative_bytes() {
+        use crate::session_recovery_identity::RecoveryCarrier;
+        use crate::session_resident_store::RESIDENT_STRING_PREFIX;
+        use crate::session_transcript_journal::TranscriptTransition;
+
+        enum Backing {
+            Intact,
+            Deleted,
+            Corrupt,
+        }
+        for backing in [Backing::Intact, Backing::Deleted, Backing::Corrupt] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().to_str().expect("dir");
+            let mut manager = SessionManager::create(dir, Some(dir), None);
+            // A normal non-compact manager has no captured base: its snapshot owns row bytes.
+            manager.captures_transcript_base = false;
+            manager.persist_header_now().expect("flush");
+            drop(manager.begin_transcript_journal());
+            let owner = RecoveryCarrier {
+                message_id: "owner".into(),
+                epoch: "epoch".into(),
+                durable_entry_id: None,
+            };
+            let entry = manager.append_owned_message_with_recovery(
+                json!({"role":"user","content":[{"type":"text","text":"a".repeat(32768)},
+                    {"type":"text","text":"b".repeat(32768)}],"timestamp":1}),
+                None,
+                Some(&owner),
+            );
+            let id = entry["id"].as_str().expect("id");
+            let file = manager.session_file().expect("file").to_owned();
+            let original = std::fs::read_to_string(&file).expect("original JSONL");
+            let line = original.lines().next_back().expect("disk row");
+            assert_eq!(line, serialize_entry(&entry));
+            let live = manager.drain_transcript();
+            assert!(matches!(live.as_slice(), [TranscriptTransition::Append {
+                id: row, entry: Some(bytes), owning_message_id: Some(message),
+                recovery_epoch: Some(epoch), ..
+            }] if row == id && bytes == line && message == "owner" && epoch == "epoch"));
+            manager.resident_store.spill_resident();
+            let row = manager.file_entries.last().expect("mirror");
+            let hash = row["message"]["content"][1]["text"]
+                .as_str()
+                .expect("token")
+                .strip_prefix(RESIDENT_STRING_PREFIX)
+                .expect("externalized");
+            let dir_path = manager.blobs_dir().expect("blob dir");
+            let blob = Path::new(&dir_path).join(format!("{hash}.blob"));
+            assert!(blob.is_file());
+            assert_eq!(manager.resident_store_stats().blob_count, 0);
+            match backing {
+                Backing::Intact => {}
+                Backing::Deleted => std::fs::remove_file(&blob).expect("delete fixture blob"),
+                Backing::Corrupt => std::fs::write(&blob, b"{}").expect("damage blob"),
+            }
+
+            // A no-op rewrite would also leave matching bytes. Whitespace on disk is valid
+            // JSONL but can only disappear if the real rewrite replaced its contents.
+            std::fs::write(&file, original.replacen('{', "{ ", 1)).expect("mark disk input");
+            use sha2::{Digest, Sha256};
+            let hash_bytes = |data: &[u8]| hex::encode(Sha256::digest(data));
+            let spilled_hash = hash.to_owned();
+            let marked = std::fs::read(&file).expect("marked file");
+            let spill_bytes = match std::fs::read(&blob) {
+                Ok(data) => Some(data.len()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("read spill: {e}"),
+            };
+            manager.rewrite_file();
+            assert_eq!(manager.last_persistence_error(), None);
+            assert_eq!(std::fs::read(&file).expect("rewrite"), original.as_bytes());
+            let snapshot = manager.begin_transcript_journal();
+            let mut rows = snapshot.iter().filter_map(|transition| match transition {
+                TranscriptTransition::Append { id: row, entry, .. } if row == id => {
+                    Some(entry.as_deref())
+                }
+                _ => None,
+            });
+            let journal_row = rows.next().flatten().expect("snapshot append");
+            let [
+                TranscriptTransition::Append {
+                    entry: Some(append),
+                    ..
+                },
+            ] = live.as_slice()
+            else {
+                panic!("missing live append")
+            };
+            eprintln!(
+                "RP2_OWNER {}",
+                serde_json::json!({"tag": "spill", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"id":id,"resident":manager.resident_store_stats().blob_count,"blob":spilled_hash,"backingBytes":spill_bytes,"original":hash_bytes(original.as_bytes()),"marked":hash_bytes(&marked),"rewritten":hash_bytes(&std::fs::read(&file).expect("rewrite")),"diskRow":hash_bytes(line.as_bytes()),"append":hash_bytes(append.as_bytes()),"snapshot":hash_bytes(journal_row.as_bytes()),"rowBytes":line.len()}})
+            );
+            assert_eq!(journal_row, line);
+            assert_eq!(rows.next(), None);
+            drop(manager);
+            let reopened = SessionManager::open(&file, Some(dir), None, None).expect("reopen");
+            assert_eq!(reopened.entry(id).as_ref(), Some(&entry));
+        }
+    }
+
+    #[test]
     fn reopened_context_and_typed_branch_match_the_full_view_without_materializing_the_history() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_string_lossy().into_owned();
@@ -5405,6 +5719,53 @@ mod tests {
             .expect("reload trimmed history");
         assert_eq!(manager.leaf_id(), Some(first_id.as_str()));
         assert_eq!(manager.file_entries.len(), 7);
+    }
+
+    #[test]
+    fn a_trimmed_mirror_reads_its_whole_history_from_the_file_in_pages() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        for turn in 0..20 {
+            manager.append_message(
+                json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
+            );
+            manager.append_message(
+                json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+            );
+        }
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 99 }));
+        manager.append_compaction(
+            "digest",
+            kept["id"].as_str().expect("kept id"),
+            10,
+            None,
+            None,
+            None,
+        );
+        assert!(manager.mirror_trimmed);
+        fn history_ids(entries: &[Value]) -> Vec<String> {
+            entries
+                .iter()
+                .map(|entry| entry["id"].as_str().expect("id").to_owned())
+                .collect()
+        }
+        let whole = manager.entries();
+        assert_eq!(whole.len(), 42);
+        let mut visited = Vec::new();
+        manager.for_each_entry(&|_| true, &mut |entry| visited.push(entry));
+        assert_eq!(visited, whole);
+        let mut unmaterialized = Vec::new();
+        manager.visit_history_unmaterialized(&mut |entry| unmaterialized.push(entry.clone()));
+        assert_eq!(history_ids(&unmaterialized), history_ids(&whole));
+        assert_eq!(
+            manager
+                .entry(&history_ids(&whole)[2])
+                .expect("trimmed entry")["message"]["content"],
+            "turn 1"
+        );
+        assert!(manager.entry("not-an-entry").is_none());
     }
 
     #[test]

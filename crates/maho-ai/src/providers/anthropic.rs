@@ -148,6 +148,7 @@ pub fn anthropic_provider() -> Result<Arc<dyn Provider>, crate::models::ModelsEr
         name: Some("Anthropic".into()),
         base_url: Some("https://api.anthropic.com".into()),
         headers: None,
+        // Claude subscription sign-in belongs to the Claude Code CLI lane, not the Messages API.
         auth: Some(ProviderAuth {
             api_key: Some(Arc::new(anthropic_api_key_auth())),
             oauth: None,
@@ -183,6 +184,20 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect())
+    }
+
+    #[test]
+    fn builtin_anthropic_providers_offer_no_oauth_login() {
+        let providers = crate::providers::all::builtin_providers().expect("built-in providers");
+        assert!(!providers.iter().any(|provider| {
+            provider.id().contains("anthropic")
+                && provider.auth().is_some_and(|auth| auth.oauth.is_some())
+        }));
+        let anthropic = providers
+            .iter()
+            .find(|provider| provider.id() == "anthropic")
+            .expect("Anthropic provider");
+        assert!(anthropic.auth().is_some_and(|auth| auth.api_key.is_some()));
     }
 
     #[tokio::test]
@@ -237,5 +252,48 @@ mod tests {
             .expect("resolve")
             .expect("configured");
         assert_eq!(result.auth.api_key.as_deref(), Some("oat"));
+    }
+
+    // senpi#7391: a Claude OAuth token from ANTHROPIC_OAUTH_TOKEN goes out as a plain API key: the request is built
+    // with it instead of being refused first.
+    #[tokio::test]
+    async fn oauth_token_from_env_is_sent_as_a_plain_api_key() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let token = ["sk-ant", "oat01", "test-only"].join("-");
+        let signal = crate::utils::abort::AbortController::new().signal();
+        let result = anthropic_api_key_auth()
+            .resolve(&env(&[(ANTHROPIC_OAUTH_TOKEN_ENV, &token)]), None, &signal)
+            .await
+            .expect("resolve")
+            .expect("configured");
+        assert_eq!(result.auth.api_key.as_deref(), Some(token.as_str()));
+        let mut model = crate::providers::all::get_builtin_models("anthropic")
+            .into_iter()
+            .next()
+            .expect("Anthropic model");
+        // Nothing listens here; the request is built and then fails to connect.
+        model.base_url = "http://127.0.0.1:0".into();
+        let mut options = SimpleStreamOptions::default();
+        options.stream.request.api_key = result.auth.api_key;
+        options.stream.request.max_retries = Some(0);
+        let built = std::sync::Arc::new(AtomicBool::new(false));
+        let observed = built.clone();
+        options.stream.request.on_payload = Some(std::sync::Arc::new(move |_, _, _| {
+            observed.store(true, Ordering::Relaxed);
+            None
+        }));
+        let stream = stream_simple_anthropic(&model, &Context::default(), Some(options));
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), stream.result())
+            .await
+            .expect("request must settle")
+            .expect("assistant message");
+        let detail = message.error_message.unwrap_or_default();
+        assert!(
+            !detail.contains("/login anthropic-subscription"),
+            "{detail}"
+        );
+        assert!(!detail.contains(&token));
+        assert!(built.load(Ordering::Relaxed));
     }
 }

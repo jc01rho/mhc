@@ -27,7 +27,12 @@ env:
   # Must equal PINNED_VERSION in assets/omo-latest/skills/ast-grep/install.sh.
   AST_GREP_VERSION: "0.45.0"
   # Must equal SENPI_PIN in tools/golden/pin.mjs; golden tests refuse any other senpi commit.
-  SENPI_PIN: 59d58cee59d76bbecc83be828b59ff5420eb74df
+  SENPI_PIN: f01af134919f0bbf24b2887000e2142dfd290567
+  # NOTE: the golden fixtures pin the senpi commit the 22 cases were generated from
+  # (v2026.11.21-2). PINS.md's senpi row is the parity baseline (v2026.11.23) and
+  # moves only when every entry of its range reads port/ported/n/a. Do not conflate
+  # the two pins — tools/check-pins.mjs only requires SENPI_PIN to be an ancestor of
+  # the PINS.md row.
 
 jobs:
   clippy:

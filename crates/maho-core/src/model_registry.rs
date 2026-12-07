@@ -279,6 +279,10 @@ impl ModelRegistry {
                 name: account.name,
                 display_name: account.display_name,
                 blocked: account.blocked,
+                blocked_reason: account
+                    .blocked_reason
+                    .map(crate::credential_accounts::CredentialAccountBlockedReason::as_str),
+                blocked_until: account.blocked_until,
                 pinned: account.pinned,
                 unused: account.unused,
                 blocked_models: account
@@ -335,6 +339,15 @@ impl ModelRegistry {
         )
         .await
         .map(|_| ())
+    }
+    pub async fn reset_credential_account(
+        &self,
+        provider: &str,
+        name: &str,
+        agent_dir: &str,
+    ) -> Result<(), String> {
+        self.reset_credential_account_guarded(provider, name, agent_dir, &|| Ok(()))
+            .await
     }
     pub(crate) async fn reset_credential_account_guarded(
         &self,

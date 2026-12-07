@@ -36,6 +36,8 @@ local directory, so the real values cannot be committed.
 | `MHC_MAC_HOST` | **required**; ssh destination of the Apple Silicon builder |
 | `MHC_WIN_BASE` | base directory on the Windows builder; default `%USERPROFILE%/build` |
 | `MHC_MAC_BASE` | base directory on the mac; default `$HOME/build` |
+| `MHC_WIN_TARGET_DIR` | cargo cache on the Windows builder; default `%USERPROFILE%/build/mhc-release-target` |
+| `MHC_MAC_TARGET_DIR` | cargo cache on the mac; default `$HOME/build/mhc-release-target` |
 | `MHC_WIN_PROTOC` | `protoc.exe` on the Windows builder; forwarded as `-ProtocPath` |
 | `MHC_RELEASE_OUT` | parent of this run's asset directory; default `~/.cache/mhc-release` |
 | `MHC_RELEASE_TARGET_DIR` | shared cargo cache; default `<MHC_RELEASE_CACHE>/target` |
@@ -118,20 +120,30 @@ new name. Every build stage therefore asserts `mhc --version` before packaging.
 If the assertion fails, clear the target directory — do not "fix" it by bumping
 the version by hand.
 
-### Windows: the SSH shell is already PowerShell
+Each remote builder keeps one such directory across releases (`MHC_WIN_TARGET_DIR`,
+`MHC_MAC_TARGET_DIR`) instead of a fresh `target/` inside every run's source copy.
+A per-run directory is cold by construction: the run name changes each time, so
+cargo recompiled the whole tree and, on the mac, filled the disk. The version
+assertion above is what makes sharing the cache safe.
 
-The Windows builder's ssh login shell is **PowerShell 7**, not cmd. Wrapping a build
-in `cmd /c "..."` or appending `> log 2>&1` therefore gets parsed by PowerShell,
-which either rewrites the arguments into something else or dies on them. Every
-attempt to launch the script that way hung silently with a truncated log and no
-process visible. Invoke `pwsh -NoProfile -ExecutionPolicy Bypass -File
-scripts/release-windows.ps1 ...` directly over SSH and let the script do its own
-logging.
+### Windows: do not rely on the SSH login shell
 
-The same applies to everything else the driver sends to that host: the checkout
-preparation, the `git rev-parse HEAD` check and the cleanup are PowerShell too
-(`Test-Path`, `New-Item -Force`, `git -C`, `Remove-Item -Recurse -Force`). cmd.exe's
-`if exist`, `cd /d` and `rmdir /s /q` fail in that shell before the build script is
+A Windows ssh account may land in cmd.exe, in Windows PowerShell 5.1, or in pwsh,
+depending on `DefaultShell` in `sshd_config`. Assuming PowerShell is what broke the
+driver: it sent `'$env:USERPROFILE'` and a `pwsh ... -File` command line, and on a host
+whose login shell is cmd the variable was never expanded and the quoting was mangled.
+
+Pass everything as `powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand
+<base64>`, where `<base64>` is the script encoded as UTF-16LE (see `win_ps` in
+`scripts/release-all.sh`). The login shell only has to hand one opaque argument to
+`powershell`, so neither the quoting nor the variable syntax depends on what that
+shell is. Wrapping a build in `cmd /c "..."` or appending `> log 2>&1` still gets
+parsed by whatever shell is active and mangles the arguments; let
+`scripts/release-windows.ps1` do its own logging instead.
+
+The checkout preparation, the `git rev-parse HEAD` check and the cleanup travel the
+same way (`Test-Path`, `New-Item -Force`, `git -C`, `Remove-Item -Recurse -Force`).
+cmd.exe's `if exist`, `cd /d` and `rmdir /s /q` fail there before the build script is
 ever reached.
 
 ### Windows: protoc is not on the SSH PATH

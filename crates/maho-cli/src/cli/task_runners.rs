@@ -15,12 +15,15 @@ pub fn resolved_omo_config(
     cwd: &std::path::Path,
     env: &BTreeMap<String, String>,
 ) -> serde_json::Value {
-    maho_omo_config_resolution::load_senpi_omo_config(omo_config_core::LoadOmoConfigOptions {
-        cwd: Some(cwd.to_string_lossy().into_owned()),
-        env: Some(env.clone()),
-        ..Default::default()
-    })
-    .config
+    let config =
+        maho_omo_config_resolution::load_senpi_omo_config(omo_config_core::LoadOmoConfigOptions {
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            env: Some(env.clone()),
+            ..Default::default()
+        })
+        .config;
+    maho_ai::model_execution_gate::apply_config(&config);
+    config
 }
 
 /// The task planner's live omo config (`createLiveConfigProvider`): the register-time load, plus a
@@ -41,6 +44,10 @@ pub fn live_omo_config(
     };
     let initial = load();
     let config = initial.config.clone();
+    // The senpi-side selection paths (`/model`, the retry chain, the provider stream) never see the
+    // omo config, so the config the planner adopts publishes its Fable execution gate setting
+    // process-wide; a reload the provider rejects leaves the last good config's setting in force.
+    maho_ai::model_execution_gate::apply_config(&config);
     let provider = create_live_config_provider(LiveConfigProviderOptions {
         load_config: Arc::new(move || Ok(load())),
         initial,
@@ -50,6 +57,11 @@ pub fn live_omo_config(
         }),
         cache_ttl_ms: DEFAULT_LIVE_CONFIG_CACHE_TTL_MS,
         now: Arc::new(system_clock_ms),
+    });
+    let provider: maho_omo_task::planner::ResolveOmoConfig = Arc::new(move || {
+        let adopted = provider();
+        maho_ai::model_execution_gate::apply_config(&adopted);
+        adopted
     });
     (config, provider)
 }
@@ -644,6 +656,26 @@ pub fn native_rpc_options(
         inherited_extensions,
         ..Default::default()
     }
+}
+
+/// Children inherit the parent's effective permission preset only when it is explicitly non-default; a
+/// default parent leaves its children on the default preset.
+pub fn with_inherited_permission_preset(
+    mut options: RpcProcessRunnerOptions,
+    preset: Option<String>,
+) -> RpcProcessRunnerOptions {
+    // Take the native builder only when a preset wraps it: a dropped builder sends children to
+    // whichever `senpi` is on PATH instead of this binary.
+    if let Some(preset) = preset
+        && let Some(build) = options.build_spawn.take()
+    {
+        options.build_spawn = Some(Arc::new(move |spec| {
+            let mut spec = spec.clone();
+            spec.permission_preset.get_or_insert_with(|| preset.clone());
+            build(&spec)
+        }));
+    }
+    options
 }
 
 pub fn authenticated_rpc_options(

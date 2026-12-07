@@ -1,0 +1,129 @@
+//! omo `packages/account-core/src/refresh-attempt.ts`: the refresh journal a writer-protocol-2
+//! credential carries while a token refresh is in flight, and the check that decides whether
+//! a journaled attempt may be resent.
+
+use std::sync::LazyLock;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::credential_owner::CredentialOwner;
+use crate::recovery_clock::{MAX_SAFE_INTEGER, RecoveryClockReading};
+
+/// `requestApi` allows 30 seconds for transport; another 5 seconds are reserved for
+/// arrival/clock error.
+pub const REFRESH_SEND_BUDGET_MS: i64 = 60_000 - 30_000 - 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshAttemptState {
+    Ready,
+    SentUnknown,
+    SuccessorReceivedUncommitted,
+    Exhausted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshAttempt {
+    pub writer_protocol: u8,
+    pub origin: String,
+    pub owner: CredentialOwner,
+    pub refresh_token_hash: String,
+    pub idempotency_key: String,
+    pub first_send: RecoveryClockReading,
+    pub deadline: i64,
+    pub state: RefreshAttemptState,
+}
+
+impl RefreshAttempt {
+    /// `refreshAttemptSchema` beyond what serde already enforces.
+    fn is_valid(&self) -> bool {
+        static HASH: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^[a-f0-9]{64}$").expect("static regex"));
+        static KEY: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{43}$").expect("static regex"));
+        self.writer_protocol == 2
+            && Url::parse(&self.origin).is_ok()
+            && self.owner.validate().is_ok()
+            && HASH.is_match(&self.refresh_token_hash)
+            && KEY.is_match(&self.idempotency_key)
+            && self.first_send.is_valid()
+            && (0..=MAX_SAFE_INTEGER).contains(&self.deadline)
+    }
+}
+
+fn refresh_token_hash(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `randomBytes(32).toString("base64url")`: 43 characters, no padding.
+pub fn new_idempotency_key() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+pub fn new_refresh_attempt(
+    origin: &str,
+    owner: &CredentialOwner,
+    token: &str,
+    reading: &RecoveryClockReading,
+    idempotency_key: String,
+) -> RefreshAttempt {
+    RefreshAttempt {
+        writer_protocol: 2,
+        origin: origin.to_owned(),
+        owner: owner.clone(),
+        refresh_token_hash: refresh_token_hash(token),
+        idempotency_key,
+        first_send: reading.clone(),
+        deadline: reading.wall_time_ms + REFRESH_SEND_BUDGET_MS,
+        state: RefreshAttemptState::Ready,
+    }
+}
+
+/// The journaled attempt when it may still be resent under the same idempotency key: same
+/// origin, owner (generation included) and token, same boot, an untampered deadline, wall and
+/// continuous clocks that agree within a second, and still inside the send budget.
+pub fn eligible_attempt(
+    raw: &serde_json::Value,
+    origin: &str,
+    owner: &CredentialOwner,
+    token: &str,
+    reading: Option<&RecoveryClockReading>,
+) -> Option<RefreshAttempt> {
+    let attempt: RefreshAttempt = serde_json::from_value(raw.clone()).ok()?;
+    let current = reading.filter(|r| r.is_valid())?;
+    if !attempt.is_valid() || attempt.state == RefreshAttemptState::Exhausted {
+        return None;
+    }
+    if attempt.origin != origin
+        || !attempt.owner.same_stable_owner(owner)
+        || attempt.owner.generation != owner.generation
+        || attempt.refresh_token_hash != refresh_token_hash(token)
+        || attempt.first_send.boot_id != current.boot_id
+        || attempt.deadline != attempt.first_send.wall_time_ms + REFRESH_SEND_BUDGET_MS
+    {
+        return None;
+    }
+    let wall_elapsed = (current.wall_time_ms - attempt.first_send.wall_time_ms) as f64;
+    let continuous_elapsed = current.continuous_time_ms - attempt.first_send.continuous_time_ms;
+    if wall_elapsed < 0.0
+        || continuous_elapsed < 0.0
+        || (wall_elapsed - continuous_elapsed).abs() > 1000.0
+    {
+        return None;
+    }
+    if wall_elapsed.max(continuous_elapsed) >= REFRESH_SEND_BUDGET_MS as f64 {
+        return None;
+    }
+    Some(attempt)
+}

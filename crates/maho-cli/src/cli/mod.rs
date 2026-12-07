@@ -3,6 +3,8 @@
 // compiles them out. See docs/MIT-PROFILE.md.
 pub mod agent_dir_command;
 pub mod args;
+#[cfg(feature = "omo")]
+pub mod ast_grep_provision;
 pub mod attach_args;
 pub mod attach_run;
 pub mod auth_check;
@@ -28,6 +30,7 @@ pub mod doctor;
 #[cfg(feature = "omo")]
 pub mod doctor_memory_runtime;
 pub mod experimental;
+pub mod extension_providers;
 pub mod extension_registry;
 #[cfg(feature = "omo")]
 pub mod facts_child;
@@ -39,6 +42,7 @@ pub mod git_tools;
 pub mod global_default_shims;
 pub mod gpt_account_host;
 pub mod grok_neo_gate;
+pub mod held_session_attach;
 pub mod help_extension_flags;
 pub mod help_fast_path;
 pub mod help_flags_cache;

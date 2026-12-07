@@ -4,8 +4,8 @@ These revisions are the behavior of record. Ports, parity ledgers and golden fix
 
 | Source | Short | Full commit | Location |
 | --- | --- | --- | --- |
-| senpi | 59d58cee5 | 59d58cee59d76bbecc83be828b59ff5420eb74df | code-yeongyu/senpi |
-| oh-my-openagent | 354bcf9fc4 | 354bcf9fc413a0bd67ce7d95acc25e04b2e4a8a9 | code-yeongyu/oh-my-openagent |
+| senpi | 47333c26c | 47333c26cdba96631d64317284a06ca6e0aab68e | code-yeongyu/senpi |
+| oh-my-openagent | 8dbccd1284 | 8dbccd12842f42c62d4ec0e2592c144ca6e25bd7 | code-yeongyu/oh-my-openagent |
 | oh-my-pi | f59bbac3d | f59bbac3d56e8b485fef466388b1cb5be4b93123 | can1357/oh-my-pi (MIT; LSP mux design in crates/maho-lsp, task model in crates/maho-task, mnemopi memory engine in crates/maho-memory, Chromium discovery and browser/computer tool surface in crates/maho-browser, telemetry export and usage stats in crates/maho-telemetry, pi-iso rcopy backend and task worktree isolation in crates/maho-isolation, agentic-commit git tools in crates/maho-git, terminal launch and multiplexer detection in crates/maho-team, setup wizard step model in crates/maho-onboarding, `/init` context-file scope in crates/maho-context-files) |
 | omowright | a019fdf | a019fdfbc337bd917d10b8f3d64026b3549e0b2c | code-yeongyu/omowright (MIT; CDP transport, page model and snapshot world in crates/maho-browser) |
 | pi-cua-integration | 9ba0c9e | 9ba0c9e23f13a7fc834c28c65e8733b40a162163 | code-yeongyu/pi-cua-integration (MIT; desktop computer-use daemon in crates/maho-browser) |
@@ -14,10 +14,19 @@ These revisions are the behavior of record. Ports, parity ledgers and golden fix
 | pi-tmux | 53af731 | 53af731148c4cd5f5132a7f02900ecbb5817fbb4 | JokerQianwei/pi-tmux (MIT; design reference for crates/maho-team) |
 | omo-components (COMP) | 93b78ac | 93b78ac1cc8d488d124da7ed1d19f678e93fb0fd | (private checkout) |
 
+The senpi row is release `v2026.11.23` (`47333c26cd`), the engine omo v5.1.84 ships; its sync ledgers are `docs/senpi-sync/v2026.11.23/*.md`. The golden fixtures (`tools/golden/pin.mjs` `SENPI_PIN` and the CI checkout) stay at `v2026.11.21-2` (`f01af13491`) until they are regenerated.
+
+Upstream `v2026.12.1-6` (`95fd841bbee2`) is measured but not pinned: `docs/senpi-sync/v2026.12.1-6/README.md` carries a verdict for all 268 entries (43 `ported`, 204 `port`, 19 `n/a`, 2 `unmeasured`). The row moves only when the `port` rows are ported, because this row means "latest upstream whose behaviour has been ported", not "latest upstream released".
+
+The oh-my-openagent row is release `v5.1.84` (`8dbccd1284`). Its sync ledgers are `docs/omo-sync/v5.1.83/*.md` and `docs/omo-sync/v5.1.84/*.md`; every v5.1.83 row is ported, n/a or excluded, and each v5.1.84 row names its verdict, with the remaining gaps listed per track in `thread-core.md`, `thread-gateway.md`, `thread-remote.md` and `omo-sdk.md`. Excluded on purpose: omo #14367 (v5.1.80, `agent_with_model`, refusing a call-site `model` for builtin agents such as `explore`, `librarian`, `plan-*` and the reviewers). The OmOMeow fleet passes a model to builtin agents, so this refusal is never ported; see `docs/omo-sync/v5.1.83/senpi-task-core.md`.
+
+Upstream `v5.1.90` (`51654f5f7f`) is measured but not pinned, for the same reason: `docs/omo-sync/v5.1.90/open-scope.md` carries a verdict for all 173 entries of `v5.1.85`..`v5.1.90` (58 `ported`, 70 `port`, 45 `n/a`). The 70 `port` rows name the module each behaviour belongs in and are the porting agenda for the next round.
+
 ## Pin roles
 
 - `PINS.md` senpi row: latest upstream commit whose behavior has been ported (parity baseline).
 - `tools/golden/pin.mjs` `SENPI_PIN`: commit the golden fixtures were generated from.
+- `tools/golden/pin.mjs` `SENPI_CATALOG_PIN`: senpi commit `crates/maho-ai/data/models.json` is generated from (currently v2026.11.23, `47333c26cd`); it may lead the parity pin, see docs/divergences.md CAT-1.
 - `.github/workflows/ci.yml` `SENPI_PIN`: must equal pin.mjs (fixtures checkout).
 
 ## User extensions

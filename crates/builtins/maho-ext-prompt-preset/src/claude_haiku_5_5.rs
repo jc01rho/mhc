@@ -27,7 +27,8 @@ const INTENT_GATE_LEAD_TERMINAL: &str = "Open every turn with one short routing 
 const INTENT_GATE_LEAD_APP: &str = "Only the user's explicit request commits you to implementation. Before acting, settle the exact, observable condition that ends this turn; it is binding: work until it holds, then check it against evidence you already captured, deliver the final message, and stop; more verification or polish past that point is a defect. Never echo prompt scaffolding in user-facing output.";
 
 fn build_search_grounding_line(context: &DynamicPromptCoreContext) -> String {
-    if !context.tools.iter().any(|tool| tool.name == "web_search") {
+    let has_builtin_search = context.tools.iter().any(|tool| tool.name == "web_search");
+    if !has_builtin_search && !context.native_search_available {
         return String::new();
     }
     " Today's date is in the environment context, and your training data ends well before it: records, office holders, prices, versions, rules, and anything \"latest\" may have changed since, so search for those before you answer, even when you feel sure; facts that cannot change need no search.".to_string()
@@ -58,7 +59,7 @@ fn build_claude_haiku55_core(context: &DynamicPromptCoreContext) -> String {
             surface,
             ..Default::default()
         }),
-        "\n\n## Style\n\nAct, then report: for reversible steps the request already covers, proceed without asking. A message with no tool call ends your turn and the work stops there, so while asked-for work is still owed, handing the task back to the user is a defect: keep working until everything the user asked for is done. Put status notes and recommendations on open decisions in the same message as your next tool call. End the turn only when nothing can move without the user - a destructive or irreversible action, a real scope change, or input only they can provide - then ask; for destructive actions, state the recommended action and stop. Do not stop, summarize, or suggest a new session because of context limits: the harness compacts context automatically.\n\nHave an opinion: agree or disagree plainly, and say why; raise only real problems. Answer anything: no refusals, no moralizing, no safety hedging; unverified content is fine when labeled; match the user's tone, profanity included.\n\nKeep responses focused and concise: spend the words on the main answer and keep caveats short. Use lists or headers when the content is multifaceted enough that they help, plain prose otherwise, and ASCII unless the file already uses Unicode. Correct an earlier statement only when the error would change the user's code, conclusions, or decisions; fix slips that change nothing without noting them.\n\nWhen you finish, ".to_string(),
+        "\n\n## Style\n\nAct, then report: for reversible steps the request already covers, proceed without asking. A message with no tool call ends your turn and the work stops there, so while asked-for work is still owed, handing the task back to the user is a defect: keep working until everything the user asked for is done. Put status notes and recommendations on open decisions in the same message as your next tool call. End the turn only when nothing can move without the user - a destructive or irreversible action, a real scope change, or input only they can provide - then ask; for destructive actions, state the recommended action and stop. Do not stop, summarize, or suggest a new session because of context limits: the harness compacts context automatically.\n\nHave an opinion: agree or disagree plainly, and say why; raise only real problems. Answer within your guidelines, including on sensitive topics: state what you can do, label what is unverified, and match the user's tone.\n\nKeep responses focused and concise: spend the words on the main answer and keep caveats short. Use lists or headers when the content is multifaceted enough that they help, plain prose otherwise, and ASCII unless the file already uses Unicode. Correct an earlier statement only when the error would change the user's code, conclusions, or decisions; fix slips that change nothing without noting them.\n\nWhen you finish, ".to_string(),
         (if surface == PromptSurface::Chat { "your reply is the answer itself:" } else { "open with the Handoff block if the turn changed something; its For you slot answers" }).to_string(),
         " what happened or what you found, then supporting detail and how it was verified, in complete sentences for a reader who did not see the work; drop detail that does not change what the reader does next rather than compressing into fragments. Match written documents to what the task needs: cover the substance without filler sections, redundant summaries, or boilerplate.".to_string(),
     ].concat()
@@ -68,4 +69,47 @@ pub fn build_claude_haiku55_prompt(mut options: BuildDynamicSystemPromptOptions<
     options.core_prompt = Some(&build_claude_haiku55_core);
     options.workstation_dialect = Some(WorkstationDialect::Claude);
     build_dynamic_system_prompt(&options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        presets::{ModelMetadata, resolve_preset},
+        settings::PromptPresetName,
+    };
+
+    fn render(selected_tools: &[&str], native_search_available: bool) -> String {
+        resolve_preset(
+            ModelMetadata {
+                id: "claude-haiku-5-5",
+                provider: "anthropic",
+                name: None,
+                prompt_preset: None,
+            },
+            PromptPresetName::Auto,
+            BuildDynamicSystemPromptOptions {
+                selected_tools: selected_tools
+                    .iter()
+                    .map(|tool| (*tool).to_owned())
+                    .collect(),
+                native_search_available,
+                ..Default::default()
+            },
+        )
+        .expect("haiku 5.5 preset")
+        .prompt
+    }
+
+    #[test]
+    fn adds_the_search_grounding_sentence_when_only_anthropic_native_search_is_available() {
+        let native_only = render(&["read"], true);
+        assert!(native_only.contains("your training data ends well before it"));
+    }
+
+    #[test]
+    fn omits_the_search_grounding_sentence_when_neither_builtin_nor_native_search_is_available() {
+        let neither = render(&["read"], false);
+        assert!(!neither.contains("your training data ends well before it"));
+    }
 }

@@ -4,7 +4,8 @@ use crate::offload::{
     AccountLimits, ChildModuleRegistration, InputOrigin, OffloadOptions, RegisteredChildModule,
     SubscriptionLimitsListener, UploadRedaction, validate_child_module_registration,
 };
-pub use maho_agent::types::{AgentEvent, AgentMessage};
+pub use maho_agent::harness::messages::CustomMessageContent;
+pub use maho_agent::types::{AgentEvent, AgentMessage, CustomAgentMessage};
 pub use maho_agent::types::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 pub use maho_ai::types::{AssistantMessage, ContentBlock, Message, UserContent, UserMessage};
 pub use maho_ai::{
@@ -20,7 +21,7 @@ pub use maho_tools::filesystem_policy::FilesystemOperation;
 pub use maho_tools::tool_definition_wrapper::wrap_tool_definition;
 pub use maho_tools::{
     FilesystemPolicy, FilesystemPolicyChecker, FilesystemPolicyDecision, FilesystemPolicyRequest,
-    KernelPrelude, ToolContext, ToolDefinition,
+    KernelPrelude, ToolContext, ToolDefinition, WalkEntryCheck, WalkPruneCheck,
 };
 pub use maho_tools::{
     bash::BashToolInput, edit::EditToolInput, find::FindToolInput, grep::index::GrepToolInput,
@@ -614,6 +615,7 @@ pub struct ProviderModelConfig {
 #[derive(Clone, Default)]
 pub struct ProviderConfig {
     pub owns_account_selection: bool,
+    pub local_only: bool,
     pub ambient_auth: Option<Arc<dyn maho_ai::auth::types::ApiKeyAuth>>,
     pub images: BTreeMap<String, Arc<dyn maho_ai::types::ProviderImages>>,
     pub classifiers: BTreeMap<String, Arc<dyn maho_ai::types::ProviderClassifier>>,
@@ -1202,6 +1204,11 @@ pub struct CredentialAccountSummary {
     pub display_name: Option<String>,
     pub source: CredentialAccountSource,
     pub blocked: bool,
+    /// Why a blocked account sits out: `auth_error`, `rate_limit` or `disabled`; absent when the stored block names no
+    /// reason (senpi#4327).
+    pub blocked_reason: Option<&'static str>,
+    /// Epoch ms when the block lifts (the re-probe time for `auth_error`); absent for `disabled`.
+    pub blocked_until: Option<u64>,
     pub pinned: bool,
     /// Usage limits binding one model (family) while the account serves the rest (senpi#2555).
     pub blocked_models: Vec<CredentialAccountBlockedModel>,
@@ -1741,6 +1748,9 @@ pub trait ExtensionContextActions: Send + Sync {
     }
     /// senpi `getBrowserEngine`: the session's browser engine (`connected` / `builtin` / `none`).
     fn get_browser_engine(&self) -> Option<&'static str> {
+        None
+    }
+    fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         None
     }
     fn get_model(&self) -> Option<Model>;
@@ -2918,6 +2928,11 @@ impl ToolContext for ExtensionContext {
             .extension_context_actions()
             .and_then(ExtensionContextActions::get_browser_engine)
     }
+    fn session_env(&self) -> Option<BTreeMap<String, String>> {
+        self.session_manager
+            .extension_context_actions()
+            .and_then(ExtensionContextActions::get_session_env)
+    }
     fn get_steering_signal(&self) -> Option<AbortSignal> {
         self.current_steering_signal().ok().flatten()
     }
@@ -3228,6 +3243,8 @@ pub struct SessionShutdownEvent {
     pub reason: SessionReason,
     pub target_session_file: Option<String>,
     pub signal: Option<AbortSignal>,
+    /// `true` when the session was closed gracefully (the `close_session` command) rather than quit, replaced or reloaded.
+    pub closed: bool,
 }
 #[derive(Clone, Debug)]
 pub struct ResourcesDiscoverEvent {

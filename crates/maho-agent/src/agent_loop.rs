@@ -277,6 +277,11 @@ async fn run_loop(
 
     // Check for steering messages at start (user may have typed while waiting)
     let mut pending_messages: Vec<AgentMessage> = get_messages(&config.get_steering_messages).await;
+    // Follow-ups an error-ended run parked are taken here, so this run writes them even if its request fails.
+    if pending_messages.is_empty() && config.take_follow_ups_at_start {
+        pending_source = PendingQueue::FollowUp;
+        pending_messages = get_messages(&config.get_follow_up_messages).await;
+    }
 
     // Outer loop: continues when queued follow-up messages arrive after agent would stop
     loop {
@@ -1151,8 +1156,8 @@ async fn stream_assistant_response(
                     }
                     AssistantRecord::Event(event) => event,
                 };
-                let event = captured.value.clone();
-                let terminal = match &event {
+                let event = &captured.value;
+                let terminal = match event {
                     AssistantMessageEvent::Done { .. } => Some(TerminalAssistantMessageEvent::Done),
                     AssistantMessageEvent::Error { reason, .. } => {
                         Some(TerminalAssistantMessageEvent::Error {
@@ -1172,7 +1177,7 @@ async fn stream_assistant_response(
                     finalized = Some((final_message, captured));
                     break;
                 }
-                match &event {
+                match event {
                     AssistantMessageEvent::Start { partial } => {
                         response_timing.started();
                         context.messages.push(assistant_event(partial));
@@ -1231,7 +1236,7 @@ async fn stream_assistant_response(
                         ..
                     } => {
                         if added_partial {
-                            response_timing.observe(&event);
+                            response_timing.observe(event);
                             let mut updated = partial.clone();
                             if let Some(timing) = thinking_timing.get(content_index) {
                                 set_thinking_block_timing(
@@ -1286,7 +1291,7 @@ async fn stream_assistant_response(
                     | AssistantMessageEvent::ToolcallDelta { partial, .. }
                     | AssistantMessageEvent::ToolcallEnd { partial, .. } => {
                         if added_partial {
-                            response_timing.observe(&event);
+                            response_timing.observe(event);
                             emit_message_update(
                                 emit,
                                 captured_sink,
@@ -1693,14 +1698,28 @@ impl PreStreamBound {
         work: impl std::future::Future<Output = T>,
         request: &AbortController,
     ) -> Result<T, AgentStreamError> {
+        let signal = request.signal();
+        if signal.aborted() {
+            return Err(abort_error(Some(&signal)));
+        }
         let deadline = match self.start_timeout_ms {
-            Some(ms) => self.started_at + Duration::from_millis(ms),
-            None => match self.idle_timeout_ms {
-                Some(ms) => tokio::time::Instant::now() + Duration::from_millis(ms),
-                None => return Ok(work.await),
-            },
+            Some(ms) => Some(self.started_at + Duration::from_millis(ms)),
+            None => self
+                .idle_timeout_ms
+                .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms)),
         };
-        match tokio::time::timeout_at(deadline, work).await {
+        let raced = async {
+            match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, work).await,
+                None => Ok(work.await),
+            }
+        };
+        let timed = tokio::select! {
+            biased;
+            () = signal.cancelled() => return Err(abort_error(Some(&signal))),
+            result = raced => result,
+        };
+        match timed {
             Ok(value) => Ok(value),
             Err(_) => {
                 let error = match self.start_timeout_ms {
@@ -3708,5 +3727,36 @@ mod idle_rearm_tests {
             outcome.is_err(),
             "silence after the last keepalive still times out"
         );
+    }
+
+    #[tokio::test]
+    async fn pre_stream_bound_aborts_immediately_when_signal_fires() {
+        for (start_timeout, idle_timeout) in [(None, None), (Some(60_000), Some(60_000))] {
+            let bound = PreStreamBound::new(start_timeout, idle_timeout);
+            let controller = AbortController::new();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let entered_clone = entered.clone();
+            let work = async move {
+                entered_clone.notify_one();
+                std::future::pending::<()>().await;
+            };
+            let run = bound.run(work, &controller);
+            tokio::pin!(run);
+            let entered_wait = entered.notified();
+            tokio::pin!(entered_wait);
+            let _ = futures::poll!(run.as_mut());
+            entered_wait.await;
+            controller.abort(None);
+            let err = run
+                .await
+                .expect_err("abort must interrupt hung pre-stream work immediately");
+            assert_eq!(
+                err,
+                AgentStreamError::Other {
+                    message: AbortReason::dom_default().message,
+                },
+                "expected DOM abort error"
+            );
+        }
     }
 }

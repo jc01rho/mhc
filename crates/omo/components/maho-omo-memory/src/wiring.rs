@@ -21,7 +21,9 @@ pub struct MemoryWiring {
     footer_ticker: bool,
     pub provenance_by_session: std::collections::HashMap<String, maho_ext_api::ForkProvenance>,
     /// Which sessions this run accepted input from and which finished their initial reconciliation.
-    pub user_activity: crate::user_activity::MemoryUserActivity,
+    /// Shared via `Arc` so `Input` and `InputDisposition` hooks record activity without waiting on
+    /// `MemoryWiring`'s async mutex while shutdown or settle work is running.
+    pub user_activity: std::sync::Arc<crate::user_activity::MemoryUserActivity>,
     /// Stuck-holder notices already shown, keyed `<session>:<run>`: a holder that stays held is reported once.
     stale_lock_notices_shown: std::collections::BTreeSet<String>,
     /// Holders this session already asked reconciliation to settle, keyed `<session>:<run>`.
@@ -55,10 +57,18 @@ impl crate::sync_status_cached::SyncNoticeUi for NativeSyncNotice {
         self.0.notify(message, kind);
     }
 }
-struct NativeFooter(std::sync::Arc<dyn maho_ext_api::ExtensionUi>);
+struct NativeFooter(crate::wiring_context::StatusHandle);
+impl NativeFooter {
+    fn new(ui: std::sync::Arc<dyn maho_ext_api::ExtensionUi>) -> Self {
+        Self(crate::wiring_context::StatusHandle::from_extension_ui(ui))
+    }
+}
 impl MemoryFooterUi for NativeFooter {
     fn set_status(&mut self, key: &str, text: &str) {
         self.0.set_status(key, Some(text));
+    }
+    fn begin_refresh(&mut self) -> Option<crate::wiring_context::StatusHandle> {
+        Some(crate::wiring_context::sequenced_status(&self.0))
     }
 }
 /// Bound-session live surface for the bind-time completion drain (pin `wiring-reflection-live.ts`
@@ -163,7 +173,7 @@ pub fn spawn_footer_ticker(
                     guard
                         .reflection_live
                         .footer
-                        .tick_session(&session, &mut NativeFooter(ui));
+                        .tick_session(&session, &mut NativeFooter::new(ui));
                 }
             }
         });
@@ -218,7 +228,7 @@ fn register_settled_handler(
                     .map(|entry| entry.data)
                     .collect::<Vec<_>>();
                 let provenance = context.session_manager.fork_provenance();
-                let mut ui = NativeFooter(context.ui.clone());
+                let mut ui = NativeFooter::new(context.ui.clone());
                 let observer = maho_ext_api::current_settle_observer();
                 let signal = observer
                     .as_ref()
@@ -256,11 +266,16 @@ impl MemoryWiring {
         options: crate::wiring_types::NativeMemoryWiringOptions,
         register_static: impl FnOnce(&mut maho_ext_api::ExtensionApi),
     ) -> Result<bool, String> {
-        let activity_wiring = wiring.clone();
+        let user_activity = wiring
+            .try_lock()
+            .map_err(|_| "memory wiring is busy during registration".to_string())?
+            .user_activity
+            .clone();
+        let input_activity = user_activity.clone();
         api.on(
             maho_ext_api::EventKind::Input,
             std::sync::Arc::new(move |event, ctx| {
-                let wiring = activity_wiring.clone();
+                let user_activity = input_activity.clone();
                 let input = match event {
                     maho_ext_api::ExtensionEvent::Input(input)
                         if input.source != maho_ext_api::InputSource::Extension
@@ -273,21 +288,16 @@ impl MemoryWiring {
                 let session = ctx.session_manager.session_id().to_string();
                 Box::pin(async move {
                     if let Some(input) = input {
-                        wiring
-                            .lock()
-                            .await
-                            .user_activity
-                            .record_input(&input, &session);
+                        user_activity.record_input(&input, &session);
                     }
                     Ok(maho_ext_api::EventResult::None)
                 })
             }),
         );
-        let activity_wiring = wiring.clone();
         api.on(
             maho_ext_api::EventKind::InputDisposition,
             std::sync::Arc::new(move |event, _| {
-                let wiring = activity_wiring.clone();
+                let user_activity = user_activity.clone();
                 let input = match event {
                     maho_ext_api::ExtensionEvent::InputDisposition {
                         input_id,
@@ -304,7 +314,7 @@ impl MemoryWiring {
                 };
                 Box::pin(async move {
                     if let Some((id, state)) = input {
-                        wiring.lock().await.user_activity.disposition(&id, state);
+                        user_activity.disposition(&id, state);
                     }
                     Ok(maho_ext_api::EventResult::None)
                 })
@@ -385,7 +395,7 @@ impl MemoryWiring {
                             .map(|entry| entry.data)
                             .collect::<Vec<_>>();
                         let mut wiring = wiring.lock().await;
-                        let mut ui = NativeFooter(context.ui.clone());
+                        let mut ui = NativeFooter::new(context.ui.clone());
                         wiring
                             .live_hosts
                             .insert(session.to_owned(), (api.clone(), context.ui.clone()));
@@ -497,9 +507,8 @@ impl MemoryWiring {
                     })
                 }),
                 clear_status: std::sync::Arc::new(|context| {
-                    context
-                        .ui
-                        .set_status(crate::status::MEMORY_STATUS_KEY, None)
+                    crate::wiring_context::StatusHandle::from_extension_ui(context.ui.clone())
+                        .set_status(crate::status::MEMORY_STATUS_KEY, None);
                 }),
                 warn: options.warn.clone(),
             },
@@ -626,8 +635,8 @@ impl MemoryWiring {
         if !denied {
             self.maintenance.schedule(input.identity.clone());
         }
-        crate::policy_guard::register_memory_filesystem_policy(Some(api), Some(&input.identity))
-            .map_err(|error| error.to_string())?;
+        // The filesystem policy is not registered here: the host composes it before session_start,
+        // so it is registered once at load (`MemoryComponent::register`) and reads this binding per call.
         if denied {
             return self.reflection_live.bind(
                 input.session_id,
@@ -720,7 +729,7 @@ impl MemoryWiring {
                 Some(session),
                 &run_id,
                 now,
-                Some(&mut NativeFooter(ui)),
+                Some(&mut NativeFooter::new(ui)),
             );
         }
         if let Some(api) = api
@@ -774,7 +783,7 @@ impl MemoryWiring {
                 Some(session),
                 &run_id,
                 now,
-                Some(&mut NativeFooter(ui)),
+                Some(&mut NativeFooter::new(ui)),
             );
         }
         match api {
@@ -838,8 +847,12 @@ impl MemoryWiring {
                 return Ok(());
             };
             // Redrawing the footer and pushing the desktop snapshot is exactly what a settle does.
-            self.reflection_live
-                .on_settled(session, api, now, Some(&mut NativeFooter(ui.clone())))
+            self.reflection_live.on_settled(
+                session,
+                api,
+                now,
+                Some(&mut NativeFooter::new(ui.clone())),
+            )
         };
         crate::sync_status_cached::deliver_sync_status_change(
             crate::sync_status_cached::SyncStatusChange {
@@ -1372,7 +1385,7 @@ mod tests {
         assert!(calls[0].3.as_ref().unwrap().is_aborted());
     }
     #[tokio::test]
-    async fn bind_reconciles_before_journal_and_facts_then_registers_policy() {
+    async fn bind_reconciles_before_journal_and_facts_without_registering_a_policy() {
         let root = tempfile::tempdir().unwrap();
         let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
         let identity = crate::context::MemoryIdentityContext::new(
@@ -1422,7 +1435,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(api.registered.filesystem_policies.len(), 1);
+        assert!(api.registered.filesystem_policies.is_empty());
         assert!(wiring.runtime.resolve_context("session").is_some());
         assert!(paths.transcripts.join("session").exists());
         assert!(!paths.repo.exists());
@@ -1659,5 +1672,79 @@ mod tests {
                 .is_none()
         );
         assert!(wiring.runtime.resolve_context("session").is_none());
+    }
+
+    #[tokio::test]
+    async fn input_and_disposition_do_not_wait_on_wiring_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let component = crate::index::MemoryComponent::new(crate::index::MemoryComponentOptions {
+            cwd: root.path().to_path_buf(),
+            env: Default::default(),
+            load_config: std::sync::Arc::new(|| Ok(serde_json::json!({"memory":{"enabled":true}}))),
+            now: std::sync::Arc::new(|| 0.0),
+            disabled: std::sync::Arc::new(|| false),
+            sync_runner: None,
+        });
+        let wiring = std::sync::Arc::new(tokio::sync::Mutex::new(create_memory_wiring(
+            MemoryWiringOptions {
+                runtime: Default::default(),
+                skills_usage: Default::default(),
+            },
+        )));
+        let mut api = maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("memory", Default::default(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let registered = MemoryWiring::register_native(
+            wiring.clone(),
+            &component,
+            &mut api,
+            crate::wiring_types::NativeMemoryWiringOptions {
+                facts: std::sync::Arc::new(|_, _| Err("unused".into())),
+                reconcile: std::sync::Arc::new(|_| Box::pin(async { Ok(()) })),
+                initial_status: std::sync::Arc::new(|_, _| {}),
+                now: std::sync::Arc::new(|| 0.0),
+                warn: std::sync::Arc::new(|_| {}),
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(registered);
+        let context = crate::commands::test_support::extension_context(Default::default());
+        let session_id = context.session_manager.session_id().to_owned();
+        let input_handler = api.registered.handlers[&maho_ext_api::EventKind::Input][0].clone();
+        let disp_handler =
+            api.registered.handlers[&maho_ext_api::EventKind::InputDisposition][0].clone();
+
+        // Hold the wiring mutex (as shutdown drain or AgentSettled does) across input delivery.
+        let held = wiring.lock().await;
+        let mut input_event = maho_ext_api::ExtensionEvent::Input(maho_ext_api::InputEvent {
+            input_id: "in-1".into(),
+            text: "hello".into(),
+            images: None,
+            source: maho_ext_api::InputSource::Interactive,
+            streaming_behavior: None,
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            input_handler(&mut input_event, &context),
+        )
+        .await
+        .expect("input handler must not block on wiring lock")
+        .unwrap();
+        let mut disp_event = maho_ext_api::ExtensionEvent::InputDisposition {
+            input_id: "in-1".into(),
+            disposition: maho_ext_api::InputDisposition::Started,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            disp_handler(&mut disp_event, &context),
+        )
+        .await
+        .expect("input disposition handler must not block on wiring lock")
+        .unwrap();
+        assert!(held.user_activity.has(&session_id));
     }
 }
