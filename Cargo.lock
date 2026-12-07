@@ -5277,8 +5277,12 @@ dependencies = [
 name = "maho-mcp-client-core"
 version = "0.0.0"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
  "claude-code-compat-core",
  "futures",
+ "getrandom 0.4.2",
  "libc",
  "maho-ext-api",
  "maho-ext-mcp",
@@ -5288,6 +5292,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "thiserror 2.0.20",
  "tokio",
  "url",
  "uuid",
