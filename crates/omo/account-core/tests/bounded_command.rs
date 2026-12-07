@@ -101,3 +101,15 @@ fn captured_stderr_is_drained_even_when_it_exceeds_a_pipe_buffer() {
     assert_eq!(stdout, "done");
     assert_eq!(stderr.len(), 131_072);
 }
+
+#[test]
+fn output_that_is_not_utf8_keeps_the_exit_status_and_decodes_lossily() {
+    let (status, stdout, stderr) = run_bounded_with_stderr(
+        Command::new("sh").args(["-c", "printf 'ok\\377'; printf '\\377' >&2"]),
+        Duration::from_secs(10),
+    )
+    .expect("finishes");
+    assert!(status.success());
+    assert_eq!(stdout, "ok\u{FFFD}");
+    assert_eq!(stderr, "\u{FFFD}");
+}

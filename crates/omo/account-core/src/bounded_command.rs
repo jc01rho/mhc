@@ -1,6 +1,6 @@
 //! A child process run with a wall-clock bound, the `execFile(..., { timeout })` shape the
-//! TS sources use: output is read on helper threads, and a child that outlives the bound
-//! is killed and reaped.
+//! TS sources use: output is read on helper threads and decoded lossily as Node decodes it,
+//! and a child that outlives the bound is killed and reaped.
 
 use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
@@ -31,8 +31,10 @@ pub fn run_bounded_with_stderr(
 fn read_output<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<std::io::Result<String>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut text = String::new();
-        let read = reader.read_to_string(&mut text).map(|_| text);
+        let mut bytes = Vec::new();
+        let read = reader
+            .read_to_end(&mut bytes)
+            .map(|_| String::from_utf8_lossy(&bytes).into_owned());
         let _ = tx.send(read);
     });
     rx

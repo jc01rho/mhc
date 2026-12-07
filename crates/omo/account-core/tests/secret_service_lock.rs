@@ -51,7 +51,7 @@ mod linux {
     use std::thread;
     use std::time::Duration;
 
-    use account_core::bounded_command::run_bounded_with_stderr;
+    use account_core::bounded_command::{run_bounded, run_bounded_with_stderr};
     use account_core::secret_service_lock::{
         SecretServiceLockState::{Absent, Locked, Unknown, Unlocked},
         probe_secret_service_lock,
@@ -157,6 +157,17 @@ GLib.MainLoop().run()
         (child, line.trim().to_owned())
     }
 
+    fn command_succeeds(program: &str, args: &[&str]) -> bool {
+        run_bounded(Command::new(program).args(args), Duration::from_secs(10))
+            .is_some_and(|(status, _)| status.success())
+    }
+
+    fn python_with_gio() -> Option<&'static str> {
+        ["python3", "/usr/bin/python3"]
+            .into_iter()
+            .find(|python| command_succeeds(python, &["-c", "from gi.repository import Gio"]))
+    }
+
     fn invoke_probe(address: &str, path: Option<&std::path::Path>) -> String {
         let mut command = Command::new(std::env::current_exe().expect("test executable"));
         command
@@ -181,6 +192,17 @@ GLib.MainLoop().run()
             );
             return;
         }
+        let python = python_with_gio().filter(|_| {
+            command_succeeds("dbus-daemon", &["--version"]) && command_succeeds("gdbus", &["help"])
+        });
+        let Some(python) = python else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI must provide dbus-daemon, gdbus and python3 with Gio for the real gdbus test"
+            );
+            eprintln!("skipping: dbus-daemon, gdbus or python3 with Gio is missing");
+            return;
+        };
 
         for (mode, expected) in [
             ("unlocked", Unlocked),
@@ -219,7 +241,7 @@ GLib.MainLoop().run()
             } else {
                 let script = dir.path().join("service.py");
                 fs::write(&script, SERVICE).expect("write service fixture");
-                let mut service = Command::new("/usr/bin/python3");
+                let mut service = Command::new(python);
                 service
                     .arg("-u")
                     .arg(script)
