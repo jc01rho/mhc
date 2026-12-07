@@ -9,6 +9,13 @@ const TERMINATE_GRACE: Duration = Duration::from_secs(1);
 struct ProcessGroupGuard(Option<u32>);
 
 #[cfg(unix)]
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(unix)]
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         signal_group(self.0, nix::sys::signal::Signal::SIGKILL);
@@ -81,9 +88,11 @@ pub async fn exec_command(
         }
         tokio::select! {
             result = child.wait(), if status.is_none() && !killed => {
-                status = Some(result.map(|status| status.code().unwrap_or(0)).unwrap_or(1));
                 #[cfg(unix)]
-                { group_guard.0 = None; }
+                if result.is_ok() {
+                    group_guard.disarm();
+                }
+                status = Some(result.map(|status| status.code().unwrap_or(0)).unwrap_or(1));
                 exit_drain_deadline = Some(tokio::time::Instant::now() + IDLE_GRACE);
             }
             result = async { stdout.as_mut().expect("open stdout").read(&mut out_buffer).await }, if stdout.is_some() => {
@@ -111,7 +120,7 @@ pub async fn exec_command(
             () = deadline(terminate_deadline), if terminate_deadline.is_some() => {
                 kill_group(&mut child, group);
                 #[cfg(unix)]
-                { group_guard.0 = None; }
+                group_guard.disarm();
                 if status.is_none() {
                     status = Some(
                         tokio::time::timeout(TERMINATE_GRACE, child.wait())

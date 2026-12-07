@@ -22,7 +22,7 @@ const EVENT_LOG_LIMIT: usize = 4096;
 
 /// Sends one serialized CDP message.
 pub type Writer = Box<dyn FnMut(&str) -> io::Result<()> + Send>;
-/// Blocks for the next serialized CDP message; `Ok(None)` is end of stream.
+/// Reads the next CDP message; `Ok(None)` is end of stream and `WouldBlock` is an idle boundary.
 pub type Reader = Box<dyn FnMut() -> io::Result<Option<String>> + Send>;
 
 /// One CDP event as received.
@@ -58,13 +58,18 @@ struct WriteRequest {
     ack: Option<mpsc::Sender<io::Result<()>>>,
 }
 
-fn spawn_writer(mut writer: Writer) -> mpsc::Sender<WriteRequest> {
+fn spawn_writer(mut writer: Writer, shut_down: Arc<AtomicBool>) -> mpsc::Sender<WriteRequest> {
     let (requests, queue) = mpsc::channel::<WriteRequest>();
     let _ = std::thread::Builder::new()
         .name("cdp-writer".into())
         .spawn(move || {
             while let Ok(request) = queue.recv() {
-                let result = if request
+                let result = if shut_down.load(Ordering::SeqCst) {
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "CDP client closed",
+                    ))
+                } else if request
                     .deadline
                     .is_some_and(|deadline| Instant::now() >= deadline)
                 {
@@ -83,12 +88,12 @@ fn spawn_writer(mut writer: Writer) -> mpsc::Sender<WriteRequest> {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
-    writer: mpsc::Sender<WriteRequest>,
+    writer: Mutex<Option<mpsc::Sender<WriteRequest>>>,
     next_id: AtomicU64,
     /// omowright dialog policy: `{ accept: true }` unless changed.
     accept_dialogs: Mutex<bool>,
     owners: AtomicUsize,
-    shut_down: AtomicBool,
+    shut_down: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -103,6 +108,10 @@ impl Shared {
         ack: Option<mpsc::Sender<io::Result<()>>>,
     ) -> io::Result<()> {
         self.writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "the CDP writer stopped"))?
             .send(WriteRequest {
                 message: message.to_owned(),
                 deadline,
@@ -170,11 +179,20 @@ impl Shared {
     }
 
     fn close(&self, reason: String) {
-        let mut state = self.lock();
-        if state.closed.is_none() {
-            state.closed = Some(reason);
+        self.shut_down.store(true, Ordering::SeqCst);
+        {
+            let mut state = self.lock();
+            if state.closed.is_none() {
+                state.closed = Some(reason);
+            }
+            self.changed.notify_all();
         }
-        self.changed.notify_all();
+        drop(
+            self.writer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
     }
 }
 
@@ -197,7 +215,6 @@ impl Clone for CdpClient {
 impl Drop for CdpClient {
     fn drop(&mut self) {
         if self.shared.owners.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.shared.shut_down.store(true, Ordering::SeqCst);
             self.shared.close("CDP client dropped".to_owned());
         }
     }
@@ -206,14 +223,15 @@ impl Drop for CdpClient {
 impl CdpClient {
     /// Starts the reader thread over `reader` and sends through `writer`.
     pub fn new(writer: Writer, mut reader: Reader) -> Self {
+        let shut_down = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
-            writer: spawn_writer(writer),
+            writer: Mutex::new(Some(spawn_writer(writer, Arc::clone(&shut_down)))),
             next_id: AtomicU64::new(1),
             accept_dialogs: Mutex::new(true),
             owners: AtomicUsize::new(1),
-            shut_down: AtomicBool::new(false),
+            shut_down,
         });
         let background = Arc::downgrade(&shared);
         std::thread::Builder::new()
@@ -239,6 +257,9 @@ impl CdpClient {
                         Ok(None) => {
                             shared.close("CDP connection closed by the browser".into());
                             return;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::yield_now();
                         }
                         Err(error) => {
                             shared.close(format!("CDP connection error: {error}"));

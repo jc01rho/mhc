@@ -6,7 +6,7 @@ use std::path::Path;
 /// permissions make it safe to trust. Symlinks and non-directories are refused.
 pub fn create_private_dir(dir: &Path) -> Option<()> {
     if let Ok(metadata) = std::fs::symlink_metadata(dir) {
-        return private_dir_of_this_user(&metadata);
+        return private_dir_of_this_user(&metadata, dir);
     }
     let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -14,42 +14,51 @@ pub fn create_private_dir(dir: &Path) -> Option<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir).ok()?;
-    private_dir_of_this_user(&std::fs::symlink_metadata(dir).ok()?)
+    private_dir_of_this_user(&std::fs::symlink_metadata(dir).ok()?, dir)
 }
 
 #[cfg(unix)]
-fn private_dir_of_this_user(metadata: &std::fs::Metadata) -> Option<()> {
-    private_dir_for_uid(metadata, effective_uid()?)
-}
-
-#[cfg(unix)]
-fn private_dir_for_uid(metadata: &std::fs::Metadata, uid: u32) -> Option<()> {
+fn private_dir_of_this_user(metadata: &std::fs::Metadata, dir: &Path) -> Option<()> {
     use std::os::unix::fs::MetadataExt;
-    (metadata.file_type().is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0)
+    if !metadata.file_type().is_dir() || metadata.mode() & 0o022 != 0 {
+        return None;
+    }
+    private_dir_for_uid(metadata, effective_uid(dir))
+}
+
+#[cfg(unix)]
+fn private_dir_for_uid(metadata: &std::fs::Metadata, uid: Option<u32>) -> Option<()> {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.file_type().is_dir() && metadata.uid() == uid? && metadata.mode() & 0o022 == 0)
         .then_some(())
 }
 
 #[cfg(not(unix))]
-fn private_dir_of_this_user(metadata: &std::fs::Metadata) -> Option<()> {
+fn private_dir_of_this_user(metadata: &std::fs::Metadata, _dir: &Path) -> Option<()> {
     metadata.file_type().is_dir().then_some(())
 }
 
 #[cfg(unix)]
-fn effective_uid() -> Option<u32> {
-    probe_created_uid().or_else(|| {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/proc/self")
-            .ok()
-            .map(|metadata| metadata.uid())
-    })
+fn effective_uid(dir: &Path) -> Option<u32> {
+    let temp = std::env::temp_dir();
+    [Some(temp.as_path()), dir.parent(), Some(dir)]
+        .into_iter()
+        .flatten()
+        .find_map(probe_created_uid)
+        .or_else(|| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata("/proc/self")
+                .ok()
+                .map(|metadata| metadata.uid())
+        })
 }
 
 #[cfg(unix)]
-fn probe_created_uid() -> Option<u32> {
+fn probe_created_uid(parent: &Path) -> Option<u32> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
+    let path = parent.join(format!(
         ".maho-private-dir-uid-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -66,7 +75,10 @@ fn probe_created_uid() -> Option<u32> {
         .ok()?;
     let uid = probe.metadata().ok().map(|metadata| metadata.uid());
     drop(probe);
-    std::fs::remove_file(&path).ok()?;
+    if let Err(error) = std::fs::remove_file(&path) {
+        eprintln!("failed to remove private directory owner probe: {error}");
+        return None;
+    }
     uid
 }
 
@@ -107,7 +119,7 @@ mod tests {
         let metadata = std::fs::metadata(&dir).expect("directory metadata");
         assert_eq!(metadata.mode() & 0o077, 0);
         assert_eq!(
-            private_dir_for_uid(&metadata, metadata.uid().wrapping_add(1)),
+            private_dir_for_uid(&metadata, Some(metadata.uid().wrapping_add(1))),
             None
         );
 
@@ -126,5 +138,18 @@ mod tests {
         let file = root.0.join("file");
         std::fs::write(&file, b"not a directory").expect("create file");
         assert_eq!(create_private_dir(&file), None);
+    }
+
+    #[test]
+    fn trusted_existing_directory_is_refused_while_learning_the_owner_fails() {
+        let root = TestDir::new();
+        let dir = root.0.join("existing");
+        assert_eq!(create_private_dir(&dir), Some(()));
+        let metadata = std::fs::metadata(&dir).expect("directory metadata");
+        assert_eq!(private_dir_for_uid(&metadata, None), None);
+        assert_eq!(
+            private_dir_for_uid(&metadata, Some(metadata.uid())),
+            Some(())
+        );
     }
 }
