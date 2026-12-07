@@ -304,6 +304,7 @@ impl fmt::Debug for Credentials {
             .field("grant", &self.grant)
             .field("signing_private_key", &"<redacted>")
             .field("sealing_private_key", &"<redacted>")
+            // `refreshState` is `z.literal("uncertain")`: a fixed marker, not a secret.
             .field("refresh_state", &self.refresh_state)
             .field("credential_generation", &self.credential_generation)
             .field("account_id", &self.account_id)
@@ -485,8 +486,9 @@ pub enum ServiceResource {
     Device,
 }
 
-/// The envelope's code and detail as the service sent them. `detail` is the service's own text and
-/// can echo a credential, so `Debug` shows only the code.
+/// The envelope's code and detail as the service sent them. Both are the service's own text: the
+/// code is an arbitrary string (a refusal can put a credential in it) and `detail` is any JSON, so
+/// `Debug` names only a code mhc already recognizes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireRefusal {
@@ -497,8 +499,12 @@ pub struct WireRefusal {
 
 impl fmt::Debug for WireRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let code = RefusalCode::parse(&self.code);
         f.debug_struct("WireRefusal")
-            .field("code", &self.code)
+            .field(
+                "code",
+                &(code.as_str() != "unknown").then_some(code.as_str()),
+            )
             .field("detail", &self.detail.as_ref().map(|_| "<redacted>"))
             .finish()
     }

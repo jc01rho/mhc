@@ -322,6 +322,7 @@ fn api_refusal_never_echoes_server_text_and_clamps_retry_delay() {
 #[test]
 fn service_refusal_reads_typed_errors_as_plain_data() {
     let failure = RequestFailure::new(false, Some(502));
+    assert!(failure.retryable());
     let sr: ServiceRefusal = service_refusal(&failure).expect("request failure");
     assert_eq!(sr.status, Some(502));
     assert_eq!(sr.code, None);
@@ -609,6 +610,37 @@ fn a_machine_device_is_valid_only_when_every_named_field_is_nonempty() {
 }
 
 #[test]
+fn parse_reply_runs_the_limit_and_credentials_refinements() {
+    assert!(
+        parse_reply::<Limit>(&serde_json::json!({
+            "reason": "device_limit",
+            "managementToken": "mt",
+            "used": 3,
+            "limit": 3,
+        }))
+        .is_ok()
+    );
+    for value in [
+        serde_json::json!({"reason": "other", "managementToken": "mt", "used": 0, "limit": 1}),
+        serde_json::json!({"reason": "device_limit", "managementToken": "", "used": 0, "limit": 1}),
+    ] {
+        assert!(parse_reply::<Limit>(&value).is_err(), "{value}");
+    }
+    let credentials = serde_json::json!({
+        "accessToken": "at",
+        "accessTokenExpiresAt": "2026-12-06T00:00:00+00:00",
+        "refreshToken": "rt",
+        "device": {"id": "d1", "name": "box"},
+        "signingPrivateKey": "s",
+        "sealingPrivateKey": "x",
+    });
+    assert!(parse_reply::<Credentials>(&credentials).is_ok());
+    let mut empty_key = credentials.clone();
+    empty_key["signingPrivateKey"] = serde_json::json!("");
+    assert!(parse_reply::<Credentials>(&empty_key).is_err());
+}
+
+#[test]
 fn parse_reply_checks_the_machine_device_and_replace_mismatch_schemas() {
     for value in [
         serde_json::json!({}),
@@ -743,6 +775,13 @@ fn a_credential_shows_no_secret_through_debug() {
     let shown = format!("{wire:?}");
     assert!(!shown.contains("wire-token-secret"), "{shown}");
     assert!(shown.contains("entitlement_required"), "{shown}");
+    // The service's code is arbitrary text, so only a code mhc recognizes is printed.
+    let unknown = WireRefusal {
+        code: "code-with-wire-token-secret".to_string(),
+        detail: None,
+    };
+    let shown = format!("{unknown:?}");
+    assert!(!shown.contains("wire-token-secret"), "{shown}");
 }
 
 #[test]

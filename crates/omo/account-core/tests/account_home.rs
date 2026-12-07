@@ -22,7 +22,10 @@ struct FakePlatform {
 impl FakePlatform {
     /// The commands `run` was asked to start, in order, whether or not they had an answer.
     fn spawned(&self) -> Vec<String> {
-        self.spawned.lock().expect("spawned lock").clone()
+        self.spawned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -200,7 +203,11 @@ fn choose_lock_home_prefers_the_record_home_and_falls_back_with_a_warning() {
     };
     assert_eq!(choose_lock_home(&facts), "/record/home");
     assert_eq!(
-        facts.prepared.lock().unwrap().as_slice(),
+        facts
+            .prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_slice(),
         &[lock_directory_in("/record/home")]
     );
 
@@ -212,7 +219,14 @@ fn choose_lock_home_prefers_the_record_home_and_falls_back_with_a_warning() {
         warnings: Mutex::new(vec![]),
     };
     assert_eq!(choose_lock_home(&failing), "/env/home");
-    assert_eq!(failing.warnings.lock().unwrap().len(), 1);
+    assert_eq!(
+        failing
+            .warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        1
+    );
 
     let same = FakeAccount {
         record: Some("/env/home".to_string()),
@@ -222,7 +236,12 @@ fn choose_lock_home_prefers_the_record_home_and_falls_back_with_a_warning() {
         warnings: Mutex::new(vec![]),
     };
     assert_eq!(choose_lock_home(&same), "/env/home");
-    assert!(same.prepared.lock().unwrap().is_empty());
+    assert!(
+        same.prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
 }
 
 #[test]
@@ -328,7 +347,14 @@ fn repeated_lock_use_warns_once_and_keeps_the_fallback_path() {
     );
     let second = credential_lock_paths("https://accounts.example.com").expect("a lock path");
     assert_eq!(second, first, "a repeated lock use keeps one path");
-    assert_eq!(facts.warnings.lock().unwrap().len(), 1);
+    assert_eq!(
+        facts
+            .warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -523,8 +549,20 @@ fn without_a_record_home_the_homedir_stays_and_nothing_is_probed() {
         warnings: Mutex::new(vec![]),
     };
     assert_eq!(choose_lock_home(&facts), "/env/home");
-    assert!(facts.prepared.lock().unwrap().is_empty());
-    assert!(facts.warnings.lock().unwrap().is_empty());
+    assert!(
+        facts
+            .prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    assert!(
+        facts
+            .warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
 }
 
 #[test]
@@ -537,7 +575,7 @@ fn an_unusable_record_home_warns_once_naming_both_homes_and_the_reason() {
         warnings: Mutex::new(vec![]),
     };
     assert_eq!(choose_lock_home(&facts), "/env/home");
-    let warnings = facts.warnings.lock().unwrap();
+    let warnings = facts.warnings.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(warnings.len(), 1);
     for expected in ["/record/home", "/env/home", "(ro)"] {
         assert!(
