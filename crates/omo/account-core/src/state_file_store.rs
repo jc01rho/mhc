@@ -367,13 +367,9 @@ impl<T> StateFileStore<T> {
     }
 
     pub fn write(&self, value: &T) -> Result<(), crate::protocol::SignInError> {
-        let next = match self.codec.amend {
-            Some(amend) => amend(self.text()?.as_deref(), value),
-            None => (self.codec.serialize)(value),
-        };
         let text = match self.codec.amend {
-            Some(_) => (self.codec.serialize)(&next),
-            None => next,
+            Some(amend) => (self.codec.serialize)(&amend(self.text()?.as_deref(), value)),
+            None => (self.codec.serialize)(value),
         };
         write_state_file(&self.directory, &self.name, &text, self.uid)
             .map_err(|error| (self.failure)(self.failed_parts("write", &error)))
