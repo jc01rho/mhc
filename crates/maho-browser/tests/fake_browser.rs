@@ -229,6 +229,25 @@ fn page_operations_send_the_expected_cdp_commands() {
 }
 
 #[test]
+fn dropping_owned_browser_closes_its_child_connection() {
+    let ran = with_fake(|log, executable| {
+        let browser = Browser::launch(&LaunchOptions {
+            executable: Some(executable),
+            ..LaunchOptions::default()
+        })
+        .expect("launch fake browser");
+        let client = browser.client().clone();
+        let subscription = client.subscribe(|_| false);
+        drop(browser);
+        assert_eq!(methods(log, "Browser.close").len(), 1);
+        let _ = subscription.wait(Duration::from_secs(5));
+        assert!(subscription.is_closed());
+        assert!(!client.is_connected());
+    });
+    assert!(ran.is_some(), "fake browser fixture is required");
+}
+
+#[test]
 fn tools_drive_the_browser_and_its_viewport() {
     let ran = with_fake(|log, executable| {
         let mut settings = BrowserExtension::from_env();

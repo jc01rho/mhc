@@ -22,8 +22,9 @@ const EVENT_LOG_LIMIT: usize = 4096;
 
 /// Sends one serialized CDP message.
 pub type Writer = Box<dyn FnMut(&str) -> io::Result<()> + Send>;
-/// Reads the next CDP message; `Ok(None)` is end of stream and `WouldBlock` is an idle boundary.
+/// Blocks for the next serialized CDP message; `Ok(None)` is end of stream.
 pub type Reader = Box<dyn FnMut() -> io::Result<Option<String>> + Send>;
+pub(crate) type CloseHook = Box<dyn FnOnce() + Send>;
 
 /// One CDP event as received.
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +95,7 @@ struct Shared {
     accept_dialogs: Mutex<bool>,
     owners: AtomicUsize,
     shut_down: Arc<AtomicBool>,
+    close_hook: Mutex<Option<CloseHook>>,
 }
 
 impl Shared {
@@ -187,6 +189,14 @@ impl Shared {
             }
             self.changed.notify_all();
         }
+        let close_hook = self
+            .close_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(close_hook) = close_hook {
+            close_hook();
+        }
         drop(
             self.writer
                 .lock()
@@ -222,7 +232,15 @@ impl Drop for CdpClient {
 
 impl CdpClient {
     /// Starts the reader thread over `reader` and sends through `writer`.
-    pub fn new(writer: Writer, mut reader: Reader) -> Self {
+    pub fn new(writer: Writer, reader: Reader) -> Self {
+        Self::new_with_close_hook(writer, reader, None)
+    }
+
+    pub(crate) fn new_with_close_hook(
+        writer: Writer,
+        mut reader: Reader,
+        close_hook: Option<CloseHook>,
+    ) -> Self {
         let shut_down = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
@@ -232,6 +250,7 @@ impl CdpClient {
             accept_dialogs: Mutex::new(true),
             owners: AtomicUsize::new(1),
             shut_down,
+            close_hook: Mutex::new(close_hook),
         });
         let background = Arc::downgrade(&shared);
         std::thread::Builder::new()
@@ -257,9 +276,6 @@ impl CdpClient {
                         Ok(None) => {
                             shared.close("CDP connection closed by the browser".into());
                             return;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            std::thread::yield_now();
                         }
                         Err(error) => {
                             shared.close(format!("CDP connection error: {error}"));

@@ -116,40 +116,6 @@ fn fail_launch(child: &mut Child, tail: &StdioTail, reason: &str) -> String {
     )
 }
 
-#[cfg(unix)]
-fn pipe_reader(stream: std::os::unix::net::UnixStream) -> io::Result<Reader> {
-    stream.set_read_timeout(Some(Duration::from_millis(20)))?;
-    let mut output = BufReader::new(stream);
-    let mut buffer = Vec::new();
-    Ok(Box::new(move || {
-        loop {
-            match output.read_until(0, &mut buffer) {
-                Ok(0) if buffer.is_empty() => return Ok(None),
-                Ok(_) => {
-                    if buffer.last() == Some(&0) {
-                        buffer.pop();
-                    }
-                    if !buffer.is_empty() {
-                        let message = String::from_utf8_lossy(&buffer).into_owned();
-                        buffer.clear();
-                        return Ok(Some(message));
-                    }
-                    buffer.clear();
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }))
-}
-
 /// Launches `executable` with `args` and `--remote-debugging-pipe` and connects over the pipe.
 #[cfg(unix)]
 pub fn launch_pipe(
@@ -157,19 +123,6 @@ pub fn launch_pipe(
     args: &[String],
     readiness: Duration,
 ) -> Result<Launched, String> {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-
-    let (mut input, child_stream) =
-        UnixStream::pair().map_err(|error| format!("cannot create browser transport: {error}"))?;
-    let child_input = child_stream
-        .try_clone()
-        .map_err(|error| format!("cannot clone browser transport: {error}"))?;
-    let output = input
-        .try_clone()
-        .map_err(|error| format!("cannot clone browser transport: {error}"))?;
-    let reader = pipe_reader(output)
-        .map_err(|error| format!("cannot configure browser transport: {error}"))?;
     // fd 3 = our writes (the child's stdin pipe), fd 4 = our reads (the child's stdout pipe); the
     // browser's own stdin is /dev/null and its stdout joins stderr, which is drained into the tail
     // so startup noise never reaches the CDP stream or the caller's terminal.
@@ -179,8 +132,8 @@ pub fn launch_pipe(
         .arg(executable)
         .args(args)
         .arg("--remote-debugging-pipe")
-        .stdin(Stdio::from(OwnedFd::from(child_input)))
-        .stdout(Stdio::from(OwnedFd::from(child_stream)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("cannot launch {}: {error}", executable.display()))?;
@@ -188,10 +141,30 @@ pub fn launch_pipe(
     if let Some(stderr) = child.stderr.take() {
         drain_into(stderr, tail.clone());
     }
+    let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        return Err("browser pipes are unavailable".into());
+    };
     let writer: Writer = Box::new(move |message| {
         input.write_all(message.as_bytes())?;
         input.write_all(b"\0")?;
         input.flush()
+    });
+    let mut output = BufReader::new(output);
+    let reader: Reader = Box::new(move || {
+        let mut buffer = Vec::new();
+        loop {
+            buffer.clear();
+            if output.read_until(0, &mut buffer)? == 0 {
+                return Ok(None);
+            }
+            if buffer.last() == Some(&0) {
+                buffer.pop();
+            }
+            if !buffer.is_empty() {
+                return Ok(Some(String::from_utf8_lossy(&buffer).into_owned()));
+            }
+        }
     });
     let client = CdpClient::new(writer, reader);
     if let Err(error) = await_ready(&client, readiness) {
@@ -385,6 +358,10 @@ pub fn connect(endpoint: &str) -> Result<CdpClient, String> {
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(20)))
         .map_err(|error| error.to_string())?;
+    let close_socket = socket
+        .get_ref()
+        .try_clone()
+        .map_err(|error| format!("cannot clone CDP socket: {error}"))?;
     let socket = Arc::new(Mutex::new(socket));
     let write_socket = Arc::clone(&socket);
     let writer: Writer = Box::new(move |message| {
@@ -394,22 +371,35 @@ pub fn connect(endpoint: &str) -> Result<CdpClient, String> {
             .map_err(io::Error::other)
     });
     let reader: Reader = Box::new(move || {
-        let read = socket.lock().unwrap_or_else(PoisonError::into_inner).read();
-        match read {
-            Ok(tungstenite::Message::Text(text)) => Ok(Some(text.as_str().to_owned())),
-            Ok(tungstenite::Message::Binary(bytes)) => {
-                Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        loop {
+            let read = socket.lock().unwrap_or_else(PoisonError::into_inner).read();
+            match read {
+                Ok(tungstenite::Message::Text(text)) => return Ok(Some(text.as_str().to_owned())),
+                Ok(tungstenite::Message::Binary(bytes)) => {
+                    return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+                }
+                Ok(tungstenite::Message::Close(_)) => return Ok(None),
+                Ok(_) => {}
+                Err(error) if is_timeout(&error) => std::thread::yield_now(),
+                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(io::Error::other(error)),
             }
-            Ok(tungstenite::Message::Close(_)) => Ok(None),
-            Ok(_) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-            Err(error) if is_timeout(&error) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                Ok(None)
-            }
-            Err(error) => Err(io::Error::other(error)),
         }
     });
-    Ok(CdpClient::new(writer, reader))
+    let close_hook = Box::new(move || {
+        if let Err(error) = close_socket.shutdown(std::net::Shutdown::Both)
+            && error.kind() != io::ErrorKind::NotConnected
+        {
+            eprintln!("failed to close CDP socket: {error}");
+        }
+    });
+    Ok(CdpClient::new_with_close_hook(
+        writer,
+        reader,
+        Some(close_hook),
+    ))
 }
 
 /// Closes a launched browser: `Browser.close`, a grace period, then a kill (omowright `close`).
@@ -514,48 +504,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn pipe_reader_preserves_partial_frame_across_idle_timeout() {
-        let (stream, mut peer) =
-            std::os::unix::net::UnixStream::pair().expect("create socket pair");
-        let mut reader = pipe_reader(stream).expect("create pipe reader");
-        peer.write_all(br#"{"id":"#).expect("write partial frame");
-        assert_eq!(
-            reader().expect_err("partial frame must wait").kind(),
-            io::ErrorKind::WouldBlock
-        );
-        peer.write_all(b"1}\0").expect("finish frame");
-        assert_eq!(
-            reader().expect("read complete frame"),
-            Some(r#"{"id":1}"#.to_owned())
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn last_client_drop_closes_idle_pipe_with_a_live_subscription() {
-        let (stream, mut peer) =
-            std::os::unix::net::UnixStream::pair().expect("create socket pair");
-        let mut writer = stream.try_clone().expect("clone writer");
-        let mut reader = pipe_reader(stream).expect("create pipe reader");
-        let (started_tx, started_rx) = mpsc::channel();
-        let reader: Reader = Box::new(move || {
-            let _ = started_tx.send(());
-            reader()
-        });
-        let client = CdpClient::new(
-            Box::new(move |message| writer.write_all(message.as_bytes())),
-            reader,
-        );
-        let subscription = client.subscribe(|_| true);
-        started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("reader did not start");
-        drop(client);
+    fn shutting_down_owned_pipe_reaps_child_and_closes_reader() {
+        let script = r#"
+import json, os
+incoming = os.fdopen(3, "rb", buffering=0)
+outgoing = os.fdopen(4, "wb", buffering=0)
+while True:
+    frame = bytearray()
+    while True:
+        byte = incoming.read(1)
+        if not byte:
+            raise SystemExit(0)
+        if byte == b"\0":
+            break
+        frame.extend(byte)
+    message = json.loads(frame)
+    outgoing.write(json.dumps({"id": message["id"], "result": {}}).encode() + b"\0")
+    if message["method"] == "Browser.close":
+        break
+"#;
+        let args = vec!["-c".to_owned(), script.to_owned()];
+        let mut launched = launch_pipe(Path::new("python3"), &args, Duration::from_secs(5))
+            .expect("launch fake browser");
+        let subscription = launched.client.subscribe(|_| true);
+        shutdown(&launched.client, &mut launched.child);
+        let status = launched
+            .child
+            .try_wait()
+            .expect("inspect child")
+            .expect("browser child was not reaped");
+        assert!(status.success());
+        let _ = subscription.wait(Duration::from_secs(5));
         assert!(subscription.is_closed());
-        peer.set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("set peer deadline");
-        let mut byte = [0];
-        assert_eq!(peer.read(&mut byte).expect("read peer closure"), 0);
     }
 
     #[test]
