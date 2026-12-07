@@ -1715,10 +1715,23 @@ async fn doctor_and_doctor_config_render_the_shared_report_without_an_extension(
 #[tokio::test]
 async fn shared_host_refuses_local_doctor_reports() {
     use maho_tui::tui::Component;
-    let (mut mode, entered, _polls, _directory) = never_ready_mode();
     let report =
         maho_doctor::build_report(std::path::Path::new("."), &maho_config::process_env(), None);
+    let section_headers: Vec<&str> = report
+        .lines
+        .iter()
+        .map(String::as_str)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with(' ')
+                && !["PASS ", "WARN ", "FAIL "]
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix))
+        })
+        .collect();
+    assert!(!section_headers.is_empty(), "{:?}", report.lines);
     for command in ["/doctor", "/doctor-config"] {
+        let (mut mode, entered, _polls, _directory) = never_ready_mode();
         let before = mode.render(160).join("\n");
         assert_eq!(
             mode.submit(command, Default::default())
@@ -1727,8 +1740,13 @@ async fn shared_host_refuses_local_doctor_reports() {
             maho_core::agent_session::PromptDisposition::Handled
         );
         let after = mode.render(160).join("\n");
-        assert_ne!(after, before);
-        assert!(!after.contains(report.lines.last().expect("model diagnostic").as_str()));
+        assert_ne!(after, before, "{command} must show a refusal");
+        for header in &section_headers {
+            assert!(
+                !after.lines().any(|line| line.trim() == *header),
+                "{command} rendered the local report: {after}"
+            );
+        }
         assert!(!entered.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
