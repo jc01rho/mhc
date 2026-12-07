@@ -112,10 +112,17 @@ pub async fn exec_command(
                 // that keep writing to the inherited pipes are cut off here whatever their state.
                 kill_group(&mut child, group);
                 if status.is_none() {
+                    // The kill can fail (EPERM, a disappeared group), so the wait is bounded too: a
+                    // hard end must not become an unbounded one.
+                    let reaped = tokio::time::timeout(
+                        TERMINATE_GRACE,
+                        child.wait(),
+                    )
+                    .await;
                     status = Some(
-                        child
-                            .wait()
-                            .await
+                        reaped
+                            .ok()
+                            .and_then(Result::ok)
                             .map(|status| status.code().unwrap_or(0))
                             .unwrap_or(1),
                     );
@@ -125,8 +132,10 @@ pub async fn exec_command(
             () = deadline(exit_drain_deadline), if exit_drain_deadline.is_some() && terminate_deadline.is_none() => {
                 // The direct child is gone but something it spawned still holds the pipes. Reads no
                 // longer extend this deadline, so stop draining here rather than for as long as that
-                // descendant keeps writing. It is left alone: a background process the child started
-                // outlives the call, and ending the drain is not a kill.
+                // descendant keeps writing. Ending the drain does not signal it, but closing our read
+                // ends of those pipes does: a descendant that writes again after this fails with
+                // EPIPE/SIGPIPE. That is the accepted cost of a bounded call — a background process
+                // the child started must not hold the extension host open.
                 break;
             }
         }
@@ -169,7 +178,11 @@ fn kill_group(child: &mut tokio::process::Child, _group: Option<u32>) {
 /// Signals the process group led by `group` (spawned with `process_group(0)`).
 #[cfg(unix)]
 fn signal_group(group: Option<u32>, signal: nix::sys::signal::Signal) {
-    if let Some(raw) = group.and_then(|id| i32::try_from(id).ok()) {
+    // `kill(-0)` would signal this process's own group, so a missing or zero group is a no-op.
+    if let Some(raw) = group
+        .filter(|id| *id > 0)
+        .and_then(|id| i32::try_from(id).ok())
+    {
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(-raw), signal);
     }
 }

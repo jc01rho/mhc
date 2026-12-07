@@ -81,3 +81,22 @@ async fn timeout_terminates_running_process() {
     .expect("timeout must terminate the process");
     assert!(result.killed);
 }
+
+#[tokio::test]
+async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        exec_command(
+            "sh",
+            &["-c".into(), "sh -c 'while :; do :; done' & wait".into()],
+            Path::new("/tmp"),
+            ExecOptions {
+                timeout_ms: Some(100),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("the group kill must end the call even while a descendant holds the pipes");
+    assert!(result.killed);
+}

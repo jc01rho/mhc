@@ -5,3 +5,5 @@
 mod contracts;
 #[path = "model_auth.rs"]
 mod model_auth;
+#[path = "private_dir.rs"]
+mod private_dir;

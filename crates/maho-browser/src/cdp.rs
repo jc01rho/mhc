@@ -59,23 +59,38 @@ struct State {
 struct WriteRequest {
     message: String,
     ack: Option<mpsc::Sender<io::Result<()>>>,
+    /// Set by a caller whose deadline expired: the writer skips the message instead of running a
+    /// command it already reported as failed.
+    cancelled: Arc<AtomicBool>,
 }
+
+/// The writer thread's channel plus why it could not start, when it could not.
+type WriterHandle = (mpsc::Sender<WriteRequest>, Option<String>);
 
 /// Hands the transport closure to its own thread: a write that blocks because the browser stopped
 /// reading then delays only its own command, never the caller past the command deadline.
-fn spawn_writer(mut writer: Writer) -> mpsc::Sender<WriteRequest> {
+fn spawn_writer(mut writer: Writer) -> WriterHandle {
     let (requests, queue) = mpsc::channel::<WriteRequest>();
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("cdp-writer".into())
         .spawn(move || {
             while let Ok(request) = queue.recv() {
+                if request.cancelled.load(Ordering::SeqCst) {
+                    if let Some(ack) = request.ack {
+                        let _ = ack.send(Err(io::Error::other("cancelled before writing")));
+                    }
+                    continue;
+                }
                 let result = writer(&request.message);
                 if let Some(ack) = request.ack {
                     let _ = ack.send(result);
                 }
             }
         });
-    requests
+    let start_error = spawned
+        .err()
+        .map(|error| format!("the CDP writer thread could not start: {error}"));
+    (requests, start_error)
 }
 
 struct Shared {
@@ -83,6 +98,8 @@ struct Shared {
     changed: Condvar,
     /// Messages go to the writer thread, which owns the transport closure.
     writer: mpsc::Sender<WriteRequest>,
+    /// Why the writer thread never started, reported instead of a bare "writer stopped".
+    writer_start_error: Mutex<Option<String>>,
     next_id: AtomicU64,
     /// omowright dialog policy: `{ accept: true }` unless changed.
     accept_dialogs: Mutex<bool>,
@@ -98,13 +115,26 @@ impl Shared {
     }
 
     /// Queues one message; `ack` fires once the transport took it. Never blocks the caller.
-    fn write(&self, message: &str, ack: Option<mpsc::Sender<io::Result<()>>>) -> io::Result<()> {
+    fn write(
+        &self,
+        message: &str,
+        ack: Option<mpsc::Sender<io::Result<()>>>,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<()> {
         self.writer
             .send(WriteRequest {
                 message: message.to_owned(),
                 ack,
+                cancelled,
             })
-            .map_err(|_| io::Error::other("the CDP writer stopped"))
+            .map_err(|_| {
+                let reason = self
+                    .writer_start_error
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                io::Error::other(reason.unwrap_or_else(|| "the CDP writer stopped".to_owned()))
+            })
     }
 
     fn is_shut_down(&self) -> bool {
@@ -146,7 +176,7 @@ impl Shared {
                 .unwrap_or_else(PoisonError::into_inner);
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let reply = json!({"id": id, "method": "Page.handleJavaScriptDialog", "params": {"accept": accept}, "sessionId": session});
-            let _ = self.write(&reply.to_string(), None);
+            let _ = self.write(&reply.to_string(), None, Arc::new(AtomicBool::new(false)));
         }
         let mut state = self.lock();
         let seq = state.next_event_seq;
@@ -209,10 +239,12 @@ impl Drop for CdpClient {
 impl CdpClient {
     /// Starts the reader thread over `reader` and sends through `writer`.
     pub fn new(writer: Writer, mut reader: Reader) -> Self {
+        let (requests, writer_start_error) = spawn_writer(writer);
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
-            writer: spawn_writer(writer),
+            writer: requests,
+            writer_start_error: Mutex::new(writer_start_error),
             next_id: AtomicU64::new(1),
             accept_dialogs: Mutex::new(true),
             owners: AtomicUsize::new(1),
@@ -310,7 +342,13 @@ impl CdpClient {
         }
         self.shared.lock().pending.insert(id, None);
         let (ack, written) = mpsc::channel();
-        if let Err(error) = self.shared.write(&message.to_string(), Some(ack)) {
+        // A write that outlives its caller's deadline must not run later: the caller already told
+        // its own command it failed, so the writer skips it.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Err(error) =
+            self.shared
+                .write(&message.to_string(), Some(ack), Arc::clone(&cancelled))
+        {
             self.shared.lock().pending.remove(&id);
             return Err(format!("CDP write failed ({method}): {error}"));
         }
@@ -321,10 +359,12 @@ impl CdpClient {
                 return Err(format!("CDP write failed ({method}): {error}"));
             }
             Err(RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::SeqCst);
                 self.shared.lock().pending.remove(&id);
                 return Err(format!("CDP write timeout: {method}"));
             }
             Err(RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::SeqCst);
                 self.shared.lock().pending.remove(&id);
                 return Err(format!("CDP write failed ({method}): the writer stopped"));
             }
