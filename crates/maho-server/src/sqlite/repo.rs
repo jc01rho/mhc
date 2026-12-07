@@ -350,7 +350,11 @@ impl SessionRepo for SqliteSessionRepo {
         Box::pin(async move {
             self.assert_open()?;
             let paths = if let Some(path) = &self.database_path {
-                vec![path.clone()]
+                match std::fs::symlink_metadata(path) {
+                    Ok(_) => vec![path.clone()],
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => return Err(error(e)),
+                }
             } else {
                 match std::fs::read_dir(&self.directory) {
                     Ok(entries) => entries
@@ -380,8 +384,10 @@ impl SessionRepo for SqliteSessionRepo {
                         })
                         .collect()
                 };
-                if let Ok(sessions) = discovered() {
-                    metadata.extend(sessions);
+                match discovered() {
+                    Ok(sessions) => metadata.extend(sessions),
+                    Err(e) if self.database_path.is_some() => return Err(e),
+                    Err(_) => continue,
                 }
             }
             metadata.sort_by_key(|session| std::cmp::Reverse(session.created_at));

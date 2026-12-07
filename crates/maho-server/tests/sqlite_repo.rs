@@ -2,6 +2,31 @@ use maho_agent::harness::{context::background_context, session::*};
 use maho_server::sqlite::SqliteSessionRepo;
 use serde_json::json;
 use std::sync::Arc;
+
+#[tokio::test]
+async fn listing_a_missing_explicit_database_is_empty() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = SqliteSessionRepo::new(
+        directory.path().into(),
+        Some(directory.path().join("missing.sqlite")),
+        Arc::new(|| 123),
+    );
+    let context = background_context();
+    assert!(repo.list(None, &context).await.unwrap().is_empty());
+    repo.close(&context).await;
+}
+
+#[tokio::test]
+async fn listing_a_corrupt_explicit_database_returns_an_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("corrupt.sqlite");
+    std::fs::write(&path, b"not a SQLite database").unwrap();
+    let repo = SqliteSessionRepo::new(directory.path().into(), Some(path), Arc::new(|| 123));
+    let context = background_context();
+    assert!(repo.list(None, &context).await.is_err());
+    repo.close(&context).await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn active_source_fork_uses_storage_connection_after_path_is_renamed() {
