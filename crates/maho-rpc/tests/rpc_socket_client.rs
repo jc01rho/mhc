@@ -698,31 +698,36 @@ async fn cancelling_a_sent_open_closes_the_windows_pipe() {
 
 #[cfg(windows)]
 async fn exercise_stalled_windows_frame(stop: bool) {
-    use maho_rpc::{host_lifecycle::win32_pipe, rpc_client::RpcClient, socket_transport};
+    use maho_rpc::{rpc_client::RpcClient, socket_transport};
     use tokio::io::AsyncReadExt;
+    use tokio::net::windows::named_pipe::ServerOptions;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().expect("temporary directory");
     let path = temp.path().join("partial-write.sock");
-    let endpoint = path.to_str().unwrap();
-    let secret_path = socket_transport::socket_secret_path(endpoint).unwrap();
-    let secret =
-        socket_transport::create_socket_secret(std::path::Path::new(&secret_path)).unwrap();
+    let endpoint = path.to_str().expect("UTF-8 socket path");
+    let secret_path = socket_transport::socket_secret_path(endpoint).expect("secret path");
+    let secret = socket_transport::create_socket_secret(std::path::Path::new(&secret_path))
+        .expect("create secret");
     let address =
         socket_transport::resolve_socket_transport_address(endpoint, "win32", Some(&secret))
-            .unwrap();
-    let listener = win32_pipe::create_first_instance(&address).unwrap();
+            .expect("resolve pipe address");
+    let listener = ServerOptions::new()
+        .first_pipe_instance(true)
+        .in_buffer_size(1)
+        .create(&address)
+        .expect("create pipe");
     let (sent, seen) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
     let host = async {
-        listener.connect().await.unwrap();
+        listener.connect().await.expect("connect pipe");
         let mut pipe = listener;
         socket_transport::authenticate_socket(&mut pipe, &secret)
             .await
-            .unwrap();
+            .expect("authenticate pipe");
         let mut first = [0];
-        pipe.read_exact(&mut first).await.unwrap();
-        sent.send(()).unwrap();
-        released.await.unwrap();
+        pipe.read_exact(&mut first).await.expect("read first byte");
+        sent.send(()).expect("signal the first byte");
+        released.await.expect("wait for cancellation");
         let mut bytes = Vec::new();
         match pipe.read_to_end(&mut bytes).await {
             Ok(_) => {}
@@ -739,28 +744,28 @@ async fn exercise_stalled_windows_frame(stop: bool) {
         assert!(!bytes.contains(&b'\n'));
     };
     let call = async {
-        let client = RpcClient::connect(&path).await.unwrap();
+        let client = RpcClient::connect(&path).await.expect("connect client");
         let payload = "x".repeat(8 * 1024 * 1024);
         {
             let send = client.set_session_name(&payload);
             tokio::pin!(send);
             tokio::select! {
                 result = &mut send => panic!("frame unexpectedly completed: {result:?}"),
-                result = seen => result.unwrap(),
+                result = seen => result.expect("observe the first byte"),
             }
             if stop {
                 let (result, ()) = tokio::join!(&mut send, client.stop());
                 assert!(result.is_err());
             }
         }
-        release.send(()).unwrap();
+        release.send(()).expect("release pipe reader");
         assert!(client.get_state().await.is_err());
     };
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         tokio::join!(host, call)
     })
     .await
-    .unwrap();
+    .expect("partial frame scenario must finish");
 }
 
 #[cfg(windows)]

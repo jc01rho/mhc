@@ -2,6 +2,8 @@ use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
 pub const MAX_PENDING_SESSION_EVENTS: usize = 512;
 pub const MAX_PENDING_SESSION_EVENT_BYTES: usize = 1024 * 1024;
+#[cfg(windows)]
+const WINDOWS_PIPE_WRITE_CHUNK_BYTES: usize = 16 * 1024;
 #[cfg(any(unix, windows))]
 pub struct RpcSocketClient {
     stream: Option<RpcStream>,
@@ -187,8 +189,14 @@ impl RpcSocketClient {
         };
         while frame.offset < line.len() {
             let offset = frame.offset;
+            #[cfg(windows)]
+            let end = offset
+                .saturating_add(WINDOWS_PIPE_WRITE_CHUNK_BYTES)
+                .min(line.len());
+            #[cfg(not(windows))]
+            let end = line.len();
             let stream = frame.client.stream.as_mut().ok_or_else(transport_gone)?;
-            let count = match stream.write(&line.as_bytes()[offset..]).await {
+            let count = match stream.write(&line.as_bytes()[offset..end]).await {
                 Ok(count) => count,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
@@ -1132,9 +1140,13 @@ impl RpcClient {
                 if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(transport_gone());
                 }
+                let end = frame
+                    .offset
+                    .saturating_add(WINDOWS_PIPE_WRITE_CHUNK_BYTES)
+                    .min(line.len());
                 let pipe = frame.pipe.as_mut().ok_or_else(transport_gone)?;
                 let count = tokio::select! {
-                    result = pipe.write(&line[frame.offset..]) => result?,
+                    result = pipe.write(&line[frame.offset..end]) => result?,
                     () = notified => continue,
                 };
                 if count == 0 {
