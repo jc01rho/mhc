@@ -1,8 +1,8 @@
 use super::{error::OAuthError, storage::atomic_json};
 use std::{collections::BTreeMap, fs, path::Path};
 
-/// Index writes are read-modify-write without a lock, so a concurrent writer can drop an entry.
-/// `list_all` recovers a missing entry from the token file's own key, keeping the index advisory.
+// Index writes are read-modify-write without a lock, so a concurrent writer can drop an entry.
+// `list_all` recovers a missing entry from the token file's own key, keeping the index advisory.
 
 pub type TokenIndex = BTreeMap<String, String>;
 
