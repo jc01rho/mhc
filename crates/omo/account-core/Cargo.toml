@@ -16,8 +16,10 @@ base64.workspace = true
 chrono = { workspace = true, features = ["default"] }
 dirs.workspace = true
 getrandom = "=0.4.2"
+maho-service-endpoints = { path = "../../maho-service-endpoints" }
 maho-team-core.workspace = true
 regex.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
@@ -34,10 +36,10 @@ winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"]
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
 
 # Mirrors the workspace lints with unsafe_code = "deny": the keychain pin dir probe asks the kernel
-# whether a pid is alive (keychain_helper/pin.rs), under a scoped allow.
-# Mirrors the workspace lints with unsafe_code = "deny": the `darwin` and `windows` modules of
+# whether a pid is alive (keychain_helper/pin.rs), and the `darwin` and `windows` modules of
 # recovery_clock.rs read the OS clock through FFI, each behind a module-level allow with SAFETY
 # comments. The workspace tables hold exactly these two lints (`unsafe_code = "forbid"`,
 # `clippy::unwrap_used`), and every crate that lowers `forbid` to `deny` repeats them this way
