@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 
 use memory_core::locks::{ProcessLiveness, get_process_start_identity};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 #[cfg(not(target_os = "macos"))]
@@ -10,11 +11,37 @@ use crate::recovery_clock::read_recovery_clock;
 
 /// An absent identity field is a record written before the field existed; a present null is an
 /// identity the writer could not read, which proves nothing about the process.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum NamedScope {
+    #[default]
     Absent,
     Unknown,
     Known(String),
+}
+
+impl NamedScope {
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+}
+
+impl Serialize for NamedScope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Absent => serializer.serialize_unit(),
+            Self::Unknown => serializer.serialize_none(),
+            Self::Known(value) => serializer.serialize_some(value),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NamedScope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<String>::deserialize(deserializer)? {
+            Some(value) => Self::Known(value),
+            None => Self::Unknown,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
