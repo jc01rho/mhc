@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -72,17 +73,27 @@ impl<C: SessionListClient> NewestRowsListing<C> {
     }
 
     pub async fn list(&mut self, filter: Option<Value>) -> Result<ListingResult, LocalApiError> {
-        loop {
-            match self.client.list(filter.clone(), self.rows).await {
-                Ok(result) => return Ok(result),
-                Err(error) if error.is("invalid_request") => {
-                    let Some(next) = older_rows_version(self.rows) else {
-                        return Err(error);
-                    };
-                    self.rows = next;
+        tokio::time::timeout(Duration::from_secs(35), async {
+            loop {
+                match self.client.list(filter.clone(), self.rows).await {
+                    Ok(result) if result.complete => return Ok(result),
+                    Ok(_) => {
+                        return Err(LocalApiError::new(
+                            "request_timeout",
+                            "listing round timed out",
+                        ));
+                    }
+                    Err(error) if error.is("invalid_request") => {
+                        let Some(next) = older_rows_version(self.rows) else {
+                            return Err(error);
+                        };
+                        self.rows = next;
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
             }
-        }
+        })
+        .await
+        .map_err(|_| LocalApiError::new("request_timeout", "listing round timed out"))?
     }
 }

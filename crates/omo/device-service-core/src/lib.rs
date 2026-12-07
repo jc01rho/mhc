@@ -11,6 +11,7 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod application_topic;
 pub mod cold_wake;
 pub mod engine_endpoint;
 pub mod hand_device_keys;
@@ -20,7 +21,8 @@ pub mod release;
 pub mod state_dir;
 
 pub use engine_endpoint::{
-    ENDPOINT_PRIMARY_MIN_SERVICE_VERSION, EngineEndpoints, engine_endpoints_of,
+    ENDPOINT_PRIMARY_MIN_SERVICE_VERSION, EngineEndpoints, PrimaryEndpointError,
+    engine_endpoint_of, engine_endpoints_of,
 };
 pub use hand_device_keys::{
     CancelController, CancelSignal, DeviceServiceStatus, StatusClient,
