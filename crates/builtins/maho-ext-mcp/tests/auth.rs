@@ -84,7 +84,10 @@ fn clear_removes_record_and_index() {
     let store = McpTokenStore::new(root.path(), "gone", "https://example.test");
     store.write(McpStoredAuth::default()).unwrap();
     store.clear().unwrap();
-    assert!(!store.dir().exists());
+    // The directory itself stays: it holds the lock that a clear is performed under, and removing
+    // it would let another process take the lock mid-clear and recreate the record.
+    assert!(store.dir().is_dir());
+    assert!(!store.tokens_path().exists());
     assert!(store.read().unwrap().is_none());
     let index: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(store.root_dir().join("index.json")).unwrap(),
@@ -486,15 +489,42 @@ fn a_broken_token_lock_stops_the_write() {
         Some("kept")
     );
 }
+#[test]
+fn writing_without_a_held_lock_is_refused() {
+    // `write_unlocked` trusts its caller to hold the lock; a store that holds none and did not
+    // disable locking must fail loudly instead of writing underneath another process's lock.
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "unguarded", "https://fixture.test");
+    let error = store
+        .write_unlocked(Some(&McpStoredAuth {
+            code_verifier: Some("unguarded".into()),
+            ..Default::default()
+        }))
+        .expect_err("an unheld store refuses the write");
+    assert!(
+        error
+            .to_string()
+            .contains(&store.lock_path().display().to_string()),
+        "the error names the lock that was not held: {error}"
+    );
+    assert!(!store.tokens_path().exists(), "nothing was written");
+}
 fn filetime_dir(path: &std::path::Path, time: std::time::SystemTime) {
     let mut options = std::fs::OpenOptions::new();
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         options
-            .access_mode(0x0080 | 0x0100)
-            .share_mode(0x1 | 0x2 | 0x4)
-            .custom_flags(0x0200_0000);
+            .access_mode(
+                maho_ext_mcp::directory_lock::win32::FILE_READ_ATTRIBUTES
+                    | maho_ext_mcp::directory_lock::win32::FILE_WRITE_ATTRIBUTES,
+            )
+            .share_mode(
+                maho_ext_mcp::directory_lock::win32::FILE_SHARE_READ
+                    | maho_ext_mcp::directory_lock::win32::FILE_SHARE_WRITE
+                    | maho_ext_mcp::directory_lock::win32::FILE_SHARE_DELETE,
+            )
+            .custom_flags(maho_ext_mcp::directory_lock::win32::FILE_FLAG_BACKUP_SEMANTICS);
     }
     #[cfg(not(windows))]
     options.read(true);

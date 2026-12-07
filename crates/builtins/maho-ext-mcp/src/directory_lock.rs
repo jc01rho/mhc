@@ -20,6 +20,11 @@ use std::{
 };
 
 /// Retry and staleness policy, mirroring the `proper-lockfile` options of each upstream lock.
+///
+/// The retry budget is smaller than the stale window on purpose, because upstream is: `TOKENS`
+/// waits about 10 s for a stale 60 s lock and `GRANTS` about 18 s for a stale 30 s one. A wait
+/// therefore gives up and reports `held_error` while the other holder may still be alive; that is
+/// the upstream behaviour, not a bug to widen here.
 #[derive(Clone, Copy, Debug)]
 pub struct DirectoryLockOptions {
     pub stale: Duration,
@@ -67,17 +72,28 @@ pub struct DirectoryLock {
     heartbeat: Option<JoinHandle<()>>,
 }
 
+/// The Win32 flags a directory handle needs: `OpenOptionsExt` takes them as numbers, so they are
+/// named once here instead of spelled inline wherever a directory is opened.
+#[cfg(windows)]
+pub mod win32 {
+    pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    pub const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    pub const FILE_SHARE_READ: u32 = 0x1;
+    pub const FILE_SHARE_WRITE: u32 = 0x2;
+    pub const FILE_SHARE_DELETE: u32 = 0x4;
+    /// Without this Windows refuses to open a directory as a handle at all.
+    pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+}
+
 fn open_directory(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, sharing read/write/delete, and
-        // FILE_FLAG_BACKUP_SEMANTICS, which Windows requires to open a directory handle.
         options
-            .access_mode(0x0080 | 0x0100)
-            .share_mode(0x1 | 0x2 | 0x4)
-            .custom_flags(0x0200_0000);
+            .access_mode(win32::FILE_READ_ATTRIBUTES | win32::FILE_WRITE_ATTRIBUTES)
+            .share_mode(win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE | win32::FILE_SHARE_DELETE)
+            .custom_flags(win32::FILE_FLAG_BACKUP_SEMANTICS);
     }
     #[cfg(not(windows))]
     options.read(true);
