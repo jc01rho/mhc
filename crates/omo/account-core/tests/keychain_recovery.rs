@@ -137,3 +137,42 @@ async fn helper_transport_failure_during_promotion_is_not_hidden() {
     .await;
     assert!(matches!(result, Err(HelperError::NoReply)));
 }
+
+#[tokio::test]
+async fn lost_lock_during_old_slot_deletion_stops_recovery() {
+    for failure in 0..3 {
+        let own_calls = Arc::new(Mutex::new(0));
+        let observed = Arc::clone(&own_calls);
+        let mut helper = move |_call: HelperCall| {
+            let lost = Box::new(std::io::Error::other("lost lease"));
+            let error = match failure {
+                0 => HelperError::Handover(lost),
+                1 => HelperError::Restore(lost),
+                _ => HelperError::CallAndRestore {
+                    call: Box::new(HelperError::NoReply),
+                    restore: lost,
+                },
+            };
+            ready(Err::<HelperReply, _>(error))
+        };
+        let mut delete_own = move |_name: String| {
+            *observed.lock().expect("own calls") += 1;
+            ready(Ok::<bool, std::io::Error>(true))
+        };
+
+        let result = run_recovery(
+            "account",
+            &names(true, false, true),
+            &mut helper,
+            &mut delete_own,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(HelperError::Handover(_)
+                | HelperError::Restore(_)
+                | HelperError::CallAndRestore { .. })
+        ));
+        assert_eq!(*own_calls.lock().expect("own calls"), 0);
+    }
+}

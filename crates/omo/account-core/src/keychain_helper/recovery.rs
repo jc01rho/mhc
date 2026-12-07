@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/keychain-helper/recovery.ts`.
+
 use std::future::Future;
 
 use super::client::{HelperCall, HelperError, HelperReply, HelperVerb, OldSlot};
@@ -71,19 +73,24 @@ fn call(verb: HelperVerb, account: String) -> HelperCall {
     }
 }
 
-pub async fn delete_old<H, HF, D, DF, E>(name: &str, helper: &mut H, delete_own: &mut D) -> bool
+pub async fn delete_old<H, HF, D, DF, E>(
+    name: &str,
+    helper: &mut H,
+    delete_own: &mut D,
+) -> Result<bool, HelperError>
 where
     H: FnMut(HelperCall) -> HF,
     HF: Future<Output = Result<HelperReply, HelperError>>,
     D: FnMut(String) -> DF,
     DF: Future<Output = Result<bool, E>>,
 {
-    if let Ok(reply) = helper(call(HelperVerb::Remove, name.to_owned())).await
-        && reply.ok == Some(true)
-    {
-        return true;
+    match helper(call(HelperVerb::Remove, name.to_owned())).await {
+        Ok(reply) if reply.ok == Some(true) => return Ok(true),
+        Err(error @ (HelperError::Handover(_) | HelperError::Restore(_)))
+        | Err(error @ HelperError::CallAndRestore { .. }) => return Err(error),
+        Ok(_) | Err(_) => {}
     }
-    delete_own(name.to_owned()).await.unwrap_or(false)
+    Ok(delete_own(name.to_owned()).await.unwrap_or(false))
 }
 
 pub async fn delete_old_slots<H, HF, D, DF, E>(
@@ -91,7 +98,7 @@ pub async fn delete_old_slots<H, HF, D, DF, E>(
     slots: &[OldSlot],
     helper: &mut H,
     delete_own: &mut D,
-) -> bool
+) -> Result<bool, HelperError>
 where
     H: FnMut(HelperCall) -> HF,
     HF: Future<Output = Result<HelperReply, HelperError>>,
@@ -100,11 +107,11 @@ where
 {
     let mut cleared = true;
     for slot in slots {
-        if !delete_old(&old_slot_name(account, *slot), helper, delete_own).await {
+        if !delete_old(&old_slot_name(account, *slot), helper, delete_own).await? {
             cleared = false;
         }
     }
-    cleared
+    Ok(cleared)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,7 +148,7 @@ where
                     == Some(true)
             }
             RecoveryStep::DeleteOld => {
-                delete_old_slots(account, &names.old_slots, helper, delete_own_old).await
+                delete_old_slots(account, &names.old_slots, helper, delete_own_old).await?
             }
         };
         if !ok && step != RecoveryStep::DeleteOld {

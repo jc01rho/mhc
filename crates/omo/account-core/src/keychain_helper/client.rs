@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/keychain-helper/client.ts`.
+
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
@@ -233,13 +235,13 @@ impl fmt::Debug for HelperReply {
             .field("skipped", &self.skipped)
             .field("slot", &self.slot)
             .field("error", &self.error)
-            .field("reason", &self.reason)
+            .field("reason", &self.reason.as_ref().map(|_| "[REDACTED]"))
             .field("status", &self.status)
             .finish()
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum HelperError {
     #[error("the {0} helper call needs the session lock")]
     LeaseRequired(HelperVerb),
@@ -270,6 +272,26 @@ pub enum HelperError {
     },
     #[error("the helper task failed")]
     Task(#[source] tokio::task::JoinError),
+}
+
+impl fmt::Debug for HelperError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LeaseRequired(verb) => f.debug_tuple("LeaseRequired").field(verb).finish(),
+            Self::Spawn(_) => f.write_str("Spawn"),
+            Self::MissingPipe(pipe) => f.debug_tuple("MissingPipe").field(pipe).finish(),
+            Self::MissingPid => f.write_str("MissingPid"),
+            Self::Encode(_) => f.write_str("Encode"),
+            Self::Io(_) => f.write_str("Io"),
+            Self::NoReply => f.write_str("NoReply"),
+            Self::InvalidJson => f.write_str("InvalidJson"),
+            Self::UnexpectedReply => f.write_str("UnexpectedReply"),
+            Self::Handover(_) => f.write_str("Handover"),
+            Self::Restore(_) => f.write_str("Restore"),
+            Self::CallAndRestore { .. } => f.write_str("CallAndRestore"),
+            Self::Task(_) => f.write_str("Task"),
+        }
+    }
 }
 
 fn spawn_detached(path: &Path) -> Result<Box<dyn ChildWrapper>, HelperError> {

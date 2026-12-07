@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/keychain-helper/process-state.ts`.
+
 use std::collections::HashSet;
 use std::error::Error;
 use std::future::Future;

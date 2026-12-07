@@ -12,6 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
+static HELPER_SCRIPTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn request(verb: HelperVerb) -> HelperCall {
     HelperCall {
         verb,
@@ -145,6 +147,27 @@ fn reply_schema_rejects_unknown_null_and_out_of_range_fields() {
     assert_eq!(decimal_slot.slot.expect("slot").index(), 1);
 }
 
+#[test]
+fn debug_output_redacts_helper_values_and_untrusted_reasons() {
+    let mut call = request(HelperVerb::Write);
+    call.value = Some("synthetic-request-secret".to_owned());
+    let reply: HelperReply = serde_json::from_str(
+        r#"{"value":"synthetic-reply-secret","reason":"synthetic-reason-secret"}"#,
+    )
+    .expect("helper response");
+    let debug = format!("{call:?} {reply:?}");
+    for secret in [
+        "synthetic-request-secret",
+        "synthetic-reply-secret",
+        "synthetic-reason-secret",
+    ] {
+        assert!(!debug.contains(secret));
+    }
+    assert_eq!(reply.reason.as_deref(), Some("synthetic-reason-secret"));
+    let failure = HelperError::Restore(Box::new(std::io::Error::other("synthetic-error-secret")));
+    assert!(!format!("{failure:?} {failure}").contains("synthetic-error-secret"));
+}
+
 #[tokio::test]
 async fn mutation_without_lease_is_refused_before_starting_a_child() {
     let result = call_helper(
@@ -161,6 +184,7 @@ async fn mutation_without_lease_is_refused_before_starting_a_child() {
 
 #[tokio::test]
 async fn read_exchanges_json_with_a_detached_child_and_closes_stdin() {
+    let _serial = HELPER_SCRIPTS.lock().await;
     let directory = tempfile::tempdir().expect("temporary directory");
     let receipt = directory.path().join("receipt.sock");
     let listener = UnixListener::bind(&receipt).expect("receipt listener");
@@ -183,6 +207,7 @@ async fn read_exchanges_json_with_a_detached_child_and_closes_stdin() {
 
 #[tokio::test]
 async fn mutation_hands_the_lock_to_the_child_before_sending_and_restores_it() {
+    let _serial = HELPER_SCRIPTS.lock().await;
     let directory = tempfile::tempdir().expect("temporary directory");
     let receipt = directory.path().join("receipt.sock");
     let marker = directory.path().join("lease");
@@ -218,6 +243,7 @@ async fn mutation_hands_the_lock_to_the_child_before_sending_and_restores_it() {
 
 #[tokio::test]
 async fn failed_restoration_reaches_the_caller_after_a_reply() {
+    let _serial = HELPER_SCRIPTS.lock().await;
     let directory = tempfile::tempdir().expect("temporary directory");
     let receipt = directory.path().join("receipt.sock");
     let listener = UnixListener::bind(&receipt).expect("receipt listener");
@@ -244,6 +270,7 @@ async fn failed_restoration_reaches_the_caller_after_a_reply() {
 
 #[tokio::test]
 async fn invalid_json_is_reported_without_exposing_the_reply() {
+    let _serial = HELPER_SCRIPTS.lock().await;
     let directory = tempfile::tempdir().expect("temporary directory");
     let receipt = directory.path().join("receipt.sock");
     let listener = UnixListener::bind(&receipt).expect("receipt listener");
@@ -265,6 +292,7 @@ async fn invalid_json_is_reported_without_exposing_the_reply() {
 
 #[tokio::test]
 async fn missing_reply_restores_the_lease_and_preserves_both_failures() {
+    let _serial = HELPER_SCRIPTS.lock().await;
     for fail_restore in [false, true] {
         let directory = tempfile::tempdir().expect("temporary directory");
         let receipt = directory.path().join("receipt.sock");
@@ -306,6 +334,7 @@ async fn missing_reply_restores_the_lease_and_preserves_both_failures() {
 
 #[tokio::test]
 async fn cancelled_waiter_keeps_the_helper_alive_and_restores_before_eof() {
+    let _serial = HELPER_SCRIPTS.lock().await;
     let directory = tempfile::tempdir().expect("temporary directory");
     let control = directory.path().join("control.sock");
     let listener = UnixListener::bind(&control).expect("control listener");

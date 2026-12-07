@@ -1,3 +1,5 @@
+//! omo `packages/account-core/src/keychain-helper/approval-cache.ts`.
+
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
