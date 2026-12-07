@@ -1,0 +1,123 @@
+use std::path::Path;
+
+use serde_json::json;
+
+use super::{OwnerOnlyEntry, OwnerOnlyVerified, verify_windows_result};
+use crate::local_api::access::EntryKind;
+
+#[cfg(unix)]
+#[test]
+fn posix_owner_only_restricts_entries_and_refuses_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let home = tempfile::tempdir().expect("temporary directory");
+    let dir = home.path().join("account");
+    std::fs::create_dir(&dir).expect("directory");
+    let file = dir.join("credential");
+    std::fs::write(&file, "secret").expect("credential");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
+    super::protect_owner_only(&[
+        OwnerOnlyEntry {
+            path: &dir,
+            kind: EntryKind::Dir,
+        },
+        OwnerOnlyEntry {
+            path: &file,
+            kind: EntryKind::File,
+        },
+    ])
+    .expect("protect");
+    assert_eq!(
+        std::fs::metadata(&dir).expect("dir").permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&file).expect("file").permissions().mode() & 0o777,
+        0o600
+    );
+    let link = home.path().join("link");
+    symlink(&file, &link).expect("symlink");
+    assert!(
+        super::protect_owner_only(&[OwnerOnlyEntry {
+            path: &link,
+            kind: EntryKind::File,
+        }])
+        .is_err()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_owner_only_applies_and_verifies_directory_and_file() {
+    let home = tempfile::tempdir().expect("temporary directory");
+    let dir = home.path().join("account 상태");
+    std::fs::create_dir(&dir).expect("directory");
+    let file = dir.join("credential");
+    std::fs::write(&file, "secret").expect("credential");
+    for (path, grant) in [
+        (dir.as_path(), "*S-1-1-0:(OI)(CI)(R)"),
+        (file.as_path(), "*S-1-1-0:(R)"),
+    ] {
+        let status = std::process::Command::new("icacls.exe")
+            .arg(path)
+            .args(["/grant", grant])
+            .status()
+            .expect("grant extra access");
+        assert!(status.success(), "grant extra access");
+    }
+    let verified = super::protect_owner_only(&[
+        OwnerOnlyEntry {
+            path: &dir,
+            kind: EntryKind::Dir,
+        },
+        OwnerOnlyEntry {
+            path: &file,
+            kind: EntryKind::File,
+        },
+    ])
+    .expect("protect");
+    assert!(matches!(
+        verified,
+        OwnerOnlyVerified::Windows { sid, account } if !sid.is_empty() && !account.is_empty()
+    ));
+}
+
+#[test]
+fn windows_readback_requires_exact_order_and_no_extra_ace() {
+    let entries = [
+        OwnerOnlyEntry {
+            path: Path::new("dir"),
+            kind: EntryKind::Dir,
+        },
+        OwnerOnlyEntry {
+            path: Path::new("file"),
+            kind: EntryKind::File,
+        },
+    ];
+    let valid = json!({
+        "sid": "S-1-5-21-1000",
+        "account": "HOST\\user",
+        "token": "O:LA",
+        "entries": [
+            { "index": 0, "sddl": "O:LAD:PAI(A;OICI;FA;;;LA)" },
+            { "index": 1, "sddl": "O:S-1-5-21-1000D:PAI(A;;FA;;;S-1-5-21-1000)" }
+        ]
+    });
+    assert_eq!(
+        verify_windows_result(&entries, &valid).expect("verified identity"),
+        OwnerOnlyVerified::Windows {
+            sid: "S-1-5-21-1000".into(),
+            account: "HOST\\user".into(),
+        }
+    );
+    let mut swapped = valid.clone();
+    swapped["entries"][0]["index"] = json!(1);
+    assert!(verify_windows_result(&entries, &swapped).is_err());
+    let mut extra = valid.clone();
+    extra["entries"][1]["sddl"] = json!("O:LAD:PAI(A;;FA;;;LA)(A;;FA;;;WD)");
+    assert!(verify_windows_result(&entries, &extra).is_err());
+    let mut missing = valid;
+    missing["entries"].as_array_mut().expect("rows").pop();
+    assert!(verify_windows_result(&entries, &missing).is_err());
+}
