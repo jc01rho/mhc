@@ -5,6 +5,7 @@
 //! `tests/protocol_request_local_only.rs` and cannot colour the cases here.
 
 use std::error::Error;
+use std::time::Duration;
 
 use account_core::protocol::{ApiRefusal, Limit, MachineDevice, RequestFailure, ServiceResource};
 use account_core::protocol_request::{ApiRequest, InvalidApiResponse, request_api, resource_of};
@@ -62,7 +63,11 @@ async fn serve_once(reply: Vec<u8>) -> (String, tokio::task::JoinHandle<String>)
         .expect("loopback listener");
     let address = listener.local_addr().expect("listener address");
     let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("connection");
+        // Bounded, so a client that never dials fails this case instead of hanging the binary.
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+            .await
+            .expect("the client dials the listener")
+            .expect("connection");
         let request = read_request(&mut socket).await;
         socket.write_all(&reply).await.expect("reply");
         socket.flush().await.expect("reply flush");
@@ -242,6 +247,76 @@ async fn a_replace_mismatch_grant_is_flagged_and_keeps_no_limit() {
 }
 
 #[tokio::test]
+async fn the_callers_headers_reach_the_wire() {
+    let (api, server) = serve_once(http_response("200 OK", &[], br#"{"status":"ok"}"#)).await;
+    let request = ApiRequest::get().with_headers(vec![
+        ("authorization".to_string(), "Bearer t-1".to_string()),
+        ("x-omo-device".to_string(), "dev-1".to_string()),
+    ]);
+    request_api(&api, "/v1/me", &request)
+        .await
+        .expect("a reply");
+    let sent = server.await.expect("served");
+    assert!(sent.contains("authorization: Bearer t-1"), "{sent}");
+    assert!(sent.contains("x-omo-device: dev-1"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_non_json_body_is_a_failure_carrying_the_status() {
+    // A gateway answers 502 with its own HTML page; upstream's `response.json()` rejects there,
+    // so the envelope is never examined and the answer is a `RequestFailure` with its status.
+    let (api, server) = serve_once(http_response(
+        "502 Bad Gateway",
+        &[],
+        b"<html><body>bad gateway</body></html>",
+    ))
+    .await;
+    let error = request_api(&api, "/v1/me", &ApiRequest::get())
+        .await
+        .expect_err("no typed answer");
+    let failure = failure_of(&*error);
+    assert!(!failure.not_sent);
+    assert_eq!(failure.response_status, Some(502));
+    assert!(error.downcast_ref::<InvalidApiResponse>().is_none());
+    server.await.expect("served");
+}
+
+#[tokio::test]
+async fn not_modified_keeps_its_status_instead_of_becoming_a_redirect() {
+    // 304 is a normal answer to a conditional request, so `fetch` does not reject it: upstream
+    // reaches `response.json()`, which fails on the empty body and reports the status.
+    let (api, server) = serve_once(
+        b"HTTP/1.1 304 Not Modified
+connection: close
+
+"
+        .to_vec(),
+    )
+    .await;
+    let error = request_api(&api, "/v1/me", &ApiRequest::get())
+        .await
+        .expect_err("no JSON body");
+    let failure = failure_of(&*error);
+    assert!(!failure.not_sent);
+    assert_eq!(failure.response_status, Some(304));
+    server.await.expect("served");
+}
+
+#[tokio::test]
+async fn an_unusable_header_is_the_callers_bug_not_a_transport_failure() {
+    // Port 1 on loopback has no listener, so anything that reached the wire would answer with a
+    // transport failure instead: the error below can only come from building the request.
+    let request =
+        ApiRequest::get().with_headers(vec![("bad header".to_string(), "value".to_string())]);
+    let error = request_api("http://127.0.0.1:1", "/v1/me", &request)
+        .await
+        .expect_err("refused before sending");
+    // Not a `RequestFailure`: a caller that retried on one would retry its own bug forever.
+    assert!(error.downcast_ref::<RequestFailure>().is_none());
+    assert!(error.to_string().starts_with("Invalid service request:"));
+}
+
+#[tokio::test]
 async fn a_rate_limited_refusal_keeps_its_retry_after() {
     let body = envelope("rate_limited", None);
     let (api, server) = serve_once(http_response(
@@ -255,6 +330,8 @@ async fn a_rate_limited_refusal_keeps_its_retry_after() {
         .expect_err("a refusal");
     let refusal = refusal_of(&*error);
     assert_eq!(refusal.retry_after.as_deref(), Some("12"));
+    // `retryable` is the status's own answer, not the envelope's `retryable` field: upstream's
+    // constructor passes `status === 429 || status >= 500` and the envelope field is only shape-checked.
     assert!(refusal.retryable);
     server.await.expect("served");
 }
@@ -305,4 +382,10 @@ fn only_the_account_and_device_paths_name_a_resource() {
     );
     assert_eq!(resource_of("/v1/health"), None);
     assert_eq!(resource_of("/v1/device/token"), None);
+    // Upstream's `startsWith` also claims a sibling route; the port keeps that reading rather
+    // than answering a different 404 message than the original.
+    assert_eq!(
+        resource_of("/v1/devices-archive"),
+        Some(ServiceResource::Device)
+    );
 }

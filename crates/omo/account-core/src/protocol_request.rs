@@ -4,9 +4,11 @@
 //!
 //! Every failure the transport can produce is mapped to the types the rest of the package
 //! already speaks: a connection that never produced an HTTP answer is a [`RequestFailure`]
-//! (naming whether the connection phase was proven), a body that is not the service's refusal
-//! envelope is an [`InvalidApiResponse`], and an envelope becomes the [`ApiRefusal`] the
-//! caller's route reads its own answers from.
+//! (naming whether the connection phase was proven), a non-2xx JSON body that is not the
+//! service's refusal envelope is an [`InvalidApiResponse`], and an envelope becomes the
+//! [`ApiRefusal`] the caller's route reads its own answers from. A non-2xx body that is not
+//! JSON at all (a gateway's HTML page) is a [`RequestFailure`] with the status, which is what
+//! upstream's `response.json()` rejection produces before the envelope is ever considered.
 
 use std::time::Duration;
 
@@ -49,12 +51,6 @@ impl std::fmt::Display for InvalidApiResponse {
 
 impl std::error::Error for InvalidApiResponse {}
 
-impl From<InvalidApiResponse> for SignInError {
-    fn from(error: InvalidApiResponse) -> Self {
-        SignInError::new(error.message(), false)
-    }
-}
-
 /// The refusal envelope's own fields, after the shape check the service's contract requires.
 struct Envelope {
     code: String,
@@ -62,7 +58,10 @@ struct Envelope {
 }
 
 /// What a call site asks for: the method, the body, and the headers it needs.
-#[derive(Debug, Clone, Default)]
+///
+/// There is no `Default`: an empty method would only fail at send time, so a call site names
+/// its method through `get`/`post` or the field itself.
+#[derive(Debug, Clone)]
 pub struct ApiRequest {
     pub method: String,
     pub body: Option<Value>,
@@ -73,7 +72,8 @@ impl ApiRequest {
     pub fn get() -> Self {
         Self {
             method: "GET".to_string(),
-            ..Self::default()
+            body: None,
+            headers: Vec::new(),
         }
     }
 
@@ -81,7 +81,7 @@ impl ApiRequest {
         Self {
             method: "POST".to_string(),
             body: Some(body.clone()),
-            ..Self::default()
+            headers: Vec::new(),
         }
     }
 
@@ -94,6 +94,9 @@ impl ApiRequest {
 /// `resourceOf`: which resource a refused path named, so a 404 can say what was not found
 /// (#14523).
 pub fn resource_of(path: &str) -> Option<ServiceResource> {
+    // Upstream's own expression (`startsWith("/v1/devices")`), kept as written: it also
+    // classifies a sibling route such as `/v1/devices-archive` as the device resource, and a
+    // port that quietly narrowed it would answer a different 404 message than the original.
     if path == "/v1/me" {
         Some(ServiceResource::Account)
     } else if path.starts_with("/v1/devices") {
@@ -107,6 +110,10 @@ pub fn resource_of(path: &str) -> Option<ServiceResource> {
 ///
 /// Certificate checks and explicitly connect/handshake-phase failures precede HTTP; generic
 /// resets and timeouts do not prove which phase failed, so they stay "no answer, phase unknown".
+/// The list is upstream's, verbatim, so the two can be read side by side. Most entries are Node
+/// `code` strings this client never produces: [`connection_failed_before_http`] reads the
+/// native error's typed kinds first, and the two Node timeout codes below are unreachable
+/// because a timeout returns before the list is consulted.
 const CONNECT_PHASE_FAILURES: &[&str] = &[
     "ENOTFOUND",
     "ECONNREFUSED",
@@ -147,6 +154,29 @@ pub fn connection_failed_before_http(error: &reqwest::Error) -> bool {
     CONNECT_PHASE_FAILURES
         .iter()
         .any(|code| text.contains(*code))
+}
+
+/// The one client every request shares, so the pool and the caches outlive a single call.
+///
+/// The build happens once and cannot fail for a reason the caller could act on: a client that
+/// cannot be built has no TLS backend, which no request in this process could use either.
+fn client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("build the shared HTTP client")
+        })
+        .clone()
+}
+
+/// The statuses `fetch` treats as a redirect under `redirect: "error"`: 301, 302, 303, 307 and
+/// 308. `304 Not Modified` is a normal answer to a conditional request and is not one of them,
+/// so it keeps its status instead of becoming a request that got no answer.
+fn is_redirected(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
 
 fn nonempty_text(value: &Value) -> Option<String> {
@@ -231,11 +261,10 @@ pub async fn request_api(
     let method = reqwest::Method::from_bytes(request.method.as_bytes())
         .map_err(|_| SignInError::new("Invalid HTTP method.", false))?;
     // `redirect: "error"`: a redirect is not a reply, so the policy never follows one and the
-    // status check below turns the 3xx into the same no-answer failure `fetch` produces.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let mut builder = client
+    // status check below turns the redirect statuses into the same no-answer failure `fetch`
+    // produces. One client per process, so the connection pool, the TLS session cache and the
+    // DNS cache are reused the way `fetch`'s shared agent reuses them.
+    let mut builder = client()
         .request(method, &url)
         .timeout(Duration::from_millis(REQUEST_TIMEOUT_MS));
     for (name, value) in &request.headers {
@@ -247,6 +276,17 @@ pub async fn request_api(
     let response = match builder.send().await {
         Ok(response) => response,
         Err(error) => {
+            // A build failure (an unusable header, a URL this client cannot dial) is the
+            // caller's bug, not a transport answer: reporting it as `RequestFailure` would
+            // invite a retry loop that can never succeed. Upstream never sees this branch,
+            // because `fetch` refuses those requests synchronously and the rejection carries a
+            // `TypeError` no code list matches.
+            if error.is_builder() {
+                return Err(Box::new(SignInError::new(
+                    format!("Invalid service request: {error}"),
+                    false,
+                )));
+            }
             return Err(Box::new(RequestFailure {
                 not_sent: connection_failed_before_http(&error),
                 response_status: None,
@@ -254,7 +294,7 @@ pub async fn request_api(
         }
     };
     let status = response.status();
-    if status.is_redirection() {
+    if is_redirected(status) {
         // `fetch` rejects the request before it hands back a `Response`, so a redirect is a
         // request that never got an answer, not a reply with an unexpected status.
         return Err(Box::new(RequestFailure {

@@ -36,7 +36,7 @@ winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"]
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 
 # Mirrors the workspace lints with unsafe_code = "deny": the keychain pin dir probe asks the kernel
 # whether a pid is alive (keychain_helper/pin.rs), and the `darwin` and `windows` modules of
