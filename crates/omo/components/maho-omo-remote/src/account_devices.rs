@@ -234,7 +234,7 @@ impl From<AccountStoreError> for DevicesFailure {
 /// one a refresh left behind.
 async fn access(deps: &AccountCommandDependencies) -> Result<Credentials, DevicesFailure> {
     match access_token(deps).await? {
-        AccessToken::Token(current) => Ok(current),
+        AccessToken::Token(current) => Ok(*current),
         // A sign-in another process ended reads as signed out once `sessionFailure` re-reads the store.
         AccessToken::SignedOut => Err(DevicesFailure::Message("Not signed in.".to_owned())),
         AccessToken::Ended(code) => Err(DevicesFailure::Ended(code)),

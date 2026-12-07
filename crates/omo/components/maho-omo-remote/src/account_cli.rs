@@ -237,8 +237,9 @@ const REVOKING_CODES: [&str; 5] = [
 /// What one access-token read produced, before a verb turns it into its own reply: upstream's
 /// `session.accessToken()`, whose failures every account verb answers through `sessionFailure`.
 pub enum AccessToken {
-    /// The credential to send, already refreshed when it sat within the 30 s skew.
-    Token(Credentials),
+    /// The credential to send, already refreshed when it sat within the 30 s skew. Boxed because a
+    /// whole credential is far larger than the outcome labels beside it.
+    Token(Box<Credentials>),
     /// Nothing is stored: the verb answers as signed out.
     SignedOut,
     /// The service ended this sign-in, and `code` says why.
@@ -260,7 +261,7 @@ pub async fn access_token(
     }
     let now_ms = (deps.now)();
     if parse_expiry_ms(&current.access_token_expires_at).unwrap_or(0) > now_ms + 30_000 {
-        return Ok(AccessToken::Token(current));
+        return Ok(AccessToken::Token(Box::new(current)));
     }
     let journaled = current.with_refresh_state(Some("uncertain"));
     deps.store.write(&journaled).await?;
@@ -275,7 +276,7 @@ pub async fn access_token(
             next.access_token_expires_at = access_token_expires_at;
             next.refresh_token = refresh_token;
             deps.store.write(&next).await?;
-            Ok(AccessToken::Token(next))
+            Ok(AccessToken::Token(Box::new(next)))
         }
         RefreshOutcome::Refused { status, code }
             if status < 500 && REVOKING_CODES.contains(&code.as_str()) =>
@@ -310,7 +311,7 @@ fn token_reply(deps: &AccountCommandDependencies, current: &Credentials) -> i32 
 
 async fn token(deps: &AccountCommandDependencies) -> Result<i32, AccountStoreError> {
     match access_token(deps).await? {
-        AccessToken::Token(current) => Ok(token_reply(deps, &current)),
+        AccessToken::Token(current) => Ok(token_reply(deps, current.as_ref())),
         AccessToken::SignedOut => Ok(deps.signed_out()),
         AccessToken::Ended(code) => {
             Ok(deps.reply(&json!({ "ended": { "code": code } }), AccountExit::Ended))
