@@ -213,32 +213,54 @@ struct BrokerResponse {
     result: Result<(), String>,
 }
 
+/// The directory a lock target lives in, resolved through `.`, `..` and symlinks, plus its file name.
+/// The host lock directory sits beside the target, so two spellings with the same identity share it.
+#[cfg(unix)]
+fn lock_target_identity(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    let name = path.file_name()?.to_owned();
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Some((std::fs::canonicalize(parent).ok()?, name))
+}
+
+/// A broker-owned file spelled another way must still reach the broker: falling back to the host lock
+/// there would let two processes write the same credential file under different locks.
+#[cfg(unix)]
+fn same_lock_target(path: &Path, target: &Path) -> bool {
+    path == target
+        || lock_target_identity(path)
+            .is_some_and(|identity| lock_target_identity(target).as_ref() == Some(&identity))
+}
+
 #[cfg(unix)]
 fn broker_target(path: &str, config: &FactsLockBrokerConfig) -> Option<&'static str> {
-    match (
-        path,
-        config.auth_path.to_str(),
-        config.settings_path.to_str(),
-    ) {
-        (target, Some(auth), _) if target == auth => Some("auth"),
-        (target, _, Some(settings)) if target == settings => Some("settings"),
-        _ => None,
+    let path = Path::new(path);
+    if same_lock_target(path, &config.auth_path) {
+        Some("auth")
+    } else if same_lock_target(path, &config.settings_path) {
+        Some("settings")
+    } else {
+        None
     }
 }
 
 #[cfg(unix)]
 fn broker_refresh_target(path: &str, config: &FactsLockBrokerConfig) -> Option<String> {
-    let auth = config.auth_path.to_str()?;
-    let identity = path.strip_prefix(&format!("{auth}.refresh-"))?;
-    if identity.len() == 64
+    let path = Path::new(path);
+    let name = path.file_name()?;
+    let auth_name = config.auth_path.file_name()?.to_str()?;
+    let identity = name
+        .to_str()?
+        .strip_prefix(auth_name)?
+        .strip_prefix(".refresh-")?;
+    let valid = identity.len() == 64
         && identity
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        Some(format!("refresh:{identity}"))
-    } else {
-        None
-    }
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    (valid && same_lock_target(path, &config.auth_path.with_file_name(name)))
+        .then(|| format!("refresh:{identity}"))
 }
 
 #[cfg(unix)]
@@ -622,8 +644,45 @@ mod tests {
         for path in [&auth, &settings, &refresh] {
             let error = acquire_lock_sync_with_config(path, 0, Some(&config))
                 .expect_err("owned target must report broker failure");
-            assert!(error.path.contains(path));
+            assert!(error.message().contains(path.as_str()));
             assert!(!lock_dir(path).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliased_spellings_of_owned_targets_still_go_to_the_broker() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        std::fs::create_dir(root.join("nested")).expect("nested dir");
+        std::os::unix::fs::symlink(&root, root.join("link")).expect("directory symlink");
+        let config = FactsLockBrokerConfig {
+            endpoint: root.join("missing.sock"),
+            auth_path: root.join("auth.json"),
+            settings_path: root.join("settings.json"),
+        };
+        let auth = config.auth_path.to_string_lossy().into_owned();
+        let refresh = refresh_lock_path(&auth, "fixture", "slot");
+        let refresh_name = Path::new(&refresh)
+            .file_name()
+            .expect("refresh file name")
+            .to_owned();
+        let aliases = [
+            root.join("nested/../auth.json"),
+            root.join("link/auth.json"),
+            root.join(".").join("settings.json"),
+            root.join("link").join(&refresh_name),
+        ];
+        for alias in aliases {
+            let alias = alias.to_string_lossy().into_owned();
+            let error = acquire_lock_sync_with_config(&alias, 0, Some(&config))
+                .expect_err("an alias of an owned target must not take the host lock");
+            assert!(
+                error.message().contains(alias.as_str()),
+                "{}",
+                error.message()
+            );
+            assert!(!lock_dir(&alias).exists());
         }
     }
 
@@ -638,7 +697,6 @@ mod tests {
             settings_path: tmp.path().join("settings.json"),
         };
         let listener = UnixListener::bind(&config.endpoint).expect("bind broker");
-        let (tx, rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept broker client");
             stream
@@ -647,25 +705,23 @@ mod tests {
             let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
             let mut request = String::new();
             reader.read_line(&mut request).expect("read request");
-            let request: serde_json::Value = serde_json::from_str(&request).expect("parse request");
-            assert_eq!(request["acquire"], "auth");
             writeln!(stream, "{}", serde_json::json!({"result": {"Ok": null}}))
                 .expect("grant lease");
+            // The lease is released by closing the connection; the read timeout above bounds this wait.
             let mut remaining = Vec::new();
-            reader
-                .read_to_end(&mut remaining)
-                .expect("wait for release");
-            tx.send(()).expect("send release");
+            let released = reader.read_to_end(&mut remaining).map(|_| ());
+            (request, released)
         });
         let auth = config.auth_path.to_string_lossy().into_owned();
-        let guard = acquire_lock_sync_with_config(&auth, 1_000, Some(&config))
+        let guard = acquire_lock_sync_with_config(&auth, 5_000, Some(&config))
             .expect("broker grants lease");
         assert!(guard.held_lock().is_none());
         assert!(!lock_dir(&auth).exists());
         drop(guard);
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("broker observes lease release");
-        server.join().expect("broker thread");
+        let (request, released) = server.join().expect("broker thread");
+        let request: serde_json::Value = serde_json::from_str(&request).expect("parse request");
+        assert_eq!(request["acquire"], "auth");
+        released.expect("broker observes lease release");
     }
 }
 
