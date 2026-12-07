@@ -11,6 +11,7 @@ name = "account_core"
 path = "src/lib.rs"
 
 [dependencies]
+aws-lc-rs = "=1.18.1"
 base64.workspace = true
 chrono = { workspace = true, features = ["default"] }
 dirs.workspace = true
