@@ -1,9 +1,18 @@
 use std::path::Path;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
 
-use super::{OwnerOnlyEntry, OwnerOnlyVerified, verify_windows_result};
+use super::{OwnerOnlyEntry, OwnerOnlyVerified, encoded_command, verify_windows_result};
 use crate::local_api::access::EntryKind;
+
+#[test]
+fn powershell_command_preserves_utf16_script_bytes() {
+    let script = "A계\n";
+    let bytes = STANDARD.decode(encoded_command(script)).expect("base64");
+    assert_eq!(bytes, [0x41, 0x00, 0xc4, 0xac, 0x0a, 0x00]);
+}
 
 #[cfg(unix)]
 #[test]

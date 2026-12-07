@@ -20,6 +20,15 @@ fn insecure(reason: &str) -> LocalApiError {
     insecure_with_cause(reason, Some(InsecureStateCause::DaclNotExact))
 }
 
+#[cfg(any(windows, test))]
+fn encoded_command(script: &str) -> String {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    STANDARD.encode(utf16)
+}
+
 pub fn protect_owner_only(
     entries: &[OwnerOnlyEntry<'_>],
 ) -> Result<OwnerOnlyVerified, LocalApiError> {
@@ -124,18 +133,13 @@ mod windows {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
     use serde_json::json;
 
-    use super::{OwnerOnlyEntry, OwnerOnlyVerified, insecure, verify_windows_result};
+    use super::{
+        OwnerOnlyEntry, OwnerOnlyVerified, encoded_command, insecure, verify_windows_result,
+    };
     use crate::local_api::LocalApiError;
     use crate::local_api::access::EntryKind;
-
-    fn encoded_command(script: &str) -> String {
-        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        STANDARD.encode(utf16)
-    }
 
     const OWNER_ONLY_PASS: &str = r#"
 $ErrorActionPreference = 'Stop'
