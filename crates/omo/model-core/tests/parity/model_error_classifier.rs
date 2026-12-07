@@ -249,6 +249,27 @@ fn http_401_with_status_code_does_not_trigger_fallback() {
 }
 
 #[test]
+fn generic_authentication_failures_trigger_fallback_without_overriding_terminal_errors() {
+    for text in [
+        "Failed to authenticate with the provider",
+        "Authentication failed for provider anthropic",
+        "OAuth session expired",
+    ] {
+        assert!(is_retryable_model_error(&ErrorInfo {
+            name: Some("APIError".to_string()),
+            message: Some(text.to_string()),
+            ..Default::default()
+        }));
+    }
+
+    assert!(!is_retryable_model_error(&ErrorInfo {
+        name: Some("ValidationError".to_string()),
+        message: Some("OAuth session expired".to_string()),
+        ..Default::default()
+    }));
+}
+
+#[test]
 fn glm_daily_quota_429_triggers_fallback() {
     assert!(is_retryable_model_error(&status(
         429,

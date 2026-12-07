@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 use indexmap::IndexSet;
 use regex::Regex;
 
+use super::registry_model_source::apply_registry_model_facts;
 use super::runtime_model_readers::read_runtime_model_limit_output;
 use super::runtime_model_readers::read_runtime_model_modalities;
 use super::runtime_model_readers::read_runtime_model_reasoning_support;
@@ -181,8 +182,7 @@ fn owned_strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_string()).collect()
 }
 
-/// Resolves capabilities from runtime metadata, then runtime snapshot, then bundled snapshot,
-/// then heuristic family rules, recording where each value came from.
+/// Resolves capabilities from registry facts, runtime metadata, snapshots and heuristic rules.
 #[must_use]
 pub fn get_model_capabilities(input: GetModelCapabilitiesInput<'_>) -> ModelCapabilities {
     let canonicalization = resolve_capability_model_alias(input.model_id, input.provider_id);
@@ -228,6 +228,9 @@ pub fn get_model_capabilities(input: GetModelCapabilitiesInput<'_>) -> ModelCapa
         .filter(|family| !family.is_empty());
     let snapshot_reasoning = snapshot_entry.and_then(|entry| entry.reasoning);
     let snapshot_temperature = snapshot_entry.and_then(|entry| entry.temperature);
+    let snapshot_context = snapshot_entry
+        .and_then(|entry| entry.limit.as_ref())
+        .and_then(|limit| limit.context);
     let snapshot_output = snapshot_entry
         .and_then(|entry| entry.limit.as_ref())
         .and_then(|limit| limit.output);
@@ -341,7 +344,7 @@ pub fn get_model_capabilities(input: GetModelCapabilitiesInput<'_>) -> ModelCapa
         AliasSource::ExactAlias | AliasSource::PatternAlias => ResolutionMode::AliasBacked,
     };
 
-    ModelCapabilities {
+    let capabilities = ModelCapabilities {
         family: snapshot_entry
             .and_then(|entry| entry.family.clone())
             .or_else(|| heuristic_family.map(|family| family.family.to_string())),
@@ -359,6 +362,7 @@ pub fn get_model_capabilities(input: GetModelCapabilitiesInput<'_>) -> ModelCapa
             .or(override_temperature)
             .or(snapshot_temperature),
         supports_top_p: runtime_top_p.or(override_top_p),
+        context_window: snapshot_context,
         max_output_tokens: runtime_max_output_tokens.or(snapshot_output),
         tool_call: runtime_tool_call.or(snapshot_tool_call),
         modalities: runtime_modalities.or(snapshot_modalities),
@@ -376,13 +380,19 @@ pub fn get_model_capabilities(input: GetModelCapabilitiesInput<'_>) -> ModelCapa
             supports_thinking: supports_thinking_source,
             supports_temperature: supports_temperature_source,
             supports_top_p: supports_top_p_source,
+            context_window: if snapshot_context.is_some() {
+                from_snapshot
+            } else {
+                CapabilitySource::None
+            },
             max_output_tokens: max_output_tokens_source,
             tool_call: tool_call_source,
             modalities: modalities_source,
         },
         requested_model_id: canonicalization.requested_model_id,
         canonical_model_id: canonicalization.canonical_model_id,
-    }
+    };
+    apply_registry_model_facts(capabilities, input.registry_model)
 }
 
 #[cfg(test)]

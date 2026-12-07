@@ -54,6 +54,7 @@ pub struct ModelCapabilitiesSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ResolutionMode {
+    RegistryBacked,
     SnapshotBacked,
     AliasBacked,
     HeuristicBacked,
@@ -81,6 +82,7 @@ pub enum FamilySource {
 #[serde(rename_all = "kebab-case")]
 pub enum VariantsSource {
     None,
+    Registry,
     Runtime,
     Override,
     Heuristic,
@@ -99,6 +101,7 @@ pub enum ReasoningEffortsSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CapabilitySource {
+    Registry,
     Runtime,
     Override,
     Heuristic,
@@ -157,6 +160,8 @@ pub struct ModelCapabilitiesDiagnostics {
     #[serde(serialize_with = "serialize_source")]
     pub supports_top_p: CapabilitySource,
     #[serde(serialize_with = "serialize_source")]
+    pub context_window: CapabilitySource,
+    #[serde(serialize_with = "serialize_source")]
     pub max_output_tokens: CapabilitySource,
     #[serde(serialize_with = "serialize_source")]
     pub tool_call: CapabilitySource,
@@ -186,6 +191,8 @@ pub struct ModelCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_top_p: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call: Option<bool>,
@@ -194,11 +201,20 @@ pub struct ModelCapabilities {
     pub diagnostics: ModelCapabilitiesDiagnostics,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistryModelFacts {
+    pub context_window: Option<i64>,
+    pub max_output_tokens: Option<i64>,
+    pub reasoning: Option<bool>,
+    pub thinking_levels: Option<Vec<String>>,
+}
+
 /// Inputs for [`super::get_model_capabilities`]; `runtime_model` is untrusted provider JSON.
 #[derive(Clone, Copy, Default)]
 pub struct GetModelCapabilitiesInput<'a> {
     pub provider_id: &'a str,
     pub model_id: &'a str,
+    pub registry_model: Option<&'a RegistryModelFacts>,
     pub runtime_model: Option<&'a serde_json::Value>,
     pub runtime_snapshot: Option<&'a ModelCapabilitiesSnapshot>,
     pub bundled_snapshot: Option<&'a ModelCapabilitiesSnapshot>,
@@ -244,6 +260,7 @@ mod tests {
                     "supportsThinking": {"source": "none"},
                     "supportsTemperature": {"source": "none"},
                     "supportsTopP": {"source": "none"},
+                    "contextWindow": {"source": "none"},
                     "maxOutputTokens": {"source": "none"},
                     "toolCall": {"source": "none"},
                     "modalities": {"source": "none"}

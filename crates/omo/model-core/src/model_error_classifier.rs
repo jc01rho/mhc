@@ -78,6 +78,9 @@ const RETRYABLE_MESSAGE_PATTERNS: &[&str] = &[
     "server_error",
     "an error occurred while processing",
     "upstream request failed",
+    "failed to authenticate",
+    "authentication failed",
+    "oauth session expired",
 ];
 
 const AUTO_RETRY_GATE_PATTERNS: &[&str] = &[
