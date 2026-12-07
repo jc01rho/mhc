@@ -59,9 +59,12 @@ struct WriteRequest {
     ack: Option<mpsc::Sender<io::Result<()>>>,
 }
 
-fn spawn_writer(mut writer: Writer, shut_down: Arc<AtomicBool>) -> mpsc::Sender<WriteRequest> {
+fn spawn_writer(
+    mut writer: Writer,
+    shut_down: Arc<AtomicBool>,
+) -> io::Result<mpsc::Sender<WriteRequest>> {
     let (requests, queue) = mpsc::channel::<WriteRequest>();
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("cdp-writer".into())
         .spawn(move || {
             while let Ok(request) = queue.recv() {
@@ -82,8 +85,9 @@ fn spawn_writer(mut writer: Writer, shut_down: Arc<AtomicBool>) -> mpsc::Sender<
                     let _ = ack.send(result);
                 }
             }
-        });
-    requests
+        })
+        .map(drop)?;
+    Ok(requests)
 }
 
 struct Shared {
@@ -242,16 +246,27 @@ impl CdpClient {
         close_hook: Option<CloseHook>,
     ) -> Self {
         let shut_down = Arc::new(AtomicBool::new(false));
+        let (writer, writer_error) = match spawn_writer(writer, Arc::clone(&shut_down)) {
+            Ok(writer) => (Some(writer), None),
+            Err(error) => (None, Some(error)),
+        };
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
-            writer: Mutex::new(Some(spawn_writer(writer, Arc::clone(&shut_down)))),
+            writer: Mutex::new(writer),
             next_id: AtomicU64::new(1),
             accept_dialogs: Mutex::new(true),
             owners: AtomicUsize::new(1),
             shut_down,
             close_hook: Mutex::new(close_hook),
         });
+        if let Some(error) = writer_error {
+            shared.close(format!("cannot start the CDP writer: {error}"));
+            return Self {
+                shared,
+                timeout: DEFAULT_COMMAND_TIMEOUT,
+            };
+        }
         let background = Arc::downgrade(&shared);
         std::thread::Builder::new()
             .name("cdp-reader".into())

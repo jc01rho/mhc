@@ -107,7 +107,13 @@ mod tests {
 
     impl Drop for TestDir {
         fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).expect("remove test directory");
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                if std::thread::panicking() {
+                    eprintln!("failed to remove test directory: {error}");
+                } else {
+                    panic!("failed to remove test directory: {error}");
+                }
+            }
         }
     }
 

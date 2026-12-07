@@ -248,6 +248,39 @@ fn dropping_owned_browser_closes_its_child_connection() {
 }
 
 #[test]
+fn browser_tool_passes_explicit_sandbox_opt_out_to_child() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let executable = fixture().expect("fake browser fixture is required");
+    let dir = tempfile::tempdir().expect("create test directory");
+    let wrapper = dir.path().join("require-opt-out.sh");
+    let script = format!(
+        "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = '--no-sandbox' ]; then exec '{}' \"$@\"; fi\ndone\nexit 42\n",
+        executable.display()
+    );
+    std::fs::write(&wrapper, script).expect("write browser wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("make browser wrapper executable");
+    let mut settings = BrowserExtension::from_env();
+    settings.cdp_url = None;
+    let mut session = Session::new(settings, dir.path());
+    let opened = run_browser(
+        &mut session,
+        &json!({
+            "action": "open",
+            "url": "https://fake.test/",
+            "app": {
+                "path": wrapper.to_string_lossy(),
+                "args": ["--no-sandbox"]
+            }
+        }),
+    )
+    .expect("explicit sandbox opt-out reached the child");
+    assert!(opened.text.starts_with("Tab main open."));
+    session.close_all();
+}
+
+#[test]
 fn tools_drive_the_browser_and_its_viewport() {
     let ran = with_fake(|log, executable| {
         let mut settings = BrowserExtension::from_env();

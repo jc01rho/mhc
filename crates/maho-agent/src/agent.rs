@@ -350,6 +350,10 @@ impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.controller.abort(None);
+            self.agent
+                .inner
+                .follow_ups_parked
+                .store(false, Ordering::SeqCst);
         }
         self.agent.finish_run();
     }

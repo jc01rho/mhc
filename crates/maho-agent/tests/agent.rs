@@ -251,6 +251,8 @@ async fn cancelled_prompt_releases_run_and_aborts_signal() {
         .expect("run start timed out")
         .expect("run started");
     let signal = agent.signal().expect("active signal");
+    let queued = user_message("queued before cancellation");
+    agent.follow_up(queued.clone());
     task.abort();
     let error = tokio::time::timeout(Duration::from_secs(5), task)
         .await
@@ -260,6 +262,7 @@ async fn cancelled_prompt_releases_run_and_aborts_signal() {
     assert!(signal.aborted());
     assert!(agent.signal().is_none());
     assert!(!agent.state().is_streaming);
+    assert!(agent.contains_queued_message(&queued));
     tokio::time::timeout(Duration::from_secs(5), agent.wait_for_idle())
         .await
         .expect("agent did not become idle");
@@ -271,6 +274,98 @@ async fn cancelled_prompt_releases_run_and_aborts_signal() {
     )
     .await
     .expect("agent was not reusable");
+    assert!(!agent.contains_queued_message(&queued));
+}
+
+#[tokio::test]
+async fn cancelled_boundary_clears_stale_follow_up_parking() {
+    let failing: StreamFn = Arc::new(|_, _, _| {
+        support::error_stream(support::assistant_with(
+            vec![text_block("")],
+            StopReason::Error,
+            Some("provider error".to_owned()),
+            None,
+        ))
+    });
+    let agent = agent_with(failing.clone());
+    let queued = user_message("retained follow-up");
+    agent.follow_up(queued.clone());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        agent.prompt(AgentPromptInput::text("first")),
+    )
+    .await
+    .expect("initial prompt timed out");
+    assert!(agent.contains_queued_message(&queued));
+
+    let run = hanging_run();
+    agent.set_stream_function(run.stream_fn);
+    let runner = agent.clone();
+    let task = tokio::spawn(async move { runner.continue_boundary().await });
+    tokio::time::timeout(Duration::from_secs(5), run.started)
+        .await
+        .expect("boundary start timed out")
+        .expect("boundary started");
+    task.abort();
+    let error = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("boundary cancellation timed out")
+        .expect_err("boundary task was cancelled");
+    assert!(error.is_cancelled());
+
+    agent.set_stream_function(failing);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        agent.prompt(AgentPromptInput::text("second")),
+    )
+    .await
+    .expect("second prompt timed out");
+    assert!(agent.contains_queued_message(&queued));
+}
+
+#[tokio::test]
+async fn continuation_is_refused_while_prompt_is_active() {
+    let run = hanging_run();
+    let agent = agent_with(run.stream_fn);
+    let runner = agent.clone();
+    let task = tokio::spawn(async move { runner.prompt(AgentPromptInput::text("first")).await });
+    tokio::time::timeout(Duration::from_secs(5), run.started)
+        .await
+        .expect("run start timed out")
+        .expect("run started");
+    let results = tokio::time::timeout(Duration::from_secs(5), async {
+        (
+            agent
+                .continue_run(AgentContinuationOptions::default())
+                .await,
+            agent
+                .continue_with_queued_messages(AgentContinuationOptions::default())
+                .await,
+            agent.continue_boundary().await,
+        )
+    })
+    .await
+    .expect("continuation refusal timed out");
+    assert_eq!(
+        results.0,
+        Err(maho_agent::AgentContinueError::AlreadyProcessing)
+    );
+    assert_eq!(
+        results.1,
+        Err(maho_agent::AgentContinueError::AlreadyProcessing)
+    );
+    assert_eq!(
+        results.2,
+        Err(maho_agent::AgentContinueError::AlreadyProcessing)
+    );
+    task.abort();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("task cancellation timed out")
+            .expect_err("task was cancelled")
+            .is_cancelled()
+    );
 }
 
 #[tokio::test]
