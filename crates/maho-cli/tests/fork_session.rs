@@ -193,3 +193,46 @@ fn session_argument_resolves_paths_then_local_then_global_ids() {
         None
     );
 }
+
+#[test]
+fn global_exact_session_id_wins_over_local_prefix() {
+    let directory = tempfile::tempdir().expect("directory");
+    let session_dir = directory
+        .path()
+        .join("sessions")
+        .to_string_lossy()
+        .into_owned();
+    let here = directory.path().join("here").to_string_lossy().into_owned();
+    let there = directory
+        .path()
+        .join("there")
+        .to_string_lossy()
+        .into_owned();
+    let options = |id: &str| {
+        Some(maho_core::session_manager::NewSessionOptions {
+            id: Some(id.to_owned()),
+            ..Default::default()
+        })
+    };
+    let mut local = SessionManager::create(&here, Some(&session_dir), options("chosen-local"));
+    let mut global = SessionManager::create(&there, Some(&session_dir), options("chosen"));
+    for manager in [&mut local, &mut global] {
+        manager.append_message(serde_json::json!({"role":"user","content":"hello"}));
+        manager.append_message(
+            serde_json::json!({"role":"assistant","content":[],"stopReason":"stop","timestamp":2}),
+        );
+    }
+    let local_path = local.session_file().expect("local path").to_owned();
+    let global_path = global.session_file().expect("global path").to_owned();
+    assert_eq!(
+        resolve_session_path("chosen", &here, Some(&session_dir)),
+        ResolvedSession::Global {
+            path: global_path,
+            cwd: there
+        }
+    );
+    assert_eq!(
+        resolve_session_path("chos", &here, Some(&session_dir)),
+        ResolvedSession::Local(local_path)
+    );
+}
