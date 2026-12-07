@@ -645,9 +645,14 @@ fn a_request_failure_is_always_retryable_like_the_sign_in_error_subclass() {
 
 #[test]
 fn a_credential_shows_no_secret_through_debug() {
+    // Distinctive values, because a two-letter secret also occurs inside a field name.
     let credentials = Credentials {
         grant: Grant {
-            token: token(),
+            token: Token {
+                access_token: "access-token-secret".to_string(),
+                access_token_expires_at: "2026-12-06T00:00:00+00:00".to_string(),
+                refresh_token: "refresh-token-secret".to_string(),
+            },
             device: DeviceRef {
                 id: "d1".to_string(),
                 name: "box".to_string(),
@@ -667,8 +672,8 @@ fn a_credential_shows_no_secret_through_debug() {
     let shown = format!("{:?}", credentials);
     assert!(shown.contains("<redacted>"), "{shown}");
     for secret in [
-        "at",
-        "rt",
+        "access-token-secret",
+        "refresh-token-secret",
         "offline-secret",
         "proof-secret",
         "signing-secret",
@@ -676,7 +681,13 @@ fn a_credential_shows_no_secret_through_debug() {
     ] {
         assert!(!shown.contains(secret), "shows {secret}: {shown}");
     }
-    for kept in ["d1", "box", "generation-a", "account-a"] {
+    for kept in [
+        "d1",
+        "box",
+        "generation-a",
+        "account-a",
+        "2026-12-06T00:00:00+00:00",
+    ] {
         assert!(shown.contains(kept), "{kept}: {shown}");
     }
     let grant = DeviceTokenGrant {
