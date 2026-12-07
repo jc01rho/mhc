@@ -113,7 +113,7 @@ impl StoredKeys {
         ]
         .iter()
         .all(|value| !value.is_empty());
-        all_set.then(|| DeviceKeys {
+        all_set.then_some(DeviceKeys {
             public: DevicePublicKeys {
                 signing_key: self.public.signing_key,
                 sealing_key: self.public.sealing_key,
