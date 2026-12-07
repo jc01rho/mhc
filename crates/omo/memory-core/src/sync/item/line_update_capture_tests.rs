@@ -1,4 +1,4 @@
-use super::capture_tests::{current, sync};
+use super::capture_tests::{capture, current, fire, sync};
 use super::*;
 
 #[test]
@@ -84,5 +84,132 @@ fn unterminated_concurrent_edits_do_not_revive_the_last_line() -> Result<(), Ite
     assert!(lines.contains(&"A-last"));
     assert!(lines.contains(&"new"));
     assert!(!lines.contains(&"A-lastlast"));
+    Ok(())
+}
+
+#[test]
+fn three_way_body_merge_keeps_both_replacements_whole() -> Result<(), ItemError> {
+    let merged = three_way::merge_text(
+        "the meeting moved to Monday\nkeep me\n",
+        "the meeting moved to Tuesday\nkeep me\n",
+        "the meeting moved to Thursday\nkeep me\n",
+    )?;
+    let mut lines: Vec<_> = merged.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "keep me",
+            "the meeting moved to Thursday",
+            "the meeting moved to Tuesday"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn transplanted_body_replacement_remains_whole_against_a_concurrent_edit() -> Result<(), ItemError>
+{
+    let a = create_item_doc(1)?;
+    let b = create_item_doc(2)?;
+    current(&a, "the meeting moved to Monday\nkeep me\n")?;
+    sync(&a, &b)?;
+    let merged = a.fork();
+    merged.set_peer_id(3).map_err(crdt)?;
+    current(&merged, "the meeting moved to Tuesday\nkeep me\n")?;
+
+    transplant::transplant_content(&a, &merged)?;
+    a.commit();
+    current(&b, "the meeting moved to Thursday\nkeep me\n")?;
+    sync(&a, &b)?;
+
+    let rendered = render_item(&a)?.expect("live");
+    assert_eq!(render_item(&b)?.as_deref(), Some(rendered.as_str()));
+    let mut lines: Vec<_> = rendered.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "keep me",
+            "the meeting moved to Thursday",
+            "the meeting moved to Tuesday"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_capture_rebases_both_whole_line_edits() -> Result<(), ItemError> {
+    let seed = "alpha beta gamma\nkeep me\n";
+    let a = create_item_doc(1)?;
+    let b = create_item_doc(2)?;
+    current(&a, seed)?;
+    sync(&a, &b)?;
+    let old_frontier = item_frontier(&b);
+    current(&a, "alpha FIRST beta gamma\nkeep me\n")?;
+    sync(&a, &b)?;
+
+    capture(&b, seed, &old_frontier, "alpha beta gamma LAST\nkeep me\n")?;
+    sync(&a, &b)?;
+
+    let rendered = render_item(&a)?.expect("live");
+    assert_eq!(render_item(&b)?.as_deref(), Some(rendered.as_str()));
+    let mut lines: Vec<_> = rendered.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        ["alpha FIRST beta gamma", "alpha beta gamma LAST", "keep me"]
+    );
+    Ok(())
+}
+
+#[test]
+fn drifted_replay_keeps_both_whole_lines_in_either_delivery_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    const HEADER: &str = "---\ndescription: same-line\n---\n";
+    let seed = format!("{HEADER}the meeting moved to Monday\nkeep me\n");
+    let first_edit = format!("{seed}<X>\n");
+    let a_edit = format!("{HEADER}the meeting moved to Tuesday\nkeep me\n");
+    let b_edit = format!("{HEADER}the meeting moved to Thursday\nkeep me\n<X>\n");
+    for synced_first in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let device_a = ItemDevice {
+            peer: 1,
+            state_dir: dir.path().join("a"),
+        };
+        let device_b = ItemDevice {
+            peer: 2,
+            state_dir: dir.path().join("b"),
+        };
+        let a = create_device_item_doc(&device_a)?;
+        let b = create_device_item_doc(&device_b)?;
+        fire(&device_a, &a, "", &vec![], &seed)?;
+        sync(&a, &b)?;
+        let at_b = item_frontier(&b);
+        fire(&device_b, &b, &seed, &at_b, &first_edit)?;
+        fire(&device_a, &a, &seed, &item_frontier(&a), &a_edit)?;
+        if synced_first {
+            sync(&a, &b)?;
+        }
+
+        fire(&device_b, &b, &seed, &at_b, &b_edit)?;
+        sync(&a, &b)?;
+
+        let rendered = render_item(&a)?.expect("live");
+        assert_eq!(render_item(&b)?.as_deref(), Some(rendered.as_str()));
+        let body = rendered.strip_prefix(HEADER).expect("frontmatter");
+        let mut lines: Vec<_> = body.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            [
+                "<X>",
+                "keep me",
+                "the meeting moved to Thursday",
+                "the meeting moved to Tuesday"
+            ],
+            "synced_first={synced_first}"
+        );
+    }
     Ok(())
 }

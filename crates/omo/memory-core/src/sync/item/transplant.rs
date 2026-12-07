@@ -1,5 +1,5 @@
-use super::{ItemError, crdt, tag::new_tag};
-use loro::{LoroDoc, LoroValue, ToJson, UpdateOptions};
+use super::{ItemError, crdt, line_update::update_body_text, tag::new_tag};
+use loro::{LoroDoc, LoroValue, ToJson};
 use std::collections::BTreeMap;
 pub fn transplant_content(target: &LoroDoc, merged: &LoroDoc) -> Result<(), ItemError> {
     let roots = merged.get_value().to_json_value();
@@ -14,10 +14,7 @@ pub fn transplant_content(target: &LoroDoc, merged: &LoroDoc) -> Result<(), Item
         if cid.ends_with(":Text") {
             let want = merged.get_text(name.as_str()).to_string();
             if target.get_text(name.as_str()).to_string() != want {
-                target
-                    .get_text(name.as_str())
-                    .update(&want, UpdateOptions::default())
-                    .map_err(crdt)?;
+                update_body_text(&target.get_text(name.as_str()), &want)?;
             }
         } else if cid.ends_with(":Map") {
             let want = merged
