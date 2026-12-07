@@ -240,10 +240,8 @@ impl DarwinBackend {
         let result = read_through_helper(&self.deps.read, true)?;
         self.migration_pending = matches!(
             &result,
-            super::darwin_read::ReadResult::Value {
-                source: source,
-                ..
-            } if *source != super::darwin_read::ReadSource::Owned
+            super::darwin_read::ReadResult::Value { source, .. }
+                if *source != super::darwin_read::ReadSource::Owned
         );
         Ok(result.value().map(str::to_string))
     }

@@ -44,13 +44,16 @@ pub trait LockedStore<T> {
     fn settle(&mut self) -> Result<(), KeychainError>;
 }
 
+/// Assigns the derived fields of one write from the item a read started now finds.
+pub type FieldAmender<T> = Arc<dyn Fn(Option<&str>, &T) -> T + Send + Sync>;
+
 /// One store's text codec: how a value becomes the item text and back, and the derived fields a write
 /// assigns from the item as a read started now finds it.
 pub struct LockedCodec<T> {
     pub parse: Arc<dyn Fn(&str) -> T + Send + Sync>,
     pub serialize: Arc<dyn Fn(&T) -> String + Send + Sync>,
     /// Assigns derived fields (the credential generation) from the item read before the write.
-    pub amend: Option<Arc<dyn Fn(Option<&str>, &T) -> T + Send + Sync>>,
+    pub amend: Option<FieldAmender<T>>,
 }
 
 /// The helper's locked section adapted to one store's value type: every error is mapped once and the
@@ -145,10 +148,7 @@ impl Secrets for HelperReader {
             .backend
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        backend.read().map_err(|error| {
-            let mapped = (self.pending)(&error.to_string());
-            mapped
-        })
+        backend.read().map_err(|error| (self.pending)(&error.to_string()))
     }
 
     fn set(&self, _service: &str, _name: &str, _value: &str) -> Result<(), KeychainError> {

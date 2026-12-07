@@ -23,14 +23,19 @@ pub enum WriteIntent {
     Update,
 }
 
+/// One write this process's own identity makes inside a locked section.
+pub type OwnWrite = Box<dyn Fn(&str) -> Result<(), HelperReadError> + Send + Sync>;
+/// One delete this process's own identity makes inside a locked section.
+pub type OwnDelete = Box<dyn Fn(&str) -> Result<bool, HelperReadError> + Send + Sync>;
+
 /// Everything a locked section needs: the read side plus the two writes this process's own identity
 /// makes and the one notice a failed migration prints.
 pub struct DarwinStoreDeps {
     pub read: DarwinReadDeps,
     /// Today's overwrite of an item another identity owns (silent, m5): keeps that item's access list.
-    pub own_overwrite: Box<dyn Fn(&str) -> Result<(), HelperReadError> + Send + Sync>,
+    pub own_overwrite: OwnWrite,
     /// Today's delete of `<A>` by this process's identity (may prompt, v9 3.1); `<A>.old` silently.
-    pub own_delete: Box<dyn Fn(&str) -> Result<bool, HelperReadError> + Send + Sync>,
+    pub own_delete: OwnDelete,
     /// One notice per process for a failed migration (v9 3.3: it never fails the section).
     pub notice: Box<dyn Fn(&str) + Send + Sync>,
 }
@@ -60,7 +65,15 @@ impl std::fmt::Display for HelperItemNotOwned {
 
 impl std::error::Error for HelperItemNotOwned {}
 
-const ALL_OLD_SLOTS: [u8; OLD_SLOT_COUNT as usize] = [0, 1, 2, 3, 4, 5, 6, 7];
+const ALL_OLD_SLOTS: [u8; OLD_SLOT_COUNT as usize] = {
+    let mut out = [0_u8; OLD_SLOT_COUNT as usize];
+    let mut index = 0;
+    while index < OLD_SLOT_COUNT as usize {
+        out[index] = index as u8;
+        index += 1;
+    }
+    out
+};
 
 pub const OLD_SLOTS_FULL_MESSAGE: &str = "The macOS keychain holds 8 earlier OmO sign-ins that cannot be removed automatically. Open Keychain Access, delete the items whose account name ends in \".old\" or \".old.1\" to \".old.7\" for OmO, then sign in again.";
 
@@ -160,19 +173,19 @@ impl<'a> DarwinSection<'a> {
     /// alone: the next section tries again.
     pub fn recover(&mut self) {
         let read = HelperCall::new(HelperVerb::Read, &self.deps.read.account);
-        if let Ok(reply) = self.call(read) {
-            if reply.error.is_none() {
-                let names = names_from_read(&reply);
-                let delete_own = self.deps.own_delete.as_ref();
-                let account = self.deps.read.account.clone();
-                let call = |request: HelperCall| self.call(request).map_err(|error| error.message);
-                let _ = run_recovery(&account, &names, &call, &|name: &str| {
-                    delete_own(name).unwrap_or_else(|_| {
-                        (self.deps.notice)("omo: a retired keychain item could not be removed.");
-                        false
-                    })
-                });
-            }
+        if let Ok(reply) = self.call(read)
+            && reply.error.is_none()
+        {
+            let names = names_from_read(&reply);
+            let delete_own = self.deps.own_delete.as_ref();
+            let account = self.deps.read.account.clone();
+            let call = |request: HelperCall| self.call(request).map_err(|error| error.message);
+            let _ = run_recovery(&account, &names, &call, &|name: &str| {
+                delete_own(name).unwrap_or_else(|_| {
+                    (self.deps.notice)("omo: a retired keychain item could not be removed.");
+                    false
+                })
+            });
         }
     }
 

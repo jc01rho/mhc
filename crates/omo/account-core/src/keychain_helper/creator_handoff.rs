@@ -78,6 +78,10 @@ pub fn desktop_runtime_candidates(home: &str, arch: &str) -> Vec<DesktopRuntime>
 
 /// Whether an app bundle carries a valid signature for `requirement`.
 pub type BundleCheck = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// Checked right before the runtime runs.
+pub type RuntimeCheck = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// Whether a bundle declares the hand-off this build expects.
+pub type HandOffClaim = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 /// `/usr/bin/codesign --verify --deep --strict -R=<requirement> <app>`.
 #[must_use]
@@ -150,9 +154,9 @@ pub struct CreatorHandOffOptions {
     pub home: Option<String>,
     pub handoff_mark: Option<String>,
     pub self_path: String,
-    pub check_runtime: Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>,
+    pub check_runtime: Option<RuntimeCheck>,
     pub check_bundle: Option<BundleCheck>,
-    pub declares_hand_off: Option<Arc<dyn Fn(&Path) -> bool + Send + Sync>>,
+    pub declares_hand_off: Option<HandOffClaim>,
     pub run: Option<HandOffRunner>,
 }
 

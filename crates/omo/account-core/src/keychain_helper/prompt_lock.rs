@@ -20,13 +20,16 @@ const PROMPT_LOCK_OWNER: &str = "keychain-prompt";
 /// Upstream passes `Number.POSITIVE_INFINITY`: a record is moved aside only when its owner is gone.
 const NEVER_STALE_MS: i64 = i64::MAX;
 
+/// The release's unlink, replaceable in tests.
+pub type RecordRemover = Arc<dyn Fn(&Path, &str) + Send + Sync>;
+
 /// Test seams: `before_publish` runs between this caller's reservation and its publish (holding one
 /// copy there makes a race deterministic); `remove_record` replaces the release's unlink, so a test
 /// can observe what holds while it runs.
 #[derive(Clone, Default)]
 pub struct PromptLockHooks {
     pub before_publish: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub remove_record: Option<Arc<dyn Fn(&Path, &str) + Send + Sync>>,
+    pub remove_record: Option<RecordRemover>,
 }
 
 impl PromptLockHooks {
@@ -40,7 +43,7 @@ impl PromptLockHooks {
 pub struct PromptLockGuard {
     path: PathBuf,
     record: String,
-    remove_record: Option<Arc<dyn Fn(&Path, &str) + Send + Sync>>,
+    remove_record: Option<RecordRemover>,
 }
 
 impl PromptLockGuard {
