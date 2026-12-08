@@ -19,6 +19,7 @@ futures.workspace = true
 getrandom = "=0.4.2"
 maho-service-endpoints = { path = "../../maho-service-endpoints" }
 maho-team-core.workspace = true
+maho-memory-core.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }

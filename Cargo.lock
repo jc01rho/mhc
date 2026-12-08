@@ -3421,6 +3421,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.2",
  "libc",
+ "maho-memory-core",
  "maho-service-endpoints",
  "maho-team-core",
  "regex",
