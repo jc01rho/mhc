@@ -640,6 +640,26 @@ fn a_machine_device_is_valid_only_when_every_named_field_is_nonempty() {
 }
 
 #[test]
+fn a_machine_device_rejects_a_present_null_but_allows_the_key_to_be_absent() {
+    let absent = serde_json::json!({});
+    let parsed: MachineDevice = parse_reply(&absent).expect("absent keys");
+    assert_eq!(parsed, MachineDevice::default());
+    let empty = serde_json::json!({"deviceId": "", "deviceName": ""});
+    assert!(parse_reply::<MachineDevice>(&empty).is_err());
+    let named = serde_json::json!({"deviceId": "d0", "deviceName": "box"});
+    assert!(parse_reply::<MachineDevice>(&named).is_ok());
+    for body in [
+        serde_json::json!({"deviceId": null}),
+        serde_json::json!({"deviceName": null}),
+    ] {
+        assert!(
+            parse_reply::<MachineDevice>(&body).is_err(),
+            "a present null is not optional: {body}"
+        );
+    }
+}
+
+#[test]
 fn parse_reply_runs_the_grant_and_device_token_grant_refinements() {
     let base = serde_json::json!({
         "accessToken": "at",
@@ -823,6 +843,15 @@ fn a_credential_shows_no_secret_through_debug() {
     let shown = format!("{limit:?}");
     assert!(!shown.contains("management-token-secret"), "{shown}");
     assert!(shown.contains("device_limit"), "{shown}");
+    let unchecked = Limit {
+        reason: "limit-reason-secret".to_string(),
+        management_token: "management-token-secret".to_string(),
+        used: 0,
+        limit: 1,
+    };
+    let shown = format!("{unchecked:?}");
+    assert!(!shown.contains("limit-reason-secret"), "{shown}");
+    assert!(!shown.contains("management-token-secret"), "{shown}");
     let wire = WireRefusal {
         code: "entitlement_required".to_string(),
         detail: Some(serde_json::json!({"managementToken": "wire-token-secret"})),

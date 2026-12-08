@@ -272,6 +272,15 @@ where
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
+/// `nonempty.optional()`: an absent key is `None`, but a present `null` is refused. A plain
+/// `Option<String>` would read both as `None`, which is what zod rejects.
+fn optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
 /// `credentialSchema`: a grant plus the device's private keys.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -424,7 +433,12 @@ pub struct Limit {
 impl fmt::Debug for Limit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Limit")
-            .field("reason", &self.reason)
+            // `reason` is a public `String` and only `validate` narrows it to `device_limit`, so a
+            // value that never passed validation is printed as unknown rather than echoed.
+            .field(
+                "reason",
+                &(self.reason == "device_limit").then_some(self.reason.as_str()),
+            )
             .field("management_token", &"<redacted>")
             .field("used", &self.used)
             .field("limit", &self.limit)
@@ -445,9 +459,17 @@ impl Limit {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineDevice {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub device_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub device_name: Option<String>,
 }
 
