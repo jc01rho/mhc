@@ -308,20 +308,17 @@ pub async fn request_api(
                     false,
                 )));
             }
-            return Err(Box::new(RequestFailure {
-                not_sent: connection_failed_before_http(&error),
-                response_status: None,
-            }));
+            return Err(Box::new(RequestFailure::new(
+                connection_failed_before_http(&error),
+                None,
+            )));
         }
     };
     let status = response.status();
     if is_redirected(status) {
         // `fetch` rejects the request before it hands back a `Response`, so a redirect is a
         // request that never got an answer, not a reply with an unexpected status.
-        return Err(Box::new(RequestFailure {
-            not_sent: false,
-            response_status: None,
-        }));
+        return Err(Box::new(RequestFailure::new(false, None)));
     }
     let retry_after = response
         .headers()
@@ -334,10 +331,7 @@ pub async fn request_api(
     let body: Value = match response.json().await {
         Ok(body) => body,
         Err(_) => {
-            return Err(Box::new(RequestFailure {
-                not_sent: false,
-                response_status: Some(status.as_u16()),
-            }));
+            return Err(Box::new(RequestFailure::new(false, Some(status.as_u16()))));
         }
     };
     if status.is_success() {

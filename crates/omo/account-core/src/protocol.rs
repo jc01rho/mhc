@@ -3,7 +3,7 @@
 //! `serviceOrigin`/`jsonRequest`.
 
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -27,6 +27,17 @@ impl Platform {
             Platform::Macos => "macos",
             Platform::Linux => "linux",
             Platform::Windows => "windows",
+        }
+    }
+
+    /// `platformSchema`: the enum's members, and nothing else; a value outside them is not a
+    /// platform, so there is no fallback member to widen to.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "macos" => Some(Platform::Macos),
+            "linux" => Some(Platform::Linux),
+            "windows" => Some(Platform::Windows),
+            _ => None,
         }
     }
 }
@@ -61,11 +72,27 @@ impl fmt::Display for SignInError {
 
 impl std::error::Error for SignInError {}
 
-/// `RequestFailure`: a request that never got a typed answer.
+/// `RequestFailure`: a request that never got a typed answer. It is a `SignInError` subclass in
+/// TS with `retryable = true`, so a transport failure always counts as worth retrying.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestFailure {
     pub not_sent: bool,
     pub response_status: Option<u16>,
+}
+
+impl RequestFailure {
+    pub fn new(not_sent: bool, response_status: Option<u16>) -> Self {
+        Self {
+            not_sent,
+            response_status,
+        }
+    }
+
+    /// The `SignInError` flag the TS subclass passes at construction: always `true`, so no
+    /// caller can build a `RequestFailure` that reads as not worth retrying.
+    pub fn retryable(&self) -> bool {
+        true
+    }
 }
 
 impl fmt::Display for RequestFailure {
@@ -102,12 +129,23 @@ fn require_timestamp(field: &str, value: &str) -> Result<(), String> {
 }
 
 /// `tokenSchema`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Token {
     pub access_token: String,
     pub access_token_expires_at: String,
     pub refresh_token: String,
+}
+
+/// Never shows either token: a `Token` reaches logs and error reports through `{:?}`.
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Token")
+            .field("access_token", &"<redacted>")
+            .field("access_token_expires_at", &self.access_token_expires_at)
+            .field("refresh_token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Token {
@@ -136,7 +174,7 @@ impl DeviceRef {
 }
 
 /// `grantSchema`: a token plus the device it was minted for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Grant {
     #[serde(flatten)]
@@ -150,6 +188,29 @@ pub struct Grant {
     pub writer_floor: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_authorization_proof: Option<String>,
+}
+
+/// The token, the offline grant and the fresh-authorization proof stay hidden.
+impl fmt::Debug for Grant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Grant")
+            .field("token", &self.token)
+            .field("device", &self.device)
+            .field(
+                "offline_grant",
+                &self.offline_grant.as_ref().map(|_| "<redacted>"),
+            )
+            .field("owner", &self.owner)
+            .field("writer_floor", &self.writer_floor)
+            .field(
+                "fresh_authorization_proof",
+                &self
+                    .fresh_authorization_proof
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Grant {
@@ -174,13 +235,22 @@ impl Grant {
 
 /// `deviceTokenGrantSchema` (#14032): also names the earlier device a replace sign-in signed
 /// out. Never stored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceTokenGrant {
     #[serde(flatten)]
     pub grant: Grant,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_device_id: Option<String>,
+}
+
+impl fmt::Debug for DeviceTokenGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceTokenGrant")
+            .field("grant", &self.grant)
+            .field("replaced_device_id", &self.replaced_device_id)
+            .finish()
+    }
 }
 
 impl DeviceTokenGrant {
@@ -202,8 +272,17 @@ where
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
+/// `nonempty.optional()`: an absent key is `None`, but a present `null` is refused. A plain
+/// `Option<String>` would read both as `None`, which is what zod rejects.
+fn optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
 /// `credentialSchema`: a grant plus the device's private keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Credentials {
     #[serde(flatten)]
@@ -225,6 +304,30 @@ pub struct Credentials {
         skip_serializing_if = "Option::is_none"
     )]
     pub refresh_attempt: Option<serde_json::Value>,
+}
+
+/// Both private keys stay hidden; the grant redacts its own secrets.
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("grant", &self.grant)
+            .field("signing_private_key", &"<redacted>")
+            .field("sealing_private_key", &"<redacted>")
+            // `refreshState` is `z.literal("uncertain")` upstream, but the field is a free
+            // string in this struct, so a value that never passed `validate` (deserialized from a
+            // store or parsed directly) could be anything. Debug must not print it.
+            .field(
+                "refresh_state",
+                &self.refresh_state.as_ref().map(|_| "<redacted>"),
+            )
+            .field("credential_generation", &self.credential_generation)
+            .field("account_id", &self.account_id)
+            .field(
+                "refresh_attempt",
+                &self.refresh_attempt.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Credentials {
@@ -268,8 +371,9 @@ fn matching_code_pattern() -> &'static Regex {
     &RE
 }
 
-/// `deviceCodeSchema`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `deviceCodeSchema`: the codes a device sign-in hands out. `deviceCode` polls the token
+/// endpoint and `userCode`/`matchingCode` are shown to a person, so `Debug` prints neither.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceCode {
     pub device_code: String,
@@ -278,6 +382,19 @@ pub struct DeviceCode {
     pub verification_uri: String,
     pub expires_at: String,
     pub interval_seconds: u8,
+}
+
+impl fmt::Debug for DeviceCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCode")
+            .field("device_code", &"<redacted>")
+            .field("user_code", &"<redacted>")
+            .field("matching_code", &"<redacted>")
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_at", &self.expires_at)
+            .field("interval_seconds", &self.interval_seconds)
+            .finish()
+    }
 }
 
 impl DeviceCode {
@@ -316,14 +433,31 @@ impl DeviceCode {
     }
 }
 
-/// `limitSchema`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `limitSchema`. The management token is the one thing a refused request must never print, so
+/// `Debug` shows only the numbers.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Limit {
     pub reason: String,
     pub management_token: String,
     pub used: u64,
     pub limit: u64,
+}
+
+impl fmt::Debug for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Limit")
+            // `reason` is a public `String` and only `validate` narrows it to `device_limit`, so a
+            // value that never passed validation is printed as unknown rather than echoed.
+            .field(
+                "reason",
+                &(self.reason == "device_limit").then_some(self.reason.as_str()),
+            )
+            .field("management_token", &"<redacted>")
+            .field("used", &self.used)
+            .field("limit", &self.limit)
+            .finish()
+    }
 }
 
 impl Limit {
@@ -339,10 +473,33 @@ impl Limit {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineDevice {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub device_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub device_name: Option<String>,
+}
+
+impl MachineDevice {
+    /// Each field is `nonempty.optional()`: present means nonempty, absent means unnamed.
+    pub fn validate(&self) -> Result<(), String> {
+        for (field, value) in [
+            ("deviceId", &self.device_id),
+            ("deviceName", &self.device_name),
+        ] {
+            if let Some(value) = value {
+                require_nonempty(field, value)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `replaceMismatchSchema` (#14032).
@@ -350,6 +507,15 @@ pub struct MachineDevice {
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceMismatch {
     pub reason: String,
+}
+
+impl ReplaceMismatch {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.reason != "replace_mismatch" {
+            return Err("reason must be \"replace_mismatch\"".to_string());
+        }
+        Ok(())
+    }
 }
 
 /// The service resource a refused request named, so a 404 can say what was not found (#14523).
@@ -361,13 +527,28 @@ pub enum ServiceResource {
     Device,
 }
 
-/// The envelope's code and detail as the service sent them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The envelope's code and detail as the service sent them. Both are the service's own text: the
+/// code is an arbitrary string (a refusal can put a credential in it) and `detail` is any JSON, so
+/// `Debug` names only a code mhc already recognizes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireRefusal {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<serde_json::Value>,
+}
+
+impl fmt::Debug for WireRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let code = RefusalCode::parse(&self.code);
+        f.debug_struct("WireRefusal")
+            .field(
+                "code",
+                &(code.as_str() != "unknown").then_some(code.as_str()),
+            )
+            .field("detail", &self.detail.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,11 +564,54 @@ pub struct RefusalContext {
     pub wire: Option<WireRefusal>,
 }
 
+/// `timestamp.nullable()`: the key must be present, and a present value is `null` or an RFC 3339
+/// timestamp with offset. Without `#[serde(default)]` a custom deserializer turns off serde's
+/// implicit `Option` default, so a missing key fails the parse as in zod.
+fn nullable_timestamp<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        Some(text) if !valid_timestamp(&text) => Err(<D::Error as serde::de::Error>::custom(
+            "must be an RFC 3339 timestamp with offset",
+        )),
+        other => Ok(other),
+    }
+}
+
+/// A row of `deviceListSchema`: a device of the account, revoked or not.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedDevice {
+    pub id: String,
+    pub name: String,
+    #[serde(deserialize_with = "nullable_timestamp")]
+    pub revoked_at: Option<String>,
+}
+
+/// `deviceListSchema`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeviceList {
+    pub devices: Vec<ListedDevice>,
+}
+
+impl DeviceList {
+    /// The zod schema's checks beyond the shape: nonempty id and name on every row.
+    pub fn validate(&self) -> Result<(), String> {
+        for device in &self.devices {
+            require_nonempty("devices[].id", &device.id)?;
+            require_nonempty("devices[].name", &device.name)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CurrentDeviceRow {
     id: String,
     current: bool,
+    #[serde(deserialize_with = "nullable_timestamp")]
     revoked_at: Option<String>,
 }
 
@@ -397,17 +621,27 @@ struct CurrentDeviceList {
 }
 
 /// `currentServiceDevice`: the one unrevoked device the calling token authenticates, or
-/// `None` when the list does not name exactly one.
+/// `None` when the list does not name exactly one. The whole list must satisfy
+/// `currentDeviceListSchema`, whose rows are `{ id, current, revokedAt }` and do **not** carry the
+/// `name` that `deviceListSchema` requires, so a row without `revokedAt`, with an empty id or
+/// with a malformed timestamp names no device even beside a good current row.
 pub fn current_service_device(body: &serde_json::Value) -> Option<String> {
     let parsed: CurrentDeviceList = serde_json::from_value(body.clone()).ok()?;
+    if parsed.devices.iter().any(|d| !nonempty(&d.id)) {
+        return None;
+    }
     let current: Vec<&CurrentDeviceRow> = parsed.devices.iter().filter(|d| d.current).collect();
     let only = current.first()?;
-    if current.len() == 1 && only.revoked_at.is_none() && nonempty(&only.id) {
+    if current.len() == 1 && only.revoked_at.is_none() {
         Some(only.id.clone())
     } else {
         None
     }
 }
+
+/// `ChooseDevice`: asked which of the account's live (unrevoked) devices to remove so that a
+/// sign-in can go on under the device limit; `None` declines and removes nothing.
+pub type ChooseDevice = Arc<dyn Fn(&[ListedDevice]) -> Option<String> + Send + Sync>;
 
 /// The closed set of refusal codes; anything else reads as `unknown`.
 pub const REFUSAL_CODES: [&str; 21] = [
@@ -524,7 +758,7 @@ pub fn refusal_message(guidance: RefusalGuidance) -> String {
 
 /// `ApiRefusal`: a typed refusal. Server messages and unknown codes can contain
 /// credentials; never echo either.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiRefusal {
     pub message: String,
     pub retryable: bool,
@@ -601,15 +835,47 @@ impl fmt::Display for ApiRefusal {
     }
 }
 
+/// Shows what the refusal is and never the management token, the `Retry-After` text or the
+/// service's own code and detail, which the TS class keeps in private fields.
+impl fmt::Debug for ApiRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiRefusal")
+            .field("code", &self.code)
+            .field("status", &self.status)
+            .field("retryable", &self.retryable)
+            .finish_non_exhaustive()
+    }
+}
+
 impl std::error::Error for ApiRefusal {}
 
 /// `ServiceRefusal`: a caught service error as plain data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ServiceRefusal {
     pub status: Option<u16>,
     pub code: Option<String>,
     pub detail: Option<serde_json::Value>,
     pub retry_after_seconds: Option<u64>,
+}
+
+impl std::fmt::Debug for ServiceRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Same rule as `WireRefusal`: print only a code mhc recognizes, since the service's
+        // code is arbitrary text and the refusal body is whatever the service sent.
+        let code = self.code.as_deref().map(RefusalCode::parse);
+        f.debug_struct("ServiceRefusal")
+            .field("status", &self.status)
+            .field(
+                "code",
+                &code
+                    .as_ref()
+                    .filter(|c| c.as_str() != "unknown")
+                    .map(RefusalCode::as_str),
+            )
+            .field("detail", &self.detail.as_ref().map(|_| "<redacted>"))
+            .field("retry_after_seconds", &self.retry_after_seconds)
+            .finish()
+    }
 }
 
 pub fn service_refusal(error: &(dyn std::error::Error + 'static)) -> Option<ServiceRefusal> {
@@ -639,6 +905,83 @@ pub fn service_refusal(error: &(dyn std::error::Error + 'static)) -> Option<Serv
     })
 }
 
+/// What `parseReply` reads a reply as (`z.ZodType<T>`): the shape serde deserializes, then the
+/// refinements and transforms zod runs on it.
+pub trait ReplySchema: serde::de::DeserializeOwned {
+    fn checked(self) -> Result<Self, String>;
+}
+
+impl ReplySchema for Token {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for Grant {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for DeviceTokenGrant {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for Credentials {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for Limit {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for DeviceList {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for DeviceCode {
+    fn checked(self) -> Result<Self, String> {
+        self.normalized()
+    }
+}
+
+impl ReplySchema for MachineDevice {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+impl ReplySchema for ReplaceMismatch {
+    fn checked(self) -> Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+/// `parseReply`: a reply that fails its schema is one `SignInError` that names nothing the
+/// service sent.
+pub fn parse_reply<T: ReplySchema>(value: &serde_json::Value) -> Result<T, SignInError> {
+    serde_json::from_value::<T>(value.clone())
+        .ok()
+        .and_then(|reply| reply.checked().ok())
+        .ok_or_else(|| SignInError::new("The service returned an invalid response.", false))
+}
+
 /// `serviceOrigin`: HTTPS origins only, or `http://127.0.0.1:<port>` for local testing.
 pub fn service_origin(value: &str) -> Result<String, SignInError> {
     let url = Url::parse(value).map_err(|_| SignInError::new("Invalid service URL.", false))?;
@@ -659,14 +1002,18 @@ pub fn service_origin(value: &str) -> Result<String, SignInError> {
     Ok(url.origin().ascii_serialization())
 }
 
-/// `jsonRequest`: a POST with a JSON body.
+/// `jsonRequest`: the `RequestInit` of a POST that carries a JSON body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonRequest {
+    pub method: &'static str,
+    pub headers: Vec<(String, String)>,
     pub body: String,
 }
 
 pub fn json_request(body: &serde_json::Value) -> JsonRequest {
     JsonRequest {
+        method: "POST",
+        headers: vec![("content-type".to_string(), "application/json".to_string())],
         body: body.to_string(),
     }
 }
