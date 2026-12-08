@@ -39,6 +39,12 @@ pub const STICKY_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Stable, real CPA models used as the persisted last-resort chain tail.
 pub const STABLE_LAST_RESORT_IDS: &[&str] = &["higher-coding", "lower-coding"];
 
+/// Conservative capabilities used only when the catalog does not describe a stable last resort.
+/// A catalog that reports a window or output limit always wins: the server decides what its alias
+/// can hold, and pinning it lower made an alias the owner runs at 1M report 196,608.
+pub const STABLE_LAST_RESORT_CONTEXT_WINDOW: u64 = 196_608;
+pub const STABLE_LAST_RESORT_MAX_TOKENS: u64 = 65_536;
+
 pub const MAX_TOKENS_CEIL: u64 = 250_000;
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 8_192;
 pub const DEFAULT_MAX_TOKENS: u64 = 4_096;
@@ -187,8 +193,8 @@ pub fn append_stable_last_resorts(catalog: &[CatalogModel]) -> Vec<CatalogModel>
             id: (*id).to_owned(),
             owned_by: None,
             display_name: Some((*id).to_owned()),
-            context_length: Some(196_608),
-            max_tokens: Some(65_536),
+            context_length: Some(STABLE_LAST_RESORT_CONTEXT_WINDOW),
+            max_tokens: Some(STABLE_LAST_RESORT_MAX_TOKENS),
             input_modalities: Some(vec!["TEXT".to_owned(), "IMAGE".to_owned()]),
             input_modalities_source: None,
             output_modalities: Some(vec!["TEXT".to_owned()]),
@@ -868,10 +874,7 @@ pub fn to_provider_model(
     let curated_entry = curated.get(&model.id).copied();
 
     let mut context_window;
-    if stable_last {
-        context_window = 196_608;
-        stats.real_context += 1;
-    } else if let (Some(context_length), Some((curated_context, _))) =
+    if let (Some(context_length), Some((curated_context, _))) =
         (model.context_length, curated_entry)
     {
         context_window = context_length.min(curated_context);
@@ -885,20 +888,23 @@ pub fn to_provider_model(
     } else if let Some((curated_context, _)) = curated_entry {
         context_window = curated_context;
         stats.real_context += 1;
+    } else if stable_last {
+        context_window = STABLE_LAST_RESORT_CONTEXT_WINDOW;
+        stats.defaulted_context += 1;
     } else {
         context_window = DEFAULT_CONTEXT_WINDOW;
         stats.defaulted_context += 1;
     }
     context_window = context_window.min(CONTEXT_WINDOW_CEIL);
 
-    let reported_max = if stable_last {
-        65_536
-    } else {
-        curated_entry
-            .map(|(_, curated_max)| curated_max)
-            .or(model.max_tokens)
-            .unwrap_or(0)
-    };
+    let reported_max = curated_entry
+        .map(|(_, curated_max)| curated_max)
+        .or(model.max_tokens)
+        .unwrap_or(if stable_last {
+            STABLE_LAST_RESORT_MAX_TOKENS
+        } else {
+            0
+        });
     let mut max_tokens = if reported_max > 0 {
         reported_max
             .min(context_window.saturating_sub(1))
@@ -1291,6 +1297,34 @@ mod tests {
             .expect("opus");
         assert_eq!(opus.max_tokens, 999);
         assert_eq!(tiered.stats.clamped_max_tokens, 1);
+    }
+
+    #[test]
+    fn a_stable_last_resort_uses_the_limits_its_catalog_reports() {
+        // Owner 2026-12-08: the 152 server runs higher-coding at 1M, so the reported window wins
+        // over the old fixed 196,608.
+        let mut model = catalog(&[("higher-coding", Some("1048576"))]).remove(0);
+        model.max_tokens = Some(128_000);
+        let tiered = build_provider_registration(&data(vec![model]));
+        let higher = tiered
+            .last_models
+            .iter()
+            .find(|model| model.id == "higher-coding")
+            .expect("higher");
+        assert_eq!(higher.context_window, 1_048_576);
+        assert_eq!(higher.max_tokens, 128_000);
+    }
+
+    #[test]
+    fn a_stable_last_resort_keeps_its_ceiling_when_the_catalog_is_silent() {
+        let tiered = build_provider_registration(&data(vec![CatalogModel::new("higher-coding")]));
+        let higher = tiered
+            .last_models
+            .iter()
+            .find(|model| model.id == "higher-coding")
+            .expect("higher");
+        assert_eq!(higher.context_window, 196_608);
+        assert_eq!(higher.max_tokens, 65_536);
     }
 
     #[test]
