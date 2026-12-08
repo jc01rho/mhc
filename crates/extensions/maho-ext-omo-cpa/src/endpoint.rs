@@ -282,77 +282,7 @@ pub fn merge_catalogs(
         }
     }
 
-    collapse_numbered_aliases(&mut models, &mut issues);
-
     CatalogMergeResult { models, issues }
-}
-
-/// `3/higher-coding` -> `higher-coding`; `None` when the id carries no account-number prefix.
-///
-/// CPA lists one alias per upstream account, and numbers the extra copies when two accounts serve
-/// the same name. They are the same selector to the user, so the numbered copy folds into its plain
-/// twin instead of appearing as a second row with the same badge (owner, 2026-12-08).
-fn numbered_alias_base(id: &str) -> Option<&str> {
-    let (prefix, base) = id.split_once('/')?;
-    (!prefix.is_empty()
-        && !base.is_empty()
-        && prefix.chars().all(|character| character.is_ascii_digit()))
-    .then_some(base)
-}
-
-/// Fold every numbered account alias into the plain alias of the same name, keeping the wider
-/// reported limits so a copy that reports a larger window does not narrow the survivor.
-fn collapse_numbered_aliases(models: &mut Vec<CatalogModel>, issues: &mut Vec<CatalogIssue>) {
-    let plain: BTreeMap<String, usize> = models
-        .iter()
-        .enumerate()
-        .filter(|(_, model)| numbered_alias_base(&model.id).is_none())
-        .map(|(position, model)| (model.id.clone(), position))
-        .collect();
-
-    let mut folds: Vec<(usize, Option<u64>, Option<u64>)> = Vec::new();
-    let mut folded_ids: Vec<String> = Vec::new();
-    for model in models.iter() {
-        let Some(base) = numbered_alias_base(&model.id) else {
-            continue;
-        };
-        let Some(&position) = plain.get(base) else {
-            continue;
-        };
-        folds.push((position, model.context_length, model.max_tokens));
-        folded_ids.push(model.id.clone());
-    }
-    if folds.is_empty() {
-        return;
-    }
-
-    for (position, context_length, max_tokens) in folds {
-        let survivor = &mut models[position];
-        survivor.context_length = wider_limit(survivor.context_length, context_length);
-        survivor.max_tokens = wider_limit(survivor.max_tokens, max_tokens);
-    }
-    models.retain(|model| !folded_ids.contains(&model.id));
-    for model_id in folded_ids {
-        issues.push(CatalogIssue {
-            kind: CatalogIssueKind::DiscardedMetadata,
-            endpoint: CatalogListEndpoint::Openai,
-            model_id,
-            field: None,
-            values: None,
-            chosen: None,
-            from: None,
-            to: None,
-            reason: "numbered account alias folded into its plain twin".to_owned(),
-        });
-    }
-}
-
-/// The larger of two reported limits; a missing value never narrows a known one.
-fn wider_limit(current: Option<u64>, other: Option<u64>) -> Option<u64> {
-    match (current, other) {
-        (Some(current), Some(other)) => Some(current.max(other)),
-        (known, None) | (None, known) => known,
-    }
 }
 
 /// Choose the wire protocol from model identity, preferring enriched display metadata.
@@ -695,39 +625,6 @@ fn string_array_at(record: &Map<String, Value>, key: &str) -> Option<Vec<String>
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn a_numbered_account_alias_folds_into_its_plain_twin() {
-        let merged = merge_catalogs(
-            &json!({"data": [
-                {"id": "3/higher-coding", "owned_by": "tokenharbor"},
-                {"id": "higher-coding", "owned_by": "logfare"}
-            ]}),
-            None,
-            None,
-            Some(&json!({"models": [
-                {"slug": "3/higher-coding", "context_window": 1048576, "max_tokens": 64000},
-                {"slug": "higher-coding", "context_window": 786276, "max_tokens": 65536}
-            ]})),
-        );
-        assert_eq!(merged.models.len(), 1);
-        let survivor = &merged.models[0];
-        assert_eq!(survivor.id, "higher-coding");
-        assert_eq!(survivor.owned_by.as_deref(), Some("logfare"));
-        // The wider reported window and output limit survive the fold.
-        assert_eq!(survivor.context_length, Some(1_048_576));
-        assert_eq!(survivor.max_tokens, Some(65_536));
-        assert_eq!(merged.issues.len(), 1);
-        assert_eq!(merged.issues[0].model_id, "3/higher-coding");
-    }
-
-    #[test]
-    fn a_numbered_alias_without_a_plain_twin_is_kept() {
-        let merged = merge_catalogs(&json!({"data": [{"id": "3/lonely"}]}), None, None, None);
-        assert_eq!(merged.models.len(), 1);
-        assert_eq!(merged.models[0].id, "3/lonely");
-        assert!(merged.issues.is_empty());
-    }
 
     #[test]
     fn openai_ids_are_the_identity_source() {
