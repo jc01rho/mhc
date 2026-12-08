@@ -1862,3 +1862,31 @@ async fn drive(
 fn unused_headers() -> HashMap<String, String> {
     HashMap::new()
 }
+
+/// A Connect keepalive can arrive without a complete frame, so nothing decodes into an event. The
+/// wire counter is then the only proof the provider is still answering; the agent loop's idle bound
+/// re-arms from it alone, so a stream of frame-less bytes must still move the counter.
+#[tokio::test]
+async fn counts_transport_bytes_that_carry_no_complete_frame() {
+    let chat: ChatHandler = Arc::new(|_headers, _body| ChatReply {
+        status: 200,
+        content_type: "application/connect+proto",
+        // Shorter than the five-byte Connect frame prefix, so no frame is ever decoded.
+        body: vec![0x00, 0x00, 0x00],
+        keep_open: false,
+        abort: None,
+    });
+    let edge = serve_edge(EdgeOptions::default(), chat).await;
+    let client = reqwest::Client::new();
+
+    let mut options = StreamOptions::default();
+    options.request.api_key = Some("session-abc".into());
+    options.request.fetch = Some(client.clone());
+    let stream =
+        maho_ai::api::devin_agent::stream(&model(&edge.base_url), &context(), Some(options));
+    let _ = collect(stream.clone()).await;
+    assert!(
+        stream.provider_chunk_count() >= 1,
+        "devin-agent: transport bytes without a complete frame went uncounted"
+    );
+}

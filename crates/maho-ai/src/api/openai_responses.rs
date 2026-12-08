@@ -2239,7 +2239,7 @@ async fn drive(
     let forced_target = model.clone();
     let attempt_provenance: ResponsesFailureSlot = Arc::default();
     let request_provenance = attempt_provenance.clone();
-    let attempt_sink = std::sync::Arc::new(sink.clone());
+    let attempt_sink = sink.clone();
     let accepts_forced = compat.supports_forced_tool_choice;
     let attempt = || {
         let client = attempt_client.clone();
@@ -2249,9 +2249,9 @@ async fn drive(
         let retried = request_retried.clone();
         let target = forced_target.clone();
         let provenance = request_provenance.clone();
-        // The `async move` below runs once per retry attempt, so the sink must be re-cloned per
-        // call; moving the captured Arc into it would make this closure `FnOnce`.
-        let attempt_sink = std::sync::Arc::clone(&attempt_sink);
+        // The `async move` below runs once per retry attempt, so the sink is re-cloned per call;
+        // moving the captured sink into it would make this closure `FnOnce`.
+        let attempt_sink = attempt_sink.clone();
         async move {
             loop {
                 *provenance
@@ -2274,7 +2274,7 @@ async fn drive(
                             let error_headers = error_headers.clone();
                             let provenance = provenance.clone();
                             let provider = target.provider.clone();
-                            let sink = std::sync::Arc::clone(&attempt_sink);
+                            let sink = attempt_sink.clone();
                             async move {
                                 // Bound only the wait for response headers. reqwest's
                                 // `RequestBuilder::timeout` would also cap the body read, cutting a

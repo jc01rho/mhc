@@ -2880,6 +2880,11 @@ async fn run_stream_inner(
     // instead of left waiting for bytes the aborted turn will never read.
     while let Some(chunk) = next_chunk_or_abort(&mut chunks, signal.as_ref()).await? {
         let chunk = chunk?;
+        // `ChatTransport` is a public trait, so a transport that decodes SSE elsewhere returns
+        // chunks its own way and never reaches the wire-level counter in `sse_chunks`. Counting
+        // here as well keeps the idle bound re-armed for those; re-arming only needs movement, so
+        // counting the same bytes twice where both apply is harmless.
+        stream.note_provider_chunk();
         if let Some(options) = options {
             options
                 .stream

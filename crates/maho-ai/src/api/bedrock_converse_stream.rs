@@ -1382,8 +1382,8 @@ async fn drive(
     use futures::StreamExt;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| failure_from(error.to_string()))?;
-        // Any transport bytes prove the provider is still answering: an event-stream frame can
-        // carry only a keepalive (`:`) comment, so count the chunk to keep the idle bound re-armed.
+        // Any transport bytes prove the provider is still answering, so count the chunk to keep
+        // the idle bound re-armed; on this wire such a chunk may carry no complete event frame.
         sink.note_provider_chunk();
         buffer.extend_from_slice(&chunk);
 
