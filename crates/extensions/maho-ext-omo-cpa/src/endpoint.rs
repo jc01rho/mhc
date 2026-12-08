@@ -104,6 +104,12 @@ pub enum CatalogFetchResult {
 /// so it is dropped where the catalog enters and the copies collapse onto the plain alias
 /// (owner, 2026-12-08: "들어오는곳을 고쳐").
 pub fn normalize_openai_id(id: &str) -> String {
+    without_account_prefix(id)
+}
+
+/// `without_account_prefix(\"3/higher-coding\")` -> `\"higher-coding\"`; ids without a numeric
+/// account prefix are returned unchanged.
+fn without_account_prefix(id: &str) -> String {
     strip_account_alias_prefix(id).unwrap_or(id).to_owned()
 }
 
@@ -118,14 +124,15 @@ fn strip_account_alias_prefix(id: &str) -> Option<&str> {
     .then_some(base)
 }
 
-/// The larger of two reported limits.
+/// The smaller of two reported limits.
 ///
-/// Two entries under one alias describe the same selector served by different accounts, so the
-/// alias holds as much as the widest of them; taking the second report as-is would have narrowed
-/// an alias the server runs at 1M back to the capacity of whichever account was listed last.
-fn wider_limit(current: Option<u64>, other: Option<u64>) -> Option<u64> {
+/// Two entries under one alias are the same selector reported by different accounts, and the row
+/// has to hold for whichever of them serves the request, so it keeps what every account can hold.
+/// This follows the same direction as [`choose_safer_limit`], which picks the safer value when a
+/// single record reports two.
+fn safer_limit(current: Option<u64>, other: Option<u64>) -> Option<u64> {
     match (current, other) {
-        (Some(current), Some(other)) => Some(current.max(other)),
+        (Some(current), Some(other)) => Some(current.min(other)),
         (Some(current), None) => Some(current),
         (None, other) => other,
     }
@@ -184,11 +191,19 @@ pub fn merge_catalogs(
                 models.len() - 1
             }
         };
+        // The plain record names the account the alias itself belongs to; a numbered copy only
+        // says which account mirrored it, so the plain owner wins regardless of list order.
+        if let Some(owned_by) = string_at(record, "owned_by")
+            && (models[position].owned_by.is_none()
+                || strip_account_alias_prefix(&raw_id).is_none())
+        {
+            models[position].owned_by = Some(owned_by);
+        }
 
         let reported_context =
             read_record_context_length(&id, CatalogListEndpoint::Openai, record, &mut issues);
         models[position].context_length =
-            wider_limit(models[position].context_length, reported_context);
+            safer_limit(models[position].context_length, reported_context);
         let reported_max = choose_safer_limit(
             &id,
             CatalogLimitField::MaxTokens,
@@ -199,7 +214,7 @@ pub fn merge_catalogs(
             &mut issues,
             CatalogListEndpoint::Openai,
         );
-        models[position].max_tokens = wider_limit(models[position].max_tokens, reported_max);
+        models[position].max_tokens = safer_limit(models[position].max_tokens, reported_max);
     }
 
     if let Some(response) = anthropic_response {
@@ -207,7 +222,7 @@ pub fn merge_catalogs(
             let Some(raw_id) = string_at(record, "id") else {
                 continue;
             };
-            let id = normalize_anthropic_id(&raw_id);
+            let id = without_account_prefix(&normalize_anthropic_id(&raw_id));
             let Some(position) = index.get(&id).copied() else {
                 issues.push(CatalogIssue {
                     kind: CatalogIssueKind::DiscardedMetadata,
@@ -300,11 +315,12 @@ pub fn merge_catalogs(
                 continue;
             };
 
-            models[position].context_length =
-                read_record_context_length(&id, CatalogListEndpoint::Codex, record, &mut issues)
-                    .or(models[position].context_length);
+            models[position].context_length = safer_limit(
+                models[position].context_length,
+                read_record_context_length(&id, CatalogListEndpoint::Codex, record, &mut issues),
+            );
             models[position].max_tokens =
-                number_at(record, "max_tokens").or(models[position].max_tokens);
+                safer_limit(models[position].max_tokens, number_at(record, "max_tokens"));
             let codex_input = string_array_at(record, "input_modalities");
             if models[position].input_modalities.is_none()
                 && let Some(input) = codex_input
@@ -678,9 +694,54 @@ mod tests {
         assert_eq!(merged.models.len(), 1);
         let alias = &merged.models[0];
         assert_eq!(alias.id, "higher-coding");
-        // The alias is served by both accounts, so it holds as much as the widest one.
-        assert_eq!(alias.context_length, Some(1_048_576));
-        assert_eq!(alias.max_tokens, Some(65_536));
+        // The row has to hold for whichever account serves the request, so the safer value wins.
+        assert_eq!(alias.context_length, Some(786_276));
+        assert_eq!(alias.max_tokens, Some(64_000));
+        // The plain record owns the alias; a numbered copy only mirrors it.
+        assert_eq!(alias.owned_by.as_deref(), Some("logfare"));
+    }
+
+    #[test]
+    fn the_plain_record_owns_the_alias_in_either_order() {
+        let plain_first = merge_catalogs(
+            &json!({"data": [
+                {"id": "higher-coding", "owned_by": "logfare", "context_window": 786276},
+                {"id": "3/higher-coding", "owned_by": "tokenharbor", "context_window": 1048576}
+            ]}),
+            None,
+            None,
+            None,
+        );
+        let numbered_first = merge_catalogs(
+            &json!({"data": [
+                {"id": "3/higher-coding", "owned_by": "tokenharbor", "context_window": 1048576},
+                {"id": "higher-coding", "owned_by": "logfare", "context_window": 786276}
+            ]}),
+            None,
+            None,
+            None,
+        );
+        for merged in [plain_first, numbered_first] {
+            assert_eq!(merged.models.len(), 1);
+            assert_eq!(merged.models[0].owned_by.as_deref(), Some("logfare"));
+            assert_eq!(merged.models[0].context_length, Some(786_276));
+        }
+    }
+
+    #[test]
+    fn an_anthropic_numbered_copy_reaches_the_plain_alias() {
+        let merged = merge_catalogs(
+            &json!({"data": [{"id": "claude-opus-5"}]}),
+            Some(&json!({"data": [
+                {"id": "3/claude-opus-5", "display_name": "Opus 5", "max_tokens": 64000}
+            ]})),
+            None,
+            None,
+        );
+        assert_eq!(merged.models.len(), 1);
+        assert_eq!(merged.models[0].id, "claude-opus-5");
+        assert_eq!(merged.models[0].display_name.as_deref(), Some("Opus 5"));
+        assert_eq!(merged.models[0].max_tokens, Some(64_000));
     }
 
     #[test]
@@ -697,6 +758,8 @@ mod tests {
             "aion-labs/aion-2.0"
         );
         assert_eq!(normalize_openai_id("3/"), "3/");
+        assert_eq!(normalize_openai_id("12/higher-coding"), "higher-coding");
+        assert_eq!(normalize_gemini_id("models/12/gemini-3"), "gemini-3");
     }
 
     #[test]
