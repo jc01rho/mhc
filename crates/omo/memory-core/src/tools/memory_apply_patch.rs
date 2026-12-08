@@ -1,4 +1,5 @@
 //! Multi-file patch application tool operating within git-backed memory repositories.
+//! Source: packages/memory-core/src/tools/memory-apply-patch.ts and patch-apply.ts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -24,6 +25,7 @@ use super::memory::{
     MemoryToolCommit, MemoryToolLock, MemoryToolProvenance, MemoryToolProvenanceInput,
     MemoryToolResult, MemoryWriteStage, MemoryWriter, memory_commit_message,
 };
+use super::observed_versions::{MemoryReadObservations, check_patch_versions, runs_git_subcommand};
 use super::patch_parser::{PatchOperation, apply_memory_patch_hunk, parse_memory_patch};
 use super::soul::{SOUL_EDIT_RESULT_LINE, touches_soul_path};
 use super::tool_errors::MemoryToolError;
@@ -58,14 +60,32 @@ pub fn run_memory_apply_patch(
     params: &MemoryApplyPatchParams,
     lock: Option<&dyn MemoryToolLock>,
 ) -> Result<MemoryApplyPatchResult, MemoryToolError> {
-    run_memory_apply_patch_with_stage(repo, params, lock, None)
+    run_memory_apply_patch_with_observations(repo, params, lock, &MemoryReadObservations::default())
 }
 
-pub(crate) fn run_memory_apply_patch_with_stage(
+pub fn run_memory_apply_patch_with_observations(
+    repo: &GitMemoryRepo,
+    params: &MemoryApplyPatchParams,
+    lock: Option<&dyn MemoryToolLock>,
+    observations: &MemoryReadObservations,
+) -> Result<MemoryApplyPatchResult, MemoryToolError> {
+    run_memory_apply_patch_with_stage_and_observations(
+        repo,
+        params,
+        lock,
+        None,
+        observations,
+        false,
+    )
+}
+
+pub(crate) fn run_memory_apply_patch_with_stage_and_observations(
     repo: &GitMemoryRepo,
     params: &MemoryApplyPatchParams,
     lock: Option<&dyn MemoryToolLock>,
     on_stage: Option<&(dyn Fn(MemoryWriteStage) + Send + Sync)>,
+    observations: &MemoryReadObservations,
+    memory_tool: bool,
 ) -> Result<MemoryApplyPatchResult, MemoryToolError> {
     let reason = params.reason.trim();
     if reason.is_empty() {
@@ -76,7 +96,14 @@ pub(crate) fn run_memory_apply_patch_with_stage(
     }
 
     let Some(lock) = lock else {
-        return apply_and_commit_with_stage(repo, params, reason, on_stage);
+        return apply_and_commit_with_stage(
+            repo,
+            params,
+            reason,
+            on_stage,
+            observations,
+            memory_tool,
+        );
     };
     if let Some(enter) = on_stage {
         enter(MemoryWriteStage::Lock);
@@ -84,7 +111,8 @@ pub(crate) fn run_memory_apply_patch_with_stage(
     // The lock seam carries the memory tool's result type; the patch result rides out beside it.
     let mut outcome = None;
     lock.with_lock(MEMORY_WRITE_LOCK_DOMAIN, &mut || {
-        let result = apply_and_commit_with_stage(repo, params, reason, on_stage)?;
+        let result =
+            apply_and_commit_with_stage(repo, params, reason, on_stage, observations, memory_tool)?;
         let provenance = MemoryToolProvenance {
             agent_id: params.author.agent_id.clone(),
             author_name: params.author.author_name.clone(),
@@ -110,6 +138,8 @@ fn apply_and_commit_with_stage(
     params: &MemoryApplyPatchParams,
     reason: &str,
     on_stage: Option<&(dyn Fn(MemoryWriteStage) + Send + Sync)>,
+    observations: &MemoryReadObservations,
+    memory_tool: bool,
 ) -> Result<MemoryApplyPatchResult, MemoryToolError> {
     if let Some(enter) = on_stage {
         enter(MemoryWriteStage::Check);
@@ -123,6 +153,7 @@ fn apply_and_commit_with_stage(
     // `memory-apply-patch.ts:105-110`): they pass through unchanged.
     let operations =
         parse_memory_patch(&params.input).map_err(|e| MemoryToolError::new(e.message))?;
+    check_patch_versions(&repo.dir, &operations, observations)?;
     let (affected_paths, stripped_paths) = apply_operations(
         &repo.dir,
         &operations,
@@ -137,6 +168,14 @@ fn apply_and_commit_with_stage(
     if let Some(enter) = on_stage {
         enter(MemoryWriteStage::Commit);
     }
+    let head_before = repo
+        .head()
+        .map_err(|error| match restore_paths(repo, &affected_paths) {
+            Ok(()) => err(error.to_string()),
+            Err(restore_error) => err(format!(
+                "{error}\nRolling back the written paths also failed: {restore_error}"
+            )),
+        })?;
     let commit_res = repo.commit_write(
         &affected_paths,
         &memory_commit_message(
@@ -151,9 +190,50 @@ fn apply_and_commit_with_stage(
     let commit_info = match commit_res {
         Ok(res) => res,
         Err(GitError::NoEffectiveChanges { .. }) => {
+            if memory_tool {
+                return Ok(MemoryApplyPatchResult {
+                    message: "memory: apply_patch made no changes".into(),
+                    commit: None,
+                });
+            }
             return Err(err(
                 "made no effective changes; nothing was committed. The patched content matched what was already on disk.",
             ));
+        }
+        Err(GitError::Command {
+            argv,
+            code,
+            stdout,
+            stderr,
+            termination,
+        }) => {
+            let is_commit = runs_git_subcommand(&argv, "commit");
+            let detail = format!("{stdout}{stderr}");
+            let git_error = GitError::Command {
+                argv,
+                code,
+                stdout,
+                stderr,
+                termination,
+            };
+            let refused = if is_commit {
+                match repo.head() {
+                    Ok(head_after) if head_after == head_before => {
+                        MemoryToolError::commit_hook_refused(&detail)
+                    }
+                    Ok(_) => err(git_error.to_string()),
+                    Err(error) => err(error.to_string()),
+                }
+            } else {
+                err(git_error.to_string())
+            };
+            return Err(match restore_paths(repo, &affected_paths) {
+                Ok(()) => refused,
+                Err(restore_error) => MemoryToolError::new(format!(
+                    "{}\nRolling back the written paths also failed: {restore_error}",
+                    refused.message
+                )),
+            });
         }
         Err(err_val) => {
             let refused = err(err_val.to_string());
