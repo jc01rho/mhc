@@ -2241,7 +2241,7 @@ async fn drive(
     let request_provenance = attempt_provenance.clone();
     let attempt_sink = sink.clone();
     let accepts_forced = compat.supports_forced_tool_choice;
-    let attempt = || {
+    let attempt = move || {
         let client = attempt_client.clone();
         let url = attempt_url.clone();
         let headers = attempt_headers.clone();

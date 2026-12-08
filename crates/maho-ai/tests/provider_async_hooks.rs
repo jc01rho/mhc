@@ -398,8 +398,9 @@ async fn cancellation_drops_pending_response_hook_without_consuming_stream() {
 /// Every streaming adapter this loopback case can drive. `cursor-agent` and `devin-agent` are not
 /// here: this server speaks SSE over HTTP/1.1, while both need their own handshake and framed
 /// protobuf bodies (`cursor-agent` an HTTP/2 Connect run stream, `devin-agent` a minted JWT before
-/// the chat RPC). Their counting is covered by `tests/devin_agent.rs` and, for cursor, by the run
-/// loop that counts each inbound body chunk before framing. The case asserts this list still covers
+/// the chat RPC). Their counting is covered by their own cases: `tests/devin_agent.rs` and
+/// `tests/cursor_agent_wire.rs` each send bytes with no complete frame and assert the counter moved.
+/// The case asserts this list still covers
 /// [`KNOWN_APIS`], so a new streaming adapter cannot land without deciding about the counter.
 const COUNTED_APIS: &[&str] = &[
     "anthropic-messages",
@@ -426,6 +427,12 @@ async fn every_streaming_adapter_counts_a_transport_chunk_that_becomes_no_event(
         assert!(
             COUNTED_APIS.contains(api),
             "{api}: a streaming adapter without a keepalive-activity case"
+        );
+    }
+    for api in COUNTED_APIS {
+        assert!(
+            maho_ai::types::KNOWN_APIS.contains(api),
+            "{api}: listed here but not a known streaming adapter"
         );
     }
     for api in COUNTED_APIS {
