@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use account_core::login_session::DeviceChoice;
 use account_core::loopback::{LoopbackOptions, OpenBrowser};
+use account_core::protocol::SignInError;
 use aws_lc_rs::agreement;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use base64::Engine;
@@ -194,4 +195,56 @@ fn sends_machine_digest_with_the_exchange_and_machine_exists_ends_the_sign_in_wi
     assert_eq!(*locked(&digests), vec![json!(digest)]);
     assert!(session.saved().is_empty());
     assert!(locked(&offers).is_empty());
+}
+
+// The recovery bound is the one place this port deliberately differs from the original, so it is pinned here: five
+// devices are removed and the next refusal ends the sign-in. Checking the bound after the removal removed one device
+// past the limit and then gave up, taking a device the sign-in never went on to use.
+#[test]
+fn the_recovery_bound_stops_before_removing_a_device_it_will_not_use() {
+    let removals = Arc::new(AtomicUsize::new(0));
+    let deleted = Arc::clone(&removals);
+    let api = FakeApi::start(move |request: &Request| {
+        if request.path == "/v1/devices" {
+            return Response::json(
+                200,
+                &json!({
+                    "devices": [{ "id": "old", "name": "Old CLI", "revokedAt": null }],
+                    "browsers": [],
+                }),
+            );
+        }
+        if request.method == "DELETE" {
+            deleted.fetch_add(1, Ordering::SeqCst);
+            return Response::no_content();
+        }
+        refusal("entitlement_required", Some(limit_detail()), 403)
+    });
+    let opens = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&opens);
+    let open: OpenBrowser = Arc::new(move |url: &str| {
+        let number = counted.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_eq!(
+            parse_authorize(url)
+                .deliver(&format!("code-{number}"))
+                .status,
+            200
+        );
+        opened(true)
+    });
+    let options = LoopbackOptions {
+        choose_device: choosing(Some("old"), &Arc::new(Mutex::new(Vec::new()))),
+        ..loopback_options("https://signin.omo.dev", open)
+    };
+    let (result, session) = run_loopback(&api, &options);
+    let error = result.expect_err("a service that keeps naming another device");
+    assert_eq!(
+        error
+            .downcast_ref::<SignInError>()
+            .map(|error| error.message.as_str()),
+        Some("Sign-in gave up after removing several devices.")
+    );
+    assert_eq!(removals.load(Ordering::SeqCst), 5);
+    assert_eq!(opens.load(Ordering::SeqCst), 6);
+    assert!(session.saved().is_empty());
 }

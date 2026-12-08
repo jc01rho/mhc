@@ -149,17 +149,19 @@ pub async fn login_loopback<S: LoginSession>(
         if refusal.code.as_str() == MACHINE_EXISTS || refusal.detail.is_none() {
             return Err(error);
         }
+        // The bound is checked before the removal, not after it: checking it afterwards removed one device past the
+        // limit and then ended the sign-in, so the user lost a device the sign-in never went on to use.
+        if recoveries >= MAX_LIMIT_RECOVERIES {
+            return Err(Box::new(SignInError::new(
+                "Sign-in gave up after removing several devices.",
+                false,
+            )));
+        }
         if session
             .remove_for_limit(refusal, &options.choose_device)
             .await?
         {
             recoveries += 1;
-            if recoveries > MAX_LIMIT_RECOVERIES {
-                return Err(Box::new(SignInError::new(
-                    "Sign-in gave up after removing several devices.",
-                    false,
-                )));
-            }
             continue;
         }
         return Err(Box::new(SignInError::new(
