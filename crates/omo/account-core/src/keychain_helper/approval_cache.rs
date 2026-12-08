@@ -5,16 +5,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The two item attributes a cached answer is valid against.
+/// How far a write's `mdat` may sit ahead of this process's clock before `after_own_write` stops waiting for the
+/// second to pass. A stamp past this is not a clock this code can reason about, so the entry is dropped instead.
+const MAX_WRITE_SKEW_SECONDS: f64 = 5.0;
+
+/// The two item attributes a cached answer is valid against. Both are **Unix epoch seconds**, the clock
+/// `SystemApprovalClock` uses; a helper reporting CFAbsoluteTime instead would make the same-second write defence
+/// below always true and silently disable it, so the helper-access layer must normalise before filling these in.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ItemAttributes {
     pub cdat: f64,
     pub mdat: f64,
 }
 
-/// A cached answer: the value it read, that item's attributes, and when the read started.
+/// A cached answer: the item it read, that item's attributes, and when the read started.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApprovalEntry {
+    /// The item this answer was read from. Upstream keys the cache on attributes alone, which cannot tell two items
+    /// created and modified in the same second apart, so this port also requires the name to match.
+    pub item: String,
     pub value: String,
     pub cdat: f64,
     pub mdat: f64,
@@ -86,14 +95,14 @@ pub struct ApprovalCache {
 
 impl ApprovalCache {
     /// The cached value, while it is still the item that was approved.
-    pub fn consume(&self, current: &ItemAttributes) -> Option<String> {
+    pub fn consume(&self, item: &str, current: &ItemAttributes) -> Option<String> {
         let mut entry = self
             .inner
             .entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let held = entry.as_ref()?;
-        if !is_entry_valid(held, current, self.inner.clock.now_seconds()) {
+        if held.item != item || !is_entry_valid(held, current, self.inner.clock.now_seconds()) {
             *entry = None;
             return None;
         }
@@ -105,10 +114,10 @@ impl ApprovalCache {
         self.inner.denied_for_background.load(Ordering::SeqCst)
     }
 
-    /// Runs `approve` at most once at a time per process: a later caller waits for the pending
-    /// answer instead of opening a second dialog, and a late answer still fills the cache after a
-    /// caller's bounded wait expired (3.2 step 4).
-    pub fn approve<F, E>(&self, run: F) -> Result<ApprovalAnswer, E>
+    /// Runs `approve` at most once at a time per process: the `approving` guard is held across `run`, so a later
+    /// caller of a different item waits for that dialog to finish and then runs its own instead of being handed the
+    /// first item's answer. A late answer still fills the cache after a caller's bounded wait expired (3.2 step 4).
+    pub fn approve<F, E>(&self, item: &str, run: F) -> Result<ApprovalAnswer, E>
     where
         F: FnOnce() -> Result<ApprovalAnswer, E>,
     {
@@ -119,6 +128,9 @@ impl ApprovalCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let read_started_at = self.inner.clock.now_seconds();
         let answer = run()?;
+        // The entry is labelled with the item this call asked about, and the guard above makes that the item `run`
+        // read: no other caller can reach the store below while the guard is held, so a waiting caller cannot publish
+        // its own name over an answer it did not receive.
         match &answer {
             ApprovalAnswer::Approved { value, attributes } => {
                 *self
@@ -126,6 +138,7 @@ impl ApprovalCache {
                     .entry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ApprovalEntry {
+                    item: item.to_owned(),
                     value: value.clone(),
                     cdat: attributes.cdat,
                     mdat: attributes.mdat,
@@ -147,7 +160,7 @@ impl ApprovalCache {
     /// After this process wrote a non-owned item under the session lock, keep serving it: take the
     /// written value, wait until the clock has left the write's second, then re-stamp from a fresh
     /// attribute read. Any later foreign write lands in a later second and fails validation.
-    pub fn after_own_write<F>(&self, value: &str, mut read_attributes: F)
+    pub fn after_own_write<F>(&self, item: &str, value: &str, mut read_attributes: F)
     where
         F: FnMut() -> Option<ItemAttributes>,
     {
@@ -168,6 +181,12 @@ impl ApprovalCache {
         while self.inner.clock.now_seconds().floor() <= written.mdat.floor() {
             let remaining_ms =
                 (written.mdat.floor() + 1.0 - self.inner.clock.now_seconds()) * 1_000.0;
+            // The ceiling bounds the whole wait, not one sleep, and passing it drops the entry. A stamp far in the
+            // future (clock skew, a bad attribute) would otherwise hold the session lock for that whole span.
+            if remaining_ms > MAX_WRITE_SKEW_SECONDS * 1_000.0 {
+                self.drop_entry();
+                return;
+            }
             let waiting = remaining_ms.ceil().max(1.0);
             let wait = if waiting.is_finite() && waiting > 0.0 {
                 u64::try_from(waiting as i64).unwrap_or(1)
@@ -183,6 +202,7 @@ impl ApprovalCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             read_attributes().map(|fresh| ApprovalEntry {
+                item: item.to_owned(),
                 value: value.to_string(),
                 cdat: fresh.cdat,
                 mdat: fresh.mdat,

@@ -180,12 +180,16 @@ impl<'a> DarwinSection<'a> {
             let delete_own = self.deps.own_delete.as_ref();
             let account = self.deps.read.account.clone();
             let call = |request: HelperCall| self.call(request).map_err(|error| error.message);
-            let _ = run_recovery(&account, &names, &call, &|name: &str| {
-                delete_own(name).unwrap_or_else(|_| {
-                    (self.deps.notice)("omo: a retired keychain item could not be removed.");
-                    false
-                })
+            let outcome = run_recovery(&account, &names, &call, &|name: &str| {
+                delete_own(name).unwrap_or_default()
             });
+            // The recovery path has no other reader of `uncleared`; without this notice a copy that survived both
+            // identities would disappear into an "applied" outcome the session reports as success.
+            for name in &outcome.uncleared {
+                (self.deps.notice)(&format!(
+                    "omo: the retired keychain item {name} could not be removed."
+                ));
+            }
         }
     }
 
@@ -265,7 +269,10 @@ impl<'a> DarwinSection<'a> {
                     .deps
                     .read
                     .cache
-                    .consume(&super::approval_cache::ItemAttributes { cdat, mdat })
+                    .consume(
+                        &account,
+                        &super::approval_cache::ItemAttributes { cdat, mdat },
+                    )
                     .is_some(),
                 _ => false,
             };
@@ -292,7 +299,7 @@ impl<'a> DarwinSection<'a> {
                 }) {
                     let access = self.deps.read.access.clone();
                     let account = self.deps.read.account.clone();
-                    self.deps.read.cache.after_own_write(value, || {
+                    self.deps.read.cache.after_own_write(&account, value, || {
                         let read = access
                             .call(&HelperCall::new(HelperVerb::Read, &account), None)
                             .ok()?;
@@ -365,12 +372,16 @@ impl<'a> DarwinSection<'a> {
         };
         let delete_own = self.deps.own_delete.as_ref();
         let call = |request: HelperCall| self.call(request).map_err(|error| error.message);
-        let _ = delete_old_slots(&account, &slots, &call, &|name: &str| {
-            delete_own(name).unwrap_or_else(|_| {
-                (self.deps.notice)("omo: a retired keychain item could not be removed.");
-                false
-            })
+        let uncleared = delete_old_slots(&account, &slots, &call, &|name: &str| {
+            delete_own(name).unwrap_or_default()
         });
+        // A copy that survives holds a single-use token and occupies a rotation slot; the session reports it once, since
+        // a silent success would tell the user every retired credential is gone.
+        for name in &uncleared {
+            (self.deps.notice)(&format!(
+                "omo: the retired keychain item {name} could not be removed."
+            ));
+        }
         self.last_read = None;
         Ok(())
     }

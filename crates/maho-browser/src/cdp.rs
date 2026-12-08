@@ -7,10 +7,14 @@
 //! per-subscriber queues for long-lived listeners (network snoop, browser events, traces), which
 //! like upstream emitter listeners never lose an event. The transport is a pair of closures so the
 //! pipe and the WebSocket transports share one client.
+//!
+//! Writes run on a dedicated thread, so a transport that stops accepting bytes delays its own
+//! command only; the last client owner shuts that reader down without closing the browser.
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -51,13 +55,63 @@ struct State {
     next_subscriber: u64,
 }
 
+/// One message for the writer thread; `ack` reports the transport result to the waiting command.
+struct WriteRequest {
+    message: String,
+    ack: Option<mpsc::Sender<io::Result<()>>>,
+    /// Set by a caller whose deadline expired: the writer skips a message it has not reached yet.
+    /// A message already inside the transport call cannot be recalled; the transport is a blocking
+    /// closure with no cancel signal under it.
+    cancelled: Arc<AtomicBool>,
+}
+
+/// Queued messages beyond this many mean the transport has stopped accepting bytes; new commands
+/// fail instead of piling up behind a writer that never drains.
+const WRITE_QUEUE_LIMIT: usize = 64;
+
+/// The writer thread's channel plus why it could not start, when it could not.
+type WriterHandle = (mpsc::SyncSender<WriteRequest>, Option<String>);
+
+/// Hands the transport closure to its own thread: a write that blocks because the browser stopped
+/// reading then delays only its own command, never the caller past the command deadline.
+fn spawn_writer(mut writer: Writer) -> WriterHandle {
+    let (requests, queue) = mpsc::sync_channel::<WriteRequest>(WRITE_QUEUE_LIMIT);
+    let spawned = std::thread::Builder::new()
+        .name("cdp-writer".into())
+        .spawn(move || {
+            while let Ok(request) = queue.recv() {
+                if request.cancelled.load(Ordering::SeqCst) {
+                    if let Some(ack) = request.ack {
+                        let _ = ack.send(Err(io::Error::other("cancelled before writing")));
+                    }
+                    continue;
+                }
+                let result = writer(&request.message);
+                if let Some(ack) = request.ack {
+                    let _ = ack.send(result);
+                }
+            }
+        });
+    let start_error = spawned
+        .err()
+        .map(|error| format!("the CDP writer thread could not start: {error}"));
+    (requests, start_error)
+}
+
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
-    writer: Mutex<Writer>,
+    /// Messages go to the writer thread, which owns the transport closure.
+    writer: mpsc::SyncSender<WriteRequest>,
+    /// Why the writer thread never started, reported instead of a bare "writer stopped".
+    writer_start_error: Mutex<Option<String>>,
     next_id: AtomicU64,
     /// omowright dialog policy: `{ accept: true }` unless changed.
     accept_dialogs: Mutex<bool>,
+    /// Live [`CdpClient`] owners; the last drop tells the reader thread to stop.
+    owners: AtomicUsize,
+    /// Set with the last owner: the reader stops instead of pinning the transport in a read retry.
+    shut_down: AtomicBool,
 }
 
 impl Shared {
@@ -65,9 +119,36 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self, message: &str) -> io::Result<()> {
-        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        writer(message)
+    /// Queues one message; `ack` fires once the transport took it. Never blocks the caller.
+    fn write(
+        &self,
+        message: &str,
+        ack: Option<mpsc::Sender<io::Result<()>>>,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<()> {
+        self.writer
+            .try_send(WriteRequest {
+                message: message.to_owned(),
+                ack,
+                cancelled,
+            })
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => {
+                    io::Error::other("the CDP writer is not draining: too many queued messages")
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    let reason = self
+                        .writer_start_error
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.clone());
+                    io::Error::other(reason.unwrap_or_else(|| "the CDP writer stopped".to_owned()))
+                }
+            })
+    }
+
+    fn is_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::SeqCst)
     }
 
     fn handle(&self, raw: &str) {
@@ -105,7 +186,7 @@ impl Shared {
                 .unwrap_or_else(PoisonError::into_inner);
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let reply = json!({"id": id, "method": "Page.handleJavaScriptDialog", "params": {"accept": accept}, "sessionId": session});
-            let _ = self.write(&reply.to_string());
+            let _ = self.write(&reply.to_string(), None, Arc::new(AtomicBool::new(false)));
         }
         let mut state = self.lock();
         let seq = state.next_event_seq;
@@ -138,35 +219,69 @@ impl Shared {
 }
 
 /// A connected CDP client. Cloning shares the connection.
-#[derive(Clone)]
 pub struct CdpClient {
     shared: Arc<Shared>,
     timeout: Duration,
 }
 
+impl Clone for CdpClient {
+    fn clone(&self) -> Self {
+        self.shared.owners.fetch_add(1, Ordering::SeqCst);
+        Self {
+            shared: Arc::clone(&self.shared),
+            timeout: self.timeout,
+        }
+    }
+}
+
+impl Drop for CdpClient {
+    fn drop(&mut self) {
+        if self.shared.owners.fetch_sub(1, Ordering::SeqCst) == 1 {
+            // Last owner gone: stop the reader (which drops its transport closure and thereby
+            // releases the socket) but never close the browser itself, which is not ours when the
+            // endpoint was passed in from outside.
+            self.shared.shut_down.store(true, Ordering::SeqCst);
+            self.shared.close("CDP client dropped".to_owned());
+        }
+    }
+}
+
 impl CdpClient {
     /// Starts the reader thread over `reader` and sends through `writer`.
     pub fn new(writer: Writer, mut reader: Reader) -> Self {
+        let (requests, writer_start_error) = spawn_writer(writer);
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
-            writer: Mutex::new(writer),
+            writer: requests,
+            writer_start_error: Mutex::new(writer_start_error),
             next_id: AtomicU64::new(1),
             accept_dialogs: Mutex::new(true),
+            owners: AtomicUsize::new(1),
+            shut_down: AtomicBool::new(false),
         });
-        let background = Arc::clone(&shared);
+        let background = Arc::downgrade(&shared);
         std::thread::Builder::new()
             .name("cdp-reader".into())
             .spawn(move || {
                 loop {
+                    // Only a weak ref is held between reads, so a dropped connection ends this thread
+                    // at its next read boundary instead of a detached reader keeping the client state
+                    // and the transport alive. The browser itself is left running.
+                    let Some(shared) = background.upgrade() else {
+                        return;
+                    };
+                    if shared.is_shut_down() {
+                        return;
+                    }
                     match reader() {
-                        Ok(Some(message)) => background.handle(&message),
+                        Ok(Some(message)) => shared.handle(&message),
                         Ok(None) => {
-                            background.close("CDP connection closed by the browser".into());
+                            shared.close("CDP connection closed by the browser".into());
                             return;
                         }
                         Err(error) => {
-                            background.close(format!("CDP connection error: {error}"));
+                            shared.close(format!("CDP connection error: {error}"));
                             return;
                         }
                     }
@@ -227,17 +342,43 @@ impl CdpClient {
         if let Some(reason) = self.closed_reason() {
             return Err(reason);
         }
+        // The deadline is established before the message reaches the transport: queueing it is
+        // non-blocking, and the wait for the write itself is bounded by the same deadline.
+        let deadline = Instant::now() + timeout;
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         let mut message = json!({"id": id, "method": method, "params": params});
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
         self.shared.lock().pending.insert(id, None);
-        if let Err(error) = self.shared.write(&message.to_string()) {
+        let (ack, written) = mpsc::channel();
+        // A write that outlives its caller's deadline must not run later: the caller already told
+        // its own command it failed, so the writer skips it.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Err(error) =
+            self.shared
+                .write(&message.to_string(), Some(ack), Arc::clone(&cancelled))
+        {
             self.shared.lock().pending.remove(&id);
             return Err(format!("CDP write failed ({method}): {error}"));
         }
-        let deadline = Instant::now() + timeout;
+        match written.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.shared.lock().pending.remove(&id);
+                return Err(format!("CDP write failed ({method}): {error}"));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::SeqCst);
+                self.shared.lock().pending.remove(&id);
+                return Err(format!("CDP write timeout: {method}"));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::SeqCst);
+                self.shared.lock().pending.remove(&id);
+                return Err(format!("CDP write failed ({method}): the writer stopped"));
+            }
+        }
         let mut state = self.shared.lock();
         loop {
             if let Some(Some(_)) = state.pending.get(&id) {

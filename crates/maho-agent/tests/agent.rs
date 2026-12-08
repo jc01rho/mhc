@@ -240,6 +240,26 @@ async fn prompt_while_streaming_panics() {
 }
 
 #[tokio::test]
+async fn continue_while_streaming_is_refused_and_keeps_the_queue() {
+    let run = hanging_run();
+    let agent = agent_with(run.stream_fn);
+    let runner = agent.clone();
+    let task = tokio::spawn(async move { runner.prompt(AgentPromptInput::text("first")).await });
+    run.started.await.expect("run started");
+    agent.follow_up(user_message("queued follow-up"));
+    assert_eq!(
+        agent
+            .continue_with_queued_messages(AgentContinuationOptions::default())
+            .await,
+        Err(maho_agent::AgentContinueError::AlreadyProcessing)
+    );
+    assert_eq!(agent.peek_queued_messages(false).len(), 1);
+    agent.abort(None);
+    run.stream.end(None);
+    let _ = task.await;
+}
+
+#[tokio::test]
 async fn set_tools_and_messages_round_trip() {
     let agent = agent_with(unused_stream_fn());
     let tool: AgentTool = support::result_tool("noop", maho_agent::AgentToolResult::text("ok"));

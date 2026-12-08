@@ -14,6 +14,8 @@ use account_core::keychain_helper::runtime_capabilities::{
 };
 use account_core::keychain_helper::signature::{SignatureChecker, SignatureVerdict};
 
+const ACCOUNT: &str = "account";
+
 /// A clock a test moves by hand; every clone is the same clock.
 #[derive(Clone)]
 struct FakeClock {
@@ -62,6 +64,7 @@ fn approved(value: &str, cdat: f64, mdat: f64) -> ApprovalAnswer {
 
 fn entry() -> ApprovalEntry {
     ApprovalEntry {
+        item: ACCOUNT.to_string(),
         value: "v".to_string(),
         cdat: 100.0,
         mdat: 200.0,
@@ -109,7 +112,7 @@ fn concurrent_callers_never_open_a_second_dialog() {
         let peak = Arc::clone(&peak);
         handles.push(std::thread::spawn(move || {
             cache
-                .approve::<_, String>(|| {
+                .approve::<_, String>(ACCOUNT, || {
                     let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -124,8 +127,110 @@ fn concurrent_callers_never_open_a_second_dialog() {
     }
     assert_eq!(peak.load(Ordering::SeqCst), 1);
     assert_eq!(
-        cache.consume(&attributes(10.0, 20.0)),
+        cache.consume(ACCOUNT, &attributes(10.0, 20.0)),
         Some("token".to_string())
+    );
+}
+
+#[test]
+fn a_cached_answer_never_serves_a_different_item_with_equal_attributes() {
+    // Two items created and modified in the same second are indistinguishable by attributes alone, so the cached
+    // answer is also bound to the item it was read from. One cache holds them, as the process-wide cache does.
+    let cache = create_approval_cache_with(Box::new(FakeClock::new(1_000.0)));
+    cache
+        .approve::<_, String>(ACCOUNT, || Ok(approved("token", 10.0, 20.0)))
+        .expect("an approval is an answer");
+    assert_eq!(
+        cache.consume(ACCOUNT, &attributes(10.0, 20.0)),
+        Some("token".to_string())
+    );
+    assert_eq!(
+        cache.consume("another-account", &attributes(10.0, 20.0)),
+        None
+    );
+    // Reading under the wrong name also drops the entry, so the right name cannot revive it afterwards.
+    assert_eq!(cache.consume(ACCOUNT, &attributes(10.0, 20.0)), None);
+}
+
+#[test]
+fn a_write_stamped_far_in_the_future_drops_the_entry_instead_of_holding_the_lock() {
+    let clock = FakeClock::new(1_000.0);
+    let cache = create_approval_cache_with(Box::new(clock.clone()));
+    cache
+        .approve::<_, String>(ACCOUNT, || Ok(approved("old", 10.0, 20.0)))
+        .expect("an approval is an answer");
+    // Ten seconds ahead is past the ceiling, so the wait ends at once and the entry is dropped.
+    cache.after_own_write(ACCOUNT, "refreshed", || Some(attributes(10.0, 1_010.0)));
+    assert_eq!(clock.slept(), 0, "the ceiling stopped the wait");
+    assert_eq!(cache.consume(ACCOUNT, &attributes(10.0, 1_010.0)), None);
+}
+
+#[test]
+fn the_same_second_defence_holds_at_real_epoch_magnitudes() {
+    // A real reply carries epoch seconds (~1.76e9).
+    let cache = create_approval_cache_with(Box::new(FakeClock::new(1_760_000_125.0)));
+    cache
+        .approve::<_, String>(ACCOUNT, || {
+            Ok(approved("token", 1_760_000_000.0, 1_760_000_123.0))
+        })
+        .expect("an approval is an answer");
+    assert_eq!(
+        cache.consume(ACCOUNT, &attributes(1_760_000_000.0, 1_760_000_123.0)),
+        Some("token".to_string())
+    );
+    let cache = create_approval_cache_with(Box::new(FakeClock::new(1_760_000_124.5)));
+    cache
+        .approve::<_, String>(ACCOUNT, || {
+            Ok(approved("token", 1_760_000_000.0, 1_760_000_124.0))
+        })
+        .expect("an approval is an answer");
+    // Identical attributes, so only the same-second clause can refuse this read.
+    assert_eq!(
+        cache.consume(ACCOUNT, &attributes(1_760_000_000.0, 1_760_000_124.0)),
+        None
+    );
+}
+
+#[test]
+fn two_items_approving_at_once_each_cache_its_own_answer() {
+    // The guard is held across `run`, so the two dialogs never overlap and neither caller can label the cache with
+    // its own name over an answer it did not receive.
+    let cache = create_approval_cache_with(Box::new(FakeClock::new(1_000.0)));
+    let attributes = attributes(10.0, 20.0);
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let last = Arc::new(Mutex::new(String::new()));
+    let mut handles = Vec::new();
+    for item in [ACCOUNT, "second-account"] {
+        let cache = cache.clone();
+        let active = Arc::clone(&active);
+        let peak = Arc::clone(&peak);
+        let last = Arc::clone(&last);
+        handles.push(std::thread::spawn(move || {
+            cache
+                .approve::<_, String>(item, || {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    *last.lock().expect("last") = item.to_string();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(approved(item, 10.0, 20.0))
+                })
+                .expect("an approval is an answer")
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    assert_eq!(peak.load(Ordering::SeqCst), 1, "the dialogs overlapped");
+    let winner = last.lock().expect("last").clone();
+    assert_eq!(
+        cache.consume(&winner, &attributes).as_deref(),
+        Some(winner.as_str())
+    );
+    assert_eq!(
+        cache.consume("the-other-one", &attributes),
+        None,
+        "a name that never approved is not served"
     );
 }
 
@@ -133,12 +238,12 @@ fn concurrent_callers_never_open_a_second_dialog() {
 fn a_denial_is_remembered_for_background_paths_until_an_approval_clears_it() {
     let cache = create_approval_cache_with(Box::new(FakeClock::new(1_000.0)));
     cache
-        .approve::<_, String>(|| Ok(ApprovalAnswer::Denied))
+        .approve::<_, String>(ACCOUNT, || Ok(ApprovalAnswer::Denied))
         .expect("a denial is an answer");
     assert!(cache.denied_for_background());
-    assert_eq!(cache.consume(&attributes(1.0, 1.0)), None);
+    assert_eq!(cache.consume(ACCOUNT, &attributes(1.0, 1.0)), None);
     cache
-        .approve::<_, String>(|| Ok(approved("ok", 1.0, 2.0)))
+        .approve::<_, String>(ACCOUNT, || Ok(approved("ok", 1.0, 2.0)))
         .expect("an approval is an answer");
     assert!(!cache.denied_for_background());
 }
@@ -148,16 +253,19 @@ fn this_process_own_write_keeps_serving_and_a_later_foreign_write_drops_it() {
     let clock = FakeClock::new(1_000.2);
     let cache = create_approval_cache_with(Box::new(clock.clone()));
     cache
-        .approve::<_, String>(|| Ok(approved("old", 10.0, 20.0)))
+        .approve::<_, String>(ACCOUNT, || Ok(approved("old", 10.0, 20.0)))
         .expect("an approval is an answer");
     let written = attributes(10.0, 1_000.0);
     let mut served = written;
-    cache.after_own_write("refreshed", || Some(served));
+    cache.after_own_write(ACCOUNT, "refreshed", || Some(served));
     assert!(clock.slept() > 0);
     assert!(clock.now_seconds().floor() > 1_000.0);
-    assert_eq!(cache.consume(&served), Some("refreshed".to_string()));
+    assert_eq!(
+        cache.consume(ACCOUNT, &served),
+        Some("refreshed".to_string())
+    );
     served = attributes(10.0, clock.now_seconds().floor());
-    assert_eq!(cache.consume(&served), None);
+    assert_eq!(cache.consume(ACCOUNT, &served), None);
 }
 
 fn scratch(name: &str) -> std::path::PathBuf {

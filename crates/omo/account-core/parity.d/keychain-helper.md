@@ -35,6 +35,24 @@ snake_case and its item order.
 | approval-cache.test.ts | tests/keychain_runtime.rs | 7 | 4 | partial | three cases build the module for Node in a subprocess to prove the default clock needs no Bun-only sleep; the port's clock is a trait with a std::thread::sleep implementation, so a second runtime cannot exist |
 | runtime-capabilities.test.ts | tests/keychain_runtime.rs | 2 | 1 | partial | the second case writes the capabilities file beside a fake runtime binary; declares_keychain_handoff covers the parsing it exercises and the directory read is a two-line fs::read_to_string |
 
+## Divergences kept
+
+Four safety additions go beyond upstream. Each one closes a way the same code could serve or hide the wrong
+credential, and each is pinned by a test in `tests/keychain_runtime.rs` or `tests/keychain_recovery.rs`:
+
+- **A cached approval is bound to its item.** Upstream keys the cached `approve` answer on `cdat`/`mdat` only, so two
+  items created and modified in the same second are indistinguishable and a read of the second item is served the
+  first item's secret. `consume`, `approve` and `after_own_write` take the item name; a mismatch drops the entry.
+- **A retired copy that survives is reported.** Upstream reports `delete-old` as not applied and says nothing more, so
+  a caller cannot tell "nothing to clean up" from "an old credential is still there". `RecoveryOutcome::uncleared`
+  names each surviving copy, and the session notices it.
+- **`after_own_write` stops waiting on a future stamp.** Upstream loops until the clock passes the written `mdat`,
+  holding the session lock for the whole skew. Once the remaining wait would pass five seconds the entry is dropped
+  and the lock released, so the total wait stays under that ceiling.
+- **`ItemAttributes` is Unix epoch seconds.** A helper reporting CFAbsoluteTime (~9.78e8 s earlier) would make the
+  same-second write defence always true and silently disable it, so the attribute fields say which clock they use and
+  the defence is pinned at real epoch magnitudes as well as at small numbers.
+
 ## What the port covers
 
 - `client.ts`: the wire protocol (`HelperVerb`, `HelperCall`, `HelperReply`), the closed `error`
