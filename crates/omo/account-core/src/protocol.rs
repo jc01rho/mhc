@@ -304,8 +304,13 @@ impl fmt::Debug for Credentials {
             .field("grant", &self.grant)
             .field("signing_private_key", &"<redacted>")
             .field("sealing_private_key", &"<redacted>")
-            // `refreshState` is `z.literal("uncertain")`: a fixed marker, not a secret.
-            .field("refresh_state", &self.refresh_state)
+            // `refreshState` is `z.literal("uncertain")` upstream, but the field is a free
+            // string in this struct, so a value that never passed `validate` (deserialized from a
+            // store or parsed directly) could be anything. Debug must not print it.
+            .field(
+                "refresh_state",
+                &self.refresh_state.as_ref().map(|_| "<redacted>"),
+            )
             .field("credential_generation", &self.credential_generation)
             .field("account_id", &self.account_id)
             .field(
@@ -809,12 +814,32 @@ impl fmt::Debug for ApiRefusal {
 impl std::error::Error for ApiRefusal {}
 
 /// `ServiceRefusal`: a caught service error as plain data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ServiceRefusal {
     pub status: Option<u16>,
     pub code: Option<String>,
     pub detail: Option<serde_json::Value>,
     pub retry_after_seconds: Option<u64>,
+}
+
+impl std::fmt::Debug for ServiceRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Same rule as `WireRefusal`: print only a code mhc recognizes, since the service's
+        // code is arbitrary text and the refusal body is whatever the service sent.
+        let code = self.code.as_deref().map(RefusalCode::parse);
+        f.debug_struct("ServiceRefusal")
+            .field("status", &self.status)
+            .field(
+                "code",
+                &code
+                    .as_ref()
+                    .filter(|c| c.as_str() != "unknown")
+                    .map(RefusalCode::as_str),
+            )
+            .field("detail", &self.detail.as_ref().map(|_| "<redacted>"))
+            .field("retry_after_seconds", &self.retry_after_seconds)
+            .finish()
+    }
 }
 
 pub fn service_refusal(error: &(dyn std::error::Error + 'static)) -> Option<ServiceRefusal> {

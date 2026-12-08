@@ -52,7 +52,7 @@ impl PlatformFacts for FakePlatform {
     fn run(&self, command: &str, args: &[&str]) -> std::io::Result<String> {
         self.spawned
             .lock()
-            .expect("spawned lock")
+            .unwrap_or_else(|e| e.into_inner())
             .push(command.to_string());
         self.runs
             .get(&format!("{command} {}", args.join(" ")))

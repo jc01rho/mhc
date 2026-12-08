@@ -225,9 +225,10 @@ fn the_current_service_device_is_the_one_unrevoked_current_row() {
 
 #[test]
 fn a_list_zod_would_reject_names_no_device_even_beside_a_good_current_row() {
+    // `currentDeviceListSchema` has no `name`, so these rows carry none; the last case below
+    // pins that a `name` does not change the answer either.
     let good = serde_json::json!({
         "id": "a",
-        "name": "fixture",
         "current": true,
         "revokedAt": null,
     });
@@ -235,16 +236,25 @@ fn a_list_zod_would_reject_names_no_device_even_beside_a_good_current_row() {
         current_service_device(&serde_json::json!({"devices": [good.clone()]})).as_deref(),
         Some("a")
     );
+    let named = serde_json::json!({
+        "id": "a",
+        "name": "fixture",
+        "current": true,
+        "revokedAt": null,
+    });
+    assert_eq!(
+        current_service_device(&serde_json::json!({"devices": [named]})).as_deref(),
+        Some("a")
+    );
     let bad_rows = [
         (
             "a row without revokedAt",
-            serde_json::json!({"id": "b", "name": "fixture", "current": false}),
+            serde_json::json!({"id": "b", "current": false}),
         ),
         (
             "a row with an empty id",
             serde_json::json!({
                 "id": "",
-                "name": "fixture",
                 "current": false,
                 "revokedAt": null,
             }),
@@ -253,7 +263,6 @@ fn a_list_zod_would_reject_names_no_device_even_beside_a_good_current_row() {
             "a row with a malformed revokedAt",
             serde_json::json!({
                 "id": "b",
-                "name": "fixture",
                 "current": false,
                 "revokedAt": "yesterday",
             }),
@@ -264,7 +273,7 @@ fn a_list_zod_would_reject_names_no_device_even_beside_a_good_current_row() {
         assert_eq!(current_service_device(&body), None, "{name}");
     }
     let current_without_revoked_at = serde_json::json!({
-        "devices": [{"id": "a", "name": "fixture", "current": true}]
+        "devices": [{"id": "a", "current": true}]
     });
     assert_eq!(current_service_device(&current_without_revoked_at), None);
 }
@@ -317,6 +326,27 @@ fn api_refusal_never_echoes_server_text_and_clamps_retry_delay() {
     assert_eq!(huge.retry_delay(0, 1_000), 60_000);
     let none = ApiRefusal::new("internal", 500, None, None, RefusalContext::default());
     assert_eq!(none.retry_delay(0, 5_000), 5_000);
+}
+
+#[test]
+fn a_service_refusal_keeps_only_a_recognized_code_and_hides_the_body() {
+    let refusal = ServiceRefusal {
+        status: Some(409),
+        code: Some("machine_exists".to_string()),
+        detail: Some(serde_json::json!({"managementToken": "refusal-secret"})),
+        retry_after_seconds: None,
+    };
+    let shown = format!("{refusal:?}");
+    assert!(!shown.contains("refusal-secret"), "{shown}");
+    assert!(shown.contains("machine_exists"), "{shown}");
+    let unknown = ServiceRefusal {
+        status: Some(500),
+        code: Some("refusal-secret".to_string()),
+        detail: None,
+        retry_after_seconds: None,
+    };
+    let shown = format!("{unknown:?}");
+    assert!(!shown.contains("refusal-secret"), "{shown}");
 }
 
 #[test]
@@ -610,6 +640,30 @@ fn a_machine_device_is_valid_only_when_every_named_field_is_nonempty() {
 }
 
 #[test]
+fn parse_reply_runs_the_grant_and_device_token_grant_refinements() {
+    let base = serde_json::json!({
+        "accessToken": "at",
+        "accessTokenExpiresAt": "2026-12-06T00:00:00+00:00",
+        "refreshToken": "rt",
+        "device": {"id": "d1", "name": "box"},
+    });
+    assert!(parse_reply::<Grant>(&base).is_ok());
+    assert!(parse_reply::<DeviceTokenGrant>(&base).is_ok());
+    let mut empty_grant = base.clone();
+    empty_grant["offlineGrant"] = serde_json::json!("");
+    assert!(parse_reply::<Grant>(&empty_grant).is_err());
+    let mut floored = base.clone();
+    floored["writerFloor"] = serde_json::json!(3);
+    assert!(parse_reply::<Grant>(&floored).is_err());
+    let mut empty_device = base.clone();
+    empty_device["device"] = serde_json::json!({"id": "", "name": "box"});
+    assert!(parse_reply::<Grant>(&empty_device).is_err());
+    let mut replaced = base.clone();
+    replaced["replacedDeviceId"] = serde_json::json!("");
+    assert!(parse_reply::<DeviceTokenGrant>(&replaced).is_err());
+}
+
+#[test]
 fn parse_reply_runs_the_limit_and_credentials_refinements() {
     assert!(
         parse_reply::<Limit>(&serde_json::json!({
@@ -724,7 +778,7 @@ fn a_credential_shows_no_secret_through_debug() {
         },
         signing_private_key: "signing-secret".to_string(),
         sealing_private_key: "sealing-secret".to_string(),
-        refresh_state: None,
+        refresh_state: Some("refresh-state-secret".to_string()),
         credential_generation: Some("generation-a".to_string()),
         account_id: Some("account-a".to_string()),
         refresh_attempt: Some(serde_json::json!({"accessToken": "journal-token-secret"})),
@@ -739,6 +793,7 @@ fn a_credential_shows_no_secret_through_debug() {
         "signing-secret",
         "sealing-secret",
         "journal-token-secret",
+        "refresh-state-secret",
     ] {
         assert!(!shown.contains(secret), "shows {secret}: {shown}");
     }
