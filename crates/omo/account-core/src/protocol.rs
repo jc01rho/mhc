@@ -371,9 +371,6 @@ fn matching_code_pattern() -> &'static Regex {
     &RE
 }
 
-/// `deviceCodeSchema`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 /// `deviceCodeSchema`: the codes a device sign-in hands out. `deviceCode` polls the token
 /// endpoint and `userCode`/`matchingCode` are shown to a person, so `Debug` prints neither.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
