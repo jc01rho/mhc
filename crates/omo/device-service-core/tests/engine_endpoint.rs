@@ -45,7 +45,6 @@ fn semver_parsing_and_comparison_match_upstream() {
 mod unix_tests {
     use std::path::{Path, PathBuf};
 
-    use device_service_core::EngineEndpoints;
     use device_service_core::local_api::access::{
         EntryKind, SOCKET_FILE, UNIX_ENDPOINT, ensure_private_dir, posix_secure_file, write_token,
     };
@@ -57,6 +56,7 @@ mod unix_tests {
         ClientInfo, Welcome, error_response, ok_response,
     };
     use device_service_core::local_api::{ConnectOptions, LocalApiError, connect_local_api};
+    use device_service_core::{EngineEndpoints, PrimaryEndpointError, engine_endpoint_of};
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
@@ -218,5 +218,63 @@ mod unix_tests {
         );
         client.close().await;
         let _ = owner.await.expect("owner");
+    }
+
+    #[tokio::test]
+    async fn primary_endpoint_requires_a_named_primary_on_new_services() {
+        for (version, reply, expected) in [
+            (
+                "0.1.11",
+                json!({ "endpoints": [] }),
+                Err(PrimaryEndpointError::NoPrimary {
+                    device: "dev-1".into(),
+                    listed: 0,
+                }),
+            ),
+            (
+                "0.1.11",
+                json!({ "endpoints": ["OTHER"] }),
+                Err(PrimaryEndpointError::NoPrimary {
+                    device: "dev-1".into(),
+                    listed: 1,
+                }),
+            ),
+            (
+                "0.1.10",
+                json!({ "endpoints": [] }),
+                Err(PrimaryEndpointError::NoEndpoints),
+            ),
+            (
+                "0.1.10",
+                json!({ "endpoints": ["ONLY"] }),
+                Ok("ONLY".to_owned()),
+            ),
+            (
+                "0.1.10",
+                json!({ "endpoints": ["A", "B"] }),
+                Err(PrimaryEndpointError::NoPrimary {
+                    device: "dev-1".into(),
+                    listed: 2,
+                }),
+            ),
+            (
+                "0.1.11",
+                json!({ "endpoints": ["OTHER", "PRIMARY"], "primary": "PRIMARY" }),
+                Ok("PRIMARY".to_owned()),
+            ),
+        ] {
+            let (_dir, state_dir, token) = private_state_dir();
+            let owner = fake_owner(&state_dir, token, version, reply);
+            let client =
+                connect_local_api(ConnectOptions::new(&state_dir, ClientInfo::cli("0.0.0")))
+                    .await
+                    .expect("connect");
+            assert_eq!(engine_endpoint_of(&client, "dev-1").await, expected);
+            client.close().await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), owner)
+                .await
+                .expect("owner stopped")
+                .expect("owner task");
+        }
     }
 }

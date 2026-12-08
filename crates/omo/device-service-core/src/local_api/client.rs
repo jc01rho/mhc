@@ -6,6 +6,7 @@
 //! there requests are correlated by id and events go to every subscriber. A message the contract does
 //! not allow fails every pending request and closes the connection.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +26,7 @@ use super::proof::{client_proof, mint_id, mint_nonce, proof_matches, server_proo
 use super::protocol::{ClientInfo, LOCAL_API_VERSION, Welcome, hello_message};
 use super::transport::{BoxedReader, BoxedWriter, LocalTransport, connect_local};
 use super::vocabulary::is_terminal_command_state;
+use crate::release::version::compare_versions;
 
 pub const HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
 pub const REQUEST_TIMEOUT_MS: u64 = 30_000;
@@ -66,6 +68,20 @@ struct Shared {
     ended: AtomicBool,
     oversized: AtomicU64,
     request_timeout: Duration,
+}
+
+struct PendingRequest<'a> {
+    shared: &'a Shared,
+    id: String,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.shared.pending();
+        if pending.waiting.remove(&self.id).is_some() {
+            pending.expired.insert(self.id.clone());
+        }
+    }
 }
 
 fn violation(detail: &str) -> LocalApiError {
@@ -493,6 +509,10 @@ impl LocalApiClient {
         }
         let (settle, settled) = oneshot::channel();
         self.shared.pending().waiting.insert(id.clone(), settle);
+        let _pending = PendingRequest {
+            shared: &self.shared,
+            id: id.clone(),
+        };
         if let Err(error) = self.shared.write(&message).await {
             self.shared.pending().waiting.remove(&id);
             return Err(error);
@@ -514,7 +534,13 @@ impl LocalApiClient {
     }
 
     pub async fn status(&self) -> Result<Value, LocalApiError> {
-        self.request("status.get", json!({})).await
+        let asks_reason = compare_versions(self.service_version(), "0.1.31")? != CmpOrdering::Less;
+        let params = if asks_reason {
+            json!({ "sign_in_reason": true })
+        } else {
+            json!({})
+        };
+        self.request("status.get", params).await
     }
 
     pub async fn devices(&self) -> Result<Vec<Value>, LocalApiError> {
@@ -575,6 +601,32 @@ impl LocalApiClient {
         .map(|_| ())
     }
 
+    pub async fn unregister_endpoint(&self, agent_dir: &Path) -> Result<(), LocalApiError> {
+        self.request(
+            "endpoints.unregister",
+            json!({ "agent_dir": agent_dir.to_string_lossy() }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn registered_endpoints(&self) -> Result<Vec<String>, LocalApiError> {
+        let data = self.request("endpoints.list", json!({})).await?;
+        let entries = data
+            .get("agent_dirs")
+            .and_then(Value::as_array)
+            .ok_or_else(|| violation("endpoints.list answered without agent_dirs"))?;
+        entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| violation("endpoints.list agent directory must be a string"))
+            })
+            .collect()
+    }
+
     pub async fn forget_device(&self) -> Result<(), LocalApiError> {
         self.request("device.forget", json!({})).await.map(|_| ())
     }
@@ -609,7 +661,7 @@ impl LocalApiClient {
             .and_then(Value::as_str)
             .ok_or_else(|| violation("sessions.list answered without a query_id"))?
             .to_owned();
-        let deadline = tokio::time::Instant::now() + self.shared.request_timeout;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
         let mut result = ListingResult::default();
         let mut building: Option<(u64, Vec<Value>)> = None;
         loop {
@@ -739,3 +791,7 @@ impl LocalApiClient {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;

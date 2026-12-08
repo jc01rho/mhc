@@ -1,0 +1,141 @@
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApplicationTopicMessage {
+    pub seq: u64,
+    pub topic: String,
+    pub at_ms: f64,
+    pub principal: Value,
+    pub body: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MalformedInboxLine {
+    pub line: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ApplicationTopicInboxRead {
+    pub messages: Vec<ApplicationTopicMessage>,
+    pub malformed: Vec<MalformedInboxLine>,
+    pub next_offset: u64,
+}
+
+pub fn is_application_topic(topic: &str) -> bool {
+    let mut bytes = topic.bytes();
+    topic.len() <= 64
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+pub fn application_topic_inbox_path(state_dir: &Path, topic: &str) -> PathBuf {
+    state_dir
+        .join("machine")
+        .join("inbox")
+        .join(format!("{topic}.jsonl"))
+}
+
+fn message_of(line: &str) -> Result<ApplicationTopicMessage, &'static str> {
+    let parsed: Value = serde_json::from_str(line).map_err(|_| "not JSON")?;
+    let object = parsed.as_object().ok_or("not an object")?;
+    let seq = object
+        .get("seq")
+        .and_then(|value| {
+            value.as_u64().or_else(|| {
+                let number = value.as_f64()?;
+                if !(1.0..=9_007_199_254_740_991.0).contains(&number) || number.fract() != 0.0 {
+                    return None;
+                }
+                format!("{number:.0}").parse().ok()
+            })
+        })
+        .filter(|seq| (1..=MAX_SAFE_INTEGER).contains(seq))
+        .ok_or("seq is not a positive integer")?;
+    let topic = object
+        .get("topic")
+        .and_then(Value::as_str)
+        .ok_or("topic is not a string")?
+        .to_owned();
+    let at_ms = object
+        .get("atMs")
+        .and_then(Value::as_f64)
+        .ok_or("atMs is not a number")?;
+    let principal = object
+        .get("principal")
+        .ok_or("principal or body is missing")?
+        .clone();
+    let body = object
+        .get("body")
+        .ok_or("principal or body is missing")?
+        .clone();
+    Ok(ApplicationTopicMessage {
+        seq,
+        topic,
+        at_ms,
+        principal,
+        body,
+    })
+}
+
+pub fn read_application_topic_inbox(
+    path: &Path,
+    offset: u64,
+) -> io::Result<ApplicationTopicInboxRead> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ApplicationTopicInboxRead {
+                next_offset: offset,
+                ..ApplicationTopicInboxRead::default()
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
+        return Ok(ApplicationTopicInboxRead {
+            next_offset: offset,
+            ..ApplicationTopicInboxRead::default()
+        });
+    };
+    let mut result = ApplicationTopicInboxRead {
+        next_offset: offset
+            .checked_add(u64::try_from(end + 1).map_err(io::Error::other)?)
+            .ok_or_else(|| io::Error::other("inbox offset overflow"))?,
+        ..ApplicationTopicInboxRead::default()
+    };
+    let text = String::from_utf8_lossy(&bytes[..end]);
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        match message_of(line) {
+            Ok(message) => result.messages.push(message),
+            Err(reason) => result.malformed.push(MalformedInboxLine {
+                line: line.to_owned(),
+                reason: reason.to_owned(),
+            }),
+        }
+    }
+    Ok(result)
+}
+
+pub fn inbox_size(path: &Path) -> io::Result<Option<u64>> {
+    match File::open(path) {
+        Ok(file) => file.metadata().map(|metadata| Some(metadata.len())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
