@@ -29,6 +29,7 @@ pub mod login_session;
 pub mod loopback;
 mod loopback_server;
 pub mod machine_digest;
+pub mod owned_refresh;
 pub mod protocol;
 pub mod protocol_request;
 pub mod protocol_v2;

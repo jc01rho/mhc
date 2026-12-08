@@ -37,6 +37,7 @@ windows-sys = { version = "=0.61.2", features = ["Wdk_System_SystemInformation"]
 winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
 
 [dev-dependencies]
+futures.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 
