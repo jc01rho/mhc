@@ -10,6 +10,7 @@
 
 pub mod account;
 pub mod account_cli;
+pub mod account_devices;
 pub mod account_store;
 pub mod args;
 pub mod command;

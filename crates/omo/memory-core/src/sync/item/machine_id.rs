@@ -1,3 +1,5 @@
+//! Source: packages/memory-core/src/sync/item/machine-id.ts.
+
 use crate::support::sha256::sha256_hex;
 use std::sync::OnceLock;
 pub fn device_fingerprint(machine_id: &str, state_dir: &str) -> String {
@@ -32,7 +34,8 @@ fn platform_machine_id() -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let text = run(std::process::Command::new("reg").args([
+        let reg = windows_reg_command(&std::env::var("SystemRoot").ok()?)?;
+        let text = run(std::process::Command::new(reg).args([
             "query",
             r"HKLM\SOFTWARE\Microsoft\Cryptography",
             "/v",
@@ -42,6 +45,26 @@ fn platform_machine_id() -> Option<String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     None
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_reg_command(system_root: &str) -> Option<std::path::PathBuf> {
+    let root = system_root.trim();
+    let bytes = root.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let unc_absolute = bytes.len() > 2
+        && matches!(bytes[0], b'\\' | b'/')
+        && matches!(bytes[1], b'\\' | b'/')
+        && {
+            let mut parts = root[2..].split(['\\', '/']);
+            parts.next().is_some_and(|part| !part.is_empty())
+                && parts.next().is_some_and(|part| !part.is_empty())
+        };
+    (drive_absolute || unc_absolute)
+        .then(|| std::path::Path::new(root).join("System32").join("reg.exe"))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -139,6 +162,23 @@ fn bounded_output(
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn windows_registry_command_requires_a_fully_qualified_system_root() {
+        for root in [
+            r"C:\Windows",
+            r"\\server\share\Windows",
+            r"\/server/share/Windows",
+        ] {
+            assert_eq!(
+                windows_reg_command(root),
+                Some(std::path::Path::new(root).join("System32").join("reg.exe"))
+            );
+        }
+        for root in ["", ".", r"C:Windows", r"\Windows", r"\\server"] {
+            assert_eq!(windows_reg_command(root), None);
+        }
+    }
 
     #[test]
     fn timeout_kills_and_reaps_a_blocked_child() -> std::io::Result<()> {

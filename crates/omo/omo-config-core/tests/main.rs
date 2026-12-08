@@ -13,11 +13,15 @@ mod models;
 mod models_distribution;
 #[path = "schema.rs"]
 mod schema;
+#[path = "schema_5101.rs"]
+mod schema_5101;
 #[path = "schema_5179.rs"]
 mod schema_5179;
 #[path = "schema_5183.rs"]
 mod schema_5183;
 #[path = "schema_json.rs"]
 mod schema_json;
+#[path = "telemetry_switch.rs"]
+mod telemetry_switch;
 #[path = "writer.rs"]
 mod writer;

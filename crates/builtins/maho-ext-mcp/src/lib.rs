@@ -15,6 +15,7 @@ pub mod connection;
 pub mod connection_types;
 pub mod control_inventory;
 pub mod diagnose;
+pub mod directory_lock;
 pub mod elicitation;
 pub mod env_grants_store;
 pub mod errors;

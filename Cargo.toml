@@ -115,6 +115,7 @@ members = [
     "crates/extensions/maho-ext-herdr-agent-state",
     "crates/extensions/maho-ext-ferryx-agent-state",
     "crates/omo/mcp-stdio-core",
+    "crates/omo/mcp-client-core",
     "crates/omo/account-core",
     "crates/omo/boulder-state",
     "crates/omo/model-core",
@@ -184,6 +185,7 @@ members = [
     "crates/omo/components/maho-omo-bundled-skills",
     "crates/omo/components/maho-omo-skill-commands",
     "crates/omo/components/maho-omo-git-master",
+    "crates/omo/components/maho-omo-github-cli-reminder",
     "crates/omo/components/maho-omo-builtin-mcps",
     "crates/omo/components/maho-omo-browser-bridge",
     "crates/omo/components/maho-omo-desktop-toolkit",
@@ -221,6 +223,7 @@ publish = false
 [workspace.dependencies]
 # Imported omo core crates (todo 2); package names are maho-<dir>, lib names unchanged.
 maho-mcp-stdio-core = { path = "crates/omo/mcp-stdio-core" }
+maho-mcp-client-core = { path = "crates/omo/mcp-client-core" }
 maho-boulder-state = { path = "crates/omo/boulder-state" }
 maho-model-core = { path = "crates/omo/model-core" }
 maho-prompts-core = { path = "crates/omo/prompts-core" }
@@ -259,7 +262,7 @@ pretty_assertions = "=1.4.1"
 regex = "=1.12.3"
 reqwest = { version = "=0.12.28", default-features = false }
 serde = "=1.0.228"
-serde_json = "=1.0.149"
+serde_json = "=1.0.157"
 serde_yaml = "=0.9.34"
 sha2 = "=0.10.9"
 sys-locale = "=0.3.2"

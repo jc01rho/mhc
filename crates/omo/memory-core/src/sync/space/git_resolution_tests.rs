@@ -1,3 +1,5 @@
+//! Source: packages/memory-core/src/sync/space/space.ts.
+
 use super::*;
 use std::{path::Path, process::Command};
 
@@ -107,4 +109,32 @@ fn git_malformed_origin_falls_back_to_persisted_local_binding() {
     assert_eq!(second.binding_key, first.binding_key);
     assert_eq!(second.space_id, first.space_id);
     assert_eq!(second.wrote, SpaceWrites::default());
+}
+
+#[test]
+fn commit_detection_does_not_search_a_parent_repository() {
+    let parent = tempfile::tempdir().expect("parent repository");
+    git(parent.path(), &["init", "-q"]);
+    let nested = parent.path().join("nested");
+    std::fs::create_dir(&nested).expect("nested directory");
+    assert!(!repo_has_commit(parent.path()));
+
+    git(
+        parent.path(),
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    );
+
+    assert!(repo_has_commit(parent.path()));
+    assert!(!repo_has_commit(&nested));
 }

@@ -251,10 +251,29 @@ fn team_subagent_allows_empty_prompt_without_relaxing_category_prompt() {
 }
 
 #[test]
-fn telemetry_support_routes_enabled_setting_to_native_harness() {
+fn telemetry_support_routes_enabled_setting_to_supported_harnesses() {
     let supported = TELEMETRY_HARNESS_SUPPORT
         .iter()
         .find(|(path, _)| *path == "telemetry.enabled")
         .map(|(_, harnesses)| *harnesses);
-    assert_eq!(supported, Some(["native"].as_slice()));
+    assert_eq!(supported, Some(["native", "opencode", "codex"].as_slice()));
+}
+
+#[test]
+fn every_supported_harness_layer_keeps_the_telemetry_enabled_switch() {
+    // The support table only lists names; this proves each named layer actually accepts and
+    // preserves `telemetry.enabled = false` instead of silently dropping it.
+    for harness in ["[native]", "[opencode]", "[codex]"] {
+        let layer = omo_config_layer_schema();
+        let parsed = safe_parse(
+            &layer,
+            &json!({ (harness): { "telemetry": { "enabled": false } } }),
+        )
+        .unwrap_or_else(|issues| panic!("{harness} must accept telemetry.enabled: {issues:?}"));
+        assert_eq!(
+            parsed[harness]["telemetry"]["enabled"],
+            json!(false),
+            "{harness} must keep the root telemetry switch"
+        );
+    }
 }

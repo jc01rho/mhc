@@ -98,49 +98,6 @@ pub fn revision(metadata: &fs::Metadata) -> String {
         format!("{:?}:{}", metadata.created(), metadata.len())
     }
 }
-/// Identity of the lock directory itself. Windows metadata exposes no file id on stable Rust, and a
-/// replacement directory created right after a rename can share the creation time and zero length
-/// of the one it replaced, so the volume serial and file index are read from an opened handle.
-#[cfg(unix)]
-fn lock_revision(path: &Path) -> std::io::Result<String> {
-    fs::metadata(path).map(|metadata| revision(&metadata))
-}
-#[cfg(windows)]
-fn open_lock_directory(path: &Path) -> std::io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
-    };
-    OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-}
-#[cfg(not(windows))]
-fn open_lock_directory(path: &Path) -> std::io::Result<File> {
-    File::open(path)
-}
-#[cfg(windows)]
-fn lock_revision(path: &Path) -> std::io::Result<String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let file = open_lock_directory(path)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    #[allow(unsafe_code)]
-    // SAFETY: the handle is owned by `file`, which outlives the call; `info` is a valid out pointer.
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(format!(
-        "{}:{}:{}",
-        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
-    ))
-}
 fn state(path: &Path) -> StoreState {
     let result = (|| {
         let mut file = File::open(path).ok()?;
@@ -182,108 +139,13 @@ pub fn declaration_digest(identity: &Value) -> String {
         Sha256::digest(canonical(identity).to_string().as_bytes())
     )
 }
-fn acquire_lock(path: &Path) -> super::Result<GrantsLock> {
-    let lock_path = path.with_extension("json.lock");
-    for attempt in 0..=100 {
-        match fs::create_dir(&lock_path) {
-            Ok(()) => {
-                let inode = lock_revision(&lock_path).map_err(|e| e.to_string())?;
-                let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let thread_path = lock_path.clone();
-                let expected = inode.clone();
-                let compromised = lost.clone();
-                let stopped = closed.clone();
-                let heartbeat = std::thread::spawn(move || {
-                    while !stopped.load(std::sync::atomic::Ordering::Acquire) {
-                        std::thread::park_timeout(std::time::Duration::from_secs(10));
-                        if stopped.load(std::sync::atomic::Ordering::Acquire) {
-                            break;
-                        }
-                        let result = (|| -> std::io::Result<()> {
-                            if lock_revision(&thread_path)? != expected {
-                                return Err(std::io::Error::other("MCP grants lock reclaimed"));
-                            }
-                            let file = open_lock_directory(&thread_path)?;
-                            file.set_times(
-                                fs::FileTimes::new().set_modified(std::time::SystemTime::now()),
-                            )
-                        })();
-                        if result.is_err() {
-                            compromised.store(true, std::sync::atomic::Ordering::Release);
-                            break;
-                        }
-                    }
-                });
-                return Ok(GrantsLock {
-                    path: lock_path,
-                    inode,
-                    lost,
-                    closed,
-                    heartbeat: Some(heartbeat),
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if fs::metadata(&lock_path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|elapsed| elapsed > std::time::Duration::from_secs(30))
-                {
-                    match fs::remove_dir(&lock_path) {
-                        Ok(()) => continue,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(error) => return Err(error.to_string()),
-                    }
-                }
-                if attempt == 100 {
-                    return Err("MCP grants lock retries exhausted".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(
-                    (20.0 * 1.2f64.powi(attempt)).min(200.0) as u64,
-                ));
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Err("MCP grants lock retries exhausted".into())
-}
-struct GrantsLock {
-    path: PathBuf,
-    inode: String,
-    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    heartbeat: Option<std::thread::JoinHandle<()>>,
-}
-impl GrantsLock {
-    fn ensure_owned(&self) -> super::Result<()> {
-        if self.lost.load(std::sync::atomic::Ordering::Acquire)
-            || lock_revision(&self.path)
-                .map(|revision| revision != self.inode)
-                .unwrap_or(true)
-        {
-            self.lost.store(true, std::sync::atomic::Ordering::Release);
-            return Err("ELOCKLOST: MCP grants lock was lost before the write committed; the write was skipped.".into());
-        }
-        Ok(())
-    }
-}
-impl Drop for GrantsLock {
-    fn drop(&mut self) {
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
-        if let Some(thread) = self.heartbeat.take() {
-            thread.thread().unpark();
-            if thread.join().is_err() {
-                eprintln!("MCP grants lock heartbeat failed");
-            }
-        }
-        if self.ensure_owned().is_ok()
-            && let Err(error) = fs::remove_dir(&self.path)
-        {
-            eprintln!("MCP grants lock release: {error}");
-        }
-    }
+fn acquire_lock(path: &Path) -> super::Result<maho_ext_mcp::directory_lock::DirectoryLock> {
+    // The proper-lockfile directory lock senpi's store (maho_ext_mcp::env_grants_store) takes too.
+    maho_ext_mcp::directory_lock::DirectoryLock::acquire(
+        &path.with_extension("json.lock"),
+        &maho_ext_mcp::directory_lock::DirectoryLockOptions::GRANTS,
+    )
+    .map_err(|error| error.to_string())
 }
 fn replace_with_retry(
     windows: bool,
@@ -346,7 +208,11 @@ fn update(
         drop(file);
         replace_with_retry(
             cfg!(windows),
-            || lock.ensure_owned(),
+            || {
+                lock.ensure_owned().map_err(|error| {
+                    format!("ELOCKLOST: MCP grants lock was lost before the write committed; the write was skipped. {error}")
+                })
+            },
             || fs::rename(&temporary, path),
             std::thread::sleep,
         )?;
@@ -609,6 +475,83 @@ mod lock_tests {
         );
         assert!(read(&path).grants.is_empty());
         assert_eq!(fs::read_dir(root.path()).expect("directory").count(), 1);
+    }
+    #[test]
+    fn grants_writers_share_senpis_directory_lock_and_clear_legacy_file_locks() {
+        let root = tempfile::tempdir().expect("root");
+        let path = resolve_grants_store_path(Some(root.path()));
+        let lock_path = path.with_extension("json.lock");
+        fs::create_dir_all(root.path()).expect("config dir");
+        // An older mhc left its OS file lock behind; nobody holds it any more.
+        fs::write(&lock_path, b"").expect("legacy file lock");
+        let label = GrantLabel {
+            project: "project".into(),
+            skill: "skill".into(),
+            server: "server".into(),
+        };
+        add_grant(&path, &"a".repeat(64), label, &["OURS".into()]).expect("omo write");
+        assert!(!lock_path.exists());
+        let no_wait = maho_ext_mcp::directory_lock::DirectoryLockOptions {
+            retries: 0,
+            ..maho_ext_mcp::directory_lock::DirectoryLockOptions::GRANTS
+        };
+        update(&path, |_| {
+            assert!(
+                maho_ext_mcp::directory_lock::DirectoryLock::acquire(&lock_path, &no_wait).is_err(),
+                "senpi's store must be excluded while omo writes"
+            );
+        })
+        .expect("serialized write");
+        maho_ext_mcp::env_grants_store::add_grant(
+            &path,
+            &"b".repeat(64),
+            maho_ext_mcp::env_grants_store::GrantLabel {
+                project: "project".into(),
+                skill: "skill".into(),
+                server: "server".into(),
+            },
+            &["THEIRS".into()],
+        )
+        .expect("senpi write");
+        let grants = read(&path).grants;
+        assert_eq!(grants[&"a".repeat(64)].names, ["OURS"]);
+        assert_eq!(grants[&"b".repeat(64)].names, ["THEIRS"]);
+        assert!(!lock_path.exists());
+    }
+    #[test]
+    fn an_omo_write_waits_for_senpis_lock_and_then_commits() {
+        let root = tempfile::tempdir().expect("root");
+        let path = resolve_grants_store_path(Some(root.path()));
+        fs::create_dir_all(root.path()).expect("config dir");
+        let held = maho_ext_mcp::directory_lock::DirectoryLock::acquire(
+            &path.with_extension("json.lock"),
+            &maho_ext_mcp::directory_lock::DirectoryLockOptions::GRANTS,
+        )
+        .expect("senpi store holds the lock");
+        let (started, waiting) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                started.send(()).expect("started");
+                add_grant(
+                    &path,
+                    &"c".repeat(64),
+                    GrantLabel {
+                        project: "project".into(),
+                        skill: "skill".into(),
+                        server: "server".into(),
+                    },
+                    &["WAITED".into()],
+                )
+            }
+        });
+        waiting.recv().expect("writer running");
+        drop(held);
+        writer
+            .join()
+            .expect("writer")
+            .expect("committed after release");
+        assert_eq!(read(&path).grants[&"c".repeat(64)].names, ["WAITED"]);
     }
     #[test]
     fn compromised_lock_never_replaces_previous_snapshot() {

@@ -15,7 +15,9 @@ pub mod shell_words;
 pub mod signatures;
 pub mod verdict;
 
-pub use cell_commands::{CellCheckKind, CellInvokedKinds, cell_invoked_kinds};
+pub use cell_commands::{
+    CellCheckKind, CellCommandLines, CellInvokedKinds, cell_command_lines, cell_invoked_kinds,
+};
 pub use classify::{
     Claim, ClaimKind, ClaimStrength, classify_claims, join_soft_newlines, mask_quoted_prose,
     split_sentences,

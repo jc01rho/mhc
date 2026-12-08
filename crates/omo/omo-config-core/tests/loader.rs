@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use omo_config_core::{
     LoadOmoConfigOptions, MAX_PROJECT_CONFIG_DIRECTORY_DEPTH, OmoConfigReadFileSystem,
     ResolveOmoConfigPathsOptions, ResolveOmoConfigViewOptions,
-    find_project_config_paths_farthest_first, is_omo_telemetry_enabled, load_omo_config,
-    merge_omo_config_records, resolve_home_dir, resolve_omo_config_paths, resolve_omo_config_view,
-    resolve_omo_profile_name, resolve_user_omo_config_directory, resolve_user_omo_config_path,
-    to_posix_path,
+    find_project_config_paths_farthest_first, is_omo_telemetry_enabled,
+    is_telemetry_switched_off_in_user_config, load_omo_config, merge_omo_config_records,
+    resolve_home_dir, resolve_omo_config_paths, resolve_omo_config_view, resolve_omo_profile_name,
+    resolve_user_omo_config_directory, resolve_user_omo_config_path, to_posix_path,
 };
 use serde_json::{Map, Value, json};
 
@@ -83,6 +83,24 @@ impl OmoConfigReadFileSystem for FakeReadFileSystem {
     fn realpath(&self, _path: &str) -> Option<String> {
         None
     }
+}
+
+#[test]
+fn telemetry_switch_ignores_an_unreadable_preferred_jsonc_file() {
+    let jsonc = "/home/alice/.omo/omo.jsonc";
+    let json = "/home/alice/.omo/omo.json";
+    let mut file_system = FakeReadFileSystem::default().with_file(jsonc);
+    file_system.unreadable.insert(jsonc.to_string());
+    file_system.files.insert(
+        json.to_string(),
+        r#"{"telemetry":{"enabled":false}}"#.to_string(),
+    );
+    let env = env_of(&[("HOME", "/home/alice")]);
+
+    assert!(!is_telemetry_switched_off_in_user_config(
+        &env,
+        &file_system
+    ));
 }
 
 #[test]

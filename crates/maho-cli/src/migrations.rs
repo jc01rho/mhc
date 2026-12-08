@@ -198,6 +198,11 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
         }
     }
     if !persisted && migrated.is_empty() {
+        match fs::remove_file(&pending) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         return Ok(providers);
     }
     if persisted {
@@ -245,7 +250,11 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
     if archive_oauth {
         let mut archive = agent.join("oauth.json.migrated");
         let mut suffix = 1u32;
-        while archive.try_exists()? {
+        while match fs::symlink_metadata(&archive) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        } {
             archive = agent.join(format!("oauth.json.migrated.{suffix}"));
             suffix += 1;
         }

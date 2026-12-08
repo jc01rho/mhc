@@ -4,7 +4,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -108,15 +107,12 @@ fn update(
 ) -> std::io::Result<GrantSnapshot> {
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(directory)?;
-    // OS-owned exclusive lock is released on process death and cannot be reclaimed while held.
-    let lock_path = path.with_extension("json.lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
-    lock.lock()?;
+    // The same directory lock omo and senpi take on this file (proper-lockfile), so every writer
+    // of the shared grants file is serialized.
+    let lock = crate::directory_lock::DirectoryLock::acquire(
+        &path.with_extension("json.lock"),
+        &crate::directory_lock::DirectoryLockOptions::GRANTS,
+    )?;
     let mut next = read(path);
     next.generation = next
         .generation
@@ -135,10 +131,11 @@ fn update(
     serde_json::to_writer(&mut temporary, &next)?;
     temporary.write_all(b"\n")?;
     temporary.as_file().sync_all()?;
+    lock.ensure_owned()?;
     temporary.persist(path).map_err(|error| error.error)?;
     #[cfg(unix)]
     std::fs::File::open(directory)?.sync_all()?;
-    lock.unlock()?;
+    drop(lock);
     Ok(next)
 }
 pub fn add_grant(

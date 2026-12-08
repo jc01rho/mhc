@@ -11,18 +11,26 @@ pub mod browser;
 pub mod calls;
 pub mod credential_lock;
 pub mod credential_owner;
+pub mod device_flow;
 pub mod device_invite;
 pub mod device_invite_refusal;
+pub mod device_keys;
 pub mod device_name;
+pub mod keychain_helper;
+pub mod linux_store_route;
 pub mod listed_device;
 pub mod live_device;
+pub mod login_session;
 pub mod machine_digest;
 pub mod protocol;
+pub mod protocol_request;
 pub mod protocol_v2;
 pub mod recovery_clock;
 pub mod refresh_attempt;
 pub mod replace_device;
+pub mod secret_service_lock;
 pub mod signed_out_marker;
+pub mod state_file_store;
 pub mod terminal_text;
 
 pub use accounts_gate::{
@@ -39,4 +47,5 @@ pub use protocol::{
     ServiceRefusal, SignInError, Token, WireRefusal, current_service_device, json_request,
     refusal_guidance, refusal_message, service_origin, service_refusal,
 };
+pub use protocol_request::{ApiRequest, InvalidApiResponse, request_api, resource_of};
 pub use terminal_text::terminal_text;

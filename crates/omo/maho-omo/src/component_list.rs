@@ -384,6 +384,21 @@ pub fn omo_components(
         ),
     ));
     components.push(component(
+        "github-cli-reminder",
+        maho_omo_github_cli_reminder::GithubCliReminderComponent::new(
+            maho_omo_github_cli_reminder::GithubCliReminderComponentOptions {
+                load_enabled: None,
+                env: Some(
+                    options
+                        .env
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                ),
+            },
+        ),
+    ));
+    components.push(component(
         "fallback-architect",
         maho_omo_fallback_architect::FallbackArchitectComponent::default(),
     ));
@@ -537,6 +552,7 @@ pub fn omo_component_names() -> Vec<&'static str> {
         "question-gates",
         "claim-receipt",
         "git-master",
+        "github-cli-reminder",
         "fallback-architect",
         "comment-checker",
         "ast-grep",

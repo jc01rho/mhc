@@ -340,6 +340,21 @@ struct ActiveRun {
     suppress_queued_message_drain: bool,
 }
 
+struct RunGuard<'a> {
+    agent: &'a Agent,
+    controller: &'a AbortController,
+    finished: bool,
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.controller.abort(None);
+        }
+        self.agent.finish_run();
+    }
+}
+
 struct Listeners {
     next_id: u64,
     entries: Vec<(u64, AgentListener)>,
@@ -838,7 +853,7 @@ impl Agent {
                     initial_request_stream_start_timeout_ms: options.stream_start_timeout_ms,
                 },
             )
-            .await;
+            .await?;
             return Ok(());
         }
 
@@ -851,7 +866,7 @@ impl Agent {
                     initial_request_stream_start_timeout_ms: options.stream_start_timeout_ms,
                 },
             )
-            .await;
+            .await?;
             return Ok(());
         }
 
@@ -884,7 +899,7 @@ impl Agent {
                         initial_request_stream_start_timeout_ms: options.stream_start_timeout_ms,
                     },
                 )
-                .await;
+                .await?;
                 return Ok(());
             }
 
@@ -897,15 +912,14 @@ impl Agent {
                         initial_request_stream_start_timeout_ms: options.stream_start_timeout_ms,
                     },
                 )
-                .await;
+                .await?;
                 return Ok(());
             }
 
             return Err(AgentContinueError::AssistantTail);
         }
 
-        crate::heap_future::heap_future(|| self.run_continuation(options)).await;
-        Ok(())
+        crate::heap_future::heap_future(|| self.run_continuation(options)).await
     }
 
     /// Explicit extension boundary continuation, including an assistant-only transcript tail.
@@ -927,8 +941,7 @@ impl Agent {
             ))
             .await;
         })
-        .await;
-        Ok(())
+        .await
     }
 
     fn normalize_prompt_input(&self, input: AgentPromptInput) -> Vec<AgentMessage> {
@@ -971,14 +984,19 @@ impl Agent {
                 .await;
             }
         })
-        .await;
+        .await
+        .unwrap_or_else(|_| panic!("Agent is already processing."));
     }
 
-    async fn run_queued_messages(&self, queue: PendingQueue, options: PromptRunOptions) {
+    async fn run_queued_messages(
+        &self,
+        queue: PendingQueue,
+        options: PromptRunOptions,
+    ) -> Result<(), AgentContinueError> {
         self.run_with_lifecycle(|signal| async move {
             Box::pin(self.run_claimed_queue(queue, options, signal)).await;
         })
-        .await;
+        .await
     }
 
     async fn run_claimed_queue(
@@ -1017,7 +1035,10 @@ impl Agent {
         .await;
     }
 
-    async fn run_continuation(&self, options: AgentContinuationOptions) {
+    async fn run_continuation(
+        &self,
+        options: AgentContinuationOptions,
+    ) -> Result<(), AgentContinueError> {
         self.run_with_lifecycle(|signal| async move {
             let context = self.create_context_snapshot();
             let config = self.create_loop_config(PromptRunOptions {
@@ -1036,7 +1057,7 @@ impl Agent {
             })
             .await;
         })
-        .await;
+        .await
     }
 
     fn create_context_snapshot(&self) -> AgentContext {
@@ -1305,22 +1326,29 @@ impl Agent {
         lock(&self.inner.settings).queued_input_port = port;
     }
 
-    async fn run_with_lifecycle<F, Fut>(&self, executor: F)
+    async fn run_with_lifecycle<F, Fut>(&self, executor: F) -> Result<(), AgentContinueError>
     where
         F: FnOnce(Option<AbortSignal>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        if lock(&self.inner.active_run).is_some() {
-            panic!("Agent is already processing.");
-        }
-
         let abort_controller = AbortController::new();
-        let (completion, _receiver) = tokio::sync::watch::channel(false);
-        *lock(&self.inner.active_run) = Some(ActiveRun {
-            completion,
-            abort_controller: abort_controller.clone(),
-            suppress_queued_message_drain: false,
-        });
+        {
+            let mut slot = lock(&self.inner.active_run);
+            if slot.is_some() {
+                return Err(AgentContinueError::AlreadyProcessing);
+            }
+            let (completion, _) = tokio::sync::watch::channel(false);
+            *slot = Some(ActiveRun {
+                completion,
+                abort_controller: abort_controller.clone(),
+                suppress_queued_message_drain: false,
+            });
+        }
+        let mut guard = RunGuard {
+            agent: self,
+            controller: &abort_controller,
+            finished: false,
+        };
 
         {
             let mut state = lock(&self.inner.state);
@@ -1372,7 +1400,8 @@ impl Agent {
             .follow_ups_parked
             .store(follow_ups_parked, Ordering::SeqCst);
 
-        self.finish_run();
+        guard.finished = true;
+        Ok(())
     }
 
     fn can_drain_queued_messages_after_run(&self) -> bool {

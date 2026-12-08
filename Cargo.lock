@@ -3414,16 +3414,25 @@ dependencies = [
 name = "maho-account-core"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "chrono",
  "dirs",
+ "futures",
  "getrandom 0.4.2",
+ "libc",
+ "maho-service-endpoints",
+ "maho-team-core",
  "regex",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "url",
+ "windows-sys 0.61.2",
+ "winsafe",
 ]
 
 [[package]]
@@ -5274,6 +5283,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "maho-mcp-client-core"
+version = "0.0.0"
+dependencies = [
+ "claude-code-compat-core",
+ "futures",
+ "libc",
+ "maho-ext-api",
+ "maho-ext-mcp",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "maho-mcp-stdio-core"
 version = "0.0.0"
 dependencies = [
@@ -5373,6 +5402,7 @@ dependencies = [
  "maho-ai",
  "maho-ext-api",
  "maho-ext-mcp",
+ "maho-mcp-client-core",
  "maho-memory-core",
  "maho-omo-ast-grep",
  "maho-omo-browser-bridge",
@@ -5390,6 +5420,7 @@ dependencies = [
  "maho-omo-feedback",
  "maho-omo-gateway",
  "maho-omo-git-master",
+ "maho-omo-github-cli-reminder",
  "maho-omo-idle-injection",
  "maho-omo-init-deep-advisor",
  "maho-omo-js-kernel-guard",
@@ -5838,6 +5869,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "maho-omo-github-cli-reminder"
+version = "0.0.0"
+dependencies = [
+ "fancy-regex",
+ "maho-ext-api",
+ "maho-omo-claim-receipt",
+ "maho-omo-config-core",
+ "maho-omo-config-resolution",
+ "regex",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "maho-omo-idle-injection"
 version = "0.0.0"
 dependencies = [
@@ -6002,6 +6048,7 @@ dependencies = [
  "maho-service-endpoints",
  "maho-thread-address-core",
  "mhc-relayd",
+ "reqwest 0.12.28",
  "serde_json",
  "tempfile",
  "tokio",
@@ -9195,10 +9242,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap",
  "itoa",
  "memchr",
