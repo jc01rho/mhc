@@ -267,6 +267,14 @@ struct FakeKeyring {
     relation: KeyringRelation,
     writes: std::cell::RefCell<Vec<SignIn>>,
     cleared: std::cell::Cell<bool>,
+    /// A keyring that fails to answer, as an OS store does when its own call errors.
+    faults: std::cell::Cell<KeyringFaults>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct KeyringFaults {
+    probe: bool,
+    relation: bool,
 }
 
 impl FakeKeyring {
@@ -277,7 +285,13 @@ impl FakeKeyring {
             relation,
             writes: std::cell::RefCell::new(Vec::new()),
             cleared: std::cell::Cell::new(false),
+            faults: std::cell::Cell::new(KeyringFaults::default()),
         }
+    }
+
+    fn failing(self, faults: KeyringFaults) -> Self {
+        self.faults.set(faults);
+        self
     }
 }
 
@@ -305,10 +319,16 @@ impl LinuxKeyring for FakeKeyring {
     }
 
     fn probe(&self) -> Result<SecretServiceLockState, String> {
+        if self.faults.get().probe {
+            return Err("the Secret Service did not answer".to_string());
+        }
         Ok(self.state)
     }
 
     fn relation(&self, _text: &str) -> Result<KeyringRelation, String> {
+        if self.faults.get().relation {
+            return Err("the keyring item could not be read".to_string());
+        }
         assert_ne!(self.state, SecretServiceLockState::Locked);
         Ok(self.relation)
     }
@@ -490,6 +510,96 @@ fn a_sign_out_keeps_another_sign_ins_file_and_takes_the_keyring_item() {
         "the file holds a sign-in this context does not own"
     );
     assert!(route.keyring().cleared.get(), "the keyring item goes");
+}
+
+#[test]
+fn a_probe_that_fails_keeps_an_existing_file_readable() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let file = store(home.path(), "default.json", codec());
+    file.write(&sign_in("from file", 4)).expect("file write");
+    let mut route = LinuxStoreRoute::new(
+        FakeKeyring::new(SecretServiceLockState::Unlocked, KeyringRelation::Empty).failing(
+            KeyringFaults {
+                probe: true,
+                relation: false,
+            },
+        ),
+        store(home.path(), "default.json", codec()),
+    );
+    // A keyring that cannot answer must not take the file's sign-in away: the file is what signs in.
+    assert_eq!(
+        route.read(&mut no_notice()).expect("read").as_ref(),
+        Some(&sign_in("from file", 4))
+    );
+    assert_eq!(route.storage(), CredentialStorage::File);
+    assert!(route.keyring().writes.borrow().is_empty());
+}
+
+#[test]
+fn a_failed_migration_keeps_the_file_readable() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let file = store(home.path(), "default.json", codec());
+    file.write(&sign_in("from file", 4)).expect("file write");
+    let mut route = LinuxStoreRoute::new(
+        FakeKeyring::new(SecretServiceLockState::Unlocked, KeyringRelation::Empty).failing(
+            KeyringFaults {
+                probe: false,
+                relation: true,
+            },
+        ),
+        store(home.path(), "default.json", codec()),
+    );
+    // The move could not be judged, so the file stays and remains this context's sign-in.
+    assert_eq!(
+        route.read(&mut no_notice()).expect("read").as_ref(),
+        Some(&sign_in("from file", 4))
+    );
+    assert_eq!(route.storage(), CredentialStorage::File);
+    assert!(file.present(), "the file is left as it is");
+    assert!(route.keyring().writes.borrow().is_empty());
+}
+
+#[test]
+fn a_sign_out_is_not_blocked_by_a_keyring_that_cannot_answer_the_relation() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let file = store(home.path(), "default.json", codec());
+    file.write(&sign_in("from file", 4)).expect("file write");
+    let mut route = LinuxStoreRoute::new(
+        FakeKeyring::new(SecretServiceLockState::Unlocked, KeyringRelation::Empty).failing(
+            KeyringFaults {
+                probe: false,
+                relation: true,
+            },
+        ),
+        store(home.path(), "default.json", codec()),
+    );
+    route
+        .clear()
+        .expect("a sign-out that cannot compare still signs out");
+    assert!(route.keyring().cleared.get(), "the keyring item goes");
+    assert!(
+        file.present(),
+        "a file the keyring could not be compared with is left alone"
+    );
+}
+
+#[test]
+fn a_sign_out_is_not_blocked_by_a_file_that_refuses_to_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().expect("tempdir");
+    let file = store(home.path(), "default.json", codec());
+    file.write(&sign_in("from file", 4)).expect("file write");
+    let path = state_file_directory(&home.path().to_string_lossy()).join("default.json");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let mut route = route(
+        home.path(),
+        FakeKeyring::new(SecretServiceLockState::Unlocked, KeyringRelation::Other),
+    );
+    route
+        .clear()
+        .expect("a sign-out is never held back by the file");
+    assert!(route.keyring().cleared.get(), "the keyring item still goes");
+    assert!(path.exists(), "a refused file is not deleted by a sign-out");
 }
 
 #[test]

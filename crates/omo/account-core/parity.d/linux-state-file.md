@@ -51,6 +51,12 @@ a contract.
   Concurrent updates are not serialized and may overwrite each other.
 - When a locked keyring coexists with an existing state file, the file stays in use rather than touching
   the keyring and potentially triggering an unlock prompt.
+- A keyring call that fails can no longer end a read or a sign-out. Upstream's probe only ever answers a
+  state, and its route throws where the OS store throws; here a probe that fails is read as `Unknown`
+  (so an existing file stays in use), a migration that fails leaves the file as the sign-in, and a
+  sign-out whose keyring comparison or file read fails still removes the item and leaves that file
+  alone. A failed keyring call then costs the keyring side of the answer, never the person's sign-in.
+  Tested in `tests/linux_state_file.rs` with a keyring that fails on demand (#226 review).
 - Upstream's `SealedStore<T>` interface (`prepare`, `underLock`, `migrationPending`, `storage`) belongs
   to `keystore.ts`, which composes the OS store, the keychain helper and this file route. That file is
   open scope below; `linux_store_route::LinuxKeyring` is the seam it binds to.

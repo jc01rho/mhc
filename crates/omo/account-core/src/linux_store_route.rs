@@ -80,8 +80,17 @@ impl<K: LinuxKeyring> LinuxStoreRoute<K> {
         &self.keyring
     }
 
+    /// The probe's answer. Upstream's probe only ever answers a state, so a keyring that throws here is
+    /// read as `Unknown`: a keyring that could not be asked must never take a readable state file away
+    /// (#226 review).
+    fn answer(&self) -> SecretServiceLockState {
+        self.keyring
+            .probe()
+            .unwrap_or(SecretServiceLockState::Unknown)
+    }
+
     fn choose(&mut self, notice: &mut dyn FnMut(&str)) -> Result<CredentialStorage, String> {
-        let answer = self.keyring.probe()?;
+        let answer = self.answer();
         if answer == SecretServiceLockState::Absent {
             return Ok(CredentialStorage::File);
         }
@@ -92,7 +101,11 @@ impl<K: LinuxKeyring> LinuxStoreRoute<K> {
             ) {
                 return Ok(CredentialStorage::File);
             }
-            self.migrate(notice)?;
+            // A migration that failed leaves the file as it was, and the file is still this context's
+            // sign-in: the operation goes on from it rather than ending in an error (#226 review).
+            if self.migrate(notice).is_err() {
+                return Ok(CredentialStorage::File);
+            }
             return Ok(CredentialStorage::Keyring);
         }
         if answer == SecretServiceLockState::Unknown && !self.libsecret_noticed {
@@ -174,7 +187,7 @@ impl<K: LinuxKeyring> LinuxStoreRoute<K> {
     /// keyring is empty or holds that same sign-in; another sign-in in the file is not this context's to
     /// remove.
     pub fn clear(&mut self) -> Result<(), String> {
-        let answer = self.keyring.probe()?;
+        let answer = self.answer();
         let present = self.file.present();
         self.storage = if answer == SecretServiceLockState::Absent
             || (matches!(
@@ -192,12 +205,20 @@ impl<K: LinuxKeyring> LinuxStoreRoute<K> {
         if present {
             match self.file.text() {
                 Ok(Some(text)) => {
-                    if self.keyring.relation(&text)? != KeyringRelation::Other {
+                    // A keyring that cannot answer holds no proof this file is a copy of its item, so the
+                    // file is left as it is; that never blocks the sign-out (#226 review).
+                    let relation = self
+                        .keyring
+                        .relation(&text)
+                        .unwrap_or(KeyringRelation::Other);
+                    if relation != KeyringRelation::Other {
                         self.file.clear().map_err(|error| error.to_string())?;
                     }
                 }
                 Ok(None) => {}
-                Err(error) => return Err(error.to_string()),
+                // A file that refuses to be read is not this context's to delete either: it stays, and
+                // the sign-out goes on to the keyring item (#226 review).
+                Err(_) => {}
             }
         }
         self.keyring.clear()
