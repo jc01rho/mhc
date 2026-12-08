@@ -16,6 +16,7 @@ pub mod engine_endpoint;
 pub mod hand_device_keys;
 pub mod listing_rows;
 pub mod local_api;
+pub mod owner_only;
 pub mod release;
 pub mod state_dir;
 
