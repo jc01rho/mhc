@@ -98,13 +98,43 @@ pub enum CatalogFetchResult {
 }
 
 /// OpenAI already exposes the canonical catalog id.
+///
+/// CPA publishes one alias per upstream account and numbers the extra copies (`3/higher-coding`
+/// beside `higher-coding`). The number is the proxy's account index, not part of the model name,
+/// so it is dropped where the catalog enters and the copies collapse onto the plain alias
+/// (owner, 2026-12-08: "들어오는곳을 고쳐").
 pub fn normalize_openai_id(id: &str) -> String {
-    id.to_owned()
+    strip_account_alias_prefix(id).unwrap_or(id).to_owned()
+}
+
+/// `3/higher-coding` -> `higher-coding`; `None` when the id carries no account-number prefix.
+///
+/// A non-numeric prefix is part of the name (`aion-labs/aion-2.0`) and is left alone.
+fn strip_account_alias_prefix(id: &str) -> Option<&str> {
+    let (prefix, base) = id.split_once('/')?;
+    (!prefix.is_empty()
+        && !base.is_empty()
+        && prefix.chars().all(|character| character.is_ascii_digit()))
+    .then_some(base)
+}
+
+/// The larger of two reported limits.
+///
+/// Two entries under one alias describe the same selector served by different accounts, so the
+/// alias holds as much as the widest of them; taking the second report as-is would have narrowed
+/// an alias the server runs at 1M back to the capacity of whichever account was listed last.
+fn wider_limit(current: Option<u64>, other: Option<u64>) -> Option<u64> {
+    match (current, other) {
+        (Some(current), Some(other)) => Some(current.max(other)),
+        (Some(current), None) => Some(current),
+        (None, other) => other,
+    }
 }
 
 /// Normalize a model name from Gemini's `models/<id>` list representation.
 pub fn normalize_gemini_id(id: &str) -> String {
-    id.strip_prefix("models/").unwrap_or(id).to_owned()
+    let id = id.strip_prefix("models/").unwrap_or(id);
+    strip_account_alias_prefix(id).unwrap_or(id).to_owned()
 }
 
 /// Undo CPA's Anthropic-list id corruption. Unmangled ids are returned unchanged, because CPA may
@@ -142,18 +172,24 @@ pub fn merge_catalogs(
             continue;
         };
         let id = normalize_openai_id(&raw_id);
-        if index.contains_key(&id) {
-            continue;
-        }
-        let mut model = CatalogModel::new(id.clone());
-        model.owned_by = string_at(record, "owned_by");
-        index.insert(id.clone(), models.len());
-        models.push(model);
+        // A numbered copy of an alias collapses onto the plain alias instead of being skipped, so
+        // the surviving row still carries the widest limits any account reported.
+        let position = match index.get(&id).copied() {
+            Some(position) => position,
+            None => {
+                let mut model = CatalogModel::new(id.clone());
+                model.owned_by = string_at(record, "owned_by");
+                index.insert(id.clone(), models.len());
+                models.push(model);
+                models.len() - 1
+            }
+        };
 
-        let position = models.len() - 1;
-        models[position].context_length =
+        let reported_context =
             read_record_context_length(&id, CatalogListEndpoint::Openai, record, &mut issues);
-        models[position].max_tokens = choose_safer_limit(
+        models[position].context_length =
+            wider_limit(models[position].context_length, reported_context);
+        let reported_max = choose_safer_limit(
             &id,
             CatalogLimitField::MaxTokens,
             &[
@@ -163,6 +199,7 @@ pub fn merge_catalogs(
             &mut issues,
             CatalogListEndpoint::Openai,
         );
+        models[position].max_tokens = wider_limit(models[position].max_tokens, reported_max);
     }
 
     if let Some(response) = anthropic_response {
@@ -255,9 +292,10 @@ pub fn merge_catalogs(
     // list that declares INPUT modalities for the models the Gemini list omits.
     if let Some(response) = codex_response {
         for record in records_at(response, "models") {
-            let Some(id) = string_at(record, "slug") else {
+            let Some(raw_id) = string_at(record, "slug") else {
                 continue;
             };
+            let id = normalize_openai_id(&raw_id);
             let Some(position) = index.get(&id).copied() else {
                 continue;
             };
@@ -625,6 +663,58 @@ fn string_array_at(record: &Map<String, Value>, key: &str) -> Option<Vec<String>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn numbered_account_aliases_collapse_onto_the_plain_alias() {
+        let merged = merge_catalogs(
+            &json!({"data": [
+                {"id": "3/higher-coding", "owned_by": "tokenharbor", "context_window": 1048576, "max_tokens": 64000},
+                {"id": "higher-coding", "owned_by": "logfare", "context_window": 786276, "max_tokens": 65536}
+            ]}),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(merged.models.len(), 1);
+        let alias = &merged.models[0];
+        assert_eq!(alias.id, "higher-coding");
+        // The alias is served by both accounts, so it holds as much as the widest one.
+        assert_eq!(alias.context_length, Some(1_048_576));
+        assert_eq!(alias.max_tokens, Some(65_536));
+    }
+
+    #[test]
+    fn an_account_prefix_is_not_part_of_a_model_name() {
+        assert_eq!(normalize_openai_id("3/higher-coding"), "higher-coding");
+        assert_eq!(
+            normalize_gemini_id("models/3/higher-coding"),
+            "higher-coding"
+        );
+        assert_eq!(normalize_openai_id("higher-coding"), "higher-coding");
+        // A non-numeric prefix is part of the name.
+        assert_eq!(
+            normalize_openai_id("aion-labs/aion-2.0"),
+            "aion-labs/aion-2.0"
+        );
+        assert_eq!(normalize_openai_id("3/"), "3/");
+    }
+
+    #[test]
+    fn metadata_reaches_the_plain_alias_through_the_account_prefix() {
+        let merged = merge_catalogs(
+            &json!({"data": [{"id": "higher-coding"}]}),
+            None,
+            Some(&json!({"models": [
+                {"name": "models/3/higher-coding", "displayName": "Higher", "supportedInputModalities": ["TEXT", "IMAGE"]}
+            ]})),
+            Some(&json!({"models": [
+                {"slug": "3/higher-coding", "context_window": 1048576}
+            ]})),
+        );
+        assert_eq!(merged.models.len(), 1);
+        assert_eq!(merged.models[0].display_name.as_deref(), Some("Higher"));
+        assert_eq!(merged.models[0].context_length, Some(1_048_576));
+    }
 
     #[test]
     fn openai_ids_are_the_identity_source() {
