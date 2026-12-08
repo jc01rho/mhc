@@ -1,11 +1,12 @@
 use super::{
-    ItemError, crdt,
+    ItemError,
     frontmatter::{FmValue, split_item},
     history::{FmPart, analyze_history},
     key_writers::{apply_key, clear_key, edit_set, write_natural},
+    line_update::update_body_text,
     three_way::merge_text,
 };
-use loro::{LoroDoc, UpdateOptions};
+use loro::LoroDoc;
 use std::collections::{BTreeMap, BTreeSet};
 pub fn apply_user_delta(
     doc: &LoroDoc,
@@ -65,9 +66,7 @@ pub fn apply_user_delta(
         let current = doc.get_text("body").to_string();
         let merged = merge_text(&b.body, &a.body, &current)?;
         if current != merged {
-            doc.get_text("body")
-                .update(&merged, UpdateOptions::default())
-                .map_err(crdt)?;
+            update_body_text(&doc.get_text("body"), &merged)?;
         }
     }
     Ok(())

@@ -4,10 +4,11 @@ use super::{
     frontmatter::{FmValue, split_item},
     history::analyze_history,
     key_writers::{apply_key, clear_key},
+    line_update::update_body_text,
     render::render_doc_content,
     transplant::transplant_content,
 };
-use loro::{LoroDoc, UpdateOptions};
+use loro::LoroDoc;
 use std::collections::{BTreeMap, BTreeSet};
 pub fn capture_item(
     doc: &LoroDoc,
@@ -87,10 +88,6 @@ fn apply_working_text(doc: &LoroDoc, text: &str) -> Result<(), ItemError> {
             apply_key(doc, &entry.key, &entry.value, &history, &none)?;
         }
     }
-    if doc.get_text("body").to_string() != parsed.body {
-        doc.get_text("body")
-            .update(&parsed.body, UpdateOptions::default())
-            .map_err(crdt)?;
-    }
+    update_body_text(&doc.get_text("body"), &parsed.body)?;
     Ok(())
 }

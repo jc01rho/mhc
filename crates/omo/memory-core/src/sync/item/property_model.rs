@@ -1,15 +1,107 @@
 //! Independent executable model of the pinned item contract for the seeded property.
 //! Shares only YAML codecs, tag identifiers and Loro primitives, not item capture,
 //! receipts, field writers, history, state combination, transplant or rendering.
+//! Source: packages/memory-core/src/sync/item/line-update.ts.
 use super::{FmValue, ItemError, ItemFrontier, crdt, split_item, yaml};
 use loro::{
-    ExportMode, JsonMapOp, JsonOpContent, LoroDoc, LoroValue, ToJson, UpdateOptions, VersionVector,
+    ExportMode, JsonMapOp, JsonOpContent, LoroDoc, LoroText, LoroValue, ToJson, UpdateOptions,
+    VersionVector,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Maps = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
 type Stamp = (u64, u64);
+
+fn reference_body_update(text: &LoroText, target: &str) -> Result<(), ItemError> {
+    let current = text.to_string();
+    if current == target {
+        return Ok(());
+    }
+    if (!current.is_empty() && !current.ends_with('\n'))
+        || (!target.is_empty() && !target.ends_with('\n'))
+    {
+        return text.update(target, UpdateOptions::default()).map_err(crdt);
+    }
+    let before: Vec<_> = current.split_inclusive('\n').collect();
+    let after: Vec<_> = target.split_inclusive('\n').collect();
+    assert_eq!(
+        before.iter().copied().collect::<BTreeSet<_>>().len(),
+        before.len(),
+        "the seeded model generates distinct body lines"
+    );
+    assert_eq!(
+        after.iter().copied().collect::<BTreeSet<_>>().len(),
+        after.len(),
+        "the seeded model generates distinct body lines"
+    );
+    let mut prefix = 0;
+    while prefix < before.len() && prefix < after.len() && before[prefix] == after[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < before.len() - prefix
+        && suffix < after.len() - prefix
+        && before[before.len() - 1 - suffix] == after[after.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old = &before[prefix..before.len() - suffix];
+    let new = &after[prefix..after.len() - suffix];
+    let mut lengths = vec![vec![0usize; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            lengths[i][j] = if old[i] == new[j] {
+                1 + lengths[i + 1][j + 1]
+            } else {
+                lengths[i + 1][j].max(lengths[i][j + 1])
+            };
+        }
+    }
+    if old.len() + new.len() - 2 * lengths[0][0] > 2_000 {
+        return text.update(target, UpdateOptions::default()).map_err(crdt);
+    }
+    let mut hunks: Vec<(usize, usize, String)> = Vec::new();
+    let mut open: Option<(usize, usize, String)> = None;
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i] == new[j] {
+            if let Some(hunk) = open.take() {
+                hunks.push(hunk);
+            }
+            i += 1;
+            j += 1;
+        } else if j == new.len() || (i < old.len() && lengths[i + 1][j] >= lengths[i][j + 1]) {
+            let hunk = open.get_or_insert_with(|| (prefix + i, prefix + i, String::new()));
+            i += 1;
+            hunk.1 = prefix + i;
+        } else {
+            let hunk = open.get_or_insert_with(|| (prefix + i, prefix + i, String::new()));
+            hunk.2.push_str(new[j]);
+            j += 1;
+        }
+    }
+    if let Some(hunk) = open {
+        hunks.push(hunk);
+    }
+    let mut offsets = vec![0usize];
+    let mut offset = 0;
+    for line in &before {
+        offset += line.chars().count();
+        offsets.push(offset);
+    }
+    for (from, to, inserted) in hunks.into_iter().rev() {
+        let start = offsets[from];
+        let end = offsets[to];
+        if !inserted.is_empty() {
+            text.insert(end, &inserted).map_err(crdt)?;
+        }
+        if end > start {
+            text.delete(start, end - start).map_err(crdt)?;
+        }
+    }
+    Ok(())
+}
 
 struct WriteView {
     history: History,
@@ -482,16 +574,11 @@ fn apply(
         text.commit();
         let left = text.fork();
         left.set_peer_id(2).map_err(crdt)?;
-        left.get_text("t")
-            .update(&a.body, UpdateOptions::default())
-            .map_err(crdt)?;
+        reference_body_update(&left.get_text("t"), &a.body)?;
         left.commit();
         let right = text.fork();
         right.set_peer_id(3).map_err(crdt)?;
-        right
-            .get_text("t")
-            .update(&current, UpdateOptions::default())
-            .map_err(crdt)?;
+        reference_body_update(&right.get_text("t"), &current)?;
         right.commit();
         left.import(
             &right
@@ -502,9 +589,7 @@ fn apply(
         left.get_text("t").to_string()
     };
     if body != current {
-        doc.get_text("body")
-            .update(&body, UpdateOptions::default())
-            .map_err(crdt)?;
+        reference_body_update(&doc.get_text("body"), &body)?;
     }
     Ok(())
 }
@@ -629,10 +714,7 @@ impl Model {
                 let have = fields(&target);
                 let body = merged.get_text("body").to_string();
                 if target.get_text("body").to_string() != body {
-                    target
-                        .get_text("body")
-                        .update(&body, UpdateOptions::default())
-                        .map_err(crdt)?;
+                    reference_body_update(&target.get_text("body"), &body)?;
                 }
                 for (root, want) in fields(&merged) {
                     let old = have.get(&root).cloned().unwrap_or_default();
