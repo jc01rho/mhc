@@ -859,6 +859,153 @@ async fn acceptance_16_ownership_and_unknown_run() {
 }
 
 #[tokio::test]
+async fn another_scheduler_observes_fresh_state_without_controlling_the_run() {
+    let mut h = harness();
+    let run = h
+        .scheduler
+        .start(&h.caller, def("shared", vec![node("a", &[])]))
+        .expect("start")
+        .run
+        .run_id;
+    let child = h.next_start().await;
+    let observer = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+
+    assert_eq!(
+        observer
+            .snapshot(&h.caller, Some(&run))
+            .expect("snapshot")
+            .status,
+        RunStatus::Running
+    );
+    assert!(observer.recover(&h.caller.session_id).is_empty());
+    assert_eq!(
+        observer
+            .cancel(&h.caller, Some(&run), None)
+            .expect_err("observer cannot cancel")
+            .code,
+        "run_unavailable"
+    );
+    let wait_error = tokio::time::timeout(LIMIT, observer.wait_settled(&h.caller, Some(&run)))
+        .await
+        .expect("observer wait returns")
+        .expect_err("observer cannot wait on a running owner");
+    assert_eq!(wait_error.code, "run_unavailable");
+
+    h.exec.complete(&child.task);
+    assert_eq!(h.settled(&run).await, RunStatus::Completed);
+    assert_eq!(
+        observer
+            .snapshot(&h.caller, Some(&run))
+            .expect("fresh snapshot")
+            .status,
+        RunStatus::Completed
+    );
+    let (settled, results) = observer
+        .wait_settled(&h.caller, Some(&run))
+        .await
+        .expect("terminal observer can read results");
+    assert_eq!(settled.status, RunStatus::Completed);
+    assert_eq!(
+        results[0].output.as_deref(),
+        Some(format!("result of {}", child.task).as_str())
+    );
+}
+
+#[tokio::test]
+async fn observing_a_settled_run_leaves_it_claimable_for_another_scheduler() {
+    let mut h = harness();
+    let run = failed_run(&mut h).await;
+    // The owner stops driving and releases the run's exclusive lock.
+    h.scheduler.shutdown();
+    let observer = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    let retrier = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+
+    assert_eq!(
+        observer
+            .snapshot(&h.caller, Some(&run))
+            .expect("observer reads the settled run")
+            .status,
+        RunStatus::Failed
+    );
+    let (_, retried) = retrier
+        .retry(&h.caller, Some(&run), None, None)
+        .expect("another scheduler can still claim and retry the settled run");
+    assert_eq!(retried, ["a", "b"]);
+    let again = h.next_start().await;
+    assert_eq!((again.node.as_str(), again.attempt), ("a", 2));
+}
+
+#[tokio::test]
+async fn result_storage_failure_fails_the_node_and_run() {
+    let mut h = harness();
+    let run = h
+        .scheduler
+        .start(&h.caller, def("storage", vec![node("a", &[])]))
+        .expect("start")
+        .run
+        .run_id;
+    let child = h.next_start().await;
+    let store = h.scheduler.store();
+    std::fs::create_dir_all(store.root.join("results")).expect("results parent");
+    std::fs::write(store.results_dir(&run), b"not a directory").expect("block results directory");
+
+    h.exec.complete(&child.task);
+    assert_eq!(h.settled(&run).await, RunStatus::Failed);
+    let snapshot = h
+        .scheduler
+        .snapshot(&h.caller, Some(&run))
+        .expect("snapshot");
+    assert_eq!(snapshot.nodes[0].state, NodeState::Failed);
+    assert_eq!(
+        snapshot.nodes[0]
+            .error
+            .as_ref()
+            .map(|error| error.code.as_str()),
+        Some("result_storage_failed")
+    );
+}
+
+#[tokio::test]
+async fn shutdown_wakes_waiters_with_ownership_error() {
+    let mut h = harness();
+    let run = h
+        .scheduler
+        .start(&h.caller, def("shutdown", vec![node("a", &[])]))
+        .expect("start")
+        .run
+        .run_id;
+    h.next_start().await;
+    let waiting = h.scheduler.wait_settled(&h.caller, Some(&run));
+    tokio::pin!(waiting);
+    // Register the watch receiver before ownership is released.
+    std::future::poll_fn(|context| {
+        assert!(std::future::Future::poll(waiting.as_mut(), context).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    h.scheduler.shutdown();
+    let error = tokio::time::timeout(LIMIT, waiting)
+        .await
+        .expect("shutdown wakes the waiter")
+        .expect_err("the stopped scheduler no longer owns the run");
+    assert_eq!(error.code, "run_unavailable");
+}
+
+#[tokio::test]
+async fn stopped_scheduler_refuses_new_runs_without_creating_records() {
+    let h = harness();
+    h.scheduler.shutdown();
+
+    let error = h
+        .scheduler
+        .start(&h.caller, def("stopped", vec![node("a", &[])]))
+        .expect_err("stopped scheduler cannot start a run");
+    assert_eq!(error.code, "run_unavailable");
+    assert!(!h.scheduler.store().root.exists());
+}
+
+#[tokio::test]
 async fn acceptance_17_skills_prepended_once() {
     let mut h = harness();
     let skill_dir = h.dir.path().join("skills").join("style");
@@ -923,6 +1070,13 @@ async fn acceptance_18_recovery_reattaches_live_children() {
         successor.recover(&h.caller.session_id),
         std::slice::from_ref(&run)
     );
+    assert_eq!(
+        h.scheduler
+            .cancel(&h.caller, Some(&run), None)
+            .expect_err("stopped scheduler cannot cancel")
+            .code,
+        "run_unavailable"
+    );
     h.exec.complete(&a.task);
     let b = h.next_start().await;
     assert_eq!(b.node, "b");
@@ -937,6 +1091,13 @@ async fn acceptance_18_recovery_reattaches_live_children() {
     .await
     .expect("settles");
     assert_eq!(status, RunStatus::Failed);
+    assert_eq!(
+        h.scheduler
+            .snapshot(&h.caller, Some(&run))
+            .expect("stopped scheduler reads fresh snapshot")
+            .status,
+        RunStatus::Failed
+    );
     let snapshot = successor
         .snapshot(&h.caller, Some(run.as_str()))
         .expect("snapshot");

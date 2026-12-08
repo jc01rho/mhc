@@ -55,12 +55,32 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
-    std::fs::write(&temp, bytes)?;
+    let mut file = std::fs::File::create_new(&temp)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        if let Err(cleanup_error) = std::fs::remove_file(&temp)
+            && cleanup_error.kind() != std::io::ErrorKind::NotFound
+        {
+            maho_ext_api::diagnostic(&format!(
+                "workflow: cannot remove temporary file {}: {cleanup_error}",
+                temp.display()
+            ));
+        }
+        return Err(error);
+    }
     let attempts = if cfg!(windows) { 5 } else { 1 };
     let mut last = None;
     for attempt in 0..attempts {
         match std::fs::rename(&temp, path) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+                    std::fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+                }
+                return Ok(());
+            }
             Err(error) => {
                 last = Some(error);
                 if attempt + 1 < attempts {
@@ -69,7 +89,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             }
         }
     }
-    let _ = std::fs::remove_file(&temp);
+    if let Err(error) = std::fs::remove_file(&temp)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        maho_ext_api::diagnostic(&format!(
+            "workflow: cannot remove temporary file {}: {error}",
+            temp.display()
+        ));
+    }
     Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
@@ -237,6 +264,22 @@ impl WorkflowStore {
         std::fs::read_to_string(self.result_path(run_id, node_id)).ok()
     }
 
+    pub(crate) fn lock_run(&self, id: &str) -> std::io::Result<std::fs::File> {
+        if !valid_component(id) {
+            return Err(std::io::Error::other("invalid run id"));
+        }
+        let dir = self.root.join("locks");
+        std::fs::create_dir_all(&dir)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("run-{id}.lock")))?;
+        file.try_lock()?;
+        Ok(file)
+    }
+
     /// Takes the lock `name` (create-new file holding this pid). A lock older than `stale_after`
     /// is treated as abandoned and replaced. `None` when it is held.
     pub fn try_lock(&self, name: &str, stale_after: std::time::Duration) -> Option<FileLock> {
@@ -368,6 +411,20 @@ mod tests {
                 .try_lock("k", std::time::Duration::from_secs(60))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn run_ownership_is_exclusive_until_the_handle_is_dropped() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = WorkflowStore::in_state_dir(dir.path());
+        let owner = store.lock_run("run").expect("first owner");
+        assert_eq!(
+            store.lock_run("run").expect_err("already owned").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(owner);
+        assert!(store.lock_run("run").is_ok());
+        assert!(store.lock_run("../run").is_err());
     }
 
     #[test]

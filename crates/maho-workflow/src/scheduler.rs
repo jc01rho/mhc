@@ -108,6 +108,7 @@ pub struct LiveRun {
     pub(crate) waker: Mutex<Option<Waker>>,
     /// Driven (scheduled) by this process.
     pub(crate) driven: AtomicBool,
+    ownership: Mutex<Option<std::fs::File>>,
 }
 
 type Notice = (Notifier, String, Value);
@@ -123,6 +124,7 @@ pub struct WorkflowScheduler {
     /// Events held back until the state change they report is on disk.
     pending_events: Mutex<Vec<RunEvent>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    lifecycle: Mutex<()>,
     stopped: AtomicBool,
 }
 
@@ -155,6 +157,7 @@ impl WorkflowScheduler {
             events,
             pending_events: Mutex::default(),
             tasks: Mutex::default(),
+            lifecycle: Mutex::default(),
             stopped: AtomicBool::new(false),
         })
     }
@@ -175,9 +178,16 @@ impl WorkflowScheduler {
     /// Stops driving every run and aborts the child watchers (the process "dies" for its runs;
     /// used by shutdown and by recovery tests). Records are left as they are on disk.
     pub fn shutdown(&self) {
+        let _lifecycle = lock(&self.lifecycle);
         self.stopped.store(true, Ordering::SeqCst);
         for handle in lock(&self.tasks).drain(..) {
             handle.abort();
+        }
+        for live in lock(&self.live).values() {
+            let _run = lock(&live.run);
+            live.driven.store(false, Ordering::SeqCst);
+            live.settled.send_replace(true);
+            drop(lock(&live.ownership).take());
         }
     }
 
@@ -228,6 +238,10 @@ impl WorkflowScheduler {
         };
         let handle = runtime.spawn(future);
         let mut tasks = lock(&self.tasks);
+        if self.is_stopped() {
+            handle.abort();
+            return;
+        }
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle.abort_handle());
     }
@@ -236,16 +250,37 @@ impl WorkflowScheduler {
         lock(&self.live).get(run_id).cloned()
     }
 
-    pub(crate) fn insert_live(&self, run: WorkflowRun, driven: bool) -> Arc<LiveRun> {
+    pub(crate) fn loaded_run(
+        run: WorkflowRun,
+        driven: bool,
+        ownership: Option<std::fs::File>,
+    ) -> Arc<LiveRun> {
         let terminal = run.status.is_terminal();
-        let live = Arc::new(LiveRun {
+        Arc::new(LiveRun {
             settled: tokio::sync::watch::channel(terminal).0,
-            run: Mutex::new(run.clone()),
+            run: Mutex::new(run),
             waker: Mutex::default(),
             driven: AtomicBool::new(driven),
-        });
-        lock(&self.live).insert(run.run_id, Arc::clone(&live));
-        live
+            ownership: Mutex::new(ownership),
+        })
+    }
+
+    fn insert_live(
+        &self,
+        run: WorkflowRun,
+        ownership: std::fs::File,
+    ) -> Result<Arc<LiveRun>, WorkflowError> {
+        let id = run.run_id.clone();
+        let live = Self::loaded_run(run, true, Some(ownership));
+        let mut runs = lock(&self.live);
+        if self.is_stopped() {
+            return Err(WorkflowError::new(
+                "run_unavailable",
+                "scheduler has stopped",
+            ));
+        }
+        runs.insert(id, Arc::clone(&live));
+        Ok(live)
     }
 
     fn runs_of(&self, parent_session: &str) -> Vec<WorkflowRun> {
@@ -285,6 +320,13 @@ impl WorkflowScheduler {
         caller: &Caller,
         definition: WorkflowDefinition,
     ) -> Result<StartOutcome, WorkflowError> {
+        let lifecycle = lock(&self.lifecycle);
+        if self.is_stopped() {
+            return Err(WorkflowError::new(
+                "run_unavailable",
+                "scheduler has stopped",
+            ));
+        }
         if definition.key.trim().is_empty() {
             return Err(WorkflowError::new(
                 "invalid_arguments",
@@ -395,6 +437,9 @@ impl WorkflowScheduler {
             owner_pid: Some(std::process::id()),
             lease_at: now,
         };
+        let ownership = self.store.lock_run(&run_id).map_err(|error| {
+            WorkflowError::new("start_failed", format!("cannot lock run: {error}"))
+        })?;
         self.persist(&mut run);
         self.store
             .save_key(&KeyEntry {
@@ -414,7 +459,8 @@ impl WorkflowScheduler {
             None,
             json!({"key": run.key, "nodes": run.nodes.len()}),
         );
-        let live = self.insert_live(run, true);
+        let live = self.insert_live(run, ownership)?;
+        drop(lifecycle);
         self.pump(&live);
         let run = lock(&live.run).clone();
         Ok(StartOutcome {
@@ -433,6 +479,9 @@ impl WorkflowScheduler {
         let mut notices: Vec<Notice> = Vec::new();
         {
             let mut run = lock(&live.run);
+            if self.is_stopped() {
+                return;
+            }
             if run.status.is_terminal() || run.status == RunStatus::Paused {
                 return;
             }
@@ -649,6 +698,9 @@ impl WorkflowScheduler {
         let mut notices = Vec::new();
         {
             let mut run = lock(&live.run);
+            if self.is_stopped() {
+                return;
+            }
             let run_id = run.run_id.clone();
             let cancelled_run = run.status == RunStatus::Cancelled;
             let Some(node) = run.nodes.get_mut(node_id) else {
@@ -706,13 +758,16 @@ impl WorkflowScheduler {
                         finished_at: now,
                     };
                     if let Err(error) = self.store.write_result(&run_id, node_id, &output, &stats) {
-                        maho_ext_api::diagnostic(&format!(
-                            "workflow {run_id}: cannot store the result of {node_id}: {error}"
+                        node.error = Some(NodeError::new(
+                            "result_storage_failed",
+                            format!("cannot store node result: {error}"),
                         ));
+                        node.state = NodeState::Failed;
+                    } else {
+                        node.output_preview = Some(preview(&output));
+                        node.output_bytes = Some(output.len());
+                        node.state = NodeState::Completed;
                     }
-                    node.output_preview = Some(preview(&output));
-                    node.output_bytes = Some(output.len());
-                    node.state = NodeState::Completed;
                 }
                 ChildOutcome::Failed {
                     message,
@@ -771,6 +826,9 @@ impl WorkflowScheduler {
         let mut notices = Vec::new();
         {
             let mut run = lock(&live.run);
+            if self.is_stopped() {
+                return;
+            }
             let status = run.status;
             let Some(node) = run.nodes.get_mut(node_id) else {
                 return;
@@ -813,17 +871,69 @@ impl WorkflowScheduler {
             {
                 continue;
             }
-            recovered.push(run.run_id.clone());
-            self.adopt(run);
+            if self.claim(&run.run_id, parent_session, false).is_ok() {
+                recovered.push(run.run_id);
+            }
         }
         recovered
     }
 
-    pub(crate) fn adopt(self: &Arc<Self>, run: WorkflowRun) -> Arc<LiveRun> {
-        let live = self.insert_live(run, true);
+    pub(crate) fn claim(
+        self: &Arc<Self>,
+        id: &str,
+        session: &str,
+        allow_terminal: bool,
+    ) -> Result<Arc<LiveRun>, WorkflowError> {
+        let lifecycle = lock(&self.lifecycle);
+        if self.is_stopped() {
+            return Err(WorkflowError::new(
+                "run_unavailable",
+                "scheduler has stopped",
+            ));
+        }
+        let ownership = self.store.lock_run(id).map_err(|error| {
+            let code = if error.kind() == std::io::ErrorKind::WouldBlock {
+                "run_owned_elsewhere"
+            } else {
+                "run_unavailable"
+            };
+            WorkflowError::new(code, format!("cannot claim {id}: {error}"))
+        })?;
+        let mut run = self
+            .store
+            .load(id)
+            .ok_or_else(|| WorkflowError::new("run_not_found", format!("no run {id}")))?;
+        if run.parent_session != session {
+            return Err(WorkflowError::new(
+                "run_not_owned",
+                "run belongs to another session",
+            ));
+        }
+        if run.status.is_terminal() && allow_terminal {
+            return self.insert_live(run, ownership);
+        }
+        if run.status.is_terminal() || !self.owner_gone(&run) {
+            return Err(WorkflowError::new(
+                "run_owned_elsewhere",
+                "run is settled or has a live owner",
+            ));
+        }
+        run.owner_pid = Some(std::process::id());
+        run.lease_at = now_ms();
+        self.store.save(&run).map_err(|error| {
+            WorkflowError::new("run_unavailable", format!("cannot save ownership: {error}"))
+        })?;
+        let live = self.insert_live(run, ownership)?;
+        drop(lifecycle);
         let mut settled = Vec::new();
         {
             let mut run = lock(&live.run);
+            if self.is_stopped() {
+                return Err(WorkflowError::new(
+                    "run_unavailable",
+                    "scheduler has stopped",
+                ));
+            }
             let run_id = run.run_id.clone();
             let paused = run.user_paused;
             self.journal(
@@ -878,7 +988,7 @@ impl WorkflowScheduler {
             self.on_child_settled(&live, &id, &task_id, outcome);
         }
         self.pump(&live);
-        live
+        Ok(live)
     }
 
     /// Refreshes the lease of every run driven here (call every `task.dag.heartbeat_ms`).
@@ -889,6 +999,9 @@ impl WorkflowScheduler {
                 continue;
             }
             let mut run = lock(&live.run);
+            if self.is_stopped() {
+                return;
+            }
             if !run.status.is_terminal() {
                 self.persist(&mut run);
             }

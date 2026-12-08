@@ -133,25 +133,64 @@ pub struct FactFile {
     pub facts: Vec<Fact>,
     /// Lines that are not facts, preserved so a rewrite does not drop them.
     pub trailing: Vec<String>,
+    line_positions: Vec<usize>,
+    missing_final_newline: bool,
+    /// Every line ended in `\r\n`; `render` writes them back that way.
+    crlf: bool,
 }
 
 impl FactFile {
-    /// Parse a whole facts block.
+    /// Parse a whole facts block. `\r\n` line endings are read as `\n`; a file that uses them
+    /// throughout is rendered back with them (a file that mixes both renders with `\n`).
     pub fn parse(source: &str) -> Self {
+        let crlf = source.contains("\r\n")
+            && source.matches('\n').count() == source.matches("\r\n").count();
+        let normalized;
+        let source = if source.contains("\r\n") {
+            normalized = source.replace("\r\n", "\n");
+            normalized.as_str()
+        } else {
+            source
+        };
         let (fields, body) = split_frontmatter(source);
         let mut facts = Vec::new();
         let mut trailing = Vec::new();
-        for line in body.lines() {
-            match Fact::parse(line) {
-                Some(fact) => facts.push(fact),
-                None if line.trim().is_empty() => {}
-                None => trailing.push(line.to_owned()),
+        let mut line_positions = Vec::new();
+        let mut fence = None;
+        for line in body.split_terminator('\n') {
+            let trimmed = line.trim_start_matches(' ');
+            let marker = trimmed.as_bytes().first().copied();
+            if line.len() - trimmed.len() <= 3
+                && let Some(ch @ (b'`' | b'~')) = marker
+            {
+                let len = trimmed.bytes().take_while(|byte| *byte == ch).count();
+                let rest = &trimmed[len..];
+                match fence {
+                    Some((open, width)) if open == ch && len >= width && rest.trim().is_empty() => {
+                        fence = None;
+                    }
+                    None if len >= 3 && (ch != b'`' || !rest.contains('`')) => {
+                        fence = Some((ch, len));
+                    }
+                    _ => {}
+                }
+            }
+            if fence.is_none()
+                && let Some(fact) = Fact::parse(line)
+            {
+                facts.push(fact);
+            } else {
+                line_positions.push(facts.len());
+                trailing.push(line.to_owned());
             }
         }
         Self {
             description: frontmatter_value(&fields, "description"),
             facts,
             trailing,
+            line_positions,
+            missing_final_newline: !body.is_empty() && !body.ends_with('\n'),
+            crlf,
         }
     }
 
@@ -172,6 +211,13 @@ impl FactFile {
             .iter()
             .position(|existing| existing.date < fact.date)
             .unwrap_or(self.facts.len());
+        for index in &mut self.line_positions {
+            if *index > position
+                || (position > 0 && *index == position && position == self.facts.len())
+            {
+                *index += 1;
+            }
+        }
         self.facts.insert(position, fact);
     }
 
@@ -182,12 +228,25 @@ impl FactFile {
             fields.push(("description".to_owned(), description.clone()));
         }
         let mut out = render_frontmatter(&fields);
-        for fact in &self.facts {
+        let mut lines = self.trailing.iter().enumerate().peekable();
+        for (index, fact) in self.facts.iter().enumerate() {
+            while let Some((_, line)) =
+                lines.next_if(|(i, _)| self.line_positions.get(*i).is_some_and(|pos| *pos <= index))
+            {
+                out.push_str(line);
+                out.push('\n');
+            }
             out.push_str(&fact.render());
         }
-        for line in &self.trailing {
+        for (_, line) in lines {
             out.push_str(line);
             out.push('\n');
+        }
+        if self.missing_final_newline && out.ends_with('\n') {
+            out.pop();
+        }
+        if self.crlf {
+            out = out.replace('\n', "\r\n");
         }
         out
     }
@@ -528,6 +587,69 @@ description: Observations - Indosaram
                 .expect("fact");
         assert_eq!(fact.text, "Ran cargo nextest (workspace) cleanly.");
         assert_eq!(fact.source.as_deref(), Some("agent"));
+    }
+
+    #[test]
+    fn fenced_examples_and_surrounding_text_survive_fact_insertion() {
+        let body = "# Notes\n\n- [2026-10-18] First\n~~~~md\n~~~\n- [2026-10-12] Example\n~~~~\n- [2026-10-06] Second\nEnd";
+        let mut file = FactFile::parse(body);
+        assert_eq!(file.facts.len(), 2);
+        assert_eq!(file.render(), body);
+
+        file.insert(Fact {
+            date: "2026-10-12".to_owned(),
+            text: "Inserted".to_owned(),
+            source: None,
+        });
+        assert_eq!(
+            file.render(),
+            "# Notes\n\n- [2026-10-18] First\n~~~~md\n~~~\n- [2026-10-12] Example\n~~~~\n- [2026-10-12] Inserted\n- [2026-10-06] Second\nEnd"
+        );
+    }
+
+    #[test]
+    fn crlf_files_parse_without_carriage_returns_and_round_trip() {
+        let source = FACTS.replace('\n', "\r\n");
+        let mut file = FactFile::parse(&source);
+        assert_eq!(file.facts, FactFile::parse(FACTS).facts);
+        assert!(file.facts.iter().all(|fact| !fact.text.contains('\r')));
+        assert_eq!(file.description, FactFile::parse(FACTS).description);
+        assert_eq!(file.render(), source);
+
+        file.insert(Fact {
+            date: "2026-10-25".to_owned(),
+            text: "Newest.".to_owned(),
+            source: None,
+        });
+        let rendered = file.render();
+        assert!(rendered.contains("- [2026-10-25] Newest.\r\n"));
+        assert_eq!(
+            rendered.matches('\n').count(),
+            rendered.matches("\r\n").count()
+        );
+    }
+
+    #[test]
+    fn the_first_fact_goes_below_the_prose_of_a_file_without_facts() {
+        let mut file = FactFile::parse("# Notes\n\nSome prose\n");
+        file.insert(Fact {
+            date: "2026-10-12".to_owned(),
+            text: "First".to_owned(),
+            source: None,
+        });
+        assert_eq!(
+            file.render(),
+            "# Notes\n\nSome prose\n- [2026-10-12] First\n"
+        );
+    }
+
+    #[test]
+    fn backtick_fence_and_missing_final_newline_round_trip() {
+        let body =
+            "- [2026-10-18] First\n```md\n- [2026-10-12] Example\n```\n\n- [2026-10-06] Second";
+        let file = FactFile::parse(body);
+        assert_eq!(file.facts.len(), 2);
+        assert_eq!(file.render(), body);
     }
 
     #[test]

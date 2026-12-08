@@ -104,6 +104,21 @@ fn not_found(run_id: &str) -> WorkflowError {
     WorkflowError::new("run_not_found", format!("no workflow run \"{run_id}\""))
 }
 
+fn foreign_run() -> WorkflowError {
+    WorkflowError::new(
+        "run_unavailable",
+        "this scheduler does not own the run; use its owner or request a fresh snapshot",
+    )
+}
+
+fn owned_run(live: &LiveRun) -> Result<std::sync::MutexGuard<'_, WorkflowRun>, WorkflowError> {
+    let run = lock(&live.run);
+    if !live.driven.load(Ordering::SeqCst) {
+        return Err(foreign_run());
+    }
+    Ok(run)
+}
+
 fn node_missing(id: &str) -> WorkflowError {
     WorkflowError::new("node_not_found", format!("the run has no node \"{id}\""))
         .with_nodes(vec![id.to_owned()])
@@ -119,13 +134,37 @@ impl WorkflowScheduler {
         caller: &Caller,
         run_id: Option<&str>,
     ) -> Result<Arc<LiveRun>, WorkflowError> {
+        let live = self.resolve(caller, run_id, true)?;
+        if !live.driven.load(Ordering::SeqCst) {
+            return Err(foreign_run());
+        }
+        Ok(live)
+    }
+
+    /// Read-only view of a run: a settled run is loaded without taking its exclusive lock.
+    fn observe(
+        self: &Arc<Self>,
+        caller: &Caller,
+        run_id: Option<&str>,
+    ) -> Result<Arc<LiveRun>, WorkflowError> {
+        self.resolve(caller, run_id, false)
+    }
+
+    /// `claim_settled` is true only for operations that change the run (retry, amend, ...): a
+    /// settled run is claimed, and so locked for every other scheduler, only for them.
+    fn resolve(
+        self: &Arc<Self>,
+        caller: &Caller,
+        run_id: Option<&str>,
+        claim_settled: bool,
+    ) -> Result<Arc<LiveRun>, WorkflowError> {
         let run_id = run_id
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| not_found(""))?;
         let live = match self.live_run(run_id) {
-            Some(live) => live,
-            None => {
+            Some(live) if live.driven.load(Ordering::SeqCst) && !self.is_stopped() => live,
+            _ => {
                 let run = self.store.load(run_id).ok_or_else(|| not_found(run_id))?;
                 if run.parent_session != caller.session_id {
                     return Err(WorkflowError::new(
@@ -133,13 +172,23 @@ impl WorkflowScheduler {
                         format!("run {run_id} belongs to another session"),
                     ));
                 }
-                let elsewhere = !run.status.is_terminal()
-                    && run.owner_pid.is_some_and(|pid| pid != std::process::id())
-                    && run.owner_pid.is_some_and(maho_task::record::pid_alive);
-                if !run.status.is_terminal() && !elsewhere {
-                    self.adopt(run)
+                if self.is_stopped() || (run.status.is_terminal() && !claim_settled) {
+                    Self::loaded_run(run, false, None)
                 } else {
-                    self.insert_live(run, !elsewhere)
+                    match self.claim(run_id, &caller.session_id, true) {
+                        Ok(live) => live,
+                        Err(error) if error.code == "run_owned_elsewhere" => {
+                            match self.live_run(run_id) {
+                                Some(live) if live.driven.load(Ordering::SeqCst) => live,
+                                _ => {
+                                    let run =
+                                        self.store.load(run_id).ok_or_else(|| not_found(run_id))?;
+                                    Self::loaded_run(run, false, None)
+                                }
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         };
@@ -161,7 +210,7 @@ impl WorkflowScheduler {
         caller: &Caller,
         run_id: Option<&str>,
     ) -> Result<Snapshot, WorkflowError> {
-        let live = self.access(caller, run_id)?;
+        let live = self.observe(caller, run_id)?;
         let run = lock(&live.run).clone();
         Ok(self.snapshot_of(&run))
     }
@@ -243,10 +292,13 @@ impl WorkflowScheduler {
         run_id: Option<&str>,
         notifier: Option<Notifier>,
     ) -> Result<(Snapshot, bool), WorkflowError> {
-        let live = self.access(caller, run_id)?;
-        let run = lock(&live.run).clone();
+        let live = self.observe(caller, run_id)?;
+        let run = lock(&live.run);
         let active = !run.status.is_terminal();
         if active && let Some(notifier) = notifier {
+            if !live.driven.load(Ordering::SeqCst) {
+                return Err(foreign_run());
+            }
             let mut waker = lock(&live.waker);
             let each_node = waker.as_ref().is_some_and(|w| w.each_node);
             *waker = Some(Waker {
@@ -268,9 +320,13 @@ impl WorkflowScheduler {
         run_id: Option<&str>,
         notifier: Notifier,
     ) -> Result<bool, WorkflowError> {
-        let live = self.access(caller, run_id)?;
-        if lock(&live.run).status.is_terminal() {
+        let live = self.observe(caller, run_id)?;
+        let run = lock(&live.run);
+        if run.status.is_terminal() {
             return Ok(false);
+        }
+        if !live.driven.load(Ordering::SeqCst) {
+            return Err(foreign_run());
         }
         *lock(&live.waker) = Some(Waker {
             notifier,
@@ -288,10 +344,19 @@ impl WorkflowScheduler {
         caller: &Caller,
         run_id: Option<&str>,
     ) -> Result<(WorkflowRun, Vec<NodeResult>), WorkflowError> {
-        let live = self.access(caller, run_id)?;
-        let mut receiver = live.settled.subscribe();
+        let live = self.observe(caller, run_id)?;
+        let mut receiver = {
+            let run = lock(&live.run);
+            if !live.driven.load(Ordering::SeqCst) && !run.status.is_terminal() {
+                return Err(foreign_run());
+            }
+            live.settled.subscribe()
+        };
         let _ = receiver.wait_for(|settled| *settled).await;
         let run = lock(&live.run).clone();
+        if !live.driven.load(Ordering::SeqCst) && !run.status.is_terminal() {
+            return Err(foreign_run());
+        }
         let results = self.results_of(&run);
         Ok((run, results))
     }
@@ -324,7 +389,7 @@ impl WorkflowScheduler {
         reason: Option<&str>,
     ) -> Result<WorkflowRun, WorkflowError> {
         let live = self.access(caller, run_id)?;
-        let mut run = lock(&live.run);
+        let mut run = owned_run(&live)?;
         if run.status.is_terminal() {
             return Ok(run.clone());
         }
@@ -398,7 +463,7 @@ impl WorkflowScheduler {
         let live = self.access(caller, run_id)?;
         let selected: Vec<String>;
         {
-            let mut run = lock(&live.run);
+            let mut run = owned_run(&live)?;
             if !run.status.is_terminal() {
                 return Err(WorkflowError::new(
                     "run_still_active",
@@ -493,19 +558,21 @@ impl WorkflowScheduler {
         let message = message
             .filter(|m| !m.trim().is_empty())
             .ok_or_else(|| WorkflowError::new("invalid_arguments", "send needs `message`"))?;
-        let task = {
-            let run = lock(&live.run);
+        // The run mutex is released before the executor and the journal are called.
+        let (task, run_id) = {
+            let run = owned_run(&live)?;
             let node = run
                 .nodes
                 .get(node_id)
                 .ok_or_else(|| node_missing(node_id))?;
-            node.task_id.clone().ok_or_else(|| {
+            let task = node.task_id.clone().ok_or_else(|| {
                 WorkflowError::new(
                     "node_has_no_task",
                     format!("node \"{node_id}\" has not started a child task"),
                 )
                 .with_nodes(vec![node_id.to_owned()])
-            })?
+            })?;
+            (task, run.run_id.clone())
         };
         match self.executor.send(&task, message) {
             SendOutcome::NotContinuable => Err(WorkflowError::new(
@@ -515,7 +582,7 @@ impl WorkflowScheduler {
             .with_nodes(vec![node_id.to_owned()])),
             outcome => {
                 self.journal(
-                    &lock(&live.run).run_id,
+                    &run_id,
                     "node_message",
                     Some(node_id),
                     json!({"bytes": message.len()}),
@@ -538,7 +605,7 @@ impl WorkflowScheduler {
         let live = self.access(caller, run_id)?;
         let rerun: Vec<String>;
         {
-            let mut run = lock(&live.run);
+            let mut run = owned_run(&live)?;
             if definition.key != run.key {
                 return Err(WorkflowError::new(
                     "invalid_amendment",
@@ -659,7 +726,7 @@ impl WorkflowScheduler {
         run_id: Option<&str>,
     ) -> Result<WorkflowRun, WorkflowError> {
         let live = self.access(caller, run_id)?;
-        let mut run = lock(&live.run);
+        let mut run = owned_run(&live)?;
         if run.status.is_terminal() {
             return Ok(run.clone());
         }
@@ -691,7 +758,7 @@ impl WorkflowScheduler {
     ) -> Result<WorkflowRun, WorkflowError> {
         let live = self.access(caller, run_id)?;
         {
-            let mut run = lock(&live.run);
+            let mut run = owned_run(&live)?;
             if !run.user_paused {
                 return Err(WorkflowError::new(
                     "run_not_user_paused",
@@ -737,7 +804,7 @@ impl WorkflowScheduler {
         run_id: Option<&str>,
     ) -> Result<(), WorkflowError> {
         let live = self.access(caller, run_id)?;
-        if lock(&live.run).user_paused {
+        if owned_run(&live)?.user_paused {
             return Err(WorkflowError::new(
                 "run_paused_by_user",
                 "the user stopped this run; only the user's resume control restarts it",
@@ -752,7 +819,7 @@ impl WorkflowScheduler {
     fn paused_run<'a>(
         live: &'a LiveRun,
     ) -> Result<std::sync::MutexGuard<'a, WorkflowRun>, WorkflowError> {
-        let run = lock(&live.run);
+        let run = owned_run(live)?;
         if run.user_paused {
             Ok(run)
         } else {
