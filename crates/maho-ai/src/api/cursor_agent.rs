@@ -6314,6 +6314,10 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
             }
         };
         let _ = body.flow_control().release_capacity(chunk.len());
+        // A Connect frame can arrive split across chunks and a keepalive carries no frame at all, so
+        // count the wire bytes before framing: the agent loop's idle bound re-arms from this count
+        // alone, and cursor's own stall deadline is not what that bound measures.
+        ctx.stream.note_provider_chunk();
         pending.extend_from_slice(&chunk);
 
         while pending.len() >= 5 {

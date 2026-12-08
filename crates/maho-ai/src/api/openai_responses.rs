@@ -146,8 +146,15 @@ fn observe_responses_failure(
 pub(crate) fn observe_responses_transport(
     body: ResponsesBody,
     failure: ResponsesFailureSlot,
+    activity: &crate::utils::event_stream::AssistantMessageEventStream,
 ) -> ResponsesBody {
+    // This is where the responses wire bytes arrive, before priming or SSE framing can drop a
+    // keepalive comment, so the activity count belongs here rather than in the decode loop.
+    let activity = activity.clone();
     Box::pin(body.map(move |chunk| {
+        if chunk.is_ok() {
+            activity.note_provider_chunk();
+        }
         if let Err(error) = &chunk {
             failure
                 .lock()
@@ -2232,6 +2239,7 @@ async fn drive(
     let forced_target = model.clone();
     let attempt_provenance: ResponsesFailureSlot = Arc::default();
     let request_provenance = attempt_provenance.clone();
+    let attempt_sink = sink.clone();
     let accepts_forced = compat.supports_forced_tool_choice;
     let attempt = move || {
         let client = attempt_client.clone();
@@ -2241,6 +2249,9 @@ async fn drive(
         let retried = request_retried.clone();
         let target = forced_target.clone();
         let provenance = request_provenance.clone();
+        // The `async move` below runs once per retry attempt, so the sink is re-cloned per call;
+        // moving the captured sink into it would make this closure `FnOnce`.
+        let attempt_sink = attempt_sink.clone();
         async move {
             loop {
                 *provenance
@@ -2263,6 +2274,7 @@ async fn drive(
                             let error_headers = error_headers.clone();
                             let provenance = provenance.clone();
                             let provider = target.provider.clone();
+                            let sink = attempt_sink.clone();
                             async move {
                                 // Bound only the wait for response headers. reqwest's
                                 // `RequestBuilder::timeout` would also cap the body read, cutting a
@@ -2293,7 +2305,7 @@ async fn drive(
                                     };
                                     let body =
                                         prime_responses_body_with_provenance(
-                                            observe_responses_transport(Box::pin(response.bytes_stream()), provenance.clone()),
+                                            observe_responses_transport(Box::pin(response.bytes_stream()), provenance.clone(), &sink),
                                             &provenance,
                                             &provider,
                                             siwc,

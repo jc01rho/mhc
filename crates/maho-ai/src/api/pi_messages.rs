@@ -945,6 +945,9 @@ where
         };
         let Some(chunk) = chunk else { break };
         let chunk = chunk.map_err(|error| PiMessagesError::Message(error.to_string()))?;
+        // A keepalive frame decodes to no event; the count keeps the idle bound re-armed while the
+        // provider is still sending bytes.
+        sink.note_provider_chunk();
         buffer.extend_from_slice(&chunk);
         while let Some(split) = buffer
             .windows(2)

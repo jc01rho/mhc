@@ -698,6 +698,31 @@ async fn treats_a_stream_that_ends_without_turn_ended_as_incomplete() {
     }
 }
 
+/// A Connect frame can arrive split across chunks and a keepalive carries no frame at all, so
+/// nothing decodes into an event. The wire counter is then the only proof the provider is still
+/// answering, and the agent loop's idle bound re-arms from it alone.
+#[tokio::test]
+async fn counts_transport_bytes_that_carry_no_complete_frame() {
+    let base_url = start_server(|mut stream| async move {
+        // Shorter than the five-byte Connect frame prefix, so no frame is ever decoded.
+        stream.send(vec![0x00, 0x00, 0x00]).await;
+        stream.end();
+    })
+    .await;
+
+    let mut options = CursorAgentOptions {
+        base: options_with_key("test-token"),
+        ..CursorAgentOptions::default()
+    };
+    options.stream_stall_max_retries = Some(0);
+    let stream = stream_with_options(&build_model(&base_url), &hello_context(), Some(options));
+    let _ = stream.collect().await;
+    assert!(
+        stream.provider_chunk_count() >= 1,
+        "cursor-agent: transport bytes without a complete frame went uncounted"
+    );
+}
+
 #[tokio::test]
 async fn fails_fast_without_an_access_token() {
     let (_events, message) = collect(

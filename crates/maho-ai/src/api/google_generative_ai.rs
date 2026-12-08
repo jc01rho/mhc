@@ -604,6 +604,9 @@ async fn drive(
             return Err(GoogleRequestError::Message("Request was aborted".into()));
         }
         let chunk = chunk.map_err(|error| GoogleRequestError::Message(error.to_string()))?;
+        // Any transport bytes prove the provider is still answering: a keepalive frame decodes to
+        // no event, so without this count the agent's idle bound would cancel a live stream.
+        sink.note_provider_chunk();
         for chunk in state.decoder.push_bytes(&chunk)? {
             options
                 .observe_provider_stream_event(&chunk, model)

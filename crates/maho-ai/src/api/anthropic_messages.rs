@@ -3620,6 +3620,9 @@ async fn drive(
             message: error.to_string(),
             timeout: false,
         })?;
+        // A keepalive frame carries no content, so it leaves no public event; counting the chunk
+        // keeps the agent's idle bound from cancelling a stream the provider is still answering.
+        sink.note_provider_chunk();
         for sse in decoder.push_bytes(&chunk) {
             if let Some(event) = decode_anthropic_event(&sse)? {
                 options

@@ -248,6 +248,10 @@ pub struct ChatRequest {
     pub body: Vec<u8>,
     pub timeout_ms: Option<u64>,
     pub signal: Option<AbortSignal>,
+    /// Sink that records one provider chunk per transport read. The SSE layer drops keepalive
+    /// comments before any event exists, so counting here rather than on the decoded stream is the
+    /// only way a keepalive-only stretch still re-arms the agent's idle bound.
+    pub activity: Option<AssistantMessageEventStream>,
 }
 
 pub trait ChatTransport: Send + Sync {
@@ -334,7 +338,7 @@ impl ChatTransport for ReqwestTransport {
                 return Err(http_error(status, &headers, &body));
             }
             Ok(ChatStreamResponse {
-                stream: sse_chunks(response),
+                stream: sse_chunks(response, request.activity.as_ref()),
                 status,
                 headers: headers_to_record(&headers),
             })
@@ -393,7 +397,11 @@ struct SseState {
 
 fn sse_chunks(
     response: reqwest::Response,
+    activity: Option<&AssistantMessageEventStream>,
 ) -> futures::stream::BoxStream<'static, Result<Value, OpenAiCompletionsError>> {
+    // `unfold` returns a `'static` stream and calls its closure repeatedly, so the sink is cloned
+    // into an owned copy here and again per step rather than borrowed.
+    let activity = activity.cloned();
     futures::stream::unfold(
         SseState {
             response,
@@ -402,51 +410,59 @@ fn sse_chunks(
             done: false,
             failed: false,
         },
-        |mut state| async move {
-            if state.done {
-                return None;
-            }
-            loop {
-                if let Some(index) = state.buffer.iter().position(|byte| *byte == b'\n') {
-                    let line: Vec<u8> = state.buffer.drain(..=index).collect();
-                    let line = String::from_utf8_lossy(&line[..line.len() - 1])
-                        .trim_end_matches('\r')
-                        .to_owned();
-                    if line.is_empty() {
-                        if state.pending.is_empty() {
-                            continue;
-                        }
-                        let data = std::mem::take(&mut state.pending);
-                        if data == "[DONE]" {
-                            return None;
-                        }
-                        return Some((parse_chunk(&data), state));
-                    }
-                    if let Some(rest) = line.strip_prefix("data:") {
-                        if !state.pending.is_empty() {
-                            state.pending.push('\n');
-                        }
-                        state.pending.push_str(rest.trim_start());
-                    }
-                    continue;
-                }
-                if state.failed {
+        move |mut state| {
+            let activity = activity.clone();
+            async move {
+                if state.done {
                     return None;
                 }
-                match state.response.chunk().await {
-                    Ok(Some(chunk)) => state.buffer.extend_from_slice(&chunk),
-                    Ok(None) => {
-                        state.failed = true;
-                        if state.pending.is_empty() {
-                            return None;
+                loop {
+                    if let Some(index) = state.buffer.iter().position(|byte| *byte == b'\n') {
+                        let line: Vec<u8> = state.buffer.drain(..=index).collect();
+                        let line = String::from_utf8_lossy(&line[..line.len() - 1])
+                            .trim_end_matches('\r')
+                            .to_owned();
+                        if line.is_empty() {
+                            if state.pending.is_empty() {
+                                continue;
+                            }
+                            let data = std::mem::take(&mut state.pending);
+                            if data == "[DONE]" {
+                                return None;
+                            }
+                            return Some((parse_chunk(&data), state));
                         }
-                        let data = std::mem::take(&mut state.pending);
-                        return Some((parse_chunk(&data), state));
+                        if let Some(rest) = line.strip_prefix("data:") {
+                            if !state.pending.is_empty() {
+                                state.pending.push('\n');
+                            }
+                            state.pending.push_str(rest.trim_start());
+                        }
+                        continue;
                     }
-                    Err(error) => {
-                        state.failed = true;
-                        let item = Err(OpenAiCompletionsError::transport(error.to_string()));
-                        return Some((item, state));
+                    if state.failed {
+                        return None;
+                    }
+                    match state.response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if let Some(activity) = activity.as_ref() {
+                                activity.note_provider_chunk();
+                            }
+                            state.buffer.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => {
+                            state.failed = true;
+                            if state.pending.is_empty() {
+                                return None;
+                            }
+                            let data = std::mem::take(&mut state.pending);
+                            return Some((parse_chunk(&data), state));
+                        }
+                        Err(error) => {
+                            state.failed = true;
+                            let item = Err(OpenAiCompletionsError::transport(error.to_string()));
+                            return Some((item, state));
+                        }
                     }
                 }
             }
@@ -2633,11 +2649,22 @@ where
     }
 }
 
+/// The fixed part of a completions request: where it goes and which headers carry it. Grouped so
+/// `create_request` stays within the argument-count lint while each retry still rebuilds only the
+/// body it varies.
+struct RequestTarget<'a> {
+    url: &'a str,
+    headers: &'a HeaderMap,
+    /// Sink that records one provider chunk per transport read. The SSE layer drops keepalive
+    /// comments before any event exists, so the count lives at the transport rather than on the
+    /// decoded stream.
+    activity: Option<&'a AssistantMessageEventStream>,
+}
+
 async fn create_request(
     model: &Model,
     transport: &Arc<dyn ChatTransport>,
-    url: &str,
-    headers: &HeaderMap,
+    target: RequestTarget<'_>,
     params: &Map<String, Value>,
     timeout_ms: Option<u64>,
     signal: Option<AbortSignal>,
@@ -2650,11 +2677,12 @@ async fn create_request(
         |params| {
             let forced = is_forced_openai_completions_tool_choice(params.get("tool_choice"));
             let request = ChatRequest {
-                url: url.to_owned(),
-                headers: headers.clone(),
+                url: target.url.to_owned(),
+                headers: target.headers.clone(),
                 body: serde_json::to_vec(&Value::Object(params.clone())).unwrap_or_default(),
                 timeout_ms,
                 signal: signal.clone(),
+                activity: target.activity.cloned(),
             };
             async move {
                 let mut response = transport
@@ -2788,6 +2816,7 @@ async fn run_stream_inner(
         let params = params.clone();
         let model = model.clone();
         let retry_signal = signal.clone();
+        let activity = stream.clone();
         retry_provider_stream_request(
             move || {
                 let transport = transport.clone();
@@ -2797,9 +2826,19 @@ async fn run_stream_inner(
                 let model = model.clone();
                 let response_options = response_options.clone();
                 let signal = retry_signal.clone();
+                let activity = activity.clone();
                 async move {
                     let response = create_request(
-                        &model, &transport, &url, &headers, &params, timeout_ms, signal,
+                        &model,
+                        &transport,
+                        RequestTarget {
+                            url: &url,
+                            headers: &headers,
+                            activity: Some(&activity),
+                        },
+                        &params,
+                        timeout_ms,
+                        signal,
                     )
                     .await?;
                     if let Some(options) = response_options {
@@ -2841,6 +2880,10 @@ async fn run_stream_inner(
     // instead of left waiting for bytes the aborted turn will never read.
     while let Some(chunk) = next_chunk_or_abort(&mut chunks, signal.as_ref()).await? {
         let chunk = chunk?;
+        // `ChatTransport` is a public trait, so a transport that decodes SSE elsewhere returns
+        // chunks its own way and never reaches the wire-level counter in `sse_chunks`. Counting
+        // here as well keeps the idle bound re-armed for those; re-arming only needs movement, so
+        // counting the same bytes twice where both apply is harmless.
         stream.note_provider_chunk();
         if let Some(options) = options {
             options
@@ -3483,8 +3526,11 @@ mod audit_compat_tests {
         let result = create_request(
             &model,
             &transport,
-            "https://unused.test",
-            &HeaderMap::new(),
+            RequestTarget {
+                url: "https://unused.test",
+                headers: &HeaderMap::new(),
+                activity: None,
+            },
             &params,
             None,
             None,
@@ -3528,8 +3574,11 @@ mod audit_compat_tests {
         let response = create_request(
             &model,
             &transport,
-            "https://unused.test",
-            &HeaderMap::new(),
+            RequestTarget {
+                url: "https://unused.test",
+                headers: &HeaderMap::new(),
+                activity: None,
+            },
             &params,
             None,
             None,
