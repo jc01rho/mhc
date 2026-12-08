@@ -1,4 +1,5 @@
 //! Git repository layer for MemFS storage.
+//! Module wiring for `packages/memory-core/src/git` at omo v5.1.101.
 
 pub mod commit_outcome;
 pub mod config_lock;
@@ -44,6 +45,10 @@ pub use secret::*;
 #[cfg(test)]
 #[path = "exec_tests.rs"]
 mod exec_tests;
+
+#[cfg(test)]
+#[path = "exec_index_tests.rs"]
+mod exec_index_tests;
 
 #[cfg(test)]
 #[path = "config_lock_tests.rs"]
