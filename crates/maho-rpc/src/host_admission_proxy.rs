@@ -111,6 +111,27 @@ pub async fn proxy_with_admission<C, I>(
     C: AsyncRead + AsyncWrite + Send + 'static,
     I: AsyncRead + AsyncWrite + Send + 'static,
 {
+    proxy_frames(client, internal, admission, true).await;
+}
+
+#[cfg(windows)]
+pub(crate) async fn proxy_named_pipe(
+    client: tokio::net::windows::named_pipe::NamedPipeServer,
+    internal: Option<tokio::net::windows::named_pipe::NamedPipeClient>,
+    admission: Arc<HostAdmission>,
+) {
+    proxy_frames(client, internal, admission, false).await;
+}
+
+async fn proxy_frames<C, I>(
+    client: C,
+    internal: Option<I>,
+    admission: Arc<HostAdmission>,
+    half_close: bool,
+) where
+    C: AsyncRead + AsyncWrite + Send + 'static,
+    I: AsyncRead + AsyncWrite + Send + 'static,
+{
     let (mut client_read, client_write) = tokio::io::split(client);
     let client_write: Writer<C> = Arc::new(tokio::sync::Mutex::new(client_write));
     let state = Arc::new(Mutex::new(Admitted::default()));
@@ -285,7 +306,7 @@ pub async fn proxy_with_admission<C, I>(
             result = &mut requests, if !requests_done => {
                 requests_done = true;
                 // The client is gone: its hop goes with it (senpi `client.once("close")`).
-                if result.is_err() || !has_internal { return; }
+                if result.is_err() || !has_internal || !half_close { return; }
             }
             result = &mut responses => {
                 let _ = result;
@@ -367,6 +388,35 @@ mod tests {
             reply["data"],
             json!({"instanceId":"child","lifecycle":"ready"})
         );
+        drop(child);
+        proxy.await.expect("proxy");
+    }
+
+    #[tokio::test]
+    async fn a_full_close_proxy_ends_when_only_the_client_leaves() {
+        let (client, proxied) = tokio::io::duplex(4096);
+        let (internal, mut child) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_frames(proxied, Some(internal), admission(), false));
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(10), proxy)
+            .await
+            .expect("proxy ends without the hop closing")
+            .expect("proxy");
+        let mut rest = Vec::new();
+        child.read_to_end(&mut rest).await.expect("hop closed");
+        assert!(rest.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_half_close_proxy_outlives_its_client_until_the_hop_ends() {
+        let (client, proxied) = tokio::io::duplex(4096);
+        let (internal, mut child) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_frames(proxied, Some(internal), admission(), true));
+        drop(client);
+        let mut rest = Vec::new();
+        child.read_to_end(&mut rest).await.expect("half closed");
+        assert!(rest.is_empty());
+        assert!(!proxy.is_finished());
         drop(child);
         proxy.await.expect("proxy");
     }
