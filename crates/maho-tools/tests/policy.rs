@@ -46,6 +46,47 @@ async fn write_denial_preserves_reason_and_has_no_side_effects() {
 }
 
 #[tokio::test]
+async fn write_does_not_read_or_reveal_baseline_when_read_is_denied() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("secret.txt");
+    std::fs::write(&path, "previous secret\n").expect("baseline");
+    let checker: FilesystemPolicyChecker = Arc::new(|request| {
+        Box::pin(async move {
+            Ok(match request.operation {
+                FilesystemOperation::Read => FilesystemPolicyDecision::Deny {
+                    reason: "read denied".into(),
+                },
+                FilesystemOperation::Write | FilesystemOperation::Enumerate => {
+                    FilesystemPolicyDecision::Allow
+                }
+            })
+        })
+    });
+    let tool = create_write_tool_definition(
+        temp.path().into(),
+        WriteToolOptions {
+            filesystem_policy: Some(checker),
+            ..Default::default()
+        },
+    );
+    let result = (tool.execute)(ToolCall {
+        id: "write-without-read",
+        params: json!({"path": "secret.txt", "content": "replacement\n"}),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .expect("write is allowed");
+    assert_eq!(
+        std::fs::read_to_string(path).expect("written"),
+        "replacement\n"
+    );
+    assert!(result.details.is_none());
+    assert!(!format!("{:?}", result.content).contains("previous secret"));
+}
+
+#[tokio::test]
 async fn first_denial_short_circuits_later_policies() {
     let deny = FilesystemPolicy {
         check: Arc::new(|_| {

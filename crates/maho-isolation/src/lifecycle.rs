@@ -291,7 +291,7 @@ pub fn finish(prepared: &Prepared, succeeded: bool) -> String {
         Err(error) => {
             let at = retain(prepared);
             note.push_str(&format!(
-                "capturing the changes failed ({error}); the isolated workspace is kept at {} so nothing is lost.",
+                "capturing or applying the changes failed ({error}); the isolated workspace is kept at {}. Some changes may already have been applied.",
                 at.display()
             ));
         }
@@ -403,6 +403,31 @@ fn finish_branch(
             false,
         ));
     }
+    let git_path = |name| -> Result<PathBuf, String> {
+        let raw = parent
+            .run(&["rev-parse", "--git-path", name])
+            .map_err(|error| error.to_string())?;
+        let path = std::str::from_utf8(&raw)
+            .map_err(|error| error.to_string())?
+            .strip_suffix('\n')
+            .ok_or("invalid git path")?;
+        Ok(prepared.source.join(path))
+    };
+    let sequencer = git_path("sequencer")?;
+    let pick = git_path("CHERRY_PICK_HEAD")?;
+    let absent = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if !absent(&pick) || !absent(&sequencer) {
+        return Ok((
+            format!(
+                "branch `{branch}` not merged: workspace has an active or inaccessible cherry-pick/sequencer. Patch: {}",
+                path.display()
+            ),
+            false,
+        ));
+    }
     match parent.run_committing(&["cherry-pick", "--no-edit", &commit]) {
         Ok(_) => {
             let _ = parent.run(&["branch", "-D", &branch]);
@@ -419,7 +444,15 @@ fn finish_branch(
             ))
         }
         Err(error) => {
-            let _ = parent.run(&["cherry-pick", "--abort"]);
+            if absent(&sequencer)
+                && parent
+                    .line(&["rev-parse", "--verify", "CHERRY_PICK_HEAD"])
+                    .is_ok_and(|head| head == commit)
+            {
+                parent.run(&["cherry-pick", "--abort"]).map_err(|error| {
+                    format!("abort conflicted cherry-pick of {commit}: {error}")
+                })?;
+            }
             Ok((
                 format!(
                     "branch `{branch}` could not be merged ({error}); it is kept for manual resolution. Patch: {}",
@@ -473,8 +506,41 @@ fn plain_changes(prepared: &Prepared, manifest: &Manifest) -> Result<Vec<Change>
     Ok(changes)
 }
 
+fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
 fn text_of(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    use std::io::Read;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.is_symlink() {
+        return std::fs::read_link(path)
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok();
+    }
+    if !metadata.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    open_regular(path).ok()?.read_to_end(&mut bytes).ok()?;
     if bytes.iter().take(8192).any(|b| *b == 0) {
         return None;
     }
@@ -522,6 +588,133 @@ fn plain_patch(prepared: &Prepared, changes: &[Change]) -> String {
     out
 }
 
+fn install_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::symlink_metadata(src)?.is_symlink() {
+        return tree::copy_symlink(src, dst);
+    }
+    let mut source = open_regular(src)?;
+    let metadata = source.metadata()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // Open `dst` itself: a dangling link there must refuse the write, not create its target.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    let mut destination = options.open(dst)?;
+    std::io::copy(&mut source, &mut destination)?;
+    if let Ok(mtime) = metadata.modified() {
+        let _ = destination.set_modified(mtime);
+    }
+    destination.set_permissions(metadata.permissions())
+}
+
+/// A Windows directory symlink: `remove_file` cannot delete it and a rename cannot replace it.
+fn is_directory_symlink(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+            std::os::windows::fs::FileTypeExt::is_symlink_dir(&metadata.file_type())
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn directory_in_the_way() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::IsADirectory, "is a directory")
+}
+
+/// Removes the file or symlink at `path`; a real directory is refused, never emptied.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        return Err(directory_in_the_way());
+    }
+    if is_directory_symlink(path) {
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+fn replace_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    let builder = {
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    let mut staging = None;
+    for _ in 0..64 {
+        let candidate = parent.join(format!(
+            ".mhc-isolation-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match builder.create(&candidate) {
+            Ok(()) => {
+                staging = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let staging = staging.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create an isolation staging directory",
+        )
+    })?;
+    let staged = staging.join("entry");
+    let result = install_entry(src, &staged).and_then(|()| {
+        // A rename replaces a file or a file symlink by itself. A real directory must stay, and
+        // Windows cannot rename onto a directory symlink, so that one goes once the copy is staged.
+        match std::fs::symlink_metadata(dst) {
+            Ok(metadata) if metadata.is_dir() => return Err(directory_in_the_way()),
+            Ok(_) if is_directory_symlink(dst) => std::fs::remove_dir(dst)?,
+            _ => {}
+        }
+        std::fs::rename(&staged, dst)
+    });
+    let cleanup_entry = tree::remove_existing(&staged);
+    let cleanup_dir = std::fs::remove_dir(&staging);
+    let cleanup = match (cleanup_entry, cleanup_dir) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(entry), Err(directory)) => Err(std::io::Error::other(format!(
+            "{entry}; removing directory: {directory}"
+        ))),
+    };
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(std::io::Error::other(format!(
+            "replacement completed, but cleanup of {} failed: {error}",
+            staging.display()
+        ))),
+        (Err(error), Err(cleanup)) => Err(std::io::Error::other(format!(
+            "{error}; could not remove staging directory {}: {cleanup}",
+            staging.display()
+        ))),
+    }
+}
+
 fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
     let changes = plain_changes(prepared, manifest)?;
     if changes.is_empty() {
@@ -539,7 +732,6 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
             true,
         ));
     }
-    // All or nothing: every target must still be as it was when the copy was made.
     let conflicts: Vec<&str> = changes
         .iter()
         .filter_map(|change| {
@@ -547,11 +739,12 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
                 Change::Added(rel) => (rel, true),
                 Change::Modified(rel) | Change::Removed(rel) => (rel, false),
             };
-            let current = EntryMeta::of(&prepared.source.join(rel));
+            let target = prepared.source.join(rel);
             let unchanged = if expect_absent {
-                current.is_none()
+                std::fs::symlink_metadata(&target)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             } else {
-                current.as_ref() == manifest.get(rel)
+                EntryMeta::of(&target).as_ref() == manifest.get(rel)
             };
             (!unchanged).then_some(rel.as_str())
         })
@@ -568,14 +761,17 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
     }
     for change in &changes {
         match change {
-            Change::Added(rel) | Change::Modified(rel) => {
+            Change::Added(rel) => {
                 let target = prepared.source.join(rel);
-                tree::remove_existing(&target).map_err(|e| format!("replace {rel}: {e}"))?;
-                tree::copy_path(&prepared.merged.join(rel), &target)
+                install_entry(&prepared.merged.join(rel), &target)
                     .map_err(|e| format!("write {rel}: {e}"))?;
             }
+            Change::Modified(rel) => {
+                replace_entry(&prepared.merged.join(rel), &prepared.source.join(rel))
+                    .map_err(|e| format!("replace {rel}: {e}"))?;
+            }
             Change::Removed(rel) => {
-                tree::remove_existing(&prepared.source.join(rel))
+                remove_entry(&prepared.source.join(rel))
                     .map_err(|e| format!("remove {rel}: {e}"))?;
             }
         }
@@ -589,4 +785,197 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
         ),
         false,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+
+    fn dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link)
+        }
+    }
+
+    #[test]
+    fn install_does_not_follow_an_existing_destination_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let protected = temp.path().join("protected");
+        let destination = temp.path().join("destination");
+        std::fs::write(&source, "replacement").expect("source");
+        std::fs::write(&protected, "untouched").expect("protected");
+        file_symlink(&protected, &destination).expect("symlink");
+        assert!(install_entry(&source, &destination).is_err());
+        assert_eq!(
+            std::fs::read_to_string(protected).expect("protected"),
+            "untouched"
+        );
+    }
+
+    #[test]
+    fn install_does_not_create_through_a_dangling_destination_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let outside = temp.path().join("outside");
+        let destination = temp.path().join("destination");
+        std::fs::write(&source, "replacement").expect("source");
+        file_symlink(&outside, &destination).expect("symlink");
+        assert!(install_entry(&source, &destination).is_err());
+        assert!(!outside.exists(), "the write went through the link");
+        assert!(
+            std::fs::symlink_metadata(&destination)
+                .expect("link")
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn failed_replacement_preserves_the_original_and_removes_staging() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&source).expect("source directory");
+        std::fs::write(&destination, "original").expect("destination");
+        assert!(replace_entry(&source, &destination).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&destination).expect("original"),
+            "original"
+        );
+        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 2);
+    }
+
+    #[test]
+    fn failed_rename_preserves_the_existing_directory_and_removes_staging() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::fs::write(&source, "replacement").expect("source");
+        std::fs::create_dir(&destination).expect("destination directory");
+        assert!(replace_entry(&source, &destination).is_err());
+        assert!(destination.is_dir());
+        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 2);
+    }
+
+    #[test]
+    fn replacement_installs_a_regular_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::fs::write(&source, "replacement").expect("source");
+        std::fs::write(&destination, "original").expect("destination");
+        replace_entry(&source, &destination).expect("replace");
+        assert_eq!(
+            std::fs::read_to_string(destination).expect("destination"),
+            "replacement"
+        );
+        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 2);
+    }
+
+    #[test]
+    fn replacement_does_not_follow_the_destination_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let protected = temp.path().join("protected");
+        let destination = temp.path().join("destination");
+        std::fs::write(&source, "replacement").expect("source");
+        std::fs::write(&protected, "untouched").expect("protected");
+        file_symlink(&protected, &destination).expect("symlink");
+        replace_entry(&source, &destination).expect("replace");
+        assert_eq!(
+            std::fs::read_to_string(destination).expect("destination"),
+            "replacement"
+        );
+        assert_eq!(
+            std::fs::read_to_string(protected).expect("protected"),
+            "untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_preserves_the_source_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::os::unix::fs::symlink("new-target", &source).expect("source link");
+        std::fs::write(&destination, "original").expect("destination");
+        replace_entry(&source, &destination).expect("replace");
+        assert_eq!(
+            std::fs::read_link(destination).expect("link"),
+            PathBuf::from("new-target")
+        );
+    }
+
+    #[test]
+    fn replacement_does_not_follow_a_destination_directory_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let real = temp.path().join("real");
+        let destination = temp.path().join("destination");
+        std::fs::write(&source, "replacement").expect("source");
+        std::fs::create_dir(&real).expect("real");
+        std::fs::write(real.join("inner.txt"), "kept").expect("inner");
+        dir_symlink(&real, &destination).expect("symlink");
+        replace_entry(&source, &destination).expect("replace");
+        assert!(
+            std::fs::symlink_metadata(&destination)
+                .expect("destination")
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&destination).expect("destination"),
+            "replacement"
+        );
+        assert_eq!(
+            std::fs::read_to_string(real.join("inner.txt")).expect("inner"),
+            "kept"
+        );
+        assert_eq!(std::fs::read_dir(temp.path()).expect("entries").count(), 3);
+    }
+
+    #[test]
+    fn remove_entry_refuses_a_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let directory = temp.path().join("directory");
+        std::fs::create_dir(&directory).expect("directory");
+        std::fs::write(directory.join("inner.txt"), "kept").expect("inner");
+        assert!(remove_entry(&directory).is_err());
+        assert_eq!(
+            std::fs::read_to_string(directory.join("inner.txt")).expect("inner"),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn remove_entry_unlinks_a_directory_symlink_and_not_its_target() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real = temp.path().join("real");
+        let link = temp.path().join("link");
+        std::fs::create_dir(&real).expect("real");
+        std::fs::write(real.join("inner.txt"), "kept").expect("inner");
+        dir_symlink(&real, &link).expect("symlink");
+        remove_entry(&link).expect("remove");
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(
+            std::fs::read_to_string(real.join("inner.txt")).expect("inner"),
+            "kept"
+        );
+    }
 }

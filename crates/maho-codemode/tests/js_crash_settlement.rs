@@ -80,6 +80,186 @@ async fn subprocess_exit_keeps_exit_code() {
     assert_eq!(error["message"], "JavaScript worker exited with code 23");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn subprocess_rejects_an_oversized_unterminated_frame() {
+    let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let env = maho_ext_api::process_env::vars().into_iter().collect();
+    let args = ["-c".into(), "67108865".into(), "/dev/zero".into()];
+    let mut process = SubprocessProcess::spawn("head", &args, cwd, &env).expect("head");
+    let message = tokio::time::timeout(std::time::Duration::from_secs(30), process.next_message())
+        .await
+        .expect("bounded frame")
+        .expect("error frame");
+    assert_eq!(message["type"], "init-failed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subprocess_drains_output_then_exits_when_descendant_holds_pipe() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fifo = temp.path().join("hold");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+    let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let env = maho_ext_api::process_env::vars().into_iter().collect();
+    let script = r#"cat "$1" & printf '%s\n' '{"type":"ready"}'; read token; printf '%s\n' '{"type":"text","stream":"stdout","data":"final"}'; printf '%s' '{"type":"text","stream":"stdout","data":"tail"}'; exit 23"#;
+    let args = [
+        "-c".into(),
+        script.into(),
+        "worker".into(),
+        fifo.to_string_lossy().into_owned(),
+    ];
+    let mut process = SubprocessProcess::spawn("/bin/sh", &args, cwd, &env).expect("shell");
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), process.next_message())
+        .await
+        .expect("ready in time")
+        .expect("ready frame");
+    assert_eq!(ready["type"], "ready");
+    process.send_token("exit").await.expect("release worker");
+    tokio::time::timeout(std::time::Duration::from_secs(5), process.wait())
+        .await
+        .expect("worker exits in time")
+        .expect("worker status");
+    let final_frame =
+        tokio::time::timeout(std::time::Duration::from_secs(5), process.next_message())
+            .await
+            .expect("final output in time")
+            .expect("final frame");
+    assert_eq!(final_frame["data"], "final");
+    let tail = tokio::time::timeout(std::time::Duration::from_secs(5), process.next_message())
+        .await
+        .expect("partial output in time")
+        .expect("partial frame");
+    assert_eq!(tail["data"], "tail");
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), process.next_message())
+        .await
+        .expect("exit in time")
+        .expect_err("worker exited");
+    assert!(matches!(
+        error,
+        maho_codemode::kernels::shared::subprocess_process::ProcessError::ExitedWithStatus(status)
+            if status.code() == Some(23)
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subprocess_drains_more_than_one_channel_capacity_after_exit() {
+    let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let env = maho_ext_api::process_env::vars().into_iter().collect();
+    let script = r#"i=0; while [ "$i" -lt 300 ]; do printf '{"type":"text","stream":"stdout","data":"%s"}\n' "$i"; i=$((i + 1)); done; exit 23"#;
+    let mut process = SubprocessProcess::spawn("/bin/sh", &["-c".into(), script.into()], cwd, &env)
+        .expect("shell");
+    tokio::time::timeout(std::time::Duration::from_secs(5), process.wait())
+        .await
+        .expect("worker exits in time")
+        .expect("worker status");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for index in 0..300 {
+            let frame = process.next_message().await.expect("buffered frame");
+            let expected = index.to_string();
+            assert_eq!(frame["data"].as_str(), Some(expected.as_str()));
+        }
+        let error = process.next_message().await.expect_err("worker exited");
+        assert!(matches!(
+            error,
+            maho_codemode::kernels::shared::subprocess_process::ProcessError::ExitedWithStatus(status)
+                if status.code() == Some(23)
+        ));
+    })
+    .await
+    .expect("buffered output is drained");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subprocess_exits_when_a_descendant_keeps_writing_after_exit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fifo = temp.path().join("started");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let env = maho_ext_api::process_env::vars().into_iter().collect();
+    let script = r#"printf '%s\n' '{"type":"ready"}'; read token; (printf '%s\n' '{"type":"text","stream":"stdout","data":"child"}'; printf 'started\n' > "$1"; while :; do printf '%s\n' '{"type":"text","stream":"stdout","data":"child"}'; done) & read ack < "$1"; exit 23"#;
+    let args = [
+        "-c".into(),
+        script.into(),
+        "worker".into(),
+        fifo.to_string_lossy().into_owned(),
+    ];
+    let mut process = SubprocessProcess::spawn("/bin/sh", &args, cwd, &env).expect("shell");
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), process.next_message())
+        .await
+        .expect("ready in time")
+        .expect("ready frame");
+    assert_eq!(ready["type"], "ready");
+    process.send_token("exit").await.expect("release worker");
+    tokio::time::timeout(std::time::Duration::from_secs(5), process.wait())
+        .await
+        .expect("worker exits in time")
+        .expect("worker status");
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Err(error) = process.next_message().await {
+                break error;
+            }
+        }
+    })
+    .await
+    .expect("descendant is stopped");
+    assert!(matches!(
+        error,
+        maho_codemode::kernels::shared::subprocess_process::ProcessError::ExitedWithStatus(status)
+            if status.code() == Some(23)
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subprocess_preserves_crash_cause_written_before_exit() {
+    let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let env = maho_ext_api::process_env::vars().into_iter().collect();
+    let script = r#"printf '%s\n' 'senpi-kernel-crash secret {"message":"boom","name":"TypeError"}' >&2; exit 23"#;
+    let mut process = SubprocessProcess::spawn_with_frame_token(
+        "/bin/sh",
+        &["-c".into(), script.into()],
+        cwd,
+        &env,
+        Some("secret".into()),
+    )
+    .expect("shell");
+    tokio::time::timeout(std::time::Duration::from_secs(5), process.wait())
+        .await
+        .expect("worker exits in time")
+        .expect("worker status");
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Err(error) = process.next_message().await {
+                break error;
+            }
+        }
+    })
+    .await
+    .expect("crash is reported");
+    assert!(matches!(
+        error,
+        maho_codemode::kernels::shared::subprocess_process::ProcessError::WorkerFailure {
+            message,
+            name: Some(name),
+            ..
+        } if message == "boom" && name == "TypeError"
+    ));
+}
+
 #[tokio::test]
 async fn worker_error_reaches_host_with_name_and_stack() {
     let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
