@@ -5,6 +5,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::model_availability::fuzzy_match_model;
+use crate::model_family_matchers::match_fallback_rung_on_provider;
 use crate::model_normalization::normalize_model;
 use crate::model_requirement_types::FallbackEntry;
 use crate::provider_cache::NoopProviderCache;
@@ -397,16 +398,13 @@ pub fn resolve_model_pipeline_with(
                     if transformed_model_id != entry_model_id {
                         candidate_model_ids.push(transformed_model_id);
                     }
-                    let provider_scope = [provider.clone()];
-                    for model_id in candidate_model_ids {
-                        let full_model = format!("{provider}/{model_id}");
-                        let Some(found) = (deps.fuzzy_match_model)(
-                            &full_model,
-                            available_models,
-                            Some(&provider_scope),
-                        ) else {
-                            continue;
-                        };
+                    if let Some(found) = match_fallback_rung_on_provider(
+                        &entry.model,
+                        provider,
+                        available_models,
+                        &candidate_model_ids,
+                        deps.fuzzy_match_model,
+                    ) {
                         log(
                             "Model resolved via fallback chain (availability confirmed)",
                             Some(json!({
