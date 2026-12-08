@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use account_core::device_flow::{DeviceLoginOptions, DeviceLoginResult, DisplayCode, login_device};
+use account_core::login_routes::{SignInRoutes, sign_in_by_route};
 use account_core::login_session::{
     AbortSignal, ApiCall, ChooseDevice, DeviceChoice, LoginError, LoginSession,
 };
+use account_core::loopback::{LoopbackOptions, OpenBrowser, login_loopback};
 use account_core::protocol::{
     ApiRefusal, Credentials, Limit, MachineDevice, Platform, RefusalContext, ReplaceMismatch,
     RequestFailure, ServiceResource, SignInError, WireRefusal,
@@ -17,9 +19,10 @@ use futures::FutureExt;
 use futures::executor::block_on;
 use futures::future::{BoxFuture, ready};
 use serde_json::{Value, json};
+use url::Url;
 use url::form_urlencoded;
 
-use crate::http::{self, FakeApi, Response};
+use crate::http::{self, FakeApi, Reply, Response};
 
 pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -146,6 +149,76 @@ pub fn device_options(clock: &Arc<Clock>) -> DeviceLoginOptions {
         machine_digest: None,
         now: Some(Arc::new(move || reading.now())),
         sleep: Some(Arc::new(move |ms: u64| sleeping.sleep(ms))),
+    }
+}
+
+pub fn loopback_options(accounts: &str, open: OpenBrowser) -> LoopbackOptions {
+    LoopbackOptions {
+        accounts: accounts.to_string(),
+        name: "Test".to_string(),
+        platform: Platform::Linux,
+        open,
+        choose_device: declining(),
+        machine_digest: None,
+    }
+}
+
+pub fn opened(value: bool) -> BoxFuture<'static, Result<bool, LoginError>> {
+    ready(Ok::<bool, LoginError>(value)).boxed()
+}
+
+/// The authorize URL the flow hands to the opener, and the loopback callback it names.
+pub struct Authorize {
+    pub url: Url,
+    pub redirect: Url,
+    pub state: String,
+}
+
+pub fn parse_authorize(url: &str) -> Authorize {
+    let url = Url::parse(url).expect("the authorize URL parses");
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    };
+    let redirect = Url::parse(&param("redirect_uri").expect("redirect_uri")).expect("redirect URL");
+    let state = param("state").expect("state");
+    Authorize {
+        url,
+        redirect,
+        state,
+    }
+}
+
+impl Authorize {
+    pub fn param(&self, name: &str) -> Option<String> {
+        self.url
+            .query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    }
+
+    pub fn address(&self) -> String {
+        let host = self.redirect.host_str().unwrap_or_default();
+        format!("{host}:{}", self.redirect.port().unwrap_or_default())
+    }
+
+    /// A request to the callback server with `query` appended, and `headers` added to the default ones.
+    pub fn call(&self, method: &str, query: &[(&str, &str)], headers: &[(&str, &str)]) -> Reply {
+        let mut pairs = form_urlencoded::Serializer::new(String::new());
+        for (name, value) in query {
+            pairs.append_pair(name, value);
+        }
+        let target = format!("{}?{}", self.redirect.path(), pairs.finish());
+        http::call(&self.address(), method, &target, headers, None).expect("the callback reply")
+    }
+
+    pub fn get(&self, query: &[(&str, &str)], headers: &[(&str, &str)]) -> Reply {
+        self.call("GET", query, headers)
+    }
+
+    pub fn deliver(&self, code: &str) -> Reply {
+        self.get(&[("code", code), ("state", self.state.as_str())], &[])
     }
 }
 
@@ -363,5 +436,23 @@ pub fn run_device(
 ) -> (Result<DeviceLoginResult, LoginError>, TestSession) {
     let session = TestSession::new(api);
     let result = block_on(login_device(&session, options));
+    (result, session)
+}
+
+pub fn run_loopback(
+    api: &FakeApi,
+    options: &LoopbackOptions,
+) -> (Result<(), LoginError>, TestSession) {
+    let session = TestSession::new(api);
+    let result = block_on(login_loopback(&session, options));
+    (result, session)
+}
+
+pub fn run_routes(
+    api: &FakeApi,
+    routes: &SignInRoutes,
+) -> (Result<DeviceLoginResult, LoginError>, TestSession) {
+    let session = TestSession::new(api);
+    let result = block_on(sign_in_by_route(&session, routes));
     (result, session)
 }
