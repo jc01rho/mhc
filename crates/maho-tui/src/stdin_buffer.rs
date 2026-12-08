@@ -23,6 +23,8 @@ const DEFAULT_SEQUENCE_TIMEOUT_MS: u64 = 50;
 const DEFAULT_ESCAPE_TIMEOUT_MS: u64 = 50;
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
 const BRACKETED_PASTE_END: &str = "\x1b[201~";
+const PASTE_IDLE_MS: u64 = 2_000;
+const MAX_PASTE_BYTES: usize = 8 * 1024 * 1024;
 const MOUSE_FRAGMENT_MAX_LEN: usize = 64;
 const MOUSE_FRAGMENT_GRACE_MS: u64 = 750;
 const DEFAULT_BURST_WINDOW_MS: u64 = 20;
@@ -319,6 +321,8 @@ pub struct StdinBuffer {
     mouse_fragment_started_at: Option<u64>,
     discarding_mouse_fragment: bool,
     paste_mode: bool,
+    discarding_paste: bool,
+    paste_marker_len: usize,
     paste_buffer: String,
     pending_kitty_printable_codepoint: Option<u64>,
     decoder: Utf8Decoder,
@@ -346,6 +350,8 @@ impl StdinBuffer {
             mouse_fragment_started_at: None,
             discarding_mouse_fragment: false,
             paste_mode: false,
+            discarding_paste: false,
+            paste_marker_len: 0,
             paste_buffer: String::new(),
             pending_kitty_printable_codepoint: None,
             decoder: Utf8Decoder::default(),
@@ -364,6 +370,10 @@ impl StdinBuffer {
             return Vec::new();
         };
         if self.clock.now_ms() < deadline {
+            return Vec::new();
+        }
+        if self.paste_mode {
+            self.expire_paste();
             return Vec::new();
         }
         let flush_only = self.deadline_flushes_only;
@@ -409,8 +419,17 @@ impl StdinBuffer {
         } else {
             self.deadline
         };
-        self.deadline = None;
+        if self.paste_mode && self.deadline.is_some_and(|d| self.clock.now_ms() >= d) {
+            self.expire_paste();
+        }
+        if !self.paste_mode {
+            self.deadline = None;
+        }
 
+        let input_received = match &data {
+            StdinInput::Bytes(bytes) => !bytes.is_empty(),
+            StdinInput::Text(text) => !text.is_empty(),
+        };
         let mut decoded_from_buffer = false;
         let mut s: String = match data {
             StdinInput::Bytes(bytes) => {
@@ -430,6 +449,16 @@ impl StdinBuffer {
             StdinInput::Text(text) => text.to_string(),
         };
 
+        if self.paste_mode {
+            if !s.is_empty() {
+                self.last_input_at = Some(self.clock.now_ms());
+                self.consume_paste(&s, events);
+            } else if input_received {
+                self.last_input_at = Some(self.clock.now_ms());
+                self.set_timer(PASTE_IDLE_MS, false);
+            }
+            return;
+        }
         if s.is_empty() && self.buffer.is_empty() {
             if !decoded_from_buffer {
                 self.emit_data_sequence(String::new(), events);
@@ -482,14 +511,6 @@ impl StdinBuffer {
             }
         }
 
-        if self.paste_mode {
-            let previous_len = self.paste_buffer.len();
-            self.paste_buffer.push_str(&self.buffer);
-            self.buffer.clear();
-            self.finish_paste_if_complete(previous_len, events);
-            return;
-        }
-
         if self.buffer.find(BRACKETED_PASTE_START).is_some() {
             self.held_newline.clear();
             self.held_newline_kind = HeldLineBreakKind::Keystroke;
@@ -498,16 +519,18 @@ impl StdinBuffer {
         if let Some(start_index) = self.buffer.find(BRACKETED_PASTE_START) {
             if start_index > 0 {
                 let before = self.buffer[..start_index].to_string();
-                for sequence in extract_complete_sequences(&before).sequences {
+                let prefix = extract_complete_sequences(&before);
+                for sequence in prefix.sequences {
                     self.emit_data_sequence(sequence, events);
+                }
+                if !prefix.remainder.is_empty() {
+                    self.emit_data_sequence(prefix.remainder, events);
                 }
             }
             self.pending_kitty_printable_codepoint = None;
-            self.paste_buffer =
-                self.buffer[start_index + BRACKETED_PASTE_START.len()..].to_string();
             self.paste_mode = true;
-            self.buffer.clear();
-            self.finish_paste_if_complete(0, events);
+            let chunk = std::mem::take(&mut self.buffer);
+            self.consume_paste(&chunk[start_index + BRACKETED_PASTE_START.len()..], events);
             return;
         }
 
@@ -676,34 +699,69 @@ impl StdinBuffer {
         }
     }
 
-    /// `searched_len` bytes of `paste_buffer` were already searched without finding the end
-    /// marker, so only the tail that could still hold a marker start is rescanned.
-    fn finish_paste_if_complete(&mut self, searched_len: usize, events: &mut Vec<StdinEvent>) {
-        let mut search_start = searched_len.saturating_sub(BRACKETED_PASTE_END.len() - 1);
-        while !self.paste_buffer.is_char_boundary(search_start) {
-            search_start -= 1;
+    fn expire_paste(&mut self) {
+        if !self.discarding_paste {
+            crate::process_stdio::stderr_write("Bracketed paste timed out; contents discarded.\n");
         }
-        let Some(end_index) = self.paste_buffer[search_start..]
-            .find(BRACKETED_PASTE_END)
-            .map(|index| search_start + index)
-        else {
+        self.clear();
+    }
+
+    fn append_paste(&mut self, body: &str) {
+        if self.discarding_paste {
             return;
+        }
+        if body.len() > MAX_PASTE_BYTES - self.paste_buffer.len() {
+            crate::process_stdio::stderr_write(
+                "Bracketed paste exceeded size limit; contents discarded.\n",
+            );
+            self.paste_buffer = String::new();
+            self.discarding_paste = true;
+        } else {
+            self.paste_buffer.push_str(body);
+        }
+    }
+
+    fn consume_paste(&mut self, chunk: &str, events: &mut Vec<StdinEvent>) {
+        let marker = BRACKETED_PASTE_END;
+        let pending = std::mem::take(&mut self.paste_marker_len);
+        let remaining = &marker[pending..];
+        let after = if pending != 0 && chunk.starts_with(remaining) {
+            remaining.len()
+        } else if pending != 0 && remaining.starts_with(chunk) {
+            self.paste_marker_len = pending + chunk.len();
+            self.set_timer(PASTE_IDLE_MS, false);
+            return;
+        } else {
+            self.append_paste(&marker[..pending]);
+            if let Some(index) = chunk.find(marker) {
+                self.append_paste(&chunk[..index]);
+                index + marker.len()
+            } else {
+                let suffix = (1..marker.len())
+                    .rev()
+                    .find(|&length| chunk.ends_with(&marker[..length]))
+                    .unwrap_or(0);
+                self.paste_marker_len = suffix;
+                self.append_paste(&chunk[..chunk.len() - suffix]);
+                self.set_timer(PASTE_IDLE_MS, false);
+                return;
+            }
         };
-        let pasted = self.paste_buffer[..end_index].to_string();
-        let remaining = self.paste_buffer[end_index + BRACKETED_PASTE_END.len()..].to_string();
+        if !self.discarding_paste {
+            events.push(StdinEvent::Paste(std::mem::take(&mut self.paste_buffer)));
+        }
         self.paste_mode = false;
-        self.paste_buffer.clear();
-        self.pending_kitty_printable_codepoint = None;
-        events.push(StdinEvent::Paste(pasted));
-        if !remaining.is_empty() {
-            self.process_into(StdinInput::Text(&remaining), events);
+        self.discarding_paste = false;
+        self.deadline = None;
+        if after < chunk.len() {
+            self.process_into(StdinInput::Text(&chunk[after..]), events);
         }
     }
 
     fn emit_data_sequence(&mut self, sequence: String, events: &mut Vec<StdinEvent>) {
         let mut chars = sequence.chars();
         let raw_codepoint = match (chars.next(), chars.next()) {
-            (Some(c), None) if c.len_utf16() == 1 => Some(u64::from(u32::from(c))),
+            (Some(c), None) => Some(u64::from(u32::from(c))),
             _ => None,
         };
         if raw_codepoint.is_some() && raw_codepoint == self.pending_kitty_printable_codepoint {
@@ -716,6 +774,9 @@ impl StdinBuffer {
     }
 
     pub fn flush(&mut self) -> Vec<String> {
+        if self.paste_mode {
+            return Vec::new();
+        }
         self.deadline = None;
         if self.buffer.is_empty() {
             return Vec::new();
@@ -748,6 +809,8 @@ impl StdinBuffer {
         self.last_burst_paste_at = None;
         self.last_burst_paste_uses_cr_line_breaks = false;
         self.paste_mode = false;
+        self.discarding_paste = false;
+        self.paste_marker_len = 0;
         self.paste_buffer.clear();
         self.mouse_fragment_started_at = None;
         self.discarding_mouse_fragment = false;

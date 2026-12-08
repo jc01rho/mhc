@@ -469,6 +469,9 @@ pub trait TerminalIo {
 #[derive(Debug, Default)]
 pub struct ProcessIo;
 
+#[cfg(windows)]
+static CONSOLE_PENDING_SURROGATE: Mutex<Option<u16>> = Mutex::new(None);
+
 impl TerminalIo for ProcessIo {
     fn write(&mut self, data: &str) {
         process_stdio::stdout_write(data);
@@ -485,6 +488,18 @@ impl TerminalIo for ProcessIo {
             crossterm::terminal::disable_raw_mode()
         };
         result.map_err(TerminalError::from)
+    }
+
+    #[cfg(windows)]
+    fn pause(&mut self) {
+        let mut pending = match CONSOLE_PENDING_SURROGATE.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => {
+                process_stdio::stderr_write("Console input state lock was poisoned.\n");
+                poisoned.into_inner()
+            }
+        };
+        *pending = None;
     }
 
     fn size(&self) -> Option<(u16, u16)> {
@@ -535,7 +550,10 @@ impl TerminalIo for ProcessIo {
         }
         #[cfg(windows)]
         {
-            read_console_input(timeout_ms)
+            let mut pending = CONSOLE_PENDING_SURROGATE
+                .lock()
+                .map_err(|error| TerminalError::new(error.to_string()))?;
+            read_console_input(timeout_ms, &mut pending)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -549,7 +567,10 @@ impl TerminalIo for ProcessIo {
 /// into the byte stream Node's raw-mode stdin delivers. With `ENABLE_VIRTUAL_TERMINAL_INPUT`
 /// (set in `start`) special keys arrive as VT sequences, one key event per UTF-16 unit.
 #[cfg(windows)]
-fn read_console_input(timeout_ms: u64) -> Result<Option<Vec<u8>>, TerminalError> {
+fn read_console_input(
+    timeout_ms: u64,
+    pending_high_surrogate: &mut Option<u16>,
+) -> Result<Option<Vec<u8>>, TerminalError> {
     use crossterm_winapi::{Console, Handle, HandleType, InputRecord};
     use std::time::{Duration, Instant};
 
@@ -569,12 +590,38 @@ fn read_console_input(timeout_ms: u64) -> Result<Option<Vec<u8>>, TerminalError>
                     units.extend(console_key_units(&key));
                 }
             }
-            if !units.is_empty() {
-                return Ok(Some(String::from_utf16_lossy(&units).into_bytes()));
+            if !units.is_empty()
+                && let Some(decoded) = decode_console_units(units, pending_high_surrogate)
+            {
+                return Ok(Some(decoded));
             }
             // Only focus, mouse, menu or resize records were queued: consumed, wait again.
         }
     }
+}
+
+#[cfg(windows)]
+fn decode_console_units(mut units: Vec<u16>, pending: &mut Option<u16>) -> Option<Vec<u8>> {
+    if let Some(high) = pending.take() {
+        units.insert(0, high);
+    }
+    if units
+        .last()
+        .is_some_and(|unit| (0xd800..=0xdbff).contains(unit))
+    {
+        *pending = units.pop();
+    }
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units).into_bytes())
+}
+
+#[cfg(windows)]
+struct ConsoleKey {
+    virtual_key_code: u16,
+    u_char: u16,
+    repeat_count: u16,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
 }
 
 /// `KEY_EVENT_RECORD` → the UTF-16 units Node's raw-mode stdin would have delivered.
@@ -585,11 +632,21 @@ fn read_console_input(timeout_ms: u64) -> Result<Option<Vec<u8>>, TerminalError>
 /// would otherwise be dropped; this maps those to the sequences the renderer expects.
 #[cfg(windows)]
 fn console_key_units(key: &crossterm_winapi::KeyEventRecord) -> Vec<u16> {
-    const SHIFT_PRESSED: u32 = 0x0010;
-    let shift = key.control_key_state.has_state(SHIFT_PRESSED);
+    encode_console_key(ConsoleKey {
+        virtual_key_code: key.virtual_key_code,
+        u_char: key.u_char,
+        repeat_count: key.repeat_count,
+        shift: key.control_key_state.has_state(0x0010),
+        alt: key.control_key_state.has_state(0x0001) || key.control_key_state.has_state(0x0002),
+        ctrl: key.control_key_state.has_state(0x0004) || key.control_key_state.has_state(0x0008),
+    })
+}
+
+#[cfg(windows)]
+fn encode_console_key(key: ConsoleKey) -> Vec<u16> {
     let sequence: &[u16] = match key.virtual_key_code {
         // A shifted Tab is reported as a plain 0x09 tab even without VT input.
-        0x09 if shift => &[0x1b, b'[' as u16, b'Z' as u16],
+        0x09 if key.shift => &[0x1b, b'[' as u16, b'Z' as u16],
         0x09 => &[0x09],
         0x0d => &[0x0d],
         0x1b => &[0x1b],
@@ -620,6 +677,21 @@ fn console_key_units(key: &crossterm_winapi::KeyEventRecord) -> Vec<u16> {
         _ => &[],
     };
     let repeat = usize::from(key.repeat_count.max(1));
+    if key.u_char == 0 && matches!(key.virtual_key_code, 0x21..=0x28 | 0x2d..=0x2e) {
+        let modifier = 1 + u16::from(key.shift) + 2 * u16::from(key.alt) + 4 * u16::from(key.ctrl);
+        if modifier != 1 {
+            let mut modified = sequence[..sequence.len() - 1].to_vec();
+            if modified.len() == 2 {
+                modified.push(u16::from(b'1'));
+            }
+            modified.extend([
+                u16::from(b';'),
+                u16::from(b'0') + modifier,
+                sequence[sequence.len() - 1],
+            ]);
+            return modified.repeat(repeat);
+        }
+    }
     sequence.repeat(repeat)
 }
 

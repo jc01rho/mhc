@@ -1,6 +1,7 @@
 //! Main-screen scrollback handoff regression tests.
 use maho_tui::mouse_input::MouseTracking;
 use maho_tui::terminal::{InputHandler, ResizeHandler, Terminal, TerminalError};
+use maho_tui::tui_alt_screen::{MouseTrackingSupport as AltSupport, TuiAltScreen};
 use maho_tui::tui_main_screen::{MouseTrackingSupport, TuiMainScreen};
 #[derive(Default)]
 struct RecordingTerminal {
@@ -77,4 +78,42 @@ fn released_capture_does_not_rearm_after_yield() {
     screen.release_mouse_capture(&support, &mut terminal);
     screen.handle_mouse_input("a", 0, &mut terminal);
     assert_eq!(screen.mouse_capture_state(), "off");
+}
+
+#[test]
+fn nested_main_screen_captures_disable_tracking_after_the_last_release() {
+    let mut screen = TuiMainScreen::new();
+    let mut terminal = RecordingTerminal::default();
+    screen.base.state.borrow_mut().stopped = false;
+    let support = MouseTrackingSupport {
+        is_tty: true,
+        is_termux: false,
+        is_windows_without_wt: false,
+    };
+    screen.acquire_mouse_capture("outer", &support, &mut terminal);
+    screen.acquire_mouse_capture("inner", &support, &mut terminal);
+    screen.release_mouse_capture(&support, &mut terminal);
+    assert_eq!(screen.mouse_capture_state(), "armed");
+    screen.release_mouse_capture(&support, &mut terminal);
+    assert_eq!(screen.mouse_capture_state(), "off");
+    assert!(terminal.out.ends_with(MouseTracking::DISABLE));
+}
+
+#[test]
+fn nested_alt_screen_captures_disable_tracking_after_the_last_release() {
+    let mut screen = TuiAltScreen::new();
+    let mut terminal = RecordingTerminal::default();
+    screen.base.state.borrow_mut().stopped = false;
+    let support = AltSupport {
+        is_tty: true,
+        is_termux: false,
+        is_windows_without_wt: false,
+    };
+    screen.acquire_mouse_capture("outer", &support, &mut terminal);
+    screen.acquire_mouse_capture("inner", &support, &mut terminal);
+    screen.release_mouse_capture(&support, &mut terminal);
+    assert!(screen.base.mouse_capture_enabled());
+    screen.release_mouse_capture(&support, &mut terminal);
+    assert!(!screen.base.mouse_capture_enabled());
+    assert!(terminal.out.ends_with(MouseTracking::DISABLE));
 }

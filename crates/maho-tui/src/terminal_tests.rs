@@ -10,6 +10,56 @@ use super::*;
 use crate::keys::is_kitty_protocol_active;
 use crate::process_env::{env_from, with_overrides};
 
+#[cfg(windows)]
+mod console_input_tests {
+    use super::{ConsoleKey, decode_console_units, encode_console_key};
+
+    #[test]
+    fn preserves_a_surrogate_pair_across_console_reads() {
+        let mut pending = None;
+        assert_eq!(decode_console_units(vec![0xd83d], &mut pending), None);
+        assert_eq!(
+            decode_console_units(vec![0xde00], &mut pending),
+            Some("😀".as_bytes().to_vec())
+        );
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn emits_unpaired_surrogates_when_a_different_character_arrives() {
+        let mut pending = None;
+        assert_eq!(decode_console_units(vec![0xd83d], &mut pending), None);
+        assert_eq!(
+            decode_console_units(vec![u16::from(b'x')], &mut pending),
+            Some("�x".as_bytes().to_vec())
+        );
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn encodes_modified_navigation_keys_as_terminal_sequences() {
+        let cases = [
+            (0x25, true, false, true, "\x1b[1;6D"),
+            (0x21, false, true, false, "\x1b[5;3~"),
+            (0x28, false, false, false, "\x1b[B"),
+        ];
+        for (virtual_key_code, shift, alt, ctrl, expected) in cases {
+            let units = encode_console_key(ConsoleKey {
+                virtual_key_code,
+                u_char: 0,
+                repeat_count: 1,
+                shift,
+                alt,
+                ctrl,
+            });
+            assert_eq!(
+                String::from_utf16(&units).expect("valid sequence"),
+                expected
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct ManualClock(AtomicU64);
 

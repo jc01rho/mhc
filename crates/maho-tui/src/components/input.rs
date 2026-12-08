@@ -105,7 +105,18 @@ impl Input {
             return;
         }
         self.value = value;
-        self.cursor = self.cursor.min(self.value.len());
+        if self.cursor >= self.value.len() {
+            self.cursor = self.value.len();
+        } else {
+            let mut boundary = 0;
+            for glyph in graphemes(&self.value) {
+                if boundary + glyph.len() > self.cursor {
+                    break;
+                }
+                boundary += glyph.len();
+            }
+            self.cursor = boundary;
+        }
     }
 
     fn is_secret_input_char_valid(value: &str) -> bool {
