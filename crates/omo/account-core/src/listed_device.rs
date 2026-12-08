@@ -1,7 +1,6 @@
 //! omo `packages/account-core/src/devices.ts` (pure mapping): the `GET /v1/devices` listed
-//! row, its schema checks, and the `live` mapping that drops revoked rows. The HTTP call
-//! itself (`listLiveDevices`, `isDeviceRevoked`, `revokeDevice`, `renameDevice`) needs
-//! `Session` and is open scope for a later slice.
+//! row, its schema checks, and the `live` mapping that drops revoked rows. The HTTP calls
+//! (`listLiveDevices`, `isDeviceRevoked`, `revokeDevice`, `renameDevice`) are in `devices.rs`.
 
 use serde::{Deserialize, Deserializer};
 
