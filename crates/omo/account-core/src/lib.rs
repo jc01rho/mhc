@@ -20,6 +20,7 @@ pub mod device_name;
 pub mod devices;
 pub mod enrollment_grant;
 pub mod keychain_helper;
+pub mod keyring;
 pub mod linux_store_route;
 pub mod listed_device;
 pub mod live_device;
