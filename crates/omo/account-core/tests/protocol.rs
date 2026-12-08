@@ -640,6 +640,23 @@ fn a_machine_device_is_valid_only_when_every_named_field_is_nonempty() {
 }
 
 #[test]
+fn a_device_code_shows_neither_the_polling_code_nor_the_person_facing_codes() {
+    let code = DeviceCode {
+        device_code: "dc.device-code-secret".to_string(),
+        user_code: "BCDF-GHJK".to_string(),
+        matching_code: "123 456".to_string(),
+        verification_uri: "https://example.test/device".to_string(),
+        expires_at: "2026-12-06T00:00:00+00:00".to_string(),
+        interval_seconds: 5,
+    };
+    let shown = format!("{code:?}");
+    assert!(!shown.contains("device-code-secret"), "{shown}");
+    assert!(!shown.contains("BCDF-GHJK"), "{shown}");
+    assert!(!shown.contains("123 456"), "{shown}");
+    assert!(shown.contains("example.test"), "{shown}");
+}
+
+#[test]
 fn a_machine_device_rejects_a_present_null_but_allows_the_key_to_be_absent() {
     let absent = serde_json::json!({});
     let parsed: MachineDevice = parse_reply(&absent).expect("absent keys");

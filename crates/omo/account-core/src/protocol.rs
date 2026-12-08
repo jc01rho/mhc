@@ -374,6 +374,10 @@ fn matching_code_pattern() -> &'static Regex {
 /// `deviceCodeSchema`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// `deviceCodeSchema`: the codes a device sign-in hands out. `deviceCode` polls the token
+/// endpoint and `userCode`/`matchingCode` are shown to a person, so `Debug` prints neither.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeviceCode {
     pub device_code: String,
     pub user_code: String,
@@ -381,6 +385,19 @@ pub struct DeviceCode {
     pub verification_uri: String,
     pub expires_at: String,
     pub interval_seconds: u8,
+}
+
+impl fmt::Debug for DeviceCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCode")
+            .field("device_code", &"<redacted>")
+            .field("user_code", &"<redacted>")
+            .field("matching_code", &"<redacted>")
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_at", &self.expires_at)
+            .field("interval_seconds", &self.interval_seconds)
+            .finish()
+    }
 }
 
 impl DeviceCode {
