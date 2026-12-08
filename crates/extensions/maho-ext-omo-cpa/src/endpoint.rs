@@ -4,7 +4,7 @@
 use crate::provider_core::ANTHROPIC_BUG_PREFIX;
 use crate::tier_types::{CatalogModel, Endpoint, ModalitySource};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -171,6 +171,9 @@ pub fn merge_catalogs(
     let mut issues: Vec<CatalogIssue> = Vec::new();
     let mut models: Vec<CatalogModel> = Vec::new();
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    // Ids that already have their plain record: a second plain record still keeps the first row,
+    // while a plain record arriving after its numbered copies merges into the same row.
+    let mut plain_ids: BTreeSet<String> = BTreeSet::new();
 
     for record in records_at(openai_response, "data") {
         let Some(raw_id) = string_at(record, "id") else {
@@ -179,7 +182,7 @@ pub fn merge_catalogs(
         let id = normalize_openai_id(&raw_id);
         let numbered = strip_account_alias_prefix(&raw_id).is_some();
         // Only a numbered copy merges into its plain twin; a repeated plain id keeps the first row.
-        if index.contains_key(&id) && !numbered {
+        if index.contains_key(&id) && !numbered && plain_ids.contains(&id) {
             continue;
         }
         let position = match index.get(&id).copied() {
@@ -190,6 +193,9 @@ pub fn merge_catalogs(
                 models.len() - 1
             }
         };
+        if !numbered {
+            plain_ids.insert(id.clone());
+        }
         // The plain record names the account the alias itself belongs to; a numbered copy only says
         // which account mirrored it, so the plain owner wins whichever arrives first.
         if let Some(owned_by) = string_at(record, "owned_by")
