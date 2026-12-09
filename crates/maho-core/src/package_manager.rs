@@ -2827,7 +2827,6 @@ impl DefaultPackageManager<'_> {
         let legacy = join_path(&self.cwd, ".pi");
         let user_agents = join_path(&self.home_dir, ".agents/skills");
         let agent_dir = self.agent_dir.clone();
-        let home_dir = self.home_dir.clone();
         let project_settings = self.settings_manager.get_project().clone();
         let global_settings = self.settings_manager.get_global().clone();
         let cwd = self.cwd.clone();
