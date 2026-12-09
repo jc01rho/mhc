@@ -359,6 +359,17 @@ impl TaskComponent {
             pause_subscription: Mutex::new(None),
             bridge: crate::event_bridge::EventBridge::default(),
         });
+        // The tracker exists before anything that spawns agents outside the task tool: the workpool
+        // admission composed from this engine copies it off the runtime once, ahead of any recovery.
+        let tracker = crate::skill_invocation_tracker::SkillInvocationTracker::new()
+            .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+        let spawn_policy: crate::runtime_context::SharedSpawnPolicy = tracker.clone();
+        component
+            .engine
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_tracker(tracker.clone());
         let eval_handles = Arc::new(crate::eval_handle_host::TaskMutationObserver::default());
         *component
             .eval_handles
@@ -513,11 +524,6 @@ impl TaskComponent {
             }),
         )?;
         *component.rpc.lock().unwrap_or_else(PoisonError::into_inner) = Some(rpc);
-        let tracker = crate::skill_invocation_tracker::SkillInvocationTracker::new()
-            .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
-        let dag_policy: Arc<
-            dyn senpi_task::tools::task::spawn_policy::SpawnPolicyDeps + Send + Sync,
-        > = tracker.clone();
         tracker.register(api);
         crate::renderers::register_task_message_renderers(api);
         crate::registration::register_removed_team_wait_hint(api);
@@ -799,9 +805,19 @@ impl TaskComponent {
         // ancestry sets child depth, and node skills are materialized through the task skill loader.
         let env: BTreeMap<String, String> = std::env::vars().collect();
         let materialize_store_cwd = component.engine.runtime.clone();
+        let policy_runtime = component.engine.runtime.clone();
         let scheduling = crate::dag_engine::DagRuntimeSchedulingOptions {
             ancestry: crate::dag_engine::read_session_ancestry(&api.profile.session_context, &env),
-            node_spawn_policy: Some(crate::dag_engine::dag_node_spawn_policy(dag_policy)),
+            node_spawn_policy: Some(crate::dag_engine::dag_node_spawn_policy(
+                spawn_policy,
+                Arc::new(move || {
+                    policy_runtime
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .cwd()
+                        .to_path_buf()
+                }),
+            )),
             auto_mode: None,
             lease_watch: None,
             retention_sweep: None,

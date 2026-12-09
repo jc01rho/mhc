@@ -295,15 +295,18 @@ impl crate::dag_retention_sweep::DagRetentionSweepLogger for RetentionLogger {
 }
 
 /// TS `index.ts` `nodeSpawnPolicy`: the task tool's spawn policy applied to an agent-routed node.
+/// An explicit plan path in the node prompt resolves against `cwd` read at spawn time (#10837).
 pub fn dag_node_spawn_policy(
     policy: Arc<dyn senpi_task::tools::task::spawn_policy::SpawnPolicyDeps + Send + Sync>,
+    cwd: Arc<dyn Fn() -> std::path::PathBuf + Send + Sync>,
 ) -> DagNodeSpawnPolicy {
     Arc::new(move |_node_id, subagent_type, prompt, parent_session_id| {
-        match senpi_task::tools::task::spawn_policy::evaluate_spawn_policy(
+        match senpi_task::tools::task::spawn_policy::evaluate_spawn_policy_in(
             policy.as_ref(),
             subagent_type.trim(),
             prompt,
             parent_session_id,
+            &cwd(),
         ) {
             senpi_task::tools::task::spawn_policy::SpawnPolicyVerdict::Allow => {
                 DagNodeSpawnPolicyVerdict::Allow

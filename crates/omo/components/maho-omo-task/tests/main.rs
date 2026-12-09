@@ -103,6 +103,8 @@ pub mod runtime_context;
 pub mod session_transition_bridge;
 #[path = "skill_invocation_tracker.rs"]
 pub mod skill_invocation_tracker;
+#[path = "spawn_policy_consumers.rs"]
+pub mod spawn_policy_consumers;
 #[path = "status_goldens.rs"]
 pub mod status_goldens;
 #[path = "status_ui.rs"]

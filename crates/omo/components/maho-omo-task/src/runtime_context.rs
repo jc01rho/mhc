@@ -1,6 +1,11 @@
+use crate::skill_invocation_tracker::SkillInvocationTracker;
 use maho_ext_api::{ExtensionContext, ExtensionMode, ExtensionUi, ModelRegistry};
 use senpi_task::completion::{ParentState, TransitionReason};
+use senpi_task::tools::task::spawn_policy::SpawnPolicyDeps;
 use std::{path::PathBuf, sync::Arc};
+
+/// The spawn policy the task component answers every agent spawn with.
+pub type SharedSpawnPolicy = Arc<dyn SpawnPolicyDeps + Send + Sync>;
 
 pub struct TaskRuntimeContext {
     hold_context: Option<ExtensionContext>,
@@ -12,6 +17,7 @@ pub struct TaskRuntimeContext {
     session_id: Option<String>,
     session_file: Option<PathBuf>,
     mode: Option<ExtensionMode>,
+    tracker: Option<Arc<SkillInvocationTracker>>,
 }
 impl TaskRuntimeContext {
     pub fn new(cwd: PathBuf) -> Self {
@@ -25,7 +31,16 @@ impl TaskRuntimeContext {
             session_id: None,
             session_file: None,
             mode: None,
+            tracker: None,
         }
+    }
+    /// Publishes the tracker before any consumer that spawns agents outside the task tool asks
+    /// for it: the workpool admission copies it once when its engine is composed.
+    pub fn set_tracker(&mut self, tracker: Arc<SkillInvocationTracker>) {
+        self.tracker = Some(tracker);
+    }
+    pub fn tracker(&self) -> Option<Arc<SkillInvocationTracker>> {
+        self.tracker.clone()
     }
     pub fn capture_from(&mut self, ctx: &ExtensionContext) {
         self.hold_context = Some(ctx.clone());

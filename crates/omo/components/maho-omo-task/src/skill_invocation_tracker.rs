@@ -49,6 +49,7 @@ pub struct SkillInvocationTracker {
     skill_path: Regex,
     plan_path: Regex,
     patch_path: Regex,
+    replayed: Mutex<BTreeSet<String>>,
 }
 impl senpi_task::tools::task::spawn_policy::SpawnPolicyDeps for SkillInvocationTracker {
     fn invocation_gate_denial(&self, agent: &str, session: &str) -> Option<String> {
@@ -75,10 +76,27 @@ impl senpi_task::tools::task::spawn_policy::SpawnPolicyDeps for SkillInvocationT
             session,
         )
     }
+    fn plan_review_contract_outcome_in(
+        &self,
+        agent: &str,
+        prompt: &str,
+        session: &str,
+        cwd: &std::path::Path,
+    ) -> Option<senpi_task::tools::task::spawn_policy::PlanReviewContractOutcome> {
+        let state = self.state_for(session);
+        let resolver = move |_: &str| Box::new(state.clone()) as Box<dyn SkillInvocationState>;
+        senpi_task::tools::task::plan_review_contract::plan_review_contract_outcome_in(
+            Some(&resolver),
+            agent,
+            prompt,
+            session,
+            cwd,
+        )
+    }
 }
 impl SkillInvocationTracker {
     pub fn new() -> Result<Arc<Self>, regex::Error> {
-        Ok(Arc::new(Self { sessions: Mutex::new(BTreeMap::new()), adopted: Mutex::new(BTreeSet::new()), sequence: Mutex::new(0), expanded: Regex::new(r#"(?i)<skill\s+name="([^"]+)""#)?, injected: [r"(?is)<ultrawork-mode>.*?</ultrawork-mode>", r"(?is)<omo-ultrawork-directive>.*?</omo-ultrawork-directive>", r"(?is)<system-reminder>.*?</system-reminder>", r#"(?is)<skill\s+name="[^"]*".*?</skill>"#, r#"(?is)<skill\s+name="[^"]*".*$"#].into_iter().map(Regex::new).collect::<Result<_,_>>()?, requested: Regex::new(r"(?i)(?-u:\b)ulw[-_ ]?plan(?-u:\b)")?, own_words: [r"(?i)(?-u:\b)(?:make|write|create|draw|draft|build)\s+(?:me\s+)?(?:a|an|the)?\s*(?:work|implementation|action)?\s*plan(?-u:\b)",r"(?i)(?-u:\b)plan(?-u:\b)[^.!?\n]{0,40}(?-u:\b)before\s+(?:you\s+)?(?:cod(?:e|ing)|implement|start|work)",r"(?i)(?-u:\b)before\s+(?:you\s+)?(?:cod(?:e|ing)|implement|start)(?-u:\b)[^.!?\n]{0,40}(?-u:\b)plan(?-u:\b)",r"(?i)(?-u:\b)plan\s+(?:it|this|that|the\s+work)\s+(?:out\s+)?first(?-u:\b)",r"계획(?:서)?(?:부터|을|를|\s)*\s*(?:먼저\s*)?(?:세워|세우|짜|작성해|수립해)",r"(?:먼저|우선)\s*계획(?:서)?(?:을|를)?\s*(?:세워|세우|짜|작성해|수립해)"].into_iter().map(Regex::new).collect::<Result<_,_>>()?, skill_path: Regex::new(r"(?i)[\\/]skills[\\/]([^\\/]+)[\\/]SKILL\.md$")?, plan_path: Regex::new(r"(?i)(^|[\\/])\.omo[\\/]plans[\\/][^\\/]+\.md$")?, patch_path: Regex::new(r#"(?i)\.omo[\\/]plans[\\/][^\s"'`]+\.md"#)? }))
+        Ok(Arc::new(Self { sessions: Mutex::new(BTreeMap::new()), adopted: Mutex::new(BTreeSet::new()), sequence: Mutex::new(0), expanded: Regex::new(r#"(?i)<skill\s+name="([^"]+)""#)?, injected: [r"(?is)<ultrawork-mode>.*?</ultrawork-mode>", r"(?is)<omo-ultrawork-directive>.*?</omo-ultrawork-directive>", r"(?is)<system-reminder>.*?</system-reminder>", r#"(?is)<skill\s+name="[^"]*".*?</skill>"#, r#"(?is)<skill\s+name="[^"]*".*$"#].into_iter().map(Regex::new).collect::<Result<_,_>>()?, requested: Regex::new(r"(?i)(?-u:\b)ulw[-_ ]?plan(?-u:\b)")?, own_words: [r"(?i)(?-u:\b)(?:make|write|create|draw|draft|build)\s+(?:me\s+)?(?:a|an|the)?\s*(?:work|implementation|action)?\s*plan(?-u:\b)",r"(?i)(?-u:\b)plan(?-u:\b)[^.!?\n]{0,40}(?-u:\b)before\s+(?:you\s+)?(?:cod(?:e|ing)|implement|start|work)",r"(?i)(?-u:\b)before\s+(?:you\s+)?(?:cod(?:e|ing)|implement|start)(?-u:\b)[^.!?\n]{0,40}(?-u:\b)plan(?-u:\b)",r"(?i)(?-u:\b)plan\s+(?:it|this|that|the\s+work)\s+(?:out\s+)?first(?-u:\b)",r"계획(?:서)?(?:부터|을|를|\s)*\s*(?:먼저\s*)?(?:세워|세우|짜|작성해|수립해)",r"(?:먼저|우선)\s*계획(?:서)?(?:을|를)?\s*(?:세워|세우|짜|작성해|수립해)"].into_iter().map(Regex::new).collect::<Result<_,_>>()?, skill_path: Regex::new(r"(?i)[\\/]skills[\\/]([^\\/]+)[\\/]SKILL\.md$")?, plan_path: Regex::new(r"(?i)(^|[\\/])\.omo[\\/]plans[\\/][^\\/]+\.md$")?, patch_path: Regex::new(r#"(?i)\.omo[\\/]plans[\\/][^\s"'`]+\.md"#)?, replayed: Mutex::new(BTreeSet::new()) }))
     }
     /// Adopt the session's handoff once per generation, before this generation records anything.
     fn adopt_handoff(&self, session: &str) {
@@ -112,6 +130,14 @@ impl SkillInvocationTracker {
             .get(session)
             .cloned()
             .unwrap_or_default()
+    }
+    /// Whether `replay` has rebuilt this session's state since it last started: until then an
+    /// empty state means "not restored yet", not "the user never asked".
+    pub fn has_replayed(&self, session: &str) -> bool {
+        self.replayed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(session)
     }
     pub fn input(&self, session: &str, text: &str, source: InputSource) {
         if session.is_empty() || source == InputSource::Extension {
@@ -280,6 +306,11 @@ impl SkillInvocationTracker {
         for (path, touch) in kept.touches {
             state.touches.entry(path).or_insert(touch);
         }
+        drop(sessions);
+        self.replayed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session.to_owned());
     }
     pub fn shutdown(&self, session: &str, reason: SessionReason) {
         let removed = self
@@ -303,6 +334,10 @@ impl SkillInvocationTracker {
             discard_session_handoff(session);
         }
         self.adopted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session);
+        self.replayed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(session);

@@ -412,7 +412,7 @@ fn planning_noun_without_request_does_not_arm_gate() {
     assert!(!tracker.state_for("a").has_user_requested("ulw-plan"));
 }
 
-fn persisted(data: serde_json::Value) -> maho_ext_api::SessionEntry {
+pub fn persisted(data: serde_json::Value) -> maho_ext_api::SessionEntry {
     maho_ext_api::SessionEntry {
         id: "entry".into(),
         parent_id: None,
@@ -475,4 +475,97 @@ fn replay_pairs_successful_tools_and_rebuilds_touches_idempotently() {
         ],
     );
     assert!(!failed.state_for("failed-replay").has_plan_artifact());
+}
+
+#[test]
+fn replay_marks_a_session_until_it_shuts_down() {
+    let tracker = SkillInvocationTracker::new().expect("tracker");
+    assert!(!tracker.has_replayed("a"));
+    tracker.replay("a", &[]);
+    assert!(tracker.has_replayed("a"));
+    assert!(!tracker.has_replayed("b"));
+    tracker.shutdown("a", maho_ext_api::SessionReason::Quit);
+    assert!(!tracker.has_replayed("a"));
+}
+
+pub fn gated_policy(session: &str) -> maho_omo_task::runtime_context::SharedSpawnPolicy {
+    let tracker = SkillInvocationTracker::new().expect("tracker");
+    tracker.input(session, "/skill:ulw-plan", InputSource::Interactive);
+    tracker.tool_result(
+        session,
+        "write",
+        &json!({"path":"/elsewhere/.omo/plans/touched.md"}),
+        false,
+    );
+    tracker
+}
+pub fn project_with_plan() -> (tempfile::TempDir, std::path::PathBuf) {
+    let project = tempfile::tempdir().expect("project");
+    let plans = project.path().join(".omo").join("plans");
+    std::fs::create_dir_all(&plans).expect("plans directory");
+    let plan = plans.join("plan.md");
+    std::fs::write(&plan, "# plan\n").expect("plan file");
+    (project, plan)
+}
+pub fn physical(path: &std::path::Path) -> String {
+    let real = std::fs::canonicalize(path).expect("canonical path");
+    let text = real.display().to_string();
+    text.strip_prefix(r"\\?\")
+        .map(str::to_owned)
+        .unwrap_or(text)
+}
+#[test]
+fn explicit_plan_resolves_against_the_cwd_the_spawn_names() {
+    use senpi_task::tools::task::{
+        plan_review_contract::build_plan_review_prompt,
+        spawn_policy::{SpawnPolicyVerdict, evaluate_spawn_policy_in},
+    };
+    let (project, plan) = project_with_plan();
+    let elsewhere = tempfile::tempdir().expect("elsewhere");
+    let policy = gated_policy("a");
+    assert_eq!(
+        evaluate_spawn_policy_in(
+            policy.as_ref(),
+            "plan-reviewer",
+            "Review .omo/plans/plan.md",
+            "a",
+            project.path(),
+        ),
+        SpawnPolicyVerdict::Force {
+            prompt: build_plan_review_prompt(&physical(&plan))
+        }
+    );
+    assert!(matches!(
+        evaluate_spawn_policy_in(
+            policy.as_ref(),
+            "plan-reviewer",
+            "Review .omo/plans/plan.md",
+            "a",
+            elsewhere.path(),
+        ),
+        SpawnPolicyVerdict::Deny { .. }
+    ));
+}
+#[cfg(unix)]
+#[test]
+fn explicit_plan_symlinked_out_of_the_plans_directory_is_denied() {
+    use senpi_task::tools::task::spawn_policy::{SpawnPolicyVerdict, evaluate_spawn_policy_in};
+    let (project, _plan) = project_with_plan();
+    let outside = tempfile::tempdir().expect("outside");
+    let secret = outside.path().join("secret.md");
+    std::fs::write(&secret, "# not a project plan\n").expect("outside file");
+    let link = project.path().join(".omo").join("plans").join("escape.md");
+    std::os::unix::fs::symlink(secret, link).expect("escaping symlink");
+    let policy = gated_policy("a");
+    let verdict = evaluate_spawn_policy_in(
+        policy.as_ref(),
+        "plan-reviewer",
+        "Review .omo/plans/escape.md",
+        "a",
+        project.path(),
+    );
+    assert!(
+        matches!(verdict, SpawnPolicyVerdict::Deny { .. }),
+        "{verdict:?}"
+    );
 }
