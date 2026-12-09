@@ -1,5 +1,7 @@
+//! Source: packages/memory-core/src/sync/account/session.ts.
+
 use super::{
-    account_chain::open_account_chain,
+    account_chain::open_account_chain_with_clock,
     freeze_settler::{FreezeSettlerInput, SharedAccountChain, create_freeze_settler},
     http::create_account_http,
     revocation_view::read_revocation_view,
@@ -35,6 +37,7 @@ pub enum AccountSessionOutcome {
 pub struct AccountSessionOptions {
     pub http: HttpTransportOptions,
     pub account: String,
+    pub service_device_id: String,
     pub keyring: Rc<dyn DeviceKeyring>,
     pub pin_dir: PathBuf,
     pub space_id: Vec<u8>,
@@ -49,7 +52,11 @@ pub async fn open_account_session(
             "openAccountSession: a space id is 16 bytes".into(),
         ));
     }
-    if super::device_switch::is_device_sync_off(&options.pin_dir, &options.account)? {
+    if super::device_switch::is_device_sync_off_for_device(
+        &options.pin_dir,
+        &options.account,
+        &options.service_device_id,
+    )? {
         return Ok(AccountSessionOutcome::Idle(AccountSessionIdle::SyncOff));
     }
     let anchor = match load_trust_anchor(&options.pin_dir, &options.account)
@@ -65,12 +72,13 @@ pub async fn open_account_session(
         }
     };
     let account = options.account.clone();
-    let chain = open_account_chain(
+    let chain = open_account_chain_with_clock(
         options.account,
         ChainAnchor::Pinned(anchor),
         options.keyring.clone(),
         create_account_http(options.http.clone()),
         RejectionCounter::default(),
+        options.now.clone(),
     )
     .await?;
     if !chain.is_member() {

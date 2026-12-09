@@ -1,3 +1,5 @@
+//! Source: packages/memory-core/src/sync/{account/http.ts,genesis/phrase-gate.ts}.
+
 use crate::sync::{
     contract_version::sync_request_headers,
     crypto::entry::Head,
@@ -7,6 +9,7 @@ use crate::sync::{
     },
     recovery::ports::{AppendResult, KeyringAppendRequest, TransportRefusal},
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 #[derive(Debug)]
 pub struct AccountHttpError {
@@ -23,12 +26,83 @@ impl std::fmt::Display for AccountHttpError {
     }
 }
 impl std::error::Error for AccountHttpError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhraseKeyBlocker {
+    pub label: String,
+    pub kind: String,
+    pub platform: String,
+    pub last_sync_at: String,
+}
+
+fn safe_blocker_text(value: &Value) -> String {
+    value
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .filter(|&ch| {
+            !matches!(
+                ch,
+                '\u{0}'..='\u{1f}'
+                    | '\u{7f}'..='\u{9f}'
+                    | '\u{ad}'
+                    | '\u{34f}'
+                    | '\u{61c}'
+                    | '\u{115f}'
+                    | '\u{1160}'
+                    | '\u{180e}'
+                    | '\u{200b}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{3164}'
+                    | '\u{feff}'
+                    | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}'
+            )
+        })
+        .take(120)
+        .collect()
+}
+
+pub fn phrase_key_blockers_of(value: &Value) -> Vec<PhraseKeyBlocker> {
+    let Some(rows) = value.as_array() else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let label = safe_blocker_text(&row["label"]);
+            if !label
+                .chars()
+                .any(|ch| !ch.is_whitespace() && !matches!(ch, '\u{200c}' | '\u{200d}'))
+            {
+                return None;
+            }
+            let last_sync_at = safe_blocker_text(&row["lastSyncAt"]);
+            Some(PhraseKeyBlocker {
+                label,
+                kind: safe_blocker_text(&row["kind"]),
+                platform: safe_blocker_text(&row["platform"]),
+                last_sync_at: if last_sync_at.is_empty() {
+                    safe_blocker_text(&row["last_sync_at"])
+                } else {
+                    last_sync_at
+                },
+            })
+        })
+        .take(20)
+        .collect()
+}
+
 pub struct AccountState {
     pub head: Head,
     pub current_epoch: u64,
     pub rotation_pending: bool,
     /// The service accepts recovery-phrase keys (contract A1 floor read, #13335); an older service says nothing.
     pub accepts_phrase_keys: bool,
+    pub phrase_key_blockers: Vec<PhraseKeyBlocker>,
 }
 #[derive(Clone)]
 pub struct AccountHttp {
@@ -153,6 +227,7 @@ impl AccountHttp {
                 current_epoch: body["current_epoch"].as_u64()?,
                 rotation_pending: body["rotation_pending"] == true,
                 accepts_phrase_keys: body["accepts_phrase_keys"] == true,
+                phrase_key_blockers: phrase_key_blockers_of(&body["phrase_key_blockers"]),
             })
         })())
     }
@@ -161,3 +236,7 @@ impl AccountHttp {
 // Recovery's object-safe transport is Send + Sync, whereas the engine's injected HTTP client is
 // deliberately local (Rc). Account operations expose the same routes directly without claiming
 // cross-thread safety for a local client.
+
+#[cfg(test)]
+#[path = "http_tests.rs"]
+mod tests;

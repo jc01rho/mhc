@@ -4,6 +4,7 @@
 //! change together, the service's first: a call that cannot reach the service changes nothing here.
 //! Neither direction touches local memory or the trust pin, so turning sync on again resumes where
 //! the device left off.
+//! Source: packages/memory-core/src/sync/account/device-switch.ts.
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +24,19 @@ fn off_mark(pin_dir: &Path, account: &str) -> PathBuf {
 pub fn is_device_sync_off(pin_dir: &Path, account: &str) -> std::io::Result<bool> {
     match resilient::metadata(&off_mark(pin_dir, account)) {
         Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether this service device is covered by the account's local off mark.
+pub fn is_device_sync_off_for_device(
+    pin_dir: &Path,
+    account: &str,
+    service_device_id: &str,
+) -> std::io::Result<bool> {
+    match resilient::read_to_string(&off_mark(pin_dir, account)) {
+        Ok(marked) => Ok(marked.is_empty() || marked == service_device_id),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
@@ -69,6 +83,6 @@ pub async fn disable_sync(
     if let Some(parent) = mark.parent() {
         resilient::create_dir_all(parent)?;
     }
-    resilient::write(&mark, b"")?;
+    resilient::write(&mark, service_device_id.as_bytes())?;
     Ok(DisableOutcome::Off)
 }

@@ -1,3 +1,6 @@
+//! Source: packages/memory-core/src/sync/account/account-chain.ts.
+// allow: SIZE_OK - chain verification, held rows and retries form one ordered state machine.
+
 use super::http::AccountHttp;
 use crate::sync::{
     crypto::{
@@ -12,46 +15,86 @@ use crate::sync::{
         served_chain::{committed_wrap, expected_history},
     },
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
+
+pub const DISAGREEMENT_BACKOFF_MS: u64 = 60_000;
+const DISAGREEMENT_BACKOFF_MAX_MS: u64 = 30 * 60_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldReason {
+    Unreadable,
+    Inconsistent,
+}
+
 #[derive(Clone, Debug)]
 pub enum ChainPosition {
     Batch(AcceptedBatch),
     Keyring,
     Vetoed,
     Refused(&'static str),
-    Pending,
+    Pending(HeldReason),
     Unknown,
 }
+
+#[derive(Clone, Copy)]
+struct HeldPosition {
+    from: u64,
+    reason: HeldReason,
+}
+
+struct Disagreement {
+    seq: u64,
+    entries: String,
+    keys: String,
+    delay: u64,
+    retry_at: u64,
+}
+
 pub struct AccountChain {
     pub account: String,
     state: ChainState,
-    keyring: std::rc::Rc<dyn DeviceKeyring>,
+    keyring: Rc<dyn DeviceKeyring>,
     http: AccountHttp,
+    now: Rc<dyn Fn() -> u64>,
     rejections: RejectionCounter,
     positions: BTreeMap<u64, ChainPosition>,
     links: BTreeMap<u64, String>,
     refused_at: Option<u64>,
-    held_from: Option<u64>,
+    held: Option<HeldPosition>,
+    disagreement: Option<Disagreement>,
     keys: BTreeMap<u64, Vec<u8>>,
     keys_epoch: Option<u64>,
 }
 pub async fn open_account_chain(
     account: String,
     anchor: ChainAnchor,
-    keyring: std::rc::Rc<dyn DeviceKeyring>,
+    keyring: Rc<dyn DeviceKeyring>,
     http: AccountHttp,
     rejections: RejectionCounter,
+) -> EngineResult<AccountChain> {
+    open_account_chain_with_clock(account, anchor, keyring, http, rejections, None).await
+}
+
+pub async fn open_account_chain_with_clock(
+    account: String,
+    anchor: ChainAnchor,
+    keyring: Rc<dyn DeviceKeyring>,
+    http: AccountHttp,
+    rejections: RejectionCounter,
+    now: Option<Rc<dyn Fn() -> u64>>,
 ) -> EngineResult<AccountChain> {
     let mut chain = AccountChain {
         state: empty_chain(account.clone(), anchor),
         account,
         keyring,
         http,
+        now: now.unwrap_or_else(|| Rc::new(|| crate::support::time::now_millis().max(0) as u64)),
         rejections,
         positions: BTreeMap::new(),
         links: BTreeMap::new(),
         refused_at: None,
-        held_from: None,
+        held: None,
+        disagreement: None,
         keys: BTreeMap::new(),
         keys_epoch: None,
     };
@@ -78,6 +121,20 @@ impl AccountChain {
         if rows.is_empty() {
             return Ok(0);
         }
+        if let Some(disagreement) = self.disagreement.as_ref()
+            && (self.now)() < disagreement.retry_at
+            && rows.first().is_some_and(|row| {
+                is_served_row(row)
+                    && row["seq"].as_u64() == Some(disagreement.seq)
+                    && row.to_string() == disagreement.entries
+            })
+        {
+            self.held = Some(HeldPosition {
+                from: disagreement.seq,
+                reason: HeldReason::Inconsistent,
+            });
+            return Ok(rows.len());
+        }
         let keys = if rows.iter().any(|r| r["kind"] == "keyring") {
             self.http.list_keys().await?.ok_or_else(|| {
                 EngineError::Other("account sync: the keyring read did not answer a list".into())
@@ -91,11 +148,7 @@ impl AccountChain {
             .collect();
         let mut entries = Vec::new();
         for row in &rows {
-            let served = row.is_object()
-                && row["seq"]
-                    .as_u64()
-                    .is_some_and(|s| s <= 9_007_199_254_740_991)
-                && (row["kind"] == "batch" || row["kind"] == "keyring");
+            let served = is_served_row(row);
             let entry = if !served {
                 None
             } else if row["kind"] == "batch" {
@@ -117,9 +170,31 @@ impl AccountChain {
                 } else {
                     "entry_unreadable"
                 });
-                self.held_from = Some(after + entries.len() as u64 + 1);
+                if let Some(seq) = row["seq"].as_u64().filter(|_| served) {
+                    self.held = Some(HeldPosition {
+                        from: seq,
+                        reason: HeldReason::Inconsistent,
+                    });
+                    let key = by_seq
+                        .get(&seq)
+                        .map(|full| full.to_string())
+                        .unwrap_or_else(|| "null".into());
+                    self.remember_disagreement(seq, row, key);
+                } else {
+                    self.held = Some(HeldPosition {
+                        from: after + entries.len() as u64 + 1,
+                        reason: HeldReason::Unreadable,
+                    });
+                }
                 break;
             };
+            if self
+                .disagreement
+                .as_ref()
+                .is_some_and(|held| entry["seq"].as_u64() == Some(held.seq))
+            {
+                self.disagreement = None;
+            }
             entries.push(entry);
         }
         if !entries.is_empty() {
@@ -162,15 +237,39 @@ impl AccountChain {
         }
         Ok(rows.len())
     }
+
+    fn remember_disagreement(&mut self, seq: u64, row: &serde_json::Value, key: String) {
+        let entries = row.to_string();
+        let delay = self
+            .disagreement
+            .as_ref()
+            .filter(|previous| {
+                previous.seq == seq && previous.entries == entries && previous.keys == key
+            })
+            .map_or(DISAGREEMENT_BACKOFF_MS, |previous| {
+                previous
+                    .delay
+                    .saturating_mul(2)
+                    .min(DISAGREEMENT_BACKOFF_MAX_MS)
+            });
+        self.disagreement = Some(Disagreement {
+            seq,
+            entries,
+            keys: key,
+            delay,
+            retry_at: (self.now)().saturating_add(delay),
+        });
+    }
+
     async fn extend(&mut self, target: u64) -> EngineResult<()> {
-        self.held_from = None;
+        self.held = None;
         loop {
             let before = self.state.head().map_or(0, |h| h.seq);
             let served = self.read_page().await?;
             let head = self.state.head().map_or(0, |h| h.seq);
             if served == 0
                 || self.refused_at.is_some()
-                || self.held_from.is_some()
+                || self.held.is_some()
                 || head >= target
                 || head == before
             {
@@ -194,8 +293,10 @@ impl AccountChain {
                 .cloned()
                 .unwrap_or(ChainPosition::Unknown));
         }
-        if self.held_from.is_some_and(|at| seq >= at) {
-            return Ok(ChainPosition::Pending);
+        if let Some(held) = self.held
+            && seq >= held.from
+        {
+            return Ok(ChainPosition::Pending(held.reason));
         }
         Ok(ChainPosition::Unknown)
     }
@@ -222,4 +323,12 @@ impl AccountChain {
         }
         self.keys.get(&epoch).cloned()
     }
+}
+
+fn is_served_row(row: &serde_json::Value) -> bool {
+    row.is_object()
+        && row["seq"]
+            .as_u64()
+            .is_some_and(|seq| seq <= 9_007_199_254_740_991)
+        && (row["kind"] == "batch" || row["kind"] == "keyring")
 }
