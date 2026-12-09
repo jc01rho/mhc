@@ -26,8 +26,10 @@ reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = "=0.7.18"
 url.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -40,9 +42,10 @@ windows-sys = { version = "=0.61.2", features = ["Wdk_System_SystemInformation"]
 winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
 
 [dev-dependencies]
+filetime.workspace = true
 futures.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "sync", "test-util", "time"] }
 
 # Mirrors the workspace lints with unsafe_code = "deny": the keychain pin dir probe asks the kernel
 # whether a pid is alive (keychain_helper/pin.rs), and the `darwin` and `windows` modules of
