@@ -3627,6 +3627,7 @@ dependencies = [
  "maho-context-files",
  "maho-core",
  "maho-delegate-core",
+ "maho-doctor",
  "maho-ext-account",
  "maho-ext-anthropic-bash",
  "maho-ext-anthropic-subscription",
@@ -3930,6 +3931,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "maho-doctor"
+version = "0.0.0"
+dependencies = [
+ "maho-config",
+ "maho-core",
+ "maho-model-select",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

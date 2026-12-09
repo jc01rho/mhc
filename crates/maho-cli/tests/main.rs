@@ -40,6 +40,9 @@ pub mod deferred_commands;
 #[cfg(feature = "omo")]
 #[path = "doctor.rs"]
 pub mod doctor;
+#[cfg(not(feature = "omo"))]
+#[path = "doctor_mit_entry.rs"]
+pub mod doctor_mit_entry;
 #[path = "duration.rs"]
 pub mod duration;
 #[path = "every_documented_read_tool_declares_read.rs"]

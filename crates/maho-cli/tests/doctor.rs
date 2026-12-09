@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::process::Command;
 
 use maho_cli::cli::doctor::{ReflectionLockFixOptions, doctor_lines, reflection_lock_fix};
 use memory_core::locks::ProcessLiveness;
@@ -462,4 +463,127 @@ fn a_chatgpt_login_stored_only_in_accounts_serves_its_categories() {
         !lines.iter().any(|line| line.contains("Category \"quick\"")),
         "{lines:?}"
     );
+}
+
+/// Runs the `mhc` binary of this (omo) build in an isolated home whose user config names a model
+/// profile that does not exist, so the shared report ends in a FAIL line.
+fn run_mhc_doctor(
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+    args: &[&str],
+) -> std::process::Output {
+    let home = root.to_string_lossy().into_owned();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mhc"));
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(cwd)
+        .arg("doctor")
+        .args(args);
+    if cfg!(windows)
+        && let Some(system_root) = std::env::var_os("SystemRoot")
+    {
+        command.env("SystemRoot", system_root);
+    }
+    command.output().expect("doctor process")
+}
+
+#[test]
+fn default_build_doctor_keeps_its_lines_first_and_appends_the_shared_report() {
+    let home = tempfile::tempdir().expect("isolated home");
+    // The child resolves its working directory through symlinks (macOS /var -> /private/var), so
+    // HOME, the working directory and the expected lines all use the resolved path.
+    let root = if cfg!(windows) {
+        home.path().to_path_buf()
+    } else {
+        std::fs::canonicalize(home.path()).expect("resolved home")
+    };
+    let cwd = root.join("work");
+    std::fs::create_dir_all(&cwd).expect("work dir");
+    // The model runtime reads its agent directory, so create it empty for a stable model list.
+    std::fs::create_dir_all(root.join(".omo").join("agent")).expect("user dir");
+    std::fs::write(
+        root.join(".omo").join("omo.jsonc"),
+        r#"{"model_profile":"no-such-profile"}"#,
+    )
+    .expect("user config");
+    let home_text = root.to_string_lossy().into_owned();
+    let env = BTreeMap::from([
+        (String::from("HOME"), home_text.clone()),
+        (String::from("USERPROFILE"), home_text),
+    ]);
+    let agent_dir = root
+        .join(".omo")
+        .join("agent")
+        .to_string_lossy()
+        .into_owned();
+    let existing: Vec<String> = doctor_lines(&cwd, &env, &agent_dir)
+        .into_iter()
+        .filter(|line| !line.contains("ast-grep"))
+        .collect();
+    let shared_env: maho_config::Env = env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let shared = maho_doctor::build_report(&cwd, &shared_env, Some(&[]));
+
+    let output = run_mhc_doctor(&root, &cwd, &[]);
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let lines: Vec<&str> = stdout.lines().collect();
+    let header = lines
+        .iter()
+        .position(|line| *line == "Configuration")
+        .unwrap_or_else(|| panic!("shared report missing: {stdout}"));
+    assert_eq!(lines[header - 1], "", "{stdout}");
+    let before: Vec<String> = lines[..header - 1]
+        .iter()
+        .filter(|line| !line.contains("ast-grep"))
+        .map(|line| (*line).to_owned())
+        .collect();
+    assert_eq!(
+        before.get(..existing.len()),
+        Some(&existing[..]),
+        "{stdout}"
+    );
+    // The appended section is exactly the shared report, to the last line.
+    assert_eq!(lines[header..], shared.lines[..], "{stdout}");
+    assert!(
+        shared
+            .lines
+            .iter()
+            .any(|line| line.starts_with("FAIL unknown model profile")),
+        "{stdout}"
+    );
+    // The FAIL line sits in the appended section only, so the exit code still follows the
+    // existing lines (none of them fail here).
+    assert!(
+        !before.iter().any(|line| line.starts_with("FAIL ")),
+        "{stdout}"
+    );
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+}
+
+#[test]
+fn default_build_doctor_fix_does_not_print_the_shared_report() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let root = if cfg!(windows) {
+        home.path().to_path_buf()
+    } else {
+        std::fs::canonicalize(home.path()).expect("resolved home")
+    };
+
+    for args in [&["--fix"][..], &["--fix", "--dry-run"][..]] {
+        let output = run_mhc_doctor(&root, &root, args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout
+                .lines()
+                .any(|line| line == "Configuration" || line == "Model profile"),
+            "{args:?}: {stdout}"
+        );
+        assert!(!stdout.trim().is_empty(), "{args:?}: no --fix output");
+    }
 }
