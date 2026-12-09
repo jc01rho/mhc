@@ -356,7 +356,7 @@ mod tests {
         let native = ["--offline", "--extension", "pi-ast-grep.ts"].map(str::to_owned);
         let joined = ["--offline", "--extension=arbitrary.ts"].map(str::to_owned);
         let trailing = ["--extension"].map(str::to_owned);
-        for args in [&unported, &joined] {
+        for args in [&unported[..], &joined[..]] {
             let error = validate_launch_extensions(args).unwrap_err();
             assert_eq!(error.payload()["reason"], "host_error");
         }
