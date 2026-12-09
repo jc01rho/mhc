@@ -826,7 +826,7 @@ async fn registered_component_composes_the_workpool_admission_over_its_tracker()
     };
     use senpi_task::{
         host::SenpiModelRegistry,
-        manager::types::{ManagedRunner, ManagedRunnerResult, ManagedRunners},
+        manager::types::{ManagedRunner, ManagedRunnerResult, ManagedRunners, ManagedStartSpec},
     };
     struct EmptyRegistry;
     impl SenpiModelRegistry for EmptyRegistry {
@@ -839,7 +839,7 @@ async fn registered_component_composes_the_workpool_admission_over_its_tracker()
     }
     struct NeverStarts;
     impl ManagedRunner for NeverStarts {
-        fn start(&self, _: &ManagerStartSpec) -> ManagedRunnerResult {
+        fn start(&self, _: &ManagedStartSpec) -> ManagedRunnerResult {
             panic!("registration must not start a child")
         }
     }

@@ -126,7 +126,7 @@ impl AccountChain {
             && rows.first().is_some_and(|row| {
                 is_served_row(row)
                     && row["seq"].as_u64() == Some(disagreement.seq)
-                    && row.to_string() == disagreement.entries
+                    && *row == disagreement.entries
             })
         {
             self.held = Some(HeldPosition {
