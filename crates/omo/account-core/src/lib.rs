@@ -39,9 +39,9 @@ pub mod refresh_attempt;
 pub mod replace_device;
 pub mod secret_service_lock;
 pub mod service_session;
+pub mod session;
 pub mod signed_out_marker;
 pub mod state_file_store;
-pub mod session;
 pub mod sync_pin_retire;
 pub mod terminal_text;
 
