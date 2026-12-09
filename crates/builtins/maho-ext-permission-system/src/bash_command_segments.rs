@@ -57,6 +57,7 @@ const MAX_STEPS: usize = 4_000_000;
 /// overflows and catches the RangeError as `unparsed`; Rust cannot catch a stack overflow, so the
 /// nesting is bounded explicitly and a deeper chain is `unparsed` too.
 const MAX_WRAPPER_DEPTH: usize = 64;
+const MAX_EXPANSION_WORDS: usize = 1 << 18;
 /// Words a best-effort candidate needs: the longest `BashArity` prefix is three words.
 const CANDIDATE_WORDS: usize = 3;
 
@@ -67,6 +68,8 @@ thread_local! {
 /// Lexer work shared by every nested scan of one command.
 struct State {
     steps: usize,
+    /// Words materialised so far, bounded by [`MAX_EXPANSION_WORDS`].
+    expansion_words: usize,
     /// Current nesting of `expand_simple_command`.
     wrapper_depth: usize,
 }
@@ -75,6 +78,17 @@ impl State {
     fn step(&mut self) -> Lex<()> {
         self.steps += 1;
         if self.steps > MAX_STEPS {
+            Err(Unparsed)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Counts the words one line is about to copy; overrunning the budget makes the command
+    /// `unparsed` before the copy happens, so the work of a pathological chain stays bounded.
+    fn charge_expansion(&mut self, words: usize) -> Lex<()> {
+        self.expansion_words = self.expansion_words.saturating_add(words);
+        if self.expansion_words > MAX_EXPANSION_WORDS {
             Err(Unparsed)
         } else {
             Ok(())
@@ -1035,6 +1049,10 @@ fn expand_one_command(state: &mut State, input: &[Word], out: &mut Vec<Vec<Strin
         return Err(Unparsed);
     }
     let rest = &words[1..];
+    // `line` copies every word below it, and each wrapper level copies its own remaining words
+    // again, so the cost of a chain grows with its depth. Charge the copy before making it, so a
+    // 64 KB wrapper chain fails closed instead of materialising millions of words it then drops.
+    state.charge_expansion(rest.len())?;
     let line: Vec<String> = std::iter::once(name.clone())
         .chain(rest.iter().map(|word| word.text.clone()))
         .collect();
@@ -1263,6 +1281,7 @@ fn lex_segments(state: &mut State, command: &str) -> Lex<Vec<Vec<Word>>> {
 pub fn analyze_bash_command(command: &str) -> BashCommandAnalysis {
     let mut state = State {
         steps: 0,
+        expansion_words: 0,
         wrapper_depth: 0,
     };
     // `command.length` counts UTF-16 units upstream; the char count is never larger.

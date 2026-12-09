@@ -484,6 +484,94 @@ fn bounded_work_and_fail_closed_limits() {
     );
 }
 
+#[tokio::test]
+async fn a_deep_wrapper_chain_over_many_words_fails_closed_instead_of_copying_every_level() {
+    let words = "x ".repeat(32_000);
+    let nested = format!("{}false {words}", "env ".repeat(63));
+    assert!(nested.len() <= MAX_COMMAND_LENGTH);
+    let shape = match analyze_bash_command(&nested) {
+        BashCommandAnalysis::Parsed { segments } => format!(
+            "parsed into {} commands holding {} words",
+            segments.len(),
+            segments.iter().map(Vec::len).sum::<usize>()
+        ),
+        BashCommandAnalysis::Unparsed => "unparsed".to_owned(),
+    };
+    assert_eq!(shape, "unparsed");
+    assert!(
+        parse(&nested).iter().any(|request| request
+            .patterns
+            .iter()
+            .any(|pattern| pattern.starts_with(UNPARSED_BASH_PREFIX))),
+        "an over-budget command must require an unparsed permission decision"
+    );
+    assert_eq!(
+        decide(
+            PermissionPresetName::Ask,
+            &nested,
+            vec![],
+            always(&["env", "false", "x"])
+        )
+        .await,
+        Outcome::Ask
+    );
+    assert_eq!(
+        decide(
+            PermissionPresetName::FullAccess,
+            &format!("{}rm -rf build {words}", "env ".repeat(63)),
+            config(&[("bash", "rm", "deny")]),
+            vec![]
+        )
+        .await,
+        Outcome::Deny
+    );
+    // The same word count without the wrappers stays inside the budget.
+    let flat = format!("false {words}");
+    assert!(flat.len() <= MAX_COMMAND_LENGTH);
+    let BashCommandAnalysis::Parsed { segments } = analyze_bash_command(&flat) else {
+        panic!("a flat command with 32 000 words must still parse");
+    };
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].len(), 32_001);
+    assert_eq!(parse(&flat)[0].patterns, vec!["false".to_owned()]);
+    assert_eq!(
+        decide(PermissionPresetName::Ask, &flat, vec![], always(&["false"])).await,
+        Outcome::Allow
+    );
+}
+
+#[tokio::test]
+async fn unparsed_wide_command_keeps_distinct_deny_candidates_in_order() {
+    let words = (0..10_000)
+        .map(|index| format!("x{index}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let command = format!("{}false {words}", "env ".repeat(30));
+    assert!(command.len() <= MAX_COMMAND_LENGTH);
+
+    let requests = parse(&command);
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].auto_approve_ask);
+    assert_eq!(requests[0].patterns.len(), 10_002);
+    assert_eq!(requests[0].patterns[0], "env");
+    assert_eq!(requests[0].patterns[1], "false");
+    assert_eq!(
+        requests[0].patterns.last().map(String::as_str),
+        Some("x9999")
+    );
+    assert!(requests[1].patterns[0].starts_with(UNPARSED_BASH_PREFIX));
+    assert_eq!(
+        decide(
+            PermissionPresetName::FullAccess,
+            &command,
+            config(&[("bash", "x9999", "deny")]),
+            vec![]
+        )
+        .await,
+        Outcome::Deny
+    );
+}
+
 fn remembered(command: &str) -> Ruleset {
     parse(command)
         .into_iter()
