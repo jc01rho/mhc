@@ -13,6 +13,9 @@ const TRANSIENT_ENV_NAMES: &[&str] = &[
     "SENPI_PY_KERNEL_PARENT_PID",
     "SENPI_RPC_HOST_WATCH_FD",
     "SENPI_RPC_HOST_WATCH_PPID",
+    "SENPI_RPC_HOST_WATCH_PSTART",
+    "SENPI_RPC_HOST_WATCH_PSTART_TICKS",
+    "SENPI_RPC_HOST_LIFETIME_FIFO",
     "SENPI_RPC_HOST_SCRATCH_DIR",
     "SENPI_RPC_HOST_CLEANUP_PATHS",
     "SENPI_RPC_HOST_PUBLIC_SOCKET",
@@ -20,6 +23,10 @@ const TRANSIENT_ENV_NAMES: &[&str] = &[
     "SENPI_RPC_HOST_GENERATION",
     "SENPI_RPC_HOST_DAEMON_DIR",
     "SENPI_RPC_HOST_EXPECTED_RUNTIME_BUILD_ID",
+    "SENPI_RPC_HOST_STARTUP_EVENTS",
+    "SENPI_RPC_SOCKET_SECRET_FILE",
+    "SENPI_RPC_ORIGIN_HOST_INSTANCE",
+    "SENPI_RPC_CLIENT_CAPABILITIES",
     "SENPI_ENGINE_TRUST",
     "SENPI_ENGINE_TRUST_HOP",
 ];
@@ -28,13 +35,17 @@ pub fn is_transient_daemon_env_name(name: &str) -> bool {
     // mhc reads every setting under its own `MAHO_` brand prefix as well (`maho_core::brand::env_value`), so the
     // `MAHO_` alias of a transient name identifies the same session or host and is dropped with it.
     TRANSIENT_ENV_NAMES.contains(&name)
-        || name.strip_prefix("MAHO_").is_some_and(|suffix| {
-            TRANSIENT_ENV_NAMES.iter().any(|transient| {
-                transient
-                    .split_once('_')
-                    .is_some_and(|(_, rest)| rest == suffix)
+        || name
+            .strip_prefix("MAHO_")
+            .or_else(|| name.strip_prefix("SENPI_"))
+            .is_some_and(|suffix| {
+                suffix.starts_with("RPC_INTERNAL_KEY")
+                    || TRANSIENT_ENV_NAMES.iter().any(|transient| {
+                        transient
+                            .split_once('_')
+                            .is_some_and(|(_, rest)| rest == suffix)
+                    })
             })
-        })
 }
 
 pub fn daemon_env_is_allowed(name: &str, platform: &str) -> bool {
@@ -85,6 +96,8 @@ pub fn daemon_env_is_allowed(name: &str, platform: &str) -> bool {
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "NO_PROXY",
+        "BSK_HOME",
+        "BSK_BIN",
     ]
     .contains(&name)
         || [
@@ -130,6 +143,7 @@ pub fn daemon_env_overrides(
     overrides.extend(
         spec_env
             .iter()
+            .filter(|(name, _)| daemon_env_is_allowed(name, platform))
             .map(|(name, value)| (name.clone(), Some(value.clone()))),
     );
     overrides
@@ -142,7 +156,11 @@ pub fn daemon_env_keys(
     process_env
         .keys()
         .filter(|name| daemon_env_is_allowed(name, platform))
-        .chain(spec_env.keys())
+        .chain(
+            spec_env
+                .keys()
+                .filter(|name| daemon_env_is_allowed(name, platform)),
+        )
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -234,6 +252,15 @@ mod tests {
             "OMO_BROWSER_ENGINE",
             "SENPI_RPC_HOST_WATCH_FD",
             "SENPI_RPC_HOST_DAEMON_DIR",
+            "SENPI_RPC_HOST_WATCH_PSTART",
+            "SENPI_RPC_HOST_WATCH_PSTART_TICKS",
+            "SENPI_RPC_HOST_LIFETIME_FIFO",
+            "SENPI_RPC_HOST_STARTUP_EVENTS",
+            "SENPI_RPC_SOCKET_SECRET_FILE",
+            "SENPI_RPC_ORIGIN_HOST_INSTANCE",
+            "SENPI_RPC_CLIENT_CAPABILITIES",
+            "SENPI_RPC_INTERNAL_KEY_STDIN",
+            "MAHO_RPC_INTERNAL_KEY_FD",
         ] {
             assert!(!daemon_env_is_allowed(name, "linux"), "{name}");
             assert!(
@@ -243,23 +270,36 @@ mod tests {
         }
     }
     #[test]
-    fn explicit_spec_wins_and_unknown_values_are_dropped() {
+    fn explicit_spec_respects_the_same_allowlist_as_inherited_environment() {
         let process = BTreeMap::from([
             ("PATH".into(), Some("path".into())),
             ("CI_TOKEN".into(), Some("value".into())),
             ("DATABASE_URL".into(), None),
+            ("SENPI_OFFLINE".into(), Some("0".into())),
         ]);
-        let spec = BTreeMap::from([("CI_TOKEN".into(), "explicit".into())]);
+        let spec = BTreeMap::from([
+            ("CI_TOKEN".into(), "explicit".into()),
+            ("SENPI_OFFLINE".into(), "1".into()),
+            ("SENPI_RPC_INTERNAL_KEY_STDIN".into(), "1".into()),
+        ]);
         assert_eq!(
             daemon_env_overrides(&process, &spec, "linux"),
             BTreeMap::from([
-                ("CI_TOKEN".into(), Some("explicit".into())),
-                ("DATABASE_URL".into(), None)
+                ("CI_TOKEN".into(), None),
+                ("DATABASE_URL".into(), None),
+                ("SENPI_OFFLINE".into(), Some("1".into())),
             ])
         );
         assert_eq!(
             daemon_env_keys(&process, &spec, "linux"),
-            vec!["CI_TOKEN", "PATH"]
+            vec!["PATH", "SENPI_OFFLINE"]
         );
+    }
+
+    #[test]
+    fn browser_install_paths_pass_but_unrelated_browser_secrets_do_not() {
+        assert!(daemon_env_is_allowed("BSK_HOME", "linux"));
+        assert!(daemon_env_is_allowed("BSK_BIN", "linux"));
+        assert!(!daemon_env_is_allowed("BSK_TOKEN", "linux"));
     }
 }

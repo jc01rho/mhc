@@ -141,6 +141,17 @@ async fn native_session_dispatch_get_state_correlates_and_reports_real_state() {
     assert_eq!(wire_json["data"]["retryAttempt"], json!(0));
     assert_eq!(wire_json["data"]["cwd"], json!(cwd));
     assert_eq!(wire_json["data"]["projectTrusted"], json!(false));
+    assert_eq!(wire_json["data"]["pendingModelSwitch"], json!(null));
+    assert_eq!(
+        wire_json["data"]["sessionModelThinkingLevels"],
+        json!({"faux/faux-1":"off"})
+    );
+    assert!(wire_json["data"].get("currentTurnId").is_none());
+    assert_eq!(
+        wire_json["data"]["lifecycle"]["state"],
+        session.lifecycle_snapshot()["state"]
+    );
+    assert!(wire_json["data"]["lifecycle"]["observedAt"].is_string());
 
     let command: RpcCommand =
         serde_json::from_value(json!({"id":"state-2","type":"get_state"})).unwrap();

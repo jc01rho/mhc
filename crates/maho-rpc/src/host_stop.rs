@@ -299,39 +299,64 @@ async fn stop_host_locked(options: StopHostOptions) -> std::io::Result<StopHostO
     };
     let generation = crate::host_daemon_paths::generation_paths(&paths, &instance_id);
     #[cfg(unix)]
-    let signal_pid =
-        legacy_supervisor_target(&paths, &instance_id, &options.socket, pid)?.unwrap_or(pid);
+    let legacy = legacy_supervisor_target(&paths, &instance_id, &options.socket, pid)?;
     #[cfg(not(unix))]
     let signal_pid = pid;
-    // The intent goes first: the supervisor that reaps the generation records an operator stop, not an outside kill.
-    crate::host_stop_intent::write_stop_intent(
-        &generation,
-        &crate::host_stop_intent::HostStopIntent {
-            sender: crate::host_stop_intent::HostStopSender {
-                pid: std::process::id(),
-                kind: "stop".into(),
-                generation: None,
+    let write_intent = |target_pid| {
+        crate::host_stop_intent::write_stop_intent(
+            &generation,
+            &crate::host_stop_intent::HostStopIntent {
+                sender: crate::host_stop_intent::HostStopSender {
+                    pid: std::process::id(),
+                    kind: "stop".into(),
+                    generation: None,
+                },
+                chain: None,
+                target_pid,
+                reason: "operator_stop".into(),
+                signal: "SIGTERM".into(),
+                at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             },
-            chain: None,
-            target_pid: signal_pid,
-            reason: "operator_stop".into(),
-            signal: "SIGTERM".into(),
-            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        },
-        |line| crate::host_supervisor_log::write_stderr_line(&line),
-    );
+            |line| crate::host_supervisor_log::write_stderr_line(&line),
+        );
+    };
     #[cfg(unix)]
     {
-        let delivered = signal_generation(signal_pid, rustix::process::Signal::TERM)
-            .map_err(std::io::Error::from)?;
+        let stopped = signal_stop_target(
+            (pid, legacy.as_ref().map(|(supervisor, _)| *supervisor)),
+            |target| {
+                write_intent(target);
+                signal_generation(target, rustix::process::Signal::TERM)
+                    .map_err(std::io::Error::from)
+            },
+            || {
+                let Some((_, start_time)) = &legacy else {
+                    return Ok(false);
+                };
+                let current = crate::host_daemon_registration::read_generation_registration(
+                    &paths,
+                    &instance_id,
+                )?;
+                Ok(registered_child_matches(
+                    current.as_ref(),
+                    (&options.socket, pid, start_time),
+                ))
+            },
+        )?;
+        let Some((signal_pid, delivered)) = stopped else {
+            return Ok(StopHostOutcome::Refuse {
+                reason: "unknown_owner",
+            });
+        };
         // A signal is not an exit: only the supervisor may release ownership after reaping its host.
-        if !delivered && signal_pid == pid {
+        if !delivered {
             crate::host_daemon_registration::release_generation(&paths, &instance_id, pid)?;
         }
         Ok(StopHostOutcome::Stopped { pid: signal_pid })
     }
     #[cfg(windows)]
     {
+        write_intent(signal_pid);
         let delivered = terminate_generation(pid)?;
         if !delivered {
             crate::host_daemon_registration::release_generation(&paths, &instance_id, pid)?;
@@ -340,7 +365,7 @@ async fn stop_host_locked(options: StopHostOptions) -> std::io::Result<StopHostO
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (pid, instance_id);
+        let _ = (pid, instance_id, signal_pid, write_intent);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "stopping hosts is unsupported on this platform",
@@ -351,12 +376,43 @@ async fn stop_host_locked(options: StopHostOptions) -> std::io::Result<StopHostO
 /// Earlier supervisors could publish the internal child's PID as the public owner.
 /// Redirect only when this generation's child record, watcher and proven writer agree.
 #[cfg(unix)]
+fn signal_stop_target(
+    pids: (u32, Option<u32>),
+    signal: impl Fn(u32) -> std::io::Result<bool>,
+    child_matches: impl Fn() -> std::io::Result<bool>,
+) -> std::io::Result<Option<(u32, bool)>> {
+    let (child, supervisor) = pids;
+    let target = supervisor.unwrap_or(child);
+    if signal(target)? {
+        return Ok(Some((target, true)));
+    }
+    if target == child {
+        return Ok(Some((child, false)));
+    }
+    if !child_matches()? {
+        return Ok(None);
+    }
+    Ok(Some((child, signal(child)?)))
+}
+
+#[cfg(unix)]
+fn registered_child_matches(
+    registered: Option<&crate::host_daemon_registration::RegisteredHost>,
+    expected: (&str, u32, &str),
+) -> bool {
+    let (socket, pid, start_time) = expected;
+    crate::host_daemon_registration::proven_owner(registered, socket).is_some_and(|owner| {
+        owner.pid == pid && owner.process_start_time.as_deref() == Some(start_time)
+    })
+}
+
+#[cfg(unix)]
 fn legacy_supervisor_target(
     paths: &crate::host_daemon_paths::HostDaemonPaths,
     instance_id: &str,
     socket: &str,
     pid: u32,
-) -> std::io::Result<Option<u32>> {
+) -> std::io::Result<Option<(u32, String)>> {
     let registration =
         crate::host_daemon_registration::read_generation_registration(paths, instance_id)?;
     let Some(owner) = crate::host_daemon_registration::proven_owner(registration.as_ref(), socket)
@@ -368,12 +424,18 @@ fn legacy_supervisor_target(
     let marker = crate::host_stop_drain::read_drain_watch(&generation.drain_watch_file);
     let child = crate::host_daemon_state::read_file_or_undefined(&generation.child_pid_file)?;
     let child = crate::host_daemon_state::parse_json(child.as_deref());
-    Ok(legacy_supervisor_pid(
+    let supervisor = legacy_supervisor_pid(
         owner,
         marker,
         child.as_ref(),
         crate::host_reservations::read_process_start_time,
-    ))
+    );
+    Ok(supervisor.and_then(|supervisor| {
+        owner
+            .process_start_time
+            .as_ref()
+            .map(|start| (supervisor, start.clone()))
+    }))
 }
 
 #[cfg(unix)]
@@ -481,6 +543,75 @@ mod tests {
     #[test]
     fn process_gone_is_already_stopped() {
         assert!(!signal_generation(0, rustix::process::Signal::TERM).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vanished_supervisor_falls_back_only_to_a_reproven_child() {
+        let signals = std::cell::RefCell::new(Vec::new());
+        let result = signal_stop_target(
+            (42, Some(41)),
+            |pid| {
+                signals.borrow_mut().push(pid);
+                Ok(pid == 42)
+            },
+            || Ok(true),
+        )
+        .unwrap();
+        assert_eq!(result, Some((42, true)));
+        assert_eq!(*signals.borrow(), vec![41, 42]);
+
+        let signals = std::cell::RefCell::new(Vec::new());
+        let result = signal_stop_target(
+            (42, Some(41)),
+            |pid| {
+                signals.borrow_mut().push(pid);
+                Ok(false)
+            },
+            || Ok(false),
+        )
+        .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(*signals.borrow(), vec![41]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delivered_supervisor_signal_never_falls_back_to_the_child() {
+        let result = signal_stop_target(
+            (42, Some(41)),
+            |_| Ok(true),
+            || panic!("an acknowledged supervisor does not require fallback"),
+        )
+        .unwrap();
+        assert_eq!(result, Some((41, true)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_rechecks_the_original_child_start_time_and_socket() {
+        let pid = std::process::id();
+        let start = crate::host_reservations::read_process_start_time(pid).unwrap();
+        let owner = crate::host_daemon_registration::RegisteredHost {
+            pid,
+            process_start_time: Some(start.clone()),
+            socket: Some("/rpc.sock".into()),
+            instance_id: "generation".into(),
+            generation: 1.0,
+            writer: None,
+        };
+        assert!(registered_child_matches(
+            Some(&owner),
+            ("/rpc.sock", pid, &start)
+        ));
+        assert!(!registered_child_matches(
+            Some(&owner),
+            ("/rpc.sock", pid, "different-start")
+        ));
+        assert!(!registered_child_matches(
+            Some(&owner),
+            ("/other.sock", pid, &start)
+        ));
     }
 
     #[cfg(unix)]

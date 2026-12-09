@@ -6063,6 +6063,15 @@ impl AgentSession {
         lock(&self.lifecycle).snapshot().clone()
     }
 
+    pub fn current_turn_id(&self) -> Option<String> {
+        let ledger = lock(&self.lifecycle);
+        if ledger.run_active {
+            ledger.run_id.clone()
+        } else {
+            None
+        }
+    }
+
     pub fn update_lifecycle_facts(
         &self,
         human: Vec<Value>,

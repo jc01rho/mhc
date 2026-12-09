@@ -2237,9 +2237,14 @@ impl HostCore {
                 let mut sessions = self.list_rows(include_workers.unwrap_or(false)).await;
                 let kernels =
                     maho_core::memory_report::kernel_registry_read::read_codemode_kernel_rows();
+                let generation =
+                    crate::protocol_identity::host_generation(&std::env::vars().collect());
+                let instance_id = crate::protocol_identity::host_instance_id();
                 for row in &mut sessions {
                     let memory = session_memory(&kernels, row["sessionId"].as_str().unwrap_or(""));
                     row["memory"] = memory;
+                    row["generation"] = generation.into();
+                    row["hostInstanceId"] = instance_id.into();
                 }
                 let mut data = serde_json::json!({"sessions":sessions});
                 if let Some(handover) = *self
@@ -8437,6 +8442,48 @@ mod tests {
         ));
         (core, client_read, directory)
     }
+
+    #[tokio::test]
+    async fn session_listing_identifies_the_serving_host_generation() {
+        use tokio::io::AsyncBufReadExt;
+        let (core, client_read, directory) = test_core();
+        let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+        profile.runtime.cwd = directory.path().to_string_lossy().into_owned();
+        let admission = core
+            .registry
+            .lock()
+            .await
+            .admit_open(profile, false, 0.0)
+            .unwrap();
+        let crate::session_registry::OpenAdmission::Create(handle) = admission else {
+            panic!("a new session should be admitted");
+        };
+        core.handle(None, r#"{"id":"list","type":"list_sessions"}"#)
+            .await
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(client_read);
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            lines.read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let rows = response["data"]["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sessionId"], handle);
+        assert_eq!(
+            rows[0]["hostInstanceId"],
+            crate::protocol_identity::host_instance_id()
+        );
+        assert_eq!(
+            rows[0]["generation"],
+            crate::protocol_identity::host_generation(&std::env::vars().collect())
+        );
+    }
+
     /// senpi `runSocketHost` runs every line as `void handle(line)`: a command still in flight when its
     /// socket closes settles anyway. A host `prompt` runs its whole turn inside its command, so a
     /// client that disconnects after `started` (`host session open --prompt`) must not cancel the turn.

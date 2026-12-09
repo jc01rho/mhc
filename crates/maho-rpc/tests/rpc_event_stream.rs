@@ -396,6 +396,65 @@ async fn prompt_admission_and_abort_are_correlated_before_provider_completion() 
 }
 
 #[tokio::test]
+async fn get_state_reports_current_turn_only_while_the_run_is_active() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut gated = gated_session(temp.path(), vec!["held".into()]).await;
+    gated.gate.send(false).unwrap();
+    let (mut client, host) = tokio::net::UnixStream::pair().unwrap();
+    let (input, output) = host.into_split();
+    let run = maho_rpc::rpc_mode::run_command_stream(&gated.session, input, output);
+    let drive = async {
+        client
+            .write_all(b"{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":\"hello\",\"sessionTitlePrompt\":false}\n")
+            .await
+            .unwrap();
+        let (read, mut write) = client.into_split();
+        let mut lines = BufReader::new(read).lines();
+        timeout(Duration::from_secs(5), gated.model_calls.recv())
+            .await
+            .expect("provider started")
+            .expect("provider remains connected");
+        write
+            .write_all(b"{\"id\":\"during\",\"type\":\"get_state\"}\n")
+            .await
+            .unwrap();
+        let during = loop {
+            let record = next_record(&mut lines).await;
+            if record["id"] == "during" {
+                break record;
+            }
+        };
+        let turn = during["data"]["currentTurnId"]
+            .as_str()
+            .expect("active turn id");
+        assert_eq!(gated.session.current_turn_id().as_deref(), Some(turn));
+        gated.gate.send(true).unwrap();
+        loop {
+            if next_record(&mut lines).await["type"] == "agent_end" {
+                break;
+            }
+        }
+        write
+            .write_all(b"{\"id\":\"after\",\"type\":\"get_state\"}\n")
+            .await
+            .unwrap();
+        let after = loop {
+            let record = next_record(&mut lines).await;
+            if record["id"] == "after" {
+                break record;
+            }
+        };
+        assert!(after["data"].get("currentTurnId").is_none());
+        write.shutdown().await.unwrap();
+        drain_to_eof(&mut lines).await;
+    };
+    let (result, ()) = timeout(Duration::from_secs(30), async { tokio::join!(run, drive) })
+        .await
+        .expect("bounded RPC exchange");
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn invalid_prompt_and_switch_preserve_deterministic_response_ids() {
     let temp = tempfile::tempdir().unwrap();
     let gated = gated_session(temp.path(), vec!["unused".into()]).await;
