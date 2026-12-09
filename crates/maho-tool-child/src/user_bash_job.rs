@@ -369,11 +369,10 @@ async fn run_user_bash(
         .collect();
     task_aborts.push(sender.abort_handle());
     let _abort_tasks = AbortTasksOnDrop(task_aborts);
-    let mut kill_after = args.timeout_seconds.map(|seconds| {
-        Box::pin(tokio::time::sleep(std::time::Duration::from_secs_f64(
-            seconds,
-        )))
-    });
+    let mut kill_after = args
+        .timeout_seconds
+        .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+        .map(|limit| Box::pin(tokio::time::sleep(limit)));
     let (outcome, interrupted) = tokio::select! {
         biased;
         outcome = launched.exited() => (outcome, false),

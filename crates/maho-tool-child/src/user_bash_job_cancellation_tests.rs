@@ -33,6 +33,7 @@ struct Rig {
     updates: mpsc::UnboundedReceiver<Value>,
     update_sender: mpsc::UnboundedSender<Value>,
     cwd: String,
+    timeout_seconds: Option<f64>,
 }
 
 impl Rig {
@@ -56,6 +57,7 @@ impl Rig {
             updates,
             update_sender,
             cwd: dir.to_string_lossy().into_owned(),
+            timeout_seconds: None,
         }
     }
 
@@ -94,7 +96,7 @@ impl Rig {
             cwd: self.cwd.clone(),
             env: HashMap::new(),
             shell_path: Some("/bin/bash".into()),
-            timeout_seconds: None,
+            timeout_seconds: self.timeout_seconds,
             redact_secrets_in_output: false,
         };
         tokio::spawn(async move { run_user_bash(args, &job).await })
@@ -236,6 +238,7 @@ async fn cancelling_a_running_job_flushes_an_in_flight_update() {
         .expect("update starts in time")
         .expect("update starts");
     rig.signal.abort();
+    assert_eq!(rig.wait_for_launch_done().await.as_deref(), Some("SIGKILL"));
     release_tx.send(()).expect("release update");
     let value = tokio::time::timeout(BOUND, received.recv())
         .await
@@ -283,4 +286,90 @@ async fn cancelling_after_leader_exit_does_not_kill_remaining_group_members() {
         .expect("message in time")
         .expect("message");
     assert_eq!(&message, b"survived");
+}
+
+#[tokio::test]
+async fn a_timeout_terminates_a_running_jobs_process_group() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (fifo, _release) = release_pipe(dir.path());
+    let mut rig = Rig::new(dir.path());
+    rig.timeout_seconds = Some(0.3);
+    let task = rig.start(format!("read line < '{}'", fifo.display()));
+    rig.acknowledge_launch().await;
+    let result = tokio::time::timeout(BOUND, task)
+        .await
+        .expect("job ends in time")
+        .expect("job task");
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => panic!("a timeout is not a job error: {}", error.code),
+    };
+    assert_eq!(value["exitCode"], 137);
+    assert_eq!(rig.wait_for_launch_done().await.as_deref(), Some("SIGKILL"));
+}
+
+#[tokio::test]
+async fn a_timeout_after_leader_exit_returns_normally_and_spares_the_group() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (fifo, mut release) = release_pipe(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let port = listener.local_addr().expect("address").port();
+    let mut rig = Rig::new(dir.path());
+    rig.timeout_seconds = Some(0.3);
+    let task = rig.start(format!(
+        "( read line < '{}'; printf survived > /dev/tcp/127.0.0.1/{port} ) & printf ready",
+        fifo.display()
+    ));
+    rig.acknowledge_launch().await;
+    let result = tokio::time::timeout(BOUND, task)
+        .await
+        .expect("job ends in time")
+        .expect("job task");
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => panic!("a timeout is not a job error: {}", error.code),
+    };
+    assert_eq!(value["exitCode"], 0);
+    release.0.write_all(b"release\n").expect("release child");
+    let (mut stream, _) = tokio::time::timeout(BOUND, listener.accept())
+        .await
+        .expect("child survives in time")
+        .expect("connection");
+    let mut message = [0; 8];
+    tokio::time::timeout(BOUND, stream.read_exact(&mut message))
+        .await
+        .expect("message in time")
+        .expect("message");
+    assert_eq!(&message, b"survived");
+}
+
+#[tokio::test]
+async fn cancelling_a_running_job_also_terminates_the_other_group_members() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (fifo, _release) = release_pipe(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let port = listener.local_addr().expect("address").port();
+    let mut rig = Rig::new(dir.path());
+    let task = rig.start(format!(
+        "( exec 3<>/dev/tcp/127.0.0.1/{port}; read line < '{fifo}' ) & read line < '{fifo}'",
+        fifo = fifo.display()
+    ));
+    rig.acknowledge_launch().await;
+    let (mut stream, _) = tokio::time::timeout(BOUND, listener.accept())
+        .await
+        .expect("member connects in time")
+        .expect("connection");
+    rig.signal.abort();
+    let error = tokio::time::timeout(BOUND, task)
+        .await
+        .expect("job ends in time")
+        .expect("job task")
+        .expect_err("job was cancelled");
+    assert_eq!(error.code, "user_bash_aborted");
+    let mut rest = Vec::new();
+    tokio::time::timeout(BOUND, stream.read_to_end(&mut rest))
+        .await
+        .expect("member connection closes in time")
+        .expect("read to end");
+    assert!(rest.is_empty());
 }
