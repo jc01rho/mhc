@@ -89,3 +89,27 @@ fn bounded_command_with_stderr_times_out_and_reports_spawn_failure() {
         .is_none()
     );
 }
+
+#[test]
+fn captured_stderr_is_drained_even_when_it_exceeds_a_pipe_buffer() {
+    let (status, stdout, stderr) = run_bounded_with_stderr(
+        Command::new("sh").args(["-c", "head -c 131072 /dev/zero >&2; printf done"]),
+        Duration::from_secs(10),
+    )
+    .expect("finishes");
+    assert!(status.success());
+    assert_eq!(stdout, "done");
+    assert_eq!(stderr.len(), 131_072);
+}
+
+#[test]
+fn output_that_is_not_utf8_keeps_the_exit_status_and_decodes_lossily() {
+    let (status, stdout, stderr) = run_bounded_with_stderr(
+        Command::new("sh").args(["-c", "printf 'ok\\377'; printf '\\377' >&2"]),
+        Duration::from_secs(10),
+    )
+    .expect("finishes");
+    assert!(status.success());
+    assert_eq!(stdout, "ok\u{FFFD}");
+    assert_eq!(stderr, "\u{FFFD}");
+}

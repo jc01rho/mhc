@@ -4,9 +4,10 @@
 //! opening an unlock prompt; no Secret Service at all is the one answer that sends the sign-in to the
 //! state file, and a probe that cannot answer asks libsecret directly as it did before the probe.
 
-use std::process::Command;
-use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::{process::Command, time::Duration};
 
+#[cfg(target_os = "linux")]
 use crate::bounded_command::run_bounded_with_stderr;
 
 /// `Absent`: no session bus, or nothing owns `org.freedesktop.secrets`, so the sign-in lives in the
@@ -22,10 +23,13 @@ pub enum SecretServiceLockState {
 
 pub type SecretServiceLockProbe = fn() -> SecretServiceLockState;
 
+#[cfg(target_os = "linux")]
 const DEFAULT_COLLECTION: &str = "/org/freedesktop/secrets/aliases/default";
 /// The first call can D-Bus-activate gnome-keyring-daemon, slow on a cold or loaded session.
+#[cfg(target_os = "linux")]
 const PROBE_TIMEOUT_MS: u64 = 10_000;
 /// The Unlock request goes to a service that has just answered, so it needs no activation time.
+#[cfg(target_os = "linux")]
 const UNLOCK_TIMEOUT_MS: u64 = 5_000;
 
 /// `<true>` is a locked default collection, `<false>` an unlocked one; any other text answers nothing.
@@ -67,6 +71,7 @@ pub fn classify_probe_failure(stderr: &str) -> SecretServiceLockState {
 /// nobody asked (a keyring with an empty password, #14039). The object list is not compared: a service
 /// may answer the alias with the real collection path, or list nothing because another client unlocked
 /// it first, so `Locked` is read again instead.
+#[cfg(target_os = "linux")]
 fn finished_without_prompt(stdout: &str) -> bool {
     stdout
         .trim_end()
@@ -74,6 +79,7 @@ fn finished_without_prompt(stdout: &str) -> bool {
         .is_some_and(|head| head.trim_end().ends_with("objectpath '/'"))
 }
 
+#[cfg(target_os = "linux")]
 enum GdbusAnswer {
     Reply(String),
     Failed(String),
@@ -83,6 +89,7 @@ enum GdbusAnswer {
 /// One `gdbus call` on the session bus. `LC_ALL=C` keeps the "Error connecting:" prefix the
 /// classification reads in English; a missing gdbus and a call past its bound both answer nothing
 /// about the keyring.
+#[cfg(target_os = "linux")]
 fn gdbus(args: &[&str], timeout_ms: u64) -> GdbusAnswer {
     let mut command = Command::new("gdbus");
     command
@@ -104,6 +111,7 @@ fn gdbus(args: &[&str], timeout_ms: u64) -> GdbusAnswer {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_locked(timeout_ms: u64) -> SecretServiceLockState {
     let answer = gdbus(
         &[
@@ -129,6 +137,7 @@ fn read_locked(timeout_ms: u64) -> SecretServiceLockState {
 /// needs a prompt, fails, or does not answer in time, so no dialog ever opens and nothing falls back to
 /// a file. A returned prompt object is deliberately neither run nor dismissed: the service drops it
 /// when this gdbus call disconnects.
+#[cfg(target_os = "linux")]
 #[must_use]
 pub fn probe_secret_service_lock() -> SecretServiceLockState {
     let state = read_locked(PROBE_TIMEOUT_MS);
@@ -155,4 +164,11 @@ pub fn probe_secret_service_lock() -> SecretServiceLockState {
     } else {
         SecretServiceLockState::Locked
     }
+}
+
+/// Off Linux there is no Secret Service to ask, and that is not proof of absence either.
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn probe_secret_service_lock() -> SecretServiceLockState {
+    SecretServiceLockState::Unknown
 }
