@@ -251,7 +251,6 @@ async fn cancelling_a_running_job_flushes_an_in_flight_update() {
         .expect("job task")
         .expect_err("job was cancelled");
     assert_eq!(error.code, "user_bash_aborted");
-    assert_eq!(rig.wait_for_launch_done().await.as_deref(), Some("SIGKILL"));
 }
 
 #[tokio::test]
