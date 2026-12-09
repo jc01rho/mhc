@@ -3,6 +3,7 @@
 //! The TS `WeakMap` keyed by item identity becomes a map keyed by the item's address.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::manager::types::{PlanResolutionCode, PlanResolutionError, StartResult};
@@ -17,7 +18,7 @@ use crate::tools::task::execute_spec::{
     ResolvedManagerStartSpec, SingleSpawnParams, build_start_spec, single_spawn_params,
 };
 use crate::tools::task::foreground_wait::{ForegroundWaitOptions, TaskToolContext};
-use crate::tools::task::spawn_policy::{SpawnPolicyVerdict, evaluate_spawn_policy};
+use crate::tools::task::spawn_policy::{SpawnPolicyVerdict, evaluate_spawn_policy_in};
 use crate::tools::task::types::{
     ResolvedSpawnItem, SpawnTarget, TaskSkillSummary, TaskToolDetails, TaskToolMode,
 };
@@ -144,11 +145,12 @@ impl TaskExecute<'_> {
         let start_item = |item: &ResolvedSpawnItem| -> Result<StartResult, String> {
             let mut item_params: SingleSpawnParams = single_spawn_params(item, run_in_background);
             if let SpawnTarget::SubagentType(agent) = &item.target {
-                match evaluate_spawn_policy(
+                match evaluate_spawn_policy_in(
                     deps.policy,
                     agent,
                     &item_params.prompt,
                     &parent_session_id,
+                    Path::new(&ctx.cwd),
                 ) {
                     SpawnPolicyVerdict::Deny { message } => {
                         return Ok(StartResult::PlanUnresolved(PlanResolutionError {

@@ -14,7 +14,8 @@ use crate::lifecycle::{
 use crate::manager::{ManagedChildHandle, ManagedChildListener, Unsubscribe};
 use crate::runners::RunnerOutcome;
 use crate::state::{
-    DeliverAs, TaskRecord, TaskRecordInput, TaskStatus, TaskTransition, create_task_record,
+    DeliverAs, PendingSteeringEntry, TaskRecord, TaskRecordInput, TaskStatus, TaskTransition,
+    create_task_record,
 };
 use crate::store::{StateDirConfig, TaskRecordDiagnostic, TaskRecordStore};
 
@@ -1369,4 +1370,65 @@ fn cancel_of_an_unhandled_host_session_child_without_a_lifecycle_port_stays_pend
     assert_eq!(repeat, pending);
     assert!(h.load(&record.task_id).cancel_requested.is_some());
     assert!(h.destroy_calls().is_empty());
+}
+
+// ---- steering/pending-steering-empty-drain.test.ts (#10399) ----
+
+#[test]
+fn given_a_started_task_with_no_queued_steers_when_notify_started_runs_then_a_send_steers_the_live_child()
+ {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_running(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::InProcess);
+    h.set_live(&record.task_id, fake.clone());
+
+    h.engine.notify_started(&record.task_id).expect("notify");
+    let outcome = send(&h, steer_input(&record.task_id, "first"));
+
+    assert!(
+        matches!(outcome, SendOutcome::Steered { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(fake.steers(), vec!["first"]);
+    assert_eq!(h.load(&record.task_id).pending_steering, None);
+}
+
+#[test]
+fn given_only_pool_assignments_queued_when_notify_started_runs_then_they_stay_queued_for_their_worker_turn()
+ {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_running(&record);
+    let assignment = PendingSteeringEntry {
+        workpool: Some(crate::state::PendingSteeringWorkpoolMetadata {
+            pool_id: "pool-1".to_string(),
+            generation: 1,
+            item_id: "item-1".to_string(),
+            key: "key-1".to_string(),
+            run_epoch: 0,
+        }),
+        ..PendingSteeringEntry::new(
+            "item-1".to_string(),
+            "{\"items\":[]}".to_string(),
+            DeliverAs::FollowUp,
+        )
+    };
+    h.store
+        .mutate(&record.task_id, |fresh| TaskRecord {
+            pending_steering: Some(vec![assignment.clone()]),
+            ..fresh.clone()
+        })
+        .expect("persist the assignment");
+    let fake = FakeHandle::new(&record.task_id, Flavor::InProcess);
+    h.set_live(&record.task_id, fake.clone());
+
+    h.engine.notify_started(&record.task_id).expect("notify");
+
+    assert!(fake.follow_ups().is_empty());
+    assert!(fake.steers().is_empty());
+    assert_eq!(
+        h.load(&record.task_id).pending_steering,
+        Some(vec![assignment])
+    );
 }

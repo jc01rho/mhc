@@ -460,9 +460,17 @@ impl SteeringEngine {
         {
             return Ok(());
         }
-        let Some(queue) = fresh.pending_steering.filter(|q| !q.is_empty()) else {
+        // Pool assignments are captured by their admitted worker turn, never replayed as individual
+        // sends; with nothing else persisted, the launch has nothing to deliver (#10399).
+        let queue: Vec<PendingSteeringEntry> = fresh
+            .pending_steering
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| entry.workpool.is_none())
+            .collect();
+        if queue.is_empty() {
             return Ok(());
-        };
+        }
         let Some(handle) = (self.port.live_handle)(task_id) else {
             return Ok(());
         };

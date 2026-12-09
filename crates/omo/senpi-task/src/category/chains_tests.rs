@@ -318,13 +318,13 @@ fn the_mirrored_fallback_table_matches_the_independent_transcription() {
                     Some("low"),
                 ),
                 entry(
-                    &[
-                        "qwen-token-plan",
-                        "alibaba-token-plan",
-                        "qwen-token-plan-cn",
-                        "alibaba-token-plan-cn",
-                    ],
-                    "qwen3.8-max-preview",
+                    &["qwen-token-plan", "qwen-token-plan-cn"],
+                    "qwen3.8-max",
+                    Some("xhigh"),
+                ),
+                entry(
+                    &["alibaba-token-plan", "alibaba-token-plan-cn"],
+                    "qwen3.8-max",
                     Some("high"),
                 ),
                 entry(&["deepseek", "opencode-go"], "deepseek-v4-pro", Some("max")),
@@ -714,7 +714,7 @@ const FULL_UNSPECIFIED_LOW: [(&str, &str); 8] = [
     ("xai", "grok-4.7"),
     ("chatgpt-subscription", "gpt-5.6-terra"),
     ("anthropic", "claude-sonnet-5"),
-    ("qwen-token-plan", "qwen3.8-max-preview"),
+    ("qwen-token-plan", "qwen3.8-max"),
     ("deepseek", "deepseek-v4-pro"),
     ("xiaomi", "mimo-v2.5-pro"),
 ];
@@ -756,6 +756,33 @@ fn the_retired_grok_4_6_no_longer_resolves_unspecified_low() {
         "unspecified-low",
         json!({}),
         &models_of(&[("xai", "grok-4.6")]),
+    );
+    assert_eq!(result.kind(), "model_unavailable");
+}
+
+// ---- runners/builtin-chain-thinking-level.test.ts: the GA Qwen rung (#15919) ----
+
+#[test]
+fn the_qwen_rung_runs_the_ga_model_at_each_lanes_highest_accepted_level() {
+    for (provider, level) in [("qwen-token-plan", "xhigh"), ("alibaba-token-plan", "high")] {
+        let resolved = expect_resolved(resolve(
+            "unspecified-low",
+            json!({}),
+            &models_of(&[(provider, "qwen3.8-max")]),
+        ));
+        assert_eq!(
+            spec_triple(&resolved),
+            (provider, "qwen3.8-max", Some(level))
+        );
+    }
+}
+
+#[test]
+fn the_retired_qwen_preview_no_longer_resolves_unspecified_low() {
+    let result = resolve(
+        "unspecified-low",
+        json!({}),
+        &models_of(&[("qwen-token-plan", "qwen3.8-max-preview")]),
     );
     assert_eq!(result.kind(), "model_unavailable");
 }
