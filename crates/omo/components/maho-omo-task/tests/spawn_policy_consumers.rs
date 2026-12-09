@@ -372,8 +372,7 @@ fn enforcement_needs_a_cwd_only_for_agents_that_resolve_a_plan_path() {
         SESSION,
         "",
     )
-    .err()
-    .expect("a plan path cannot resolve without a cwd");
+    .expect_err("a plan path cannot resolve without a cwd");
     assert_eq!(refusal.0, "Pool working directory is missing.");
 }
 
@@ -426,8 +425,7 @@ async fn assert_creation_refused(backend: &Backend, project: &Path, prompt: &str
         .tool
         .execute_json(&pool_caller(project), create_call(prompt))
         .await
-        .err()
-        .expect("the spawn policy refuses the pool");
+        .expect_err("the spawn policy refuses the pool");
     assert_eq!(refusal.code, WorkpoolErrorCode::PolicyDenied);
     assert_eq!(backend.resolutions.load(Ordering::SeqCst), 0);
     assert!(backend.inner.resolved.lock().expect("resolved").is_empty());
@@ -481,8 +479,7 @@ async fn tool_create_keeps_a_legacy_policy_effective() {
         .tool
         .execute_json(&pool_caller(project.path()), create_call(REVIEW_PLAN))
         .await
-        .err()
-        .expect("the cwd-less contract still refuses");
+        .expect_err("the cwd-less contract still refuses");
     assert_eq!(refusal.code, WorkpoolErrorCode::PolicyDenied);
     assert_eq!(refusal.message, "legacy contract");
 }
@@ -826,7 +823,7 @@ async fn registered_component_composes_the_workpool_admission_over_its_tracker()
     };
     use senpi_task::{
         host::SenpiModelRegistry,
-        manager::types::{ManagedRunner, ManagedRunnerResult, ManagedRunners},
+        manager::types::{ManagedRunner, ManagedRunnerResult, ManagedRunners, ManagedStartSpec},
     };
     struct EmptyRegistry;
     impl SenpiModelRegistry for EmptyRegistry {
@@ -839,7 +836,7 @@ async fn registered_component_composes_the_workpool_admission_over_its_tracker()
     }
     struct NeverStarts;
     impl ManagedRunner for NeverStarts {
-        fn start(&self, _: &ManagerStartSpec) -> ManagedRunnerResult {
+        fn start(&self, _: &ManagedStartSpec) -> ManagedRunnerResult {
             panic!("registration must not start a child")
         }
     }
@@ -929,7 +926,6 @@ async fn registered_component_composes_the_workpool_admission_over_its_tracker()
         "fresh-session",
         &root.path().to_string_lossy(),
     )
-    .err()
-    .expect("a plan-gated agent is refused for a session that never asked for a plan");
+    .expect_err("a plan-gated agent is refused for a session that never asked for a plan");
     assert_eq!(Some(refusal.0), gate);
 }

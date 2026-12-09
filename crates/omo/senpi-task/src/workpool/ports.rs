@@ -69,6 +69,14 @@ pub trait WorkpoolAdmission: Send + Sync {
         parent_session_id: &str,
     ) -> Result<(), WorkpoolAdmissionError>;
     fn has_free_slot(&self, model: &str) -> bool;
+    /// The spawn policy the admission enforces, if any: the workpool tool asks for it before
+    /// resolving kernel tools so a pool's agent is checked like a direct spawn.
+    fn spawn_policy(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::tools::task::spawn_policy::SpawnPolicyDeps + Send + Sync>>
+    {
+        None
+    }
     fn request(&self, input: Box<dyn WorkpoolRequest>) -> WorkpoolRequestHandle;
     /// Whether the root's admission barrier is closed or resuming: deliveries wait for Resume.
     fn delivery_held(&self, _root_session_id: &str) -> bool {
