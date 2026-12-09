@@ -1,4 +1,4 @@
-//! Reflection scheduling, isolated worktrees, state machine, and persona assets.
+//! Reflection scheduling and exports corresponding to `reflection/index.ts`.
 
 pub mod abandoned;
 pub mod assets;
@@ -13,6 +13,8 @@ pub mod link_removals;
 pub mod link_rewrite;
 pub mod machine;
 pub mod orphan_sweep;
+pub mod park;
+pub mod park_file;
 pub mod quarantine;
 pub mod release_without_promotion;
 pub mod reservation;
@@ -65,6 +67,18 @@ pub use orphan_sweep::{
     ReflectionOrphanSelection, ReflectionOrphanSweepOptions, RegisteredReflectionWorktree,
     list_reflection_leftovers, select_reflection_orphans, sweep_reflection_orphans,
 };
+pub use park::{
+    REFLECTION_PARK_DETAIL_MAX_CHARS, REFLECTION_PARK_NON_RETRYABLE_STREAK,
+    REFLECTION_PARK_PROBE_INTERVAL_MS, REFLECTION_PARK_RETRYABLE_STREAK, ReflectionFailureSignal,
+    ReflectionParkFailure, ReflectionParkGate, ReflectionParkState, ReflectionParkStateError,
+    apply_reflection_park_failure, clear_reflection_park, empty_reflection_park_state,
+    gate_reflection_request, is_automatic_reflection_request, is_reflection_parked,
+    mark_reflection_probe, parse_reflection_park_state,
+};
+pub use park_file::{
+    PARK_FILENAME, ReflectionParkFile, ReflectionParkFileError, ReflectionParkTransition,
+    is_unreadable_reflection_park_state, read_reflection_park_file,
+};
 pub use quarantine::{
     QUARANTINE_FILENAME, QuarantineReason, QuarantineRecord, RESERVATION_EVIDENCE_FILENAME,
     write_quarantine,
@@ -74,8 +88,8 @@ pub use release_without_promotion::{
     release_reservation_without_promotion,
 };
 pub use reservation::{
-    CompletionResult, ReflectionLauncherIdentity, ReflectionReservationStore,
-    ReflectionReservationStoreOptions, ReservationError, ReservationResult,
+    CompletionResult, CompletionWithPark, ReflectionLauncherIdentity, ReflectionReservationStore,
+    ReflectionReservationStoreOptions, ReservationDecision, ReservationError, ReservationResult,
 };
 pub use reservation::{is_reserved_run, move_torn_reservation_aside};
 pub use run_id_high_water::{
