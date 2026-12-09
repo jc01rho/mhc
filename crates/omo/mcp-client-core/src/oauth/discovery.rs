@@ -96,15 +96,17 @@ pub async fn discover_oauth_server_metadata(
                     Ok(result) => result,
                     Err(_) => Err(OAuthError::DiscoveryTask),
                 };
-                if let Ok(metadata) = &result {
-                    lock(&CACHE).insert(flight_key.clone(), metadata.clone());
-                }
+                // Only the flight still registered may publish: a reset or a newer discovery that
+                // replaced it must not be overwritten by this late result.
                 let mut pending = lock(&PENDING);
                 if pending
                     .get(&flight_key)
                     .is_some_and(|(current, _)| *current == id)
                 {
                     pending.remove(&flight_key);
+                    if let Ok(metadata) = &result {
+                        lock(&CACHE).insert(flight_key.clone(), metadata.clone());
+                    }
                 }
                 result
             });
@@ -123,11 +125,14 @@ enum MetadataResponse {
     Status(u16),
 }
 
+const MAX_METADATA_BYTES: usize = 1024 * 1024;
+
 async fn fetch_metadata(
     client: &reqwest::Client,
     address: &str,
 ) -> Result<MetadataResponse, OAuthError> {
-    let response = client
+    let _ = client;
+    let response = super::url::redirect_free_client()
         .get(address)
         .header("accept", "application/json")
         .timeout(Duration::from_secs(15))
@@ -136,11 +141,23 @@ async fn fetch_metadata(
     if !response.status().is_success() {
         return Ok(MetadataResponse::Status(response.status().as_u16()));
     }
-    let value: Value = response.json().await?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_METADATA_BYTES as u64)
+    {
+        return Err(OAuthError::InvalidMetadata("metadata body is too large"));
+    }
+    let bytes = response.bytes().await?;
+    if bytes.len() > MAX_METADATA_BYTES {
+        return Err(OAuthError::InvalidMetadata("metadata body is too large"));
+    }
+    // A 200 that is not JSON (an SPA catch-all page, say) means this candidate does not exist:
+    // the next well-known URL still gets its turn instead of failing the whole discovery.
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(MetadataResponse::Status(404));
+    };
     if !value.is_object() {
-        return Err(OAuthError::InvalidMetadata(
-            "response must be a JSON object",
-        ));
+        return Ok(MetadataResponse::Status(404));
     }
     Ok(MetadataResponse::Found(value))
 }

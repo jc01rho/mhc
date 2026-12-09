@@ -45,6 +45,10 @@ pub enum OAuthError {
     StateMismatch,
     #[error("OAuth authorization server does not support PKCE S256")]
     PkceUnsupported,
+    #[error("OAuth client secret is missing for client_secret authentication")]
+    MissingSecret,
+    #[error("OAuth token endpoint supports no authentication method this client can use")]
+    UnsupportedTokenAuth,
     #[error("OAuth client registration is unavailable")]
     NoClient,
     #[error("OAuth credentials require a new authorization")]

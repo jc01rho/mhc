@@ -14,3 +14,15 @@ pub fn parse_oauth_url(
     }
     Ok(parsed)
 }
+
+/// Requests that carry credentials or decide where they land (token, metadata) must not follow
+/// redirects: a 307/308 would resend the form to another host, or downgrade to plain HTTP.
+pub fn redirect_free_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("a reqwest client with only a redirect policy builds")
+    })
+}
