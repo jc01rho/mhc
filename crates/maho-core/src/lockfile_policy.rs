@@ -165,9 +165,23 @@ impl Drop for LockGuard {
         }
         if let Some(held) = &self.held {
             held.release();
-            if !held.owns_directory() {
-                return;
-            }
+        }
+        // Removal happens only under the reclaim lock, so a reclaimer between its stale recheck and
+        // its rename never sees this directory replaced by a new owner's. A reclaim in progress wins
+        // and the directory is left for the staleness timeout; waiting here could hang on a frozen
+        // reclaimer.
+        let Ok(reclaim) = open_reclaim_lock(&self.dir) else {
+            return;
+        };
+        if reclaim.try_lock().is_err() {
+            return;
+        }
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|held| !held.owns_directory())
+        {
+            return;
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -335,24 +349,47 @@ pub fn refresh_lock_path(auth_path: &str, provider_id: &str, slot_name: &str) ->
     format!("{auth_path}.refresh-{:x}", hash.finalize())
 }
 
+fn contended() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::WouldBlock, "ELOCKED")
+}
+
+fn is_stale(dir: &Path) -> bool {
+    std::fs::metadata(dir)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age.as_millis() as u64 > FILE_STORAGE_LOCK_STALE_MS)
+}
+
+/// `<lock>.reclaim` beside the lock directory. It is never removed: every reclaimer and every
+/// releasing owner must lock the same file across directory replacements.
+fn open_reclaim_lock(dir: &Path) -> std::io::Result<std::fs::File> {
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push(".reclaim");
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.with_file_name(name))
+}
+
 fn try_acquire(dir: &Path) -> std::io::Result<()> {
     match std::fs::create_dir(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if let Ok(metadata) = std::fs::metadata(dir)
-                && let Ok(modified) = metadata.modified()
-                && modified
-                    .elapsed()
-                    .map(|age| age.as_millis() as u64 > FILE_STORAGE_LOCK_STALE_MS)
-                    .unwrap_or(false)
-            {
+            if is_stale(dir) {
                 reclaim_stale_lock(dir)?;
-                return std::fs::create_dir(dir);
+                // Another process can take the freed name before this create: contention, not failure.
+                return std::fs::create_dir(dir).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        contended()
+                    } else {
+                        error
+                    }
+                });
             }
-            Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "ELOCKED",
-            ))
+            Err(contended())
         }
         Err(error) => Err(error),
     }
@@ -364,7 +401,17 @@ fn try_acquire(dir: &Path) -> std::io::Result<()> {
 /// while the victim's handles are still open (the directory enters delete-pending). Renaming the
 /// directory is the atomic claim: exactly one racer's rename succeeds, and whoever wins then owns
 /// the name and can create a fresh lock directory.
+///
+/// The rename alone does not prove the renamed directory is the stale one: a new owner can create a
+/// fresh directory after the caller's first check. Reclaimers and releasing owners therefore
+/// serialize on the reclaim lock, and staleness is checked again under it, so the directory that
+/// passes the recheck is the one renamed.
 fn reclaim_stale_lock(dir: &Path) -> std::io::Result<()> {
+    let reclaim = open_reclaim_lock(dir)?;
+    reclaim.try_lock()?;
+    if !is_stale(dir) {
+        return Err(contended());
+    }
     let claimed = dir.with_file_name(format!(
         ".{}.stale.{}",
         dir.file_name().unwrap_or_default().to_string_lossy(),
@@ -378,10 +425,7 @@ fn reclaim_stale_lock(dir: &Path) -> std::io::Result<()> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         // Another racer claimed it first: report contention, not corruption.
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "ELOCKED",
-        )),
+        Err(_) => Err(contended()),
     }
 }
 
@@ -722,6 +766,88 @@ mod tests {
         let request: serde_json::Value = serde_json::from_str(&request).expect("parse request");
         assert_eq!(request["acquire"], "auth");
         released.expect("broker observes lease release");
+    }
+
+    fn stale_lock(owner: &str) -> (tempfile::TempDir, String, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let dir = lock_dir(&path);
+        std::fs::create_dir(&dir).expect("lock directory");
+        std::fs::write(dir.join("owner-token"), owner).expect("owner token");
+        filetime::set_file_mtime(&dir, filetime::FileTime::from_unix_time(0, 0)).expect("age lock");
+        (tmp, path, dir)
+    }
+
+    fn hold_reclaim_lock(dir: &Path) -> std::fs::File {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.with_file_name(format!(
+                "{}.reclaim",
+                dir.file_name().expect("lock name").to_string_lossy()
+            )))
+            .expect("reclaim lock file");
+        file.try_lock().expect("hold reclaim lock");
+        file
+    }
+
+    fn owner_token(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("owner-token")).expect("owner token")
+    }
+
+    #[test]
+    fn stale_recovery_replaces_abandoned_directory() {
+        let (_tmp, path, dir) = stale_lock("abandoned");
+        let guard = acquire_host_lock_sync(&path, 0).expect("stale lock is recovered");
+        assert_ne!(owner_token(&dir), "abandoned");
+        assert!(guard.assert_held().is_ok());
+        drop(guard);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn stale_recovery_lock_contention_is_retryable() {
+        let (_tmp, path, dir) = stale_lock("abandoned");
+        let holder = hold_reclaim_lock(&dir);
+        let error = reclaim_stale_lock(&dir).expect_err("another reclaimer holds the lock");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let busy = acquire_host_lock_sync(&path, 0).expect_err("contended reclaim");
+        assert_eq!(
+            busy.path, path,
+            "contention must be reported as busy, not as an I/O failure"
+        );
+        assert_eq!(owner_token(&dir), "abandoned");
+        drop(holder);
+        assert!(acquire_host_lock_sync(&path, 0).is_ok());
+    }
+
+    #[test]
+    fn stale_recovery_preserves_new_owner() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let owner = acquire_host_lock_sync(&path, 0).expect("new owner");
+        let dir = owner.path().to_path_buf();
+        let token = owner_token(&dir);
+        let error = reclaim_stale_lock(&dir).expect_err("a fresh directory is not reclaimed");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(owner_token(&dir), token);
+        assert!(owner.assert_held().is_ok());
+    }
+
+    #[test]
+    fn release_leaves_the_directory_to_an_in_progress_reclaim() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let guard = acquire_host_lock_sync(&path, 0).expect("lock");
+        let dir = guard.path().to_path_buf();
+        let holder = hold_reclaim_lock(&dir);
+        drop(guard);
+        assert!(dir.exists(), "a reclaimer may be renaming this directory");
+        drop(holder);
+        filetime::set_file_mtime(&dir, filetime::FileTime::from_unix_time(0, 0)).expect("age lock");
+        assert!(acquire_host_lock_sync(&path, 0).is_ok());
     }
 }
 
