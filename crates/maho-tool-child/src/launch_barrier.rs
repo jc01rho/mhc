@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use tokio::process::{Child, Command};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 #[cfg(unix)]
 use crate::go_shim::{control_fd, go_shim_script, with_control_pipe};
@@ -91,33 +91,12 @@ pub struct GatedChild {
     pub stdout: Option<ChildStdout>,
     pub stderr: Option<ChildStderr>,
     exited: watch::Receiver<Option<ExitOutcome>>,
-    cancel_group: mpsc::UnboundedSender<()>,
-}
-
-pub(crate) struct GroupCancellation(Option<mpsc::UnboundedSender<()>>);
-
-impl GroupCancellation {
-    pub(crate) fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for GroupCancellation {
-    fn drop(&mut self) {
-        if let Some(cancel) = self.0.take() {
-            let _ = cancel.send(());
-        }
-    }
 }
 
 impl GatedChild {
     /// Resolves when the shim exited (the `exited` promise).
     pub async fn exited(&self) -> ExitOutcome {
         wait_exited(self.exited.clone()).await
-    }
-
-    pub(crate) fn cancel_on_drop(&self) -> GroupCancellation {
-        GroupCancellation(Some(self.cancel_group.clone()))
     }
 }
 
@@ -245,17 +224,6 @@ fn single_quoted(path: &Path) -> String {
 }
 
 #[cfg(unix)]
-fn kill_group(pid: u32) {
-    let Some(pid) = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    else {
-        return;
-    };
-    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-}
-
-#[cfg(unix)]
 pub async fn launch_own_group(launch: OwnGroupLaunch) -> Result<GatedChild, LaunchBarrierError> {
     let options = launch.options.clone().unwrap_or_default();
     let caller_stdio = options.stdio;
@@ -321,20 +289,8 @@ pub async fn launch_own_group(launch: OwnGroupLaunch) -> Result<GatedChild, Laun
     let waiter_control = Arc::clone(&control);
     let waiter_gate = Arc::clone(&gate);
     let waiter_id = launch_id.clone();
-    let (cancel_group, mut cancellation) = mpsc::unbounded_channel();
-    let mut pending_launch = GroupCancellation(Some(cancel_group.clone()));
     tokio::spawn(async move {
-        let mut waiting = Box::pin(shim.wait());
-        let cancelled = tokio::select! {
-            biased;
-            _ = &mut waiting => false,
-            Some(()) = cancellation.recv() => true,
-        };
-        if cancelled {
-            // The leader is still unreaped here, so its pid is still this launch's group.
-            kill_group(pid);
-        }
-        let status = waiting.await.ok();
+        let status = shim.wait().await.ok();
         let enoent = waiter_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -365,7 +321,6 @@ pub async fn launch_own_group(launch: OwnGroupLaunch) -> Result<GatedChild, Laun
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .write_go();
     }
-    pending_launch.disarm();
     Ok(GatedChild {
         launch_id,
         pid,
@@ -373,7 +328,6 @@ pub async fn launch_own_group(launch: OwnGroupLaunch) -> Result<GatedChild, Laun
         stdout,
         stderr,
         exited,
-        cancel_group,
     })
 }
 
@@ -537,33 +491,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    #[tokio::test]
-    async fn dropping_an_unacknowledged_launch_ends_and_reaps_its_group() {
-        let mut rig = rig(&[]);
-        let gate = Arc::clone(&rig.gate);
-        let launching =
-            tokio::spawn(async move { launch_own_group(launch_for(&gate, "exit 0", None)).await });
-        let launch_id = rig.next_launch_id().await;
-        launching.abort();
-        let Err(error) = tokio::time::timeout(BOUND, launching)
-            .await
-            .expect("launch task ends in time")
-        else {
-            panic!("launch task must be cancelled");
-        };
-        assert!(error.is_cancelled());
-        let ToolChildMessage::Child(ChildToServer::LaunchDone {
-            launch_id: done_id,
-            signal,
-            ..
-        }) = rig.next().await
-        else {
-            panic!("expected launch completion");
-        };
-        assert_eq!(done_id, launch_id);
-        assert_eq!(signal.as_deref(), Some("SIGKILL"));
     }
 
     #[tokio::test]

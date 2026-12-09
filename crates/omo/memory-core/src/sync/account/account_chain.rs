@@ -44,7 +44,7 @@ struct HeldPosition {
 
 struct Disagreement {
     seq: u64,
-    entries: String,
+    entries: serde_json::Value,
     keys: String,
     delay: u64,
     retry_at: u64,
@@ -239,7 +239,7 @@ impl AccountChain {
     }
 
     fn remember_disagreement(&mut self, seq: u64, row: &serde_json::Value, key: String) {
-        let entries = row.to_string();
+        let entries = row.clone();
         let delay = self
             .disagreement
             .as_ref()
