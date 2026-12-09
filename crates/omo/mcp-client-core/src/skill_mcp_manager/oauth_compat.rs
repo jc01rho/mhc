@@ -1,4 +1,5 @@
 //! SUL-1.0 skill-MCP OAuth helpers kept beside the omo skill MCP manager.
+//! Adapts `packages/mcp-client-core/src/mcp-oauth/` to the native MCP transport.
 //!
 //! The MIT `maho-ext-mcp` builtin carries only the senpi OAuth client. The skill-MCP manager's
 //! step-up re-login, scope merging, URL redaction and browser launch live here so the MIT crate

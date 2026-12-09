@@ -1,3 +1,5 @@
+//! Port of `packages/mcp-client-core/src/skill-mcp-manager/environment-grant-policy.ts`.
+
 use super::{
     env_grant_store::{EnvGrantSnapshot, GrantStore},
     env_grants_store::{Grant, GrantLabel, Observation},

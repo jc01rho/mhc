@@ -1,3 +1,5 @@
+//! Port of `packages/mcp-client-core/src/skill-mcp-manager/http-client.ts`.
+
 use super::types::{McpClient, SkillMcpClientInfo};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -31,12 +33,8 @@ pub async fn create_http_client(
     )
     .map_err(|e| e.to_string())?;
     let logger = Arc::new(Mutex::new(logger));
-    let client = if config["type"] == "sse" {
-        McpClient::materialize_sse(&info.server_name, &spec, logger).await
-    } else {
-        McpClient::materialize(&info.server_name, &spec, logger).await
-    }
-    .map_err(|e| e.to_string())?;
+    let skill_sse = config["type"] == "sse";
+    let mut auth = None;
     if config.get("oauth").is_some() {
         use maho_ext_mcp::auth::{
             oauth_provider::McpOAuthProvider, oauth_refresh::McpRefreshManager,
@@ -57,26 +55,66 @@ pub async fn create_http_client(
         });
         let http = reqwest::Client::new();
         let refresh = Arc::new(McpRefreshManager::new(Arc::new(provider), http));
-        match refresh.ensure_fresh().await {
-            Ok(Some(_)) => client.set_auth(refresh).await,
+        let authorized = match refresh.ensure_fresh().await {
+            Ok(Some(_)) => true,
             Ok(None) => {
                 if let Err(error) = login(info, config, &root).await {
-                    eprintln!("MCP OAuth login fallback: {error}");
+                    eprintln!(
+                        "MCP OAuth login fallback: {}",
+                        super::error_redaction::redact_error(&error)
+                    );
+                    false
                 } else {
-                    client.set_auth(refresh).await;
+                    true
                 }
             }
             Err(error) => {
-                eprintln!("MCP OAuth refresh fallback: {error}");
+                eprintln!(
+                    "MCP OAuth refresh fallback: {}",
+                    super::error_redaction::redact_error(&error.to_string())
+                );
                 if let Err(error) = login(info, config, &root).await {
-                    eprintln!("MCP OAuth login fallback: {error}");
+                    eprintln!(
+                        "MCP OAuth login fallback: {}",
+                        super::error_redaction::redact_error(&error)
+                    );
+                    false
                 } else {
-                    client.set_auth(refresh).await;
+                    true
                 }
             }
+        };
+        if authorized {
+            auth = Some(refresh);
         }
     }
-    Ok(client)
+    // Only the legacy fallback needs this client; a modern negotiation builds its own transport.
+    let spawn = || async {
+        let client = if skill_sse {
+            McpClient::materialize_sse(&info.server_name, &spec, logger.clone()).await
+        } else {
+            McpClient::materialize(&info.server_name, &spec, logger.clone()).await
+        }?;
+        if let Some(refresh) = &auth {
+            client.set_auth(refresh.clone()).await;
+        }
+        Ok::<_, maho_ext_mcp::errors::McpError>(client)
+    };
+    super::protocol_transport::materialize(
+        maho_ext_mcp::modern::dispatch::NegotiationInputs {
+            spec: &spec,
+            skill_sse,
+            logger: logger.clone(),
+            auth: auth.clone(),
+            ui: None,
+            readiness: None,
+            elicitation_enabled: false,
+        },
+        &info.server_name,
+        spawn,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 pub(super) async fn login(
     info: &SkillMcpClientInfo,

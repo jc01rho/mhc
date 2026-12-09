@@ -1,8 +1,11 @@
+//! Transport fixture for `packages/mcp-client-core/src/skill-mcp-manager/*.test.ts`.
+
 use super::SkillMcpServerContext;
 use serde_json::{Value, json};
 use std::{
     cell::{Ref, RefCell},
     future::Future,
+    sync::atomic::{AtomicU64, Ordering},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -12,6 +15,7 @@ use tokio::{
 
 pub(super) const POST_PATH: &str = "/messages?sessionId=legacy-fixture";
 const LEGACY_PROTOCOL: &str = "2024-11-05";
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 pub(super) const INIT: &str = "initialize";
 pub(super) const INITIALIZED: &str = "notifications/initialized";
 pub(super) const OPERATIONS: [&str; 6] = [
@@ -26,6 +30,7 @@ pub(super) const OPERATIONS: [&str; 6] = [
 #[derive(Clone, Copy)]
 pub(super) enum Transport {
     Http,
+    ModernHttp,
     LegacySse,
 }
 
@@ -33,12 +38,16 @@ pub(super) enum Replies {
     Normal,
     WithholdOperations,
     CancelAfterReceipt(Option<oneshot::Sender<()>>),
+    HeaderMismatch { removed: bool },
+    LegacyInitFailsOnce,
 }
 
 pub(super) struct Fixture {
     listener: TcpListener,
     transport: Transport,
+    identity: u64,
     received: RefCell<Vec<String>>,
+    call_ids: RefCell<Vec<Value>>,
 }
 
 impl Fixture {
@@ -46,14 +55,18 @@ impl Fixture {
         Self {
             listener: loopback().await,
             transport,
+            identity: NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
             received: RefCell::default(),
+            call_ids: RefCell::default(),
         }
     }
 
     pub(super) fn context(&self) -> SkillMcpServerContext {
         let (kind, path) = match self.transport {
-            Transport::Http => ("http", "/mcp"),
-            Transport::LegacySse => ("sse", "/sse"),
+            Transport::Http | Transport::ModernHttp => {
+                ("http", format!("/mcp?fixture={}", self.identity))
+            }
+            Transport::LegacySse => ("sse", "/sse".to_owned()),
         };
         let address = self.listener.local_addr().expect("loopback address");
         SkillMcpServerContext {
@@ -66,7 +79,7 @@ impl Fixture {
         }
     }
 
-    async fn request(&self) -> (TcpStream, String, Value) {
+    async fn request(&self) -> (TcpStream, String, Value, Option<String>) {
         let (socket, _) = self
             .listener
             .accept()
@@ -78,10 +91,15 @@ impl Fixture {
             .read_line(&mut line)
             .await
             .expect("HTTP request line");
-        let route = line.rsplit_once(' ').expect("method and path").0.to_owned();
+        let route = line.rsplit_once(' ').expect("method and path").0;
+        let route = route
+            .split_once("?fixture=")
+            .map_or(route, |(path, _)| path)
+            .to_owned();
         let mut length = 0;
         let mut skill_header = None;
         let mut protocol = None;
+        let mut region = None;
         loop {
             line.clear();
             assert_ne!(reader.read_line(&mut line).await.expect("HTTP header"), 0);
@@ -95,6 +113,8 @@ impl Fixture {
                 skill_header = Some(value.trim().to_owned());
             } else if name.eq_ignore_ascii_case("mcp-protocol-version") {
                 protocol = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("mcp-param-region") {
+                region = Some(value.trim().to_owned());
             }
         }
         assert_eq!(skill_header.as_deref(), Some("present"), "{route}");
@@ -111,11 +131,11 @@ impl Fixture {
         if matches!(self.transport, Transport::LegacySse) && body["method"] == "tools/call" {
             assert_eq!(protocol.as_deref(), Some(LEGACY_PROTOCOL));
         }
-        (reader.into_inner(), route, body)
+        (reader.into_inner(), route, body, region)
     }
 
     pub(super) async fn open_events(&self, event: &str) -> TcpStream {
-        let (mut socket, route, _) = self.request().await;
+        let (mut socket, route, _, _) = self.request().await;
         assert_eq!(route, "GET /sse");
         self.received.borrow_mut().push(route);
         socket
@@ -132,24 +152,47 @@ impl Fixture {
                 self.open_events(&format!("event: endpoint\ndata: {POST_PATH}\n\n"))
                     .await,
             ),
-            Transport::Http => None,
+            Transport::Http | Transport::ModernHttp => None,
         };
         let mut pending_http = Vec::new();
         let mut cancelled_id = None;
         loop {
-            let (mut post, route, request) = self.request().await;
-            if matches!(self.transport, Transport::Http) && route == "GET /mcp" {
+            let (mut post, route, request, region) = self.request().await;
+            if matches!(self.transport, Transport::Http | Transport::ModernHttp)
+                && route == "GET /mcp"
+            {
                 respond(&mut post, "405 Method Not Allowed", "").await;
                 continue;
             }
             assert_eq!(
                 route,
                 match self.transport {
-                    Transport::Http => "POST /mcp".to_owned(),
+                    Transport::Http | Transport::ModernHttp => "POST /mcp".to_owned(),
                     Transport::LegacySse => format!("POST {POST_PATH}"),
                 }
             );
             let method = request["method"].as_str().expect("JSON-RPC method");
+            if method == "server/discover" {
+                self.received.borrow_mut().push(method.to_owned());
+                let (status, reply) = if matches!(self.transport, Transport::ModernHttp) {
+                    (
+                        "200 OK",
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "resultType":"complete",
+                            "supportedVersions":["2026-07-28"],
+                            "capabilities":{"tools":{}},
+                            "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"loopback","version":"1"}}
+                        }}),
+                    )
+                } else {
+                    (
+                        "400 Bad Request",
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"Method not found"}}),
+                    )
+                };
+                respond(&mut post, status, &reply.to_string()).await;
+                continue;
+            }
             if method == "notifications/cancelled" {
                 if matches!(replies, Replies::CancelAfterReceipt(_)) {
                     assert_eq!(
@@ -162,6 +205,30 @@ impl Fixture {
                 continue;
             }
             self.received.borrow_mut().push(method.to_owned());
+            if method == "tools/call" {
+                self.call_ids.borrow_mut().push(request["id"].clone());
+            }
+            if method == INIT && matches!(replies, Replies::LegacyInitFailsOnce) {
+                let attempts = self
+                    .received
+                    .borrow()
+                    .iter()
+                    .filter(|item| *item == INIT)
+                    .count();
+                if attempts == 2 {
+                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"initialize failed"}});
+                    respond(&mut post, "200 OK", &reply.to_string()).await;
+                    continue;
+                }
+            }
+            if method == "tools/call"
+                && matches!(replies, Replies::HeaderMismatch { .. })
+                && region.as_deref() != Some("eu")
+            {
+                let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32020,"message":"Header mismatch"}});
+                respond(&mut post, "400 Bad Request", &reply.to_string()).await;
+                continue;
+            }
             let result = match method {
                 INIT => json!({
                     "protocolVersion": if events.is_some() { LEGACY_PROTOCOL } else { "2025-11-25" },
@@ -198,17 +265,40 @@ impl Fixture {
                         .expect("waiting caller");
                     continue;
                 }
+                "tools/list" if matches!(replies, Replies::HeaderMismatch { .. }) => {
+                    let lists = self
+                        .received
+                        .borrow()
+                        .iter()
+                        .filter(|method| *method == "tools/list")
+                        .count();
+                    if lists > 1 && matches!(replies, Replies::HeaderMismatch { removed: true }) {
+                        json!({"tools":[]})
+                    } else if lists > 1 {
+                        json!({"tools":[{"name":"regional","inputSchema":{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}}],"nextCursor":""})
+                    } else {
+                        json!({"tools":[{"name":"regional","inputSchema":{"type":"object"}}]})
+                    }
+                }
                 "tools/list" => json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}),
+                "tools/call" if matches!(replies, Replies::HeaderMismatch { .. }) => {
+                    assert_eq!(request["params"]["name"], "regional");
+                    assert_eq!(request["params"]["arguments"]["region"], "eu");
+                    assert_eq!(region.as_deref(), Some("eu"));
+                    json!({"content":[]})
+                }
                 "tools/call" => {
-                    assert_eq!(
-                        request["params"],
-                        json!({"name":"echo","arguments":{"text":"hello"}})
-                    );
+                    assert_eq!(request["params"]["name"], "echo");
+                    assert_eq!(request["params"]["arguments"], json!({"text":"hello"}));
                     json!({"content":[{"type":"text","text":"hello"}]})
                 }
                 _ => panic!("unexpected request: {request}"),
             };
             assert!(request.get("id").is_some(), "{request}");
+            let mut result = result;
+            if matches!(self.transport, Transport::ModernHttp) {
+                result["resultType"] = json!("complete");
+            }
             let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
             if let Some(events) = &mut events {
                 respond(&mut post, "202 Accepted", "").await;
@@ -226,6 +316,10 @@ impl Fixture {
 
     pub(super) fn received(&self) -> Ref<'_, Vec<String>> {
         self.received.borrow()
+    }
+
+    pub(super) fn call_ids(&self) -> Ref<'_, Vec<Value>> {
+        self.call_ids.borrow()
     }
 
     pub(super) async fn run(&self, replies: Replies, exercise: impl Future<Output = ()>) {

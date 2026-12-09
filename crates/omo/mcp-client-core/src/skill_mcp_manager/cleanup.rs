@@ -1,3 +1,5 @@
+//! Port of `packages/mcp-client-core/src/skill-mcp-manager/cleanup.ts`.
+
 use super::{environment_grant_policy::EnvironmentGrantPolicy, types::SharedState};
 use std::{
     sync::Arc,
@@ -5,7 +7,10 @@ use std::{
 };
 async fn close(client: Arc<super::types::McpClient>) {
     if let Err(error) = client.close().await {
-        eprintln!("MCP cleanup: {error}");
+        eprintln!(
+            "MCP cleanup: {}",
+            super::error_redaction::redact_error(&error.to_string())
+        );
     }
 }
 pub async fn disconnect_session(state: &SharedState, session_id: &str) {
@@ -49,8 +54,24 @@ pub async fn disconnect_all(state: &SharedState, policy: &EnvironmentGrantPolicy
     state.lock().await.disposed = false;
 }
 pub async fn force_reconnect(state: &SharedState, client_key: &str) -> bool {
+    force_reconnect_when(state, client_key, |_| true)
+        .await
+        .unwrap_or(false)
+}
+
+/// Like [`force_reconnect`], but only while `still_current` holds for the locked state; the check
+/// and the removal share one critical section so a stale caller cannot evict a newer client.
+/// Returns `None` when the check failed and nothing was removed.
+pub async fn force_reconnect_when(
+    state: &SharedState,
+    client_key: &str,
+    still_current: impl FnOnce(&super::types::SkillMcpManagerState) -> bool,
+) -> Option<bool> {
     let clients = {
         let mut state = state.lock().await;
+        if !still_current(&state) {
+            return None;
+        }
         let keys: Vec<_> = state
             .clients
             .keys()
@@ -67,7 +88,7 @@ pub async fn force_reconnect(state: &SharedState, client_key: &str) -> bool {
     for managed in clients {
         close(managed.client).await;
     }
-    closed
+    Some(closed)
 }
 pub fn start_cleanup_timer(state: &SharedState) -> tokio::task::JoinHandle<()> {
     let weak = Arc::downgrade(state);
@@ -126,7 +147,25 @@ pub fn register_process_cleanup(
                 };
             tokio::select! {_=interrupt.recv()=>{},_=terminate.recv()=>{}}
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let mut interrupt = match tokio::signal::windows::ctrl_c() {
+                Ok(signal) => signal,
+                Err(error) => {
+                    eprintln!("MCP interrupt registration: {error}");
+                    return;
+                }
+            };
+            let mut brk = match tokio::signal::windows::ctrl_break() {
+                Ok(signal) => signal,
+                Err(error) => {
+                    eprintln!("MCP break registration: {error}");
+                    return;
+                }
+            };
+            tokio::select! {_=interrupt.recv()=>{},_=brk.recv()=>{}}
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             if let Err(error) = tokio::signal::ctrl_c().await {
                 eprintln!("MCP interrupt registration: {error}");

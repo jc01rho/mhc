@@ -1,3 +1,5 @@
+//! Port of `packages/mcp-client-core/src/skill-mcp-manager/env-grant-store.ts`.
+
 use super::env_grants_store::{self as shared, Grant, GrantSnapshot, Observation};
 pub use shared::{GrantLabel, GrantObservation};
 use std::{
