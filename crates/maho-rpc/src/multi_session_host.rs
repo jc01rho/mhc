@@ -3172,6 +3172,36 @@ impl HostCore {
             session_start_reason: None,
             speculative: false,
         };
+        // senpi `dispatchSessionBinding`: a reopen of a path or durable id another process still
+        // holds is refused before admission, so two writers never share one transcript. A worker host
+        // runs each session in its own child process that holds that session's lease, so the guard runs
+        // in the worker's own command boundary instead of here.
+        if self.workers.is_none()
+            && let Some(probes) =
+                maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+                    crate::connection_handler::now_ms() as u64
+                }))
+                .ok()
+            && let Err(holders) = crate::session_held::session_held_check(
+                session_path.as_deref(),
+                durable_session_id.as_deref(),
+                &probes,
+                &[],
+            )
+            .await
+        {
+            let message = session_path.as_deref().map_or_else(
+                || "This session is open in another process.".to_owned(),
+                |session_path| {
+                    maho_core::foreign_session_holders::held_session_refusal(session_path, &holders)
+                },
+            );
+            return Err(OpenRefusal::with_data(
+                message,
+                crate::session_held::RPC_ERROR_SESSION_HELD,
+                crate::session_held::holders_detail(&holders),
+            ));
+        }
         let retain = retain_on_disconnect.unwrap_or(false);
         // senpi#6686: a folder that exists but is a file (or a socket) is refused, typed, before anything is opened
         // or created. A missing folder, or one this host cannot stat, keeps today's answer from the registry.

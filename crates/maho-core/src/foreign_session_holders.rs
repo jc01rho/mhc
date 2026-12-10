@@ -88,6 +88,23 @@ pub async fn session_holder_warning(
     ))
 }
 
+/// The refusal a caller sees when the session it wants to open, switch to or write through is held by
+/// another live process (senpi `heldSessionRefusal`): the holder pids and the command that ends it.
+pub fn held_session_refusal(session_ref: &str, holders: &[SessionHolder]) -> String {
+    let pids: Vec<String> = holders
+        .iter()
+        .map(|holder| holder.pid.to_string())
+        .collect();
+    format!(
+        "This session is open in another process (pid {}); quit it there, or run `mhc host session close {session_ref}`.",
+        if pids.is_empty() {
+            "unknown".to_owned()
+        } else {
+            pids.join(", ")
+        }
+    )
+}
+
 pub fn host_attach_socket(holders: &[SessionHolder]) -> Option<String> {
     if holders.is_empty() || holders.iter().any(|holder| holder.unproven) {
         return None;
@@ -107,6 +124,23 @@ pub fn host_attach_socket(holders: &[SessionHolder]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_session_refusal_names_every_holder_and_the_way_out() {
+        let holders = [
+            SessionHolder {
+                pid: 11,
+                ..SessionHolder::default()
+            },
+            SessionHolder {
+                pid: 22,
+                ..SessionHolder::default()
+            },
+        ];
+        let refusal = held_session_refusal("/s.jsonl", &holders);
+        assert!(refusal.contains("(pid 11, 22)"));
+        assert!(refusal.contains("mhc host session close /s.jsonl"));
+    }
 
     #[test]
     fn host_attach_socket_returns_single_proven_host_socket_and_refuses_unproven() {
