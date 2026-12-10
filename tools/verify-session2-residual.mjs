@@ -81,17 +81,22 @@ const SERVER_ROW_IDS = [
 	28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
 	710,
 ];
-// The ONLY rows that may be approved-exclusions: the original D-M5 chord/Node exclusions (1,2,3) and the
-// historical Windows identity-probe exclusion (5, whose Linux probe still has a test). Any other row
-// claiming an exclusion is rejected (an exclusion must be an explicit original one, not invented).
-const ALLOWED_EXCLUSION_ROWS = new Set([1, 2, 3, 5]);
+// The ONLY rows that may be approved-exclusions: the original D-M5 chord/Node exclusions (1,2,3), the
+// historical Windows identity-probe exclusion (5), and the app-server rows whose module and tests were
+// removed with the app-server in bc656b3ec. Any other row claiming an exclusion is rejected (an
+// exclusion must be an explicit recorded one, not invented).
+const APP_SERVER_REMOVED_ROWS = [
+	4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32, 33,
+	34, 35, 36, 37, 38, 39, 40, 710,
+];
+const ALLOWED_EXCLUSION_ROWS = new Set([1, 2, 3, 5, ...APP_SERVER_REMOVED_ROWS]);
 // The mandatory TUI matrix (independent of the manifest's own arrays).
 const TUI_GEOMETRIES = ["80x24", "120x36", "200x50"];
 const TUI_MODES = ["regular", "fullscreen"];
 const TASK8_LEDGER = "crates/maho-cli/parity.d/38.md";
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const VERIFY_COMMAND_MARKER = "verify-session2-residual.mjs --evidence";
-const REQUIRED_SCENARIOS = ["tui", "theme", "install", "mini", "server", "registry"];
+const REQUIRED_SCENARIOS = ["tui", "theme", "install", "registry"];
 
 export class Report {
 	constructor() {
@@ -1548,7 +1553,7 @@ export function selfTest() {
 	}));
 	check("server row claims a non-allowed exclusion rejected", mutate(({ evidence, read, write, join }) => {
 		const m = JSON.parse(read(join(evidence, "requirements-manifest.json"), "utf8"));
-		m.server_row_manifest.rows.find((row) => row.id === 7).status = "approved-exclusion";
+		m.server_row_manifest.rows.find((row) => row.id === 44).status = "approved-exclusion";
 		write(join(evidence, "requirements-manifest.json"), JSON.stringify(m));
 	}));
 	check("server row completeness gap rejected", mutate(({ evidence, read, write, join }) => {

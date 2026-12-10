@@ -29,7 +29,6 @@ Commands:
   mhc sync status [--json]      This device's memory sync: account, devices, join requests, engine
   mhc account <command>         Shared sign-in and device keys (show, adopt, token, export, forget, retire-sync)
   mhc login | whoami | logout   This device's key for remote sessions (local mode)
-  mhc mini                      Experimental minimal TUI client
   mhc gateway <list|send>       List or message live gateway sessions (MIT profile build only)
   mhc usage [--json]            Show the local usage ledger (MIT profile build only)
   mhc home | setup | init-deep  Agent home, first-run setup, project context files (MIT profile build only)

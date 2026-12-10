@@ -6,9 +6,9 @@
 pub mod brand_dir_migration;
 pub mod cli;
 pub mod config;
-pub mod experimental;
 pub mod extension_system_migration;
 pub mod import_omo;
+pub mod internal_process;
 pub mod internal_role;
 pub mod legacy_dir_copy;
 pub mod legacy_pi_edits;
