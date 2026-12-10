@@ -245,9 +245,13 @@ async fn runtime_delivery_holder_stack_and_user_vs_agent_bash() {
 
     let recorded = ops.seen_envs.lock().expect("lock").clone();
     assert_eq!(recorded.len(), 2);
+    // Upstream hands a user operations override no env at all; this fork always passes the process
+    // env, so what matters is that the user's own bash gets no kill-guard shim.
     assert!(
-        recorded[0].is_none(),
-        "user operations override receives None"
+        recorded[0]
+            .as_ref()
+            .is_none_or(|env| !env.contains_key("SENPI_KILL_GUARD_EXEC")),
+        "user operations override receives no kill-guard env"
     );
     let agent_env = recorded[1].as_ref().expect("agent bash receives env");
     assert!(first_path_entry(agent_env).starts_with(&shim_root(&first)));
