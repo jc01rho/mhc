@@ -13884,6 +13884,17 @@ async fn refusal_recovery_session(
     responses: Vec<maho_ai::types::AssistantMessage>,
     fallback: bool,
 ) -> AgentSession {
+    refusal_recovery_session_with_history(responses, fallback, true).await
+}
+
+/// `history` seeds one earlier user turn. A compaction keeps a recent slice and summarizes the rest,
+/// so a branch holding only the prompt has no boundary to cut at: that is the session too small to
+/// compact, and it is the case the refusal fallback exists for.
+async fn refusal_recovery_session_with_history(
+    responses: Vec<maho_ai::types::AssistantMessage>,
+    fallback: bool,
+    history: bool,
+) -> AgentSession {
     use maho_ai::providers::faux::{
         FauxModelDefinition, RegisterFauxProviderOptions, faux_provider, faux_streams,
     };
@@ -13932,9 +13943,11 @@ async fn refusal_recovery_session(
             ),
         ]))
     });
-    session.with_session_manager_mut(|manager| {
-        manager.append_message(json!({"role":"user","content":"previous task","timestamp":0}))
-    });
+    if history {
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role":"user","content":"previous task","timestamp":0}))
+        });
+    }
     session.rebuild_session_context().expect("context");
     let mut extension = maho_ext_api::LoadedExtension::new(
         "<inline:refusal-recovery>",
@@ -14026,7 +14039,8 @@ async fn a_pre_output_refusal_compacts_and_reruns_the_turn() {
 /// configured, never with the compaction error.
 #[tokio::test]
 async fn a_refusal_too_small_to_compact_ends_with_the_refusal_message() {
-    let session = refusal_recovery_session(vec![pre_output_refusal()], false).await;
+    let session =
+        refusal_recovery_session_with_history(vec![pre_output_refusal()], false, false).await;
     let (log, _subscription) = record_refusal_recovery(&session);
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -14046,12 +14060,13 @@ async fn a_refusal_too_small_to_compact_ends_with_the_refusal_message() {
 /// A refusal on a session too small to compact goes straight to the configured fallback.
 #[tokio::test]
 async fn a_refusal_too_small_to_compact_walks_the_configured_fallback() {
-    let session = refusal_recovery_session(
+    let session = refusal_recovery_session_with_history(
         vec![
             pre_output_refusal(),
             maho_ai::providers::faux::faux_assistant_message("rescued", Default::default()),
         ],
         true,
+        false,
     )
     .await;
     let (log, _subscription) = record_refusal_recovery(&session);
