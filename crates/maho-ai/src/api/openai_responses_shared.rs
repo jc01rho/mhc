@@ -601,10 +601,11 @@ pub fn convert_responses_messages_with_provenance(
                                 parse_reasoning_signature(thinking.thinking_signature.as_deref())
                             {
                                 output.push(reasoning_item);
-                            } else if thinking.thinking_signature.is_some()
-                                && !thinking.thinking.trim().is_empty()
-                            {
-                                push_assistant_text(&thinking.thinking, None, &mut output);
+                            } else {
+                                // Unparseable/unsigned thinking cannot be replayed as a reasoning
+                                // item. Drop it instead of flattening to assistant text, which can
+                                // leak foreign/internal reasoning and trigger content_filter.
+                                let _ = thinking;
                             }
                         }
                         ContentBlock::ProviderNative(block) => {

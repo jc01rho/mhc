@@ -252,10 +252,10 @@ pub fn transform_messages_with_sources(
                                 }
                                 continue;
                             }
-                            transformed_content.push(ContentBlock::Text(TextContent {
-                                text: thinking.thinking.clone(),
-                                ..TextContent::default()
-                            }));
+                            // Cross-model or un-replayable thinking: drop instead of flattening
+                            // into assistant text. Flattening leaks foreign/internal reasoning and
+                            // can trigger provider safety refusals (content_filter).
+                            continue;
                         }
                         ContentBlock::Text(text) => {
                             if is_same_model

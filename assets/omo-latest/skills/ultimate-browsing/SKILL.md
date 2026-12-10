@@ -1,6 +1,6 @@
 ---
 name: ultimate-browsing
-description: "Use whenever a plain fetch cannot finish the job: pages that only render with JavaScript, driving a page (clicks, form fills, scrolling), screenshots, logins that must persist across pages, and WAF- or bot-blocked hosts (via platform-native readers and stealth Chrome). Also the browsing lane of a multi-source research run, where screenshots serve as provenance evidence. Not for plain search or an unblocked static fetch."
+description: "Use whenever a plain fetch cannot finish the job: pages that only render with JavaScript, driving a page (clicks, form fills, scrolling), screenshots, logins that must persist across pages, and hosts that block plain fetch requests (via platform-native readers and a real browser session). Also the browsing lane of a multi-source research run, where screenshots serve as provenance evidence. Not for plain search or an unblocked static fetch."
 ---
 
 # Ultimate Browsing
