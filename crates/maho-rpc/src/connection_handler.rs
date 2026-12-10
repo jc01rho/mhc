@@ -1256,9 +1256,11 @@ async fn session_held_refusal_response(
     session: &AgentSession,
     command: &RpcCommand,
 ) -> Option<RpcResponse> {
+    // An unreadable command type is not a read: it takes the guard (fail closed).
     let kind = serde_json::to_value(command)
         .ok()
-        .and_then(|value| value["type"].as_str().map(str::to_owned))?;
+        .and_then(|value| value["type"].as_str().map(str::to_owned))
+        .unwrap_or_default();
     if !crate::session_held::requires_session_held_check(&kind) {
         return None;
     }
@@ -1268,10 +1270,18 @@ async fn session_held_refusal_response(
         RpcCommandBody::SwitchSession { session_path, .. } => (Some(session_path.clone()), None),
         _ => (session.session_file(), Some(session.session_id())),
     };
-    let probes = maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
-        now_ms() as u64
-    }))
-    .ok()?;
+    let probes =
+        match maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+            now_ms() as u64
+        })) {
+            Ok(probes) => probes,
+            // A host that cannot read process identity cannot write or read holder leases either, so
+            // there is no holder to protect; say so instead of skipping the guard silently.
+            Err(error) => {
+                eprintln!("session-held guard unavailable for {kind}: {error}");
+                return None;
+            }
+        };
     let Err(holders) = crate::session_held::session_held_check(
         session_file.as_deref(),
         session_id.as_deref(),
@@ -3596,6 +3606,125 @@ mod new_session_tests {
                 crate::rpc_types::RPC_ERROR_TRANSCRIPT_UNREADABLE.into()
             ),
             "{unreadable}"
+        );
+    }
+
+    /// Plant a provable foreign holder: a real live process whose lease names its own pid and the
+    /// start time the production probe reads, so the holder read can verify it rather than guess.
+    #[cfg(unix)]
+    async fn plant_foreign_holder(session_path: &str, session_id: &str) -> std::process::Child {
+        use maho_core::schedule::runner_lease::ProcessProbes;
+        let child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("holder process");
+        let pid = child.id();
+        let probes =
+            maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+                chrono::Utc::now().timestamp_millis().max(0) as u64
+            }))
+            .expect("native probes");
+        let boot = probes.boot_at_ms();
+        let process_started_at_ms = probes
+            .process_start_ms(pid)
+            .await
+            .expect("start time")
+            .expect("a live child has a readable start time");
+        let directory = std::path::Path::new(session_path)
+            .parent()
+            .expect("parent")
+            .join("session-holders")
+            .join(maho_core::schedule::runner_lease::encode_session_id(
+                session_id,
+            ));
+        std::fs::create_dir_all(&directory).expect("holders dir");
+        std::fs::write(
+            directory.join(format!("{pid}.json")),
+            serde_json::json!({
+                "pid": pid,
+                "bootAtMs": boot,
+                "processStartedAtMs": process_started_at_ms,
+                "cwd": "/work",
+                "token": "t",
+            })
+            .to_string(),
+        )
+        .expect("lease");
+        child
+    }
+
+    #[cfg(unix)]
+    fn held_session_file(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("held.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","version":3,"id":"held","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp"})
+            ),
+        )
+        .expect("session header");
+        path
+    }
+
+    /// The switch_session command must refuse a held target. This drives the real command entry
+    /// (`handle_session_command`), so a guard that exists but is never reached fails the test.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn switch_session_is_refused_when_its_target_is_held() {
+        let session = session();
+        let dir = tempfile::tempdir().expect("directory");
+        let path = held_session_file(dir.path());
+        let mut child = plant_foreign_holder(&path.to_string_lossy(), "held").await;
+        let command: RpcCommand = serde_json::from_value(
+            serde_json::json!({"id":"switch","type":"switch_session","sessionPath":path.to_string_lossy()}),
+        )
+        .expect("command");
+        let response = serde_json::to_value(
+            handle_session_command(&session, &command)
+                .await
+                .expect("response"),
+        )
+        .expect("wire");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(response["success"], false, "{response}");
+        assert_eq!(
+            response["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{response}"
+        );
+        assert_eq!(response["errorData"]["holders"][0]["pid"], child.id());
+        assert_ne!(
+            session.session_file().as_deref(),
+            Some(path.to_string_lossy().as_ref()),
+            "a refused switch leaves the session where it was"
+        );
+    }
+
+    /// The other half: a read is not a write to the session, so the guard must not refuse it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_is_not_refused_while_a_session_is_held() {
+        let session = session();
+        let dir = tempfile::tempdir().expect("directory");
+        let path = held_session_file(dir.path());
+        let mut child = plant_foreign_holder(&path.to_string_lossy(), "held").await;
+        let command: RpcCommand =
+            serde_json::from_value(serde_json::json!({"id":"snap","type":"get_snapshot"}))
+                .expect("command");
+        let response = serde_json::to_value(
+            handle_session_command(&session, &command)
+                .await
+                .expect("response"),
+        )
+        .expect("wire");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_ne!(
+            response["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{response}"
         );
     }
 

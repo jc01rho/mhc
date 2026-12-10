@@ -3173,15 +3173,22 @@ impl HostCore {
             speculative: false,
         };
         // senpi `dispatchSessionBinding`: a reopen of a path or durable id another process still
-        // holds is refused before admission, so two writers never share one transcript. A worker host
-        // runs each session in its own child process that holds that session's lease, so the guard runs
-        // in the worker's own command boundary instead of here.
-        if self.workers.is_none()
-            && let Some(probes) =
-                maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
-                    crate::connection_handler::now_ms() as u64
-                }))
-                .ok()
+        // holds is refused before admission, an early, explained refusal; the holder lease taken when
+        // the runtime opens stays the authority. A worker host runs each session in its own child
+        // process that holds that session's lease, so the guard runs in the worker's own command
+        // boundary instead of here.
+        let probes = if self.workers.is_none() {
+            maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+                crate::connection_handler::now_ms() as u64
+            }))
+            .inspect_err(|error| {
+                eprintln!("session-held guard unavailable for open_session: {error}")
+            })
+            .ok()
+        } else {
+            None
+        };
+        if let Some(probes) = probes
             && let Err(holders) = crate::session_held::session_held_check(
                 session_path.as_deref(),
                 durable_session_id.as_deref(),
