@@ -37,3 +37,33 @@ async fn removed_app_server_command_exits_before_starting_a_session() {
         assert!(!agent_dir.join("app-server-daemon").exists(), "{args:?}");
     }
 }
+
+/// The experimental coordinator, mini server and chord session worker were removed: the real binary
+/// started under one of those internal roles exits non-zero, names the role, and starts nothing.
+#[tokio::test]
+async fn removed_internal_roles_are_refused_by_the_real_binary() {
+    for role in ["coordinator", "server", "session-worker"] {
+        let dir = tempfile::tempdir().expect("isolated CLI directory");
+        let agent_dir = dir.path().join("agent");
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mhc"));
+        command
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("MAHO_CODING_AGENT_DIR", &agent_dir)
+            .env("__PI_INTERNAL_SPAWN", role)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+            .await
+            .expect("a refused role exits without waiting for control input")
+            .expect("run real CLI");
+        assert!(!output.status.success(), "{role}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+        assert!(
+            stderr.contains(&format!("Unsupported internal process role: {role}")),
+            "{role}: {stderr}"
+        );
+        assert!(!agent_dir.join("sessions").exists(), "{role}");
+    }
+}
