@@ -631,7 +631,10 @@ mod tests {
         let Message::Assistant(assistant) = &replayed[0] else {
             panic!("assistant")
         };
-        assert_eq!(assistant.content, vec![ContentBlock::text("visible answer")]);
+        assert_eq!(
+            assistant.content,
+            vec![ContentBlock::text("visible answer")]
+        );
     }
 
     #[test]
