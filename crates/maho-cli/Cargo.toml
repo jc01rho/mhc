@@ -36,7 +36,6 @@ omo = [
 [dependencies]
 chrono = { workspace = true, features = ["clock"] }
 uuid = { workspace = true, features = ["v4"] }
-maho-chord = { path = "../maho-chord" }
 maho-ai = { path = "../maho-ai" }
 maho-agent = { path = "../maho-agent" }
 maho-core = { path = "../maho-core" }
@@ -45,7 +44,6 @@ maho-tui = { path = "../maho-tui" }
 maho-tools = { path = "../maho-tools" }
 maho-interactive = { path = "../maho-interactive" }
 maho-rpc = { path = "../maho-rpc" }
-maho-server = { path = "../maho-server" }
 maho-tool-child = { path = "../maho-tool-child" }
 maho-ext-api = { path = "../maho-ext-api" }
 maho-codemode = { path = "../maho-codemode" }
@@ -125,6 +123,7 @@ rpassword = "=7.5.4"
 maho-omo-task = { path = "../omo/components/maho-omo-task", optional = true }
 maho-omo-idle-injection = { path = "../omo/idle-injection", optional = true }
 maho-ext-loop-guard = { path = "../builtins/maho-ext-loop-guard" }
+maho-ext-kill-guard = { path = "../builtins/maho-ext-kill-guard" }
 maho-ext-hooks = { path = "../builtins/maho-ext-hooks", default-features = false }
 maho-ext-relocate-session = { path = "../builtins/maho-ext-relocate-session" }
 maho-ext-prompt-preset = { path = "../builtins/maho-ext-prompt-preset" }
@@ -173,7 +172,6 @@ maho-ext-cursor-cli-oauth = { path = "../builtins/maho-ext-cursor-cli-oauth" }
 async-trait = "=0.1.92"
 anyhow = "=1.0.104"
 futures.workspace = true
-tokio-tungstenite = { version = "=0.28.0", features = ["rustls-tls-webpki-roots"] }
 rustls = "=0.23.46"
 crossterm = "=0.29.0"
 serde_json.workspace = true

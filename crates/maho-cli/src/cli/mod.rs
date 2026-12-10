@@ -29,7 +29,6 @@ pub mod doctor;
 pub mod doctor;
 #[cfg(feature = "omo")]
 pub mod doctor_memory_runtime;
-pub mod experimental;
 pub mod extension_providers;
 pub mod extension_registry;
 #[cfg(feature = "omo")]
@@ -66,6 +65,7 @@ pub mod kibitzer_child;
 pub mod kibitzer_coordinator;
 #[cfg(feature = "omo")]
 pub mod kibitzer_tools;
+pub mod kill_guard_command;
 pub mod list_models;
 pub mod list_tips;
 #[cfg(not(feature = "omo"))]

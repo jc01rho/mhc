@@ -3626,7 +3626,6 @@ dependencies = [
  "maho-approval-gates",
  "maho-ast-grep",
  "maho-browser",
- "maho-chord",
  "maho-codemode",
  "maho-config",
  "maho-context-files",
@@ -3660,6 +3659,7 @@ dependencies = [
  "maho-ext-host",
  "maho-ext-html-render",
  "maho-ext-imagegen",
+ "maho-ext-kill-guard",
  "maho-ext-look-at",
  "maho-ext-loop",
  "maho-ext-loop-guard",
@@ -3725,7 +3725,6 @@ dependencies = [
  "maho-process-env",
  "maho-rpc",
  "maho-senpi-task",
- "maho-server",
  "maho-side-panel",
  "maho-skills",
  "maho-task",
@@ -3757,7 +3756,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
- "tokio-tungstenite",
  "ulw-loop-core",
  "url",
  "uuid",
@@ -4400,6 +4398,18 @@ dependencies = [
  "libc",
  "maho-ai",
  "maho-ext-api",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "maho-ext-kill-guard"
+version = "0.0.0"
+dependencies = [
+ "maho-core",
+ "maho-ext-api",
+ "maho-test-support",
  "serde_json",
  "tempfile",
  "tokio",
