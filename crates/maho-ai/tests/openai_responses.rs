@@ -797,10 +797,7 @@ fn fallback_message_ids_are_unique_per_text_block() {
     foreign.provider = "anthropic".into();
     foreign.model = String::new();
     foreign.content = vec![
-        ContentBlock::Thinking(maho_ai::types::ThinkingContent {
-            thinking: "private reasoning".into(),
-            ..Default::default()
-        }),
+        ContentBlock::text("first part"),
         ContentBlock::text("visible answer"),
     ];
     let context = context_with(vec![

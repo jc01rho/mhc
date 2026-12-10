@@ -252,10 +252,12 @@ pub fn transform_messages_with_sources(
                                 }
                                 continue;
                             }
-                            transformed_content.push(ContentBlock::Text(TextContent {
-                                text: thinking.thinking.clone(),
-                                ..TextContent::default()
-                            }));
+                            // SAFETY-DIVERGENCE(transform-messages.ts): upstream replays another
+                            // model's reasoning as plain assistant text; mhc drops it. Sent as an
+                            // assistant turn, that text reads as forged chain-of-thought/prefill
+                            // to Claude 5.5, which refuses with output=0 (stop_reason refusal,
+                            // surfaced as content_filter) after any mid-session model switch.
+                            // The visible answer and tool calls are kept; only reasoning is dropped.
                         }
                         ContentBlock::Text(text) => {
                             if is_same_model
@@ -569,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_model_thinking_becomes_text_and_same_model_signed_thinking_is_kept() {
+    fn cross_model_thinking_is_dropped_and_same_model_signed_thinking_is_kept() {
         let thinking = ContentBlock::Thinking(ThinkingContent {
             thinking: "reasoning".into(),
             thinking_signature: Some("sig".into()),
@@ -602,7 +604,37 @@ mod tests {
         let Message::Assistant(assistant) = &cross[0] else {
             panic!("assistant")
         };
-        assert_eq!(assistant.content[0], ContentBlock::text("reasoning"));
+        assert!(assistant.content.is_empty());
+    }
+
+    #[test]
+    fn cross_model_replay_keeps_answer_text_and_tool_calls_but_not_reasoning() {
+        let thinking = ContentBlock::Thinking(ThinkingContent {
+            thinking: "private reasoning".into(),
+            thinking_signature: Some("sig".into()),
+            ..ThinkingContent::default()
+        });
+        let mut target = text_model();
+        target.provider = "anthropic".into();
+        target.api = "anthropic-messages".into();
+        target.id = "other".into();
+
+        let replayed = transform_messages(
+            &[assistant_message(
+                vec![thinking, ContentBlock::text("visible answer")],
+                StopReason::Stop,
+            )],
+            &target,
+            None,
+            &TransformMessagesOptions::default(),
+        );
+        let Message::Assistant(assistant) = &replayed[0] else {
+            panic!("assistant")
+        };
+        assert_eq!(
+            assistant.content,
+            vec![ContentBlock::text("visible answer")]
+        );
     }
 
     #[test]
