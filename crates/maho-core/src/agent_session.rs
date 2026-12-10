@@ -10928,97 +10928,110 @@ impl AgentSession {
                     current_context_needs_compaction,
                 )
             {
-                self.flush_post_compaction_deferred_messages();
-                let will_retry = message.stop_reason != StopReason::Stop;
-                if will_retry && self.state().overflow_recovery_rungs >= OVERFLOW_RECOVERY_RUNGS {
-                    self.emit(AgentSessionEvent::CompactionEnd {
-                        reason: maho_ext_api::CompactionReason::Overflow,
-                        request_id: None,
-                        result: None,
-                        aborted: false,
-                        will_retry: false,
-                        accepted: None,
-                        rejection_cause: None,
-                        error_message: Some(
-                            if maho_ai::utils::stop_details::is_pre_output_refusal(&message) {
-                                REFUSAL_RECOVERY_FAILED_MESSAGE
-                            } else {
-                                OVERFLOW_RECOVERY_FAILED_MESSAGE
-                            }
-                            .to_owned(),
-                        ),
-                    });
-                    return Ok(());
-                }
-                overflow_compacted |= will_retry;
-                let keep_recent_tokens_override = if will_retry {
-                    self.begin_overflow_recovery_rung()
-                } else {
-                    None
-                };
-                let execution = {
-                    let _auto = self.begin_auto_compaction();
-                    let model = self.model();
-                    heap_future(|| {
-                        self.compact_for_model_with_retry(
-                            None,
-                            &model,
-                            "overflow",
-                            will_retry,
-                            false,
-                            keep_recent_tokens_override,
-                        )
+                'refusal_compaction: {
+                    self.flush_post_compaction_deferred_messages();
+                    let will_retry = message.stop_reason != StopReason::Stop;
+                    if will_retry && self.state().overflow_recovery_rungs >= OVERFLOW_RECOVERY_RUNGS
+                    {
+                        self.emit(AgentSessionEvent::CompactionEnd {
+                            reason: maho_ext_api::CompactionReason::Overflow,
+                            request_id: None,
+                            result: None,
+                            aborted: false,
+                            will_retry: false,
+                            accepted: None,
+                            rejection_cause: None,
+                            error_message: Some(
+                                if maho_ai::utils::stop_details::is_pre_output_refusal(&message) {
+                                    REFUSAL_RECOVERY_FAILED_MESSAGE
+                                } else {
+                                    OVERFLOW_RECOVERY_FAILED_MESSAGE
+                                }
+                                .to_owned(),
+                            ),
+                        });
+                        return Ok(());
+                    }
+                    overflow_compacted |= will_retry;
+                    let keep_recent_tokens_override = if will_retry {
+                        self.begin_overflow_recovery_rung()
+                    } else {
+                        None
+                    };
+                    let execution = {
+                        let _auto = self.begin_auto_compaction();
+                        let model = self.model();
+                        heap_future(|| {
+                            self.compact_for_model_with_retry(
+                                None,
+                                &model,
+                                "overflow",
+                                will_retry,
+                                false,
+                                keep_recent_tokens_override,
+                            )
+                        })
+                        .await
+                    };
+                    if self.is_compaction_delegated() {
+                        return Ok(());
+                    }
+                    if let Err(error) = execution {
+                        // senpi blocks the retry when required overflow compaction fails; the too-small flag is
+                        // consumed by the next inline (pre-prompt) overflow check.
+                        self.state().overflow_recovery_rungs = 0;
+                        let too_small =
+                            maho_ai::utils::overflow::should_retry_overflow_without_compact(
+                                false, &error,
+                            );
+                        // A refusal on a session too small to compact cannot be cleared by compacting;
+                        // a configured model fallback still can, so the episode goes to it (the retry
+                        // path below) instead of failing the turn with the compaction error.
+                        if too_small
+                            && maho_ai::utils::stop_details::is_pre_output_refusal(&message)
+                            && self.can_try_fallback().await
+                        {
+                            break 'refusal_compaction;
+                        }
+                        self.state().compaction_skipped_too_small = too_small;
+                        return Err(error);
+                    }
+                    if !will_retry {
+                        return Ok(());
+                    }
+                    // Every failed attempt of this episode left the retry context once, but a rebuild
+                    // after compaction can bring the earlier ones back: a second rung that keeps from
+                    // the first failed attempt (its turn prefix summarized) would otherwise continue
+                    // from an assistant tail.
+                    let mut messages = self.messages();
+                    let retained = messages.len();
+                    while messages
+                        .last()
+                        .and_then(AgentMessage::as_assistant)
+                        .is_some_and(|tail| {
+                            matches!(tail.stop_reason, StopReason::Error | StopReason::Length)
+                        })
+                    {
+                        messages.pop();
+                    }
+                    if messages.len() != retained {
+                        self.agent.set_messages(messages);
+                        self.state().message_revision += 1;
+                    }
+                    if let Err(error) = heap_future(|| {
+                        self.agent
+                            .continue_run(maho_agent::agent::AgentContinuationOptions {
+                                defer_queued_messages: Some(true),
+                                ..Default::default()
+                            })
                     })
                     .await
-                };
-                if self.is_compaction_delegated() {
-                    return Ok(());
+                    {
+                        self.settle_refused_continuation(error);
+                        return Ok(());
+                    }
+                    continue;
                 }
-                if let Err(error) = execution {
-                    // senpi blocks the retry when required overflow compaction fails; the too-small flag is
-                    // consumed by the next inline (pre-prompt) overflow check.
-                    self.state().overflow_recovery_rungs = 0;
-                    self.state().compaction_skipped_too_small =
-                        maho_ai::utils::overflow::should_retry_overflow_without_compact(
-                            false, &error,
-                        );
-                    return Err(error);
-                }
-                if !will_retry {
-                    return Ok(());
-                }
-                // Every failed attempt of this episode left the retry context once, but a rebuild
-                // after compaction can bring the earlier ones back: a second rung that keeps from
-                // the first failed attempt (its turn prefix summarized) would otherwise continue
-                // from an assistant tail.
-                let mut messages = self.messages();
-                let retained = messages.len();
-                while messages
-                    .last()
-                    .and_then(AgentMessage::as_assistant)
-                    .is_some_and(|tail| {
-                        matches!(tail.stop_reason, StopReason::Error | StopReason::Length)
-                    })
-                {
-                    messages.pop();
-                }
-                if messages.len() != retained {
-                    self.agent.set_messages(messages);
-                    self.state().message_revision += 1;
-                }
-                if let Err(error) = heap_future(|| {
-                    self.agent
-                        .continue_run(maho_agent::agent::AgentContinuationOptions {
-                            defer_queued_messages: Some(true),
-                            ..Default::default()
-                        })
-                })
-                .await
-                {
-                    self.settle_refused_continuation(error);
-                    return Ok(());
-                }
-                continue;
             }
             // senpi `retryAfterRequiredCompaction`: a run ended by a failed required compaction runs
             // threshold recovery with retry; if it is still required and input is queued, the
