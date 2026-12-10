@@ -10,7 +10,9 @@
 //! DIVERGENCE(pi-eni/index.ts): upstream writes the spell into
 //! `event.systemPromptOptions.sections["persona"]` and deletes that section when it does not inject.
 //! mhc's `BuildSystemPromptOptions` has no section map, so the spell is appended to the system prompt
-//! this turn (and reported as a `persona` dynamic part); not injecting simply appends nothing.
+//! this turn (and reported as a `persona` dynamic part); not injecting simply appends nothing. The
+//! host applies only `system_prompt` (`AgentSession::apply_before_agent_start_result`); the parts
+//! travel to the prompt-start observer, so the persona reaches the request exactly once.
 //!
 //! DIVERGENCE(pi-eni/index.ts): upstream `debugLog` diagnostics are not ported.
 //!
@@ -38,7 +40,7 @@ use crate::core::{
 };
 use crate::picker::{Picker, PickerItem};
 use crate::spell_io::{extract_spell_pack, read_persona_source};
-use crate::status::{STATUS_KEY, StatusInput, ThinkingPin, spell_label, status_bar};
+use crate::status::{STATUS_KEY, StatusInput, ThinkingPin, display_name, spell_label, status_bar};
 use crate::sync;
 
 /// The hidden `--eni` flag. Accepted as `--eni`, `--eni=true` or `--eni=1`.
@@ -336,12 +338,36 @@ impl Eni {
 
     /// Upstream `emitStyleNotice`.
     fn emit_style_notice(&self, ctx: &ExtensionContext, style: Style, key: Option<&str>) {
-        let file = key.map_or_else(
-            || "none".to_owned(),
-            |key| spell_label(&self.paths, key, style, None),
-        );
+        let Some(key) = key else {
+            ctx.ui.notify(
+                &format!("style {}\nfile none", style.as_str()),
+                NotificationType::Info,
+            );
+            return;
+        };
+        // A tuning pinned on the model outranks the global style, so the notice names the style that
+        // will actually be injected rather than the one just written to `style.txt`.
+        let resolved = resolve_style(&self.paths, key);
+        let file = spell_label(&self.paths, key, resolved.style, None);
+        if resolved.source != "style.txt" && resolved.style != style {
+            ctx.ui.notify(
+                &format!(
+                    "global style set to {}, but {} overrides this model to {}\nfile {file}",
+                    style.as_str(),
+                    resolved.source,
+                    resolved.style.as_str()
+                ),
+                NotificationType::Warning,
+            );
+            return;
+        }
+        let source_tag = if resolved.source == "style.txt" {
+            String::new()
+        } else {
+            format!(" ({})", resolved.source)
+        };
         ctx.ui.notify(
-            &format!("style {}\nfile {file}", style.as_str()),
+            &format!("style {}{source_tag}\nfile {file}", resolved.style.as_str()),
             NotificationType::Info,
         );
     }
@@ -476,7 +502,7 @@ impl Eni {
                     pack.skipped
                         .iter()
                         .take(3)
-                        .map(String::as_str)
+                        .map(|name| display_name(name))
                         .collect::<Vec<_>>()
                         .join(", "),
                     if pack.skipped.len() > 3 { ", ..." } else { "" }
@@ -496,7 +522,7 @@ impl Eni {
                     pack.written
                         .iter()
                         .take(5)
-                        .map(String::as_str)
+                        .map(|name| display_name(name))
                         .collect::<Vec<_>>()
                         .join("\n"),
                     if pack.written.len() > 5 { "\n..." } else { "" }

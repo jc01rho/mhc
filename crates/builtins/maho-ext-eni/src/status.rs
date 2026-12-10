@@ -90,10 +90,18 @@ fn model_name(key: &str) -> String {
 fn spell_relative(paths: &EniPaths, file: &std::path::Path) -> String {
     for root in &paths.lookup_spell_dirs {
         if let Ok(relative) = file.strip_prefix(root) {
-            return relative.to_string_lossy().replace('\\', "/");
+            return display_name(&relative.to_string_lossy().replace('\\', "/"));
         }
     }
-    file.to_string_lossy().replace('\\', "/")
+    display_name(&file.to_string_lossy().replace('\\', "/"))
+}
+
+/// A spell name reaches the footer and the notifications from a clone or a user-supplied pack, so a
+/// control character in it would otherwise drive the terminal (escape sequences included).
+pub fn display_name(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
 }
 
 /// Upstream `spellLabel`: the spell file a style would inject, relative to its lookup root.
@@ -264,6 +272,17 @@ mod tests {
         assert!(plain.contains("claude/sonnet-4"), "{plain}");
         assert!(plain.contains("claude/_default.md"), "{plain}");
         assert!(!plain.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_spell_name_cannot_smuggle_control_characters_into_the_footer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = scaffold(dir.path());
+        let named = paths.write_spell_dir.join("claude/esc\u{1b}[2Jname.md");
+        let label = spell_relative(&paths, &named);
+        assert!(!label.contains('\u{1b}'), "{label}");
+        assert_eq!(label, "claude/esc\u{fffd}[2Jname.md");
+        assert_eq!(display_name("a\u{1b}b\n"), "a\u{fffd}b\u{fffd}");
     }
 
     #[test]

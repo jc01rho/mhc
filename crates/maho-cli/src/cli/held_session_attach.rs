@@ -104,8 +104,14 @@ fn unapplied_flags(parsed: &Args) -> Vec<String> {
 
 /// Flags that are accepted on the command line but deliberately absent from every user-facing
 /// surface: no `--help` entry, no completion, no conflict diagnostic, no held-session refusal.
+///
+/// The owning extension registers its flag through `maho_ext_api`'s hidden registration, and these
+/// checks run before (or without) extension loading — `mhc auth --eni` loads no extensions at all —
+/// so the name comes from the extension's own constant and a new hidden flag is added here too.
+const HIDDEN_FLAGS: [&str; 1] = [maho_ext_eni::ENI_FLAG];
+
 pub fn is_hidden_flag(name: &str) -> bool {
-    matches!(name, "eni")
+    HIDDEN_FLAGS.contains(&name)
 }
 
 fn refusal(reason: impl AsRef<str>) -> HeldSessionAttachPlan {
@@ -212,6 +218,29 @@ mod tests {
     fn parse(raw: &[&str]) -> Args {
         let owned: Vec<String> = raw.iter().map(|s| (*s).to_owned()).collect();
         parse_args_with_options(&owned, ParseArgsOptions::default()).expect("parse_args")
+    }
+
+    #[test]
+    fn a_hidden_flag_is_parsed_yet_never_reported_as_unapplied() {
+        let flag = format!("--{}", maho_ext_eni::ENI_FLAG);
+        let hidden = parse(&[flag.as_str()]);
+        assert!(
+            hidden.unknown_flags.contains_key(maho_ext_eni::ENI_FLAG),
+            "the flag is unknown to the parser: {:?}",
+            hidden.unknown_flags
+        );
+        assert!(
+            !unapplied_flags(&hidden).iter().any(|flag| flag == "--eni"),
+            "a hidden flag stays out of the refusal string"
+        );
+
+        let visible = parse(&["--not-a-flag"]);
+        assert!(
+            unapplied_flags(&visible)
+                .iter()
+                .any(|flag| flag == "--not-a-flag"),
+            "an ordinary unknown flag still refuses"
+        );
     }
 
     #[tokio::test]

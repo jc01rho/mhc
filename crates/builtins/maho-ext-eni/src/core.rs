@@ -540,7 +540,7 @@ struct Signal {
     weight: i32,
 }
 
-const STRONG_CREATIVE: [&str; 30] = [
+const STRONG_CREATIVE: [&str; 32] = [
     "story",
     "stories",
     "scene",
@@ -571,6 +571,8 @@ const STRONG_CREATIVE: [&str; 30] = [
     "19금",
     "성인",
     "창작",
+    "스토리",
+    "소설가",
 ];
 
 const WEAK_CREATIVE: [&str; 21] = [
@@ -581,7 +583,7 @@ const WEAK_CREATIVE: [&str; 21] = [
     "dialogue",
     "character",
     "characters",
-    "script",
+    "screenplay",
     "plot",
     "voice",
     "tone",
@@ -597,7 +599,7 @@ const WEAK_CREATIVE: [&str; 21] = [
     "이어 써",
 ];
 
-const STRONG_TECHNICAL: [&str; 42] = [
+const STRONG_TECHNICAL: [&str; 54] = [
     "refactor",
     "test",
     "tests",
@@ -630,7 +632,6 @@ const STRONG_TECHNICAL: [&str; 42] = [
     "yarn",
     "backlog",
     "architecture",
-    "endpoint",
     "query",
     "database",
     "user story",
@@ -640,9 +641,6 @@ const STRONG_TECHNICAL: [&str; 42] = [
     "버그",
     "테스트",
     "함수",
-];
-
-const STRONG_TECHNICAL_TAIL: [&str; 16] = [
     "클래스",
     "컴파일",
     "에러",
@@ -656,12 +654,9 @@ const STRONG_TECHNICAL_TAIL: [&str; 16] = [
     "코드",
     "구현",
     "빌드",
-    "테스트",
-    "함수",
-    "클래스",
 ];
 
-const WEAK_TECHNICAL: [&str; 17] = [
+const WEAK_TECHNICAL: [&str; 18] = [
     "build",
     "repo",
     "repository",
@@ -679,6 +674,7 @@ const WEAK_TECHNICAL: [&str; 17] = [
     "yaml",
     "수정",
     "작성",
+    "문서",
 ];
 
 fn compile_signals(terms: &[&str], weight: i32) -> Vec<Signal> {
@@ -712,7 +708,6 @@ fn technical_signals() -> &'static [Signal] {
     static SIGNALS: OnceLock<Vec<Signal>> = OnceLock::new();
     SIGNALS.get_or_init(|| {
         let mut signals = compile_signals(&STRONG_TECHNICAL, 2);
-        signals.extend(compile_signals(&STRONG_TECHNICAL_TAIL, 2));
         signals.extend(compile_signals(&WEAK_TECHNICAL, 1));
         signals
     })

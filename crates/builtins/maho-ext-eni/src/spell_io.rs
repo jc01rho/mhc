@@ -11,6 +11,10 @@ use std::{
 };
 
 const MAX_ENTRY_BYTES: usize = 10 * 1024 * 1024;
+/// A pack is a spell bundle, not a storage medium: cap the whole extraction so one archive cannot
+/// fill the disk through tens of thousands of small entries.
+const MAX_PACK_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ENTRIES: usize = 4096;
 const EOCD_MAX_SCAN: usize = 22 + 65535;
 const EOCD_SIGNATURE: u32 = 0x0605_4b50;
 const CENTRAL_SIGNATURE: u32 = 0x0201_4b50;
@@ -46,13 +50,24 @@ fn u32_at(buffer: &[u8], offset: usize) -> Option<u32> {
 }
 
 /// A real EOCD lives within the final `22 + 65535` bytes (EOCD plus its comment); scanning the whole
-/// buffer would let a stored payload embed a fake signature.
+/// buffer would let a stored payload embed a fake signature. The comment length must also end the
+/// record exactly at the end of the file, which is what rules out a signature planted in trailing
+/// junk or inside the comment itself.
 fn find_end_of_central_directory(buffer: &[u8]) -> Option<usize> {
     let last = buffer.len().checked_sub(22)?;
     let floor = buffer.len().saturating_sub(EOCD_MAX_SCAN);
-    (floor..=last)
-        .rev()
-        .find(|offset| u32_at(buffer, *offset) == Some(EOCD_SIGNATURE))
+    (floor..=last).rev().find(|offset| {
+        if u32_at(buffer, *offset) != Some(EOCD_SIGNATURE) {
+            return false;
+        }
+        let Some(comment) = u16_at(buffer, offset + 20).map(usize::from) else {
+            return false;
+        };
+        offset
+            .checked_add(22)
+            .and_then(|end| end.checked_add(comment))
+            == Some(buffer.len())
+    })
 }
 
 fn read_zip_entries(buffer: &[u8]) -> (Vec<ZipEntry>, usize) {
@@ -65,9 +80,12 @@ fn read_zip_entries(buffer: &[u8]) -> (Vec<ZipEntry>, usize) {
     let Some(central_start) = u32_at(buffer, eocd + 16).map(|value| value as usize) else {
         return (Vec::new(), 0);
     };
+    if central_start > eocd {
+        return (Vec::new(), 0);
+    }
     let mut entries = Vec::new();
     let mut offset = central_start;
-    for _ in 0..count {
+    for _ in 0..usize::from(count).min(MAX_ENTRIES) {
         let Some(header) = buffer.get(offset..offset + 46) else {
             break;
         };
@@ -261,12 +279,22 @@ fn contained_join(root: &Path, relative: &str) -> Option<PathBuf> {
 }
 
 pub fn extract_spell_pack(zip_path: &Path, target_dir: &Path) -> PackResult {
+    extract_with_limit(zip_path, target_dir, MAX_PACK_BYTES)
+}
+
+fn extract_with_limit(zip_path: &Path, target_dir: &Path, limit: usize) -> PackResult {
     let mut result = PackResult::default();
     let Ok(buffer) = fs::read(zip_path) else {
         return result;
     };
     let (entries, central_start) = read_zip_entries(&buffer);
+    let mut written_bytes = 0usize;
     for entry in &entries {
+        // A directory entry carries no persona text; it is part of the archive's shape, not a file
+        // the user asked to install, so it is dropped without a skipped note.
+        if entry.name.ends_with('/') {
+            continue;
+        }
         let Some(relative) = safe_relative(&entry.name) else {
             result.skipped.push(entry.name.clone());
             continue;
@@ -279,6 +307,13 @@ pub fn extract_spell_pack(zip_path: &Path, target_dir: &Path) -> PackResult {
         if data.is_empty() {
             result.skipped.push(entry.name.clone());
             continue;
+        }
+        match written_bytes.checked_add(data.len()) {
+            Some(total) if total <= limit => written_bytes = total,
+            _ => {
+                result.skipped.push(entry.name.clone());
+                continue;
+            }
         }
         if crate::core::write_file_creating_dirs(&destination, &data).is_err() {
             result.skipped.push(entry.name.clone());
@@ -392,6 +427,51 @@ mod tests {
             fs::read_to_string(target.join("claude/_default.md")).expect("written"),
             "claude"
         );
+    }
+
+    #[test]
+    fn a_directory_entry_is_not_reported_as_a_skipped_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zip = dir.path().join("pack.zip");
+        store_zip(
+            &zip,
+            &[
+                ("spells/claude/", ""),
+                ("spells/claude/_default.md", "claude"),
+            ],
+        );
+        let target = dir.path().join("spells");
+        let result = extract_spell_pack(&zip, &target);
+        assert_eq!(result.written, ["claude/_default.md"]);
+        assert!(result.skipped.is_empty(), "{:?}", result.skipped);
+    }
+
+    #[test]
+    fn a_pack_stops_at_the_byte_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zip = dir.path().join("pack.zip");
+        store_zip(&zip, &[("spells/a.md", "1234"), ("spells/b.md", "5678")]);
+        let target = dir.path().join("spells");
+        let result = extract_with_limit(&zip, &target, 4);
+        assert_eq!(result.written, ["a.md"]);
+        assert_eq!(result.skipped, ["spells/b.md"]);
+    }
+
+    #[test]
+    fn a_signature_that_does_not_close_the_file_is_not_the_end_of_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zip = dir.path().join("pack.zip");
+        store_zip(&zip, &[("spells/claude/_default.md", "claude")]);
+        let mut data = fs::read(&zip).expect("read");
+        // A second EOCD signature whose record does not end the buffer must not win the scan.
+        data.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        data.extend_from_slice(&[0u8; 18]);
+        data.extend_from_slice(b"junk");
+        fs::write(&zip, &data).expect("write");
+        let target = dir.path().join("spells");
+        let result = extract_spell_pack(&zip, &target);
+        assert!(result.written.is_empty(), "{:?}", result.written);
+        assert!(!target.exists() || fs::read_dir(&target).expect("dir").next().is_none());
     }
 
     #[test]
