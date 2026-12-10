@@ -227,7 +227,7 @@ mod tests {
         assert!(
             hidden.unknown_flags.contains_key(maho_ext_eni::ENI_FLAG),
             "the flag is unknown to the parser: {:?}",
-            hidden.unknown_flags
+            hidden.unknown_flags.keys().collect::<Vec<_>>()
         );
         assert!(
             !unapplied_flags(&hidden).iter().any(|flag| flag == "--eni"),
