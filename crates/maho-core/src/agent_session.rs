@@ -548,6 +548,10 @@ pub struct CompactionExecutionError {
 
 /// senpi `OVERFLOW_RECOVERY_RUNGS`: compact-and-retry attempts per overflow episode; the second keeps no recent tail.
 const OVERFLOW_RECOVERY_RUNGS: u8 = 2;
+/// Terminal message when a pre-output refusal persists after the compact-and-retry rungs and no
+/// refusal fallback is configured.
+pub const REFUSAL_RECOVERY_FAILED_MESSAGE: &str = "The provider's safety classifier still refused after compacting the conversation. Start a new session or rephrase the request.";
+
 /// senpi `OVERFLOW_RECOVERY_EXHAUSTED_MESSAGE`: terminal message after both compact-and-retry rungs still overflow.
 pub const OVERFLOW_RECOVERY_FAILED_MESSAGE: &str = "Context overflow recovery failed after two compact-and-retry attempts. Try reducing context or switching to a larger-context model.";
 
@@ -10338,7 +10342,9 @@ impl AgentSession {
 
     /// The overflow predicate of senpi `_checkCompaction`: a confirmed context overflow from the same
     /// source (or while the current context is also at the limit), a recoverable `length` stop from the
-    /// same model, or a Cursor zero-token payload `resource_exhausted`.
+    /// same model, or a Cursor zero-token payload `resource_exhausted`. A refusal before any output
+    /// from the same model also compacts: the classifier scores the whole context, and resending it
+    /// unchanged gets the same verdict, while a summarized context usually passes.
     fn is_overflow_for_compaction(
         &self,
         message: &maho_ai::types::AssistantMessage,
@@ -10352,6 +10358,7 @@ impl AgentSession {
             && (same_model || current_context_needs_compaction))
             || recoverable_length
             || Self::is_cursor_payload_overflow(message)
+            || (same_model && maho_ai::utils::stop_details::is_pre_output_refusal(message))
     }
 
     /// senpi `_truncateAgentMessagesToLastUserTurn`.
@@ -10900,6 +10907,13 @@ impl AgentSession {
                     .and_then(|usage| usage.tokens)
                     .is_some_and(|tokens| tokens > model.context_window.saturating_sub(reserve))
             };
+            // A pre-output refusal the compaction rungs could not clear leaves the episode to a
+            // configured refusal fallback (the retry path below): another model scores the context
+            // afresh, and `will_retry` already announced that attempt.
+            let refusal_left_to_fallback =
+                maho_ai::utils::stop_details::is_pre_output_refusal(&message)
+                    && self.state().overflow_recovery_rungs >= OVERFLOW_RECOVERY_RUNGS
+                    && self.can_try_fallback().await;
             if (self.auto_compaction_enabled()
                 || crate::compaction::is_turn_stuck_on_context_overflow(
                     &message,
@@ -10907,6 +10921,7 @@ impl AgentSession {
                 ))
                 && !self.is_compaction_delegated()
                 && !self.state().user_aborted
+                && !refusal_left_to_fallback
                 && self.is_overflow_for_compaction(
                     &message,
                     same_overflow_source,
@@ -10924,7 +10939,14 @@ impl AgentSession {
                         will_retry: false,
                         accepted: None,
                         rejection_cause: None,
-                        error_message: Some(OVERFLOW_RECOVERY_FAILED_MESSAGE.to_owned()),
+                        error_message: Some(
+                            if maho_ai::utils::stop_details::is_pre_output_refusal(&message) {
+                                REFUSAL_RECOVERY_FAILED_MESSAGE
+                            } else {
+                                OVERFLOW_RECOVERY_FAILED_MESSAGE
+                            }
+                            .to_owned(),
+                        ),
                     });
                     return Ok(());
                 }
@@ -10965,8 +10987,13 @@ impl AgentSession {
                 if !will_retry {
                     return Ok(());
                 }
+                // Every failed attempt of this episode left the retry context once, but a rebuild
+                // after compaction can bring the earlier ones back: a second rung that keeps from
+                // the first failed attempt (its turn prefix summarized) would otherwise continue
+                // from an assistant tail.
                 let mut messages = self.messages();
-                if messages
+                let retained = messages.len();
+                while messages
                     .last()
                     .and_then(AgentMessage::as_assistant)
                     .is_some_and(|tail| {
@@ -10974,6 +11001,8 @@ impl AgentSession {
                     })
                 {
                     messages.pop();
+                }
+                if messages.len() != retained {
                     self.agent.set_messages(messages);
                     self.state().message_revision += 1;
                 }
