@@ -58,8 +58,19 @@ pub fn apply(env: &mut BTreeMap<String, String>) {
 }
 
 /// The whole `process.env` after the recorded writes.
+///
+/// Non-Unicode entries are converted lossily: `std::env::vars` panics on a key or value that is not
+/// valid Unicode, and a Unix environment may legitimately contain one, so a single such variable
+/// would break every bash call that inherits this map.
 pub fn vars() -> BTreeMap<String, String> {
-    let mut env = std::env::vars().collect();
+    let mut env: BTreeMap<String, String> = std::env::vars_os()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
     apply(&mut env);
     env
 }

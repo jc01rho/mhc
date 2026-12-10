@@ -227,11 +227,16 @@ mod tests {
 
     #[test]
     fn a_bad_appearance_is_reported_once() {
+        // The schema errors themselves rather than the rendered message, so a wording change cannot
+        // make this pass or fail for the wrong reason.
         let mut doc = dark();
         doc["appearance"] = serde_json::json!("automatic");
-        let error = validate_theme_json("mine", doc).expect_err("appearance rejected");
-        let reported = error.to_string().matches("appearance").count();
-        assert_eq!(reported, 1, "{error}");
+        let mut missing = Vec::new();
+        let reported = super::collect_schema_errors(&doc, &mut missing)
+            .into_iter()
+            .filter(|(path, _)| path == "/appearance")
+            .count();
+        assert_eq!(reported, 1, "{missing:?}");
     }
 
     #[test]

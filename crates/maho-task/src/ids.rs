@@ -111,4 +111,15 @@ mod tests {
         );
         assert_eq!(name_from_task("!!!"), "Task");
     }
+
+    #[test]
+    fn allocated_ids_are_plain_lookup_names() {
+        // A lookup id is rejected unless it is one plain `[A-Za-z0-9_-]` component, so every id the
+        // allocator can produce must stay inside that set or its own record becomes unreadable.
+        let mut ids = IdAllocator::default();
+        for base in ["Anna", "../evil", "a b", "한글", "", "x/y", "-", "a.b"] {
+            let id = ids.allocate(base);
+            assert!(crate::record::is_lookup_id(&id), "{base} -> {id}");
+        }
+    }
 }

@@ -87,6 +87,37 @@ async fn an_offset_at_the_line_after_a_trailing_newline_is_past_the_end() {
     );
 }
 
+#[tokio::test]
+async fn a_trailing_newline_does_not_inflate_the_continue_hint() {
+    // Given two lines, the last one ended by a newline (not a third empty line).
+    let dir = tempfile::tempdir().expect("fixture directory");
+    std::fs::write(dir.path().join("fixture"), "a\nb\n").expect("fixture file");
+    let tool = create_read_tool_definition(dir.path().into(), ReadToolOptions::default());
+    // When only the first line is read.
+    let result = (tool.execute)(ToolCall {
+        id: "window",
+        params: json!({"path":"fixture","offset":1,"limit":1}),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .expect("read tool result");
+    // Then the hint counts the one remaining line and points at offset 2.
+    let hint = result
+        .content
+        .iter()
+        .find_map(|part| match part {
+            ToolContent::Text {
+                text,
+                audience: Some(audience),
+            } if audience == "model" => Some(text.clone()),
+            _ => None,
+        })
+        .expect("continue hint");
+    assert_eq!(hint, "[1 more lines in file. Use offset=2 to continue.]");
+}
+
 #[test]
 fn truncation_priority_when_partial_tail_reaches_line_cap() {
     // Given one permitted line and bytes that cut inside the final UTF-8 character.
