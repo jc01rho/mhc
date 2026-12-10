@@ -70,7 +70,10 @@ impl BashOperations for RecordingOps {
         _cwd: &'a Path,
         options: BashExecOptions,
     ) -> ToolFuture<'a, BashExit> {
-        self.seen_envs.lock().expect("lock").push(options.env);
+        // This fork's `BashExecOptions.env` is a plain map: an empty one is the "no env" the
+        // upstream `Option` spelled as `None`.
+        let env = Some(options.env).filter(|env| !env.is_empty());
+        self.seen_envs.lock().expect("lock").push(env);
         Box::pin(async { Ok(BashExit { exit_code: Some(0) }) })
     }
 }

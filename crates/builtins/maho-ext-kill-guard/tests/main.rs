@@ -258,6 +258,7 @@ impl ExtHarness {
                 reason: SessionReason::Quit,
                 target_session_file: None,
                 signal: None,
+                closed: false,
             });
             handler(&mut event, &self.ctx)
                 .await
