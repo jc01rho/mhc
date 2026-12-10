@@ -2,9 +2,17 @@
 
 use std::collections::BTreeMap;
 
-/// `getShellEnv()`: the process environment (including extension `process.env` writes) with declared
-/// credentials withheld (senpi#6820) and the agent bin dir prepended to PATH.
+/// The environment agent-spawned shells get: the user's shell environment plus the kill guard's
+/// runtime layer (senpi#5349).
 pub fn get_shell_env() -> BTreeMap<String, String> {
+    crate::kill_guard::runtime::with_kill_guard_runtime(get_user_shell_env())
+}
+
+/// `getShellEnv()` for a command the user typed (`!cmd`): the process environment (including
+/// extension `process.env` writes) with declared credentials withheld (senpi#6820) and the agent
+/// bin dir prepended to PATH, without the kill guard runtime layer, which judges only what the
+/// agent runs (senpi#5349).
+pub fn get_user_shell_env() -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> =
         maho_tools::credential_proxy_holds::with_credential_proxy(maho_ext_api::process_env::vars());
     let key = env
