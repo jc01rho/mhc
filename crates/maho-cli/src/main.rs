@@ -269,21 +269,14 @@ fn run() -> Result<(), String> {
     if let Some(result) = run_omo_entry(&argv) {
         return result;
     }
-    use maho_cli::internal_process::{
-        INTERNAL_PROCESS_ENV, InternalProcessRole, parse_internal_process_role,
-    };
+    use maho_cli::internal_process::{INTERNAL_PROCESS_ENV, parse_internal_process_role};
     if let Some(role) =
         parse_internal_process_role(std::env::var(INTERNAL_PROCESS_ENV).ok().as_deref())?
     {
-        return match role {
-            InternalProcessRole::Coordinator
-            | InternalProcessRole::Server
-            | InternalProcessRole::SessionWorker => Err(format!(
-                "Unsupported internal process role: {}",
-                std::env::var(INTERNAL_PROCESS_ENV).unwrap_or_default()
-            )),
-            InternalProcessRole::RpcSessionWorker => run_rpc_session_worker_entry(),
-        };
+        if let Some(error) = maho_cli::internal_process::unsupported_internal_role_error(role) {
+            return Err(error);
+        }
+        return run_rpc_session_worker_entry();
     }
     // senpi main.ts:930: the internal supervisor route is answered before anything else runs. The
     // sentinel scan is a deliberate superset of the strict argv shape: argv that merely mentions the

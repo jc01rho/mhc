@@ -11,6 +11,23 @@ fn explicit_legacy_directory_lane_wins_without_altering_unrelated_env() {
     assert_eq!(env["PI_CODING_AGENT_DIR"], "chosen");
 }
 #[test]
+fn removed_experimental_roles_are_refused_by_name_and_the_rpc_worker_still_runs() {
+    for (role, name) in [
+        (InternalProcessRole::Coordinator, "coordinator"),
+        (InternalProcessRole::Server, "server"),
+        (InternalProcessRole::SessionWorker, "session-worker"),
+    ] {
+        assert_eq!(
+            unsupported_internal_role_error(role).as_deref(),
+            Some(format!("Unsupported internal process role: {name}").as_str())
+        );
+    }
+    assert_eq!(
+        unsupported_internal_role_error(InternalProcessRole::RpcSessionWorker),
+        None
+    );
+}
+#[test]
 fn consumption_validates_role_before_removing_it() {
     let mut env =
         std::collections::BTreeMap::from([(INTERNAL_PROCESS_ENV.to_owned(), "server".to_owned())]);

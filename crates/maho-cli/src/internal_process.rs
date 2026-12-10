@@ -24,6 +24,18 @@ pub fn parse_internal_process_role(
         Some(value) => Err(format!("Unsupported internal process role: {value}")),
     }
 }
+/// The refusal for a role whose entry this build no longer ships (the experimental coordinator, mini
+/// server and chord session worker were removed), or `None` for a role this build still runs. The
+/// message names the parsed role, never a re-read of the environment.
+pub fn unsupported_internal_role_error(role: InternalProcessRole) -> Option<String> {
+    let name = match role {
+        InternalProcessRole::Coordinator => "coordinator",
+        InternalProcessRole::Server => "server",
+        InternalProcessRole::SessionWorker => "session-worker",
+        InternalProcessRole::RpcSessionWorker => return None,
+    };
+    Some(format!("Unsupported internal process role: {name}"))
+}
 pub fn encode_control_line(message: &serde_json::Value) -> Result<String, String> {
     let line = format!(
         "{}\n",
