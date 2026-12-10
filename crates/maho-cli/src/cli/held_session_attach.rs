@@ -90,8 +90,22 @@ fn unapplied_flags(parsed: &Args) -> Vec<String> {
         .filter(|(_, is_given)| is_given(parsed))
         .map(|(flag, _)| (*flag).to_owned())
         .collect();
-    flags.extend(parsed.unknown_flags.keys().map(|flag| format!("--{flag}")));
+    // Hidden flags are accepted on every command line but never listed; a flag whose whole
+    // surface is unlisted must also stay out of this refusal string.
+    flags.extend(
+        parsed
+            .unknown_flags
+            .keys()
+            .filter(|name| !is_hidden_flag(name))
+            .map(|name| format!("--{name}")),
+    );
     flags
+}
+
+/// Flags that are accepted on the command line but deliberately absent from every user-facing
+/// surface: no `--help` entry, no completion, no conflict diagnostic, no held-session refusal.
+pub fn is_hidden_flag(name: &str) -> bool {
+    matches!(name, "eni")
 }
 
 fn refusal(reason: impl AsRef<str>) -> HeldSessionAttachPlan {
