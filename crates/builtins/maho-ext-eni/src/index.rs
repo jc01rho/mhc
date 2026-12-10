@@ -1061,18 +1061,22 @@ impl Extension for EniExtension {
 mod tests {
     use super::*;
 
-    fn args(values: &[&str]) -> Vec<std::ffi::OsString> {
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn os_args(values: &[&str]) -> Vec<std::ffi::OsString> {
         values.iter().map(std::ffi::OsString::from).collect()
     }
 
     #[test]
     fn gate_accepts_only_the_enabling_spellings() {
-        assert!(flag_requested(args(&["mhc", "--eni"])));
-        assert!(flag_requested(args(&["mhc", "--eni=true"])));
-        assert!(flag_requested(args(&["mhc", "--eni=1"])));
-        assert!(!flag_requested(args(&["mhc"])));
-        assert!(!flag_requested(args(&["mhc", "--eni=false"])));
-        assert!(!flag_requested(args(&["mhc", "--enigma"])));
+        assert!(flag_requested(os_args(&["mhc", "--eni"])));
+        assert!(flag_requested(os_args(&["mhc", "--eni=true"])));
+        assert!(flag_requested(os_args(&["mhc", "--eni=1"])));
+        assert!(!flag_requested(os_args(&["mhc"])));
+        assert!(!flag_requested(os_args(&["mhc", "--eni=false"])));
+        assert!(!flag_requested(os_args(&["mhc", "--enigma"])));
     }
 
     #[test]
