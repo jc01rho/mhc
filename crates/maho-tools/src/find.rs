@@ -154,9 +154,10 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                         error
                     }));
                 }
+                // `lines` already folds a `\r\n` ending, so trimming here would only corrupt a real
+                // file name that begins or ends with whitespace.
                 text.lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|line| !line.is_empty())
                     .map(str::to_owned)
                     .collect()
             };

@@ -61,6 +61,32 @@ async fn custom_folder_can_recover_full_lossy_text_from_truncated_window() {
     assert!(result.details.is_none());
 }
 
+#[tokio::test]
+async fn an_offset_at_the_line_after_a_trailing_newline_is_past_the_end() {
+    // Given a one-line file whose newline ends the line rather than starting a second one.
+    let dir = tempfile::tempdir().expect("fixture directory");
+    std::fs::write(dir.path().join("fixture"), "only\n").expect("fixture file");
+    let tool = create_read_tool_definition(dir.path().into(), ReadToolOptions::default());
+    // When the offset names that phantom line.
+    let result = (tool.execute)(ToolCall {
+        id: "past-end",
+        params: json!({"path":"fixture","offset":2}),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await;
+    // Then it is rejected as past the end of a one-line file.
+    let Err(error) = result else {
+        panic!("an offset past the last line must be rejected");
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("beyond end of file") && message.contains("(1 lines total)"),
+        "{message}"
+    );
+}
+
 #[test]
 fn truncation_priority_when_partial_tail_reaches_line_cap() {
     // Given one permitted line and bytes that cut inside the final UTF-8 character.

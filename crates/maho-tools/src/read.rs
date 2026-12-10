@@ -522,7 +522,10 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
                     });
                 }
                 let text = String::from_utf8_lossy(&buffer);
-                let total_lines = text.split('\n').count();
+                // A trailing newline ends the last line instead of starting a phantom one, so
+                // "a\n" is one line and an offset at the phantom line is no longer accepted; an
+                // empty file still has the single empty line that offset 1 addresses.
+                let total_lines = text.split_terminator('\n').count().max(1);
                 let start = input.offset.unwrap_or(1).saturating_sub(1);
                 if start >= total_lines {
                     return Err(ToolError::Message(format!(

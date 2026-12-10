@@ -91,15 +91,6 @@ fn collect_schema_errors(
             "must be equal to one of the allowed values".to_owned(),
         ));
     }
-    if root
-        .get("appearance")
-        .is_some_and(|appearance| !matches!(appearance.as_str(), Some("dark" | "light")))
-    {
-        errors.push((
-            "/appearance".to_owned(),
-            "must be equal to one of the allowed values".to_owned(),
-        ));
-    }
     let mut record = |key: &str, required: &[&str], optional_keys: Option<&[&str]>| {
         let Some(entry) = root.get(key) else { return };
         let Some(object) = entry.as_object() else {
@@ -232,6 +223,15 @@ mod tests {
             error,
             "Invalid theme \"mine\":\n\n\nOther errors:\n  - /name: must be string\n  - /colors/accent: must match a schema in anyOf"
         );
+    }
+
+    #[test]
+    fn a_bad_appearance_is_reported_once() {
+        let mut doc = dark();
+        doc["appearance"] = serde_json::json!("automatic");
+        let error = validate_theme_json("mine", doc).expect_err("appearance rejected");
+        let reported = error.to_string().matches("appearance").count();
+        assert_eq!(reported, 1, "{error}");
     }
 
     #[test]

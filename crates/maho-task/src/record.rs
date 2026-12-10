@@ -122,6 +122,15 @@ pub struct StateDir {
     pub root: PathBuf,
 }
 
+/// Whether `id` can address a record directly: one plain `[A-Za-z0-9_-]` component, no separator, no
+/// `..`, no leading dot.
+pub fn is_lookup_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 impl StateDir {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -155,6 +164,11 @@ impl StateDir {
     }
 
     pub fn load(&self, id: &str) -> Option<TaskRecord> {
+        // A lookup id must stay a single plain file name: `get`/`resume` take it straight from a tool
+        // argument, and an id such as `../<other-session>/Job` would otherwise read that session's record.
+        if !is_lookup_id(id) {
+            return None;
+        }
         let bytes = std::fs::read(self.record_path(id)).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
@@ -456,6 +470,19 @@ pub(crate) fn sample(id: &str) -> TaskRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lookup_never_leaves_the_state_directory() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let victim = StateDir::new(dir.path().join("victim"));
+        victim.save(&sample("Job")).expect("save");
+        let state = StateDir::new(dir.path().join("mine"));
+        // A tool argument is not sanitized the way an allocated id is.
+        assert_eq!(state.load("../victim/Job"), None);
+        assert_eq!(state.load("/etc/passwd"), None);
+        assert!(!is_lookup_id("a/b"));
+        assert!(is_lookup_id("Job-2_x"));
+    }
 
     #[test]
     fn save_load_and_reconcile() {
