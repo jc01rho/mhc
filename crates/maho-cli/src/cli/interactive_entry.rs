@@ -748,13 +748,31 @@ async fn startup_update(
     release: crate::native_update::release::Release,
     auto_update: bool,
 ) -> StartupNotice {
+    startup_update_with(release, auto_update, |release| async move {
+        crate::native_update::auto_update(&release).await
+    })
+    .await
+}
+
+/// [`startup_update`] with the installer passed in: `autoUpdate: false` never calls it.
+async fn startup_update_with<F, Fut>(
+    release: crate::native_update::release::Release,
+    auto_update: bool,
+    install: F,
+) -> StartupNotice
+where
+    F: FnOnce(crate::native_update::release::Release) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<Option<crate::native_update::install::Installed>, String>,
+        >,
+{
     if !auto_update {
         return StartupNotice::NewVersion {
             release,
             failure: None,
         };
     }
-    let installed = crate::native_update::auto_update(&release).await;
+    let installed = install(release.clone()).await;
     update_notice(release, installed)
 }
 
@@ -1236,15 +1254,34 @@ mod tests {
         }
     }
 
-    /// `autoUpdate: false` returns the manual notice before any install is attempted.
+    /// `autoUpdate: false` returns the manual notice without calling the installer; `true` calls it
+    /// and reports what it installed.
     #[tokio::test]
-    async fn auto_update_off_never_attempts_an_install() {
-        match super::startup_update(test_release(), false).await {
-            super::StartupNotice::NewVersion {
-                release,
-                failure: None,
-            } => assert_eq!(release, test_release()),
-            _ => panic!("autoUpdate off must leave the update to `mhc update`"),
+    async fn auto_update_off_never_calls_the_installer_and_on_does() {
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let notice = super::startup_update_with(test_release(), false, |_| {
+            called.store(true, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(None) }
+        })
+        .await;
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            notice,
+            super::StartupNotice::NewVersion { failure: None, .. }
+        ));
+        let notice = super::startup_update_with(test_release(), true, |release| async move {
+            Ok(Some(crate::native_update::install::Installed {
+                version: release.version,
+                warnings: Vec::new(),
+            }))
+        })
+        .await;
+        match notice {
+            super::StartupNotice::Updated { installed, tag } => {
+                assert_eq!(installed.version, "2099.1.1");
+                assert_eq!(tag, "v2099.1.1");
+            }
+            _ => panic!("autoUpdate on installs through the installer"),
         }
     }
 
