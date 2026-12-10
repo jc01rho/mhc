@@ -148,10 +148,15 @@ impl Extension for KillGuardExtension {
                     if !enabled {
                         // Only this session's hold: another session in the process keeps its own until it reads the setting.
                         release_kill_guard_runtime(holder);
-                        ui.notify(
-                            "kill guard off: agent commands may signal any process (\"terminal.killGuard\": \"off\")",
-                            NotificationType::Warning,
-                        );
+                        // The runtime shims are process-wide: while another session of this process
+                        // still holds them, this session's agent shells keep them too, and only the
+                        // static tool-call judge is off. Say which one the user got.
+                        let message = if maho_core::kill_guard::active_kill_guard_runtime().is_some() {
+                            "kill guard off for this session's tool calls; its agent shells keep the runtime guard while another session of this process holds it (\"terminal.killGuard\": \"off\")"
+                        } else {
+                            "kill guard off: agent commands may signal any process (\"terminal.killGuard\": \"off\")"
+                        };
+                        ui.notify(message, NotificationType::Warning);
                         return Ok(EventResult::None);
                     }
                     if let Err(error) = activate_kill_guard_runtime(ActivateKillGuardRuntimeOptions {
