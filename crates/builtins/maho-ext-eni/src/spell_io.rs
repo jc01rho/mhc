@@ -121,12 +121,15 @@ fn read_zip_entries(buffer: &[u8]) -> (Vec<ZipEntry>, usize) {
     (entries, central_start)
 }
 
-fn inflate_raw(raw: &[u8]) -> Option<Vec<u8>> {
+// Bounded by the declared size, not just by MAX_ENTRY_BYTES: an entry that declares one byte but
+// inflates to the cap would otherwise cost 10MB of work per entry while consuming no budget, and the
+// central directory can point every record at the same local header.
+fn inflate_raw(raw: &[u8], declared: usize) -> Option<Vec<u8>> {
     let mut decoder = flate2::read::DeflateDecoder::new(raw);
     let mut out = Vec::new();
-    let mut limited = (&mut decoder).take(MAX_ENTRY_BYTES as u64 + 1);
-    limited.read_to_end(&mut out).ok()?;
-    (out.len() <= MAX_ENTRY_BYTES).then_some(out)
+    let cap = declared.min(MAX_ENTRY_BYTES) as u64 + 1;
+    (&mut decoder).take(cap).read_to_end(&mut out).ok()?;
+    (out.len() == declared).then_some(out)
 }
 
 fn read_zip_entry_data(buffer: &[u8], entry: &ZipEntry, central_start: usize) -> Vec<u8> {
@@ -162,7 +165,7 @@ fn read_zip_entry_data(buffer: &[u8], entry: &ZipEntry, central_start: usize) ->
                 Vec::new()
             }
         }
-        8 => inflate_raw(raw).unwrap_or_default(),
+        8 => inflate_raw(raw, entry.uncompressed_size).unwrap_or_default(),
         _ => Vec::new(),
     }
 }
