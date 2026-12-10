@@ -332,7 +332,10 @@ pub fn resolve_spawn_context(
     context: Option<&dyn ToolContext>,
     shell_env: Option<&ShellEnvProvider>,
 ) -> Result<BashSpawnContext, ToolError> {
-    let mut env: BTreeMap<_, _> = shell_env.map_or_else(ambient_env, |shell_env| shell_env());
+    let mut env: BTreeMap<_, _> = shell_env.map_or_else(
+        || crate::bash_executor::with_kill_guard_env(ambient_env()),
+        |shell_env| shell_env(),
+    );
     for key in [
         "PI_SESSION_ID",
         "PI_SESSION_FILE",
