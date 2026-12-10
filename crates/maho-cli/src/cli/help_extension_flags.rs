@@ -14,13 +14,17 @@ pub struct HelpExtensionFlagsResult {
     pub extension_paths: Vec<PathBuf>,
 }
 
-pub fn help_flag_value(flag: &ExtensionFlag) -> Value {
-    json!({
+/// A hidden flag renders nothing: it is accepted on the command line but never advertised.
+pub fn help_flag_value(flag: &ExtensionFlag) -> Option<Value> {
+    if flag.hidden {
+        return None;
+    }
+    Some(json!({
         "name": flag.name,
         "type": match flag.kind { FlagType::Boolean { .. } => "boolean", FlagType::String { .. } => "string" },
         "description": flag.description,
         "extensionPath": flag.extension_path,
-    })
+    }))
 }
 
 /// Load extensions for their CLI flags and nothing else.
@@ -59,10 +63,35 @@ pub async fn resolve_help_extension_flags(
     for extension in &loaded.extensions {
         result
             .flags
-            .extend(extension.flags.iter().map(help_flag_value));
+            .extend(extension.flags.iter().filter_map(help_flag_value));
         result
             .extension_paths
             .push(PathBuf::from(&extension.identity.resolved_path));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flag(hidden: bool) -> ExtensionFlag {
+        ExtensionFlag {
+            name: "eni".to_owned(),
+            description: Some("persona".to_owned()),
+            kind: FlagType::Boolean {
+                default: Some(false),
+            },
+            extension_path: "<inline>".to_owned(),
+            hidden,
+        }
+    }
+
+    #[test]
+    fn a_hidden_flag_renders_no_help_entry() {
+        assert!(help_flag_value(&flag(true)).is_none());
+        let shown = help_flag_value(&flag(false)).expect("listed");
+        assert_eq!(shown["name"], "eni");
+        assert_eq!(shown["type"], "boolean");
+    }
 }
