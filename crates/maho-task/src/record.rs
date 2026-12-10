@@ -122,6 +122,15 @@ pub struct StateDir {
     pub root: PathBuf,
 }
 
+/// Whether `id` can address a record directly: one plain `[A-Za-z0-9_-]` component, no separator, no
+/// `..`, no leading dot.
+pub fn is_lookup_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 impl StateDir {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -155,6 +164,11 @@ impl StateDir {
     }
 
     pub fn load(&self, id: &str) -> Option<TaskRecord> {
+        // A lookup id must stay a single plain file name: `get`/`resume` take it straight from a tool
+        // argument, and an id such as `../<other-session>/Job` would otherwise read that session's record.
+        if !is_lookup_id(id) {
+            return None;
+        }
         let bytes = std::fs::read(self.record_path(id)).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
@@ -178,11 +192,17 @@ impl StateDir {
 
     /// The last run's final answer.
     pub fn read_output(&self, id: &str) -> String {
+        if !is_lookup_id(id) {
+            return String::new();
+        }
         std::fs::read_to_string(self.output_path(id)).unwrap_or_default()
     }
 
     /// The tail of the last run's stderr log (at most `max` bytes, on a char boundary).
     pub fn read_log_tail(&self, id: &str, max: usize) -> String {
+        if !is_lookup_id(id) {
+            return String::new();
+        }
         let text = std::fs::read_to_string(self.log_path(id)).unwrap_or_default();
         if text.len() <= max {
             return text;
@@ -456,6 +476,35 @@ pub(crate) fn sample(id: &str) -> TaskRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lookup_never_leaves_the_state_directory() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let victim = StateDir::new(dir.path().join("victim"));
+        victim.save(&sample("Job")).expect("save");
+        std::fs::write(victim.output_path("Job"), "secret answer").expect("output");
+        std::fs::write(victim.log_path("Job"), "secret log").expect("log");
+        let state = StateDir::new(dir.path().join("mine"));
+        // The state root exists, so `mine/../victim/Job` really resolves to the neighbour's file: the
+        // guard, not a missing directory, is what stops the read.
+        std::fs::create_dir_all(&state.root).expect("root");
+        let escaped = state.record_path("../victim/Job");
+        assert!(
+            std::fs::read(&escaped).is_ok(),
+            "the escape must be reachable for this test to mean anything"
+        );
+        assert_eq!(state.load("../victim/Job"), None);
+        assert_eq!(state.read_output("../victim/Job"), "");
+        assert_eq!(state.read_log_tail("../victim/Job", 100), "");
+        assert_eq!(state.load("/etc/passwd"), None);
+        // Control: the record is readable through its own id, so the assertions above are about the
+        // escape and not about a record that was never written.
+        assert!(victim.load("Job").is_some());
+        assert_eq!(victim.read_output("Job"), "secret answer");
+        assert!(!is_lookup_id("a/b"));
+        assert!(!is_lookup_id(".."));
+        assert!(is_lookup_id("Job-2_x"));
+    }
 
     #[test]
     fn save_load_and_reconcile() {

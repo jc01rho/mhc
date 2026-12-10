@@ -45,6 +45,12 @@ pub fn relativize_find_result_path(result: &str, root: &Path) -> String {
     }
     text
 }
+/// One entry per line of fd's output, kept verbatim: a real file name may begin or end with
+/// whitespace, and `str::lines` already drops a `\r\n` ending and the final empty line.
+pub(crate) fn fd_result_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|line| !line.is_empty())
+}
+
 pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> ToolDefinition {
     let server_pinned = options.operations.is_some()
         || options.filesystem_policy.is_some()
@@ -154,11 +160,9 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                         error
                     }));
                 }
-                text.lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
+                // `lines` already folds a `\r\n` ending, so trimming here would only corrupt a real
+                // file name that begins or ends with whitespace.
+                fd_result_lines(&text).map(str::to_owned).collect()
             };
             let results: Vec<String> = match &walk {
                 None => results,
@@ -261,5 +265,13 @@ mod find_input_tests {
         );
         assert!(parse(serde_json::json!({"limit": 1.5})).is_err());
         assert!(parse(serde_json::json!({"limit": -1})).is_err());
+    }
+
+    #[test]
+    fn result_lines_keep_names_that_start_or_end_with_whitespace() {
+        // A tool would trim these into paths that do not exist.
+        let text = " a.txt \nplain.txt\n\n";
+        let lines: Vec<&str> = super::fd_result_lines(text).collect();
+        assert_eq!(lines, vec![" a.txt ", "plain.txt"]);
     }
 }

@@ -91,15 +91,6 @@ fn collect_schema_errors(
             "must be equal to one of the allowed values".to_owned(),
         ));
     }
-    if root
-        .get("appearance")
-        .is_some_and(|appearance| !matches!(appearance.as_str(), Some("dark" | "light")))
-    {
-        errors.push((
-            "/appearance".to_owned(),
-            "must be equal to one of the allowed values".to_owned(),
-        ));
-    }
     let mut record = |key: &str, required: &[&str], optional_keys: Option<&[&str]>| {
         let Some(entry) = root.get(key) else { return };
         let Some(object) = entry.as_object() else {
@@ -232,6 +223,20 @@ mod tests {
             error,
             "Invalid theme \"mine\":\n\n\nOther errors:\n  - /name: must be string\n  - /colors/accent: must match a schema in anyOf"
         );
+    }
+
+    #[test]
+    fn a_bad_appearance_is_reported_once() {
+        // The schema errors themselves rather than the rendered message, so a wording change cannot
+        // make this pass or fail for the wrong reason.
+        let mut doc = dark();
+        doc["appearance"] = serde_json::json!("automatic");
+        let mut missing = Vec::new();
+        let reported = super::collect_schema_errors(&doc, &mut missing)
+            .into_iter()
+            .filter(|(path, _)| path == "/appearance")
+            .count();
+        assert_eq!(reported, 1, "{missing:?}");
     }
 
     #[test]

@@ -272,6 +272,28 @@ pub type BashSpawnHook =
     Arc<dyn Fn(BashSpawnContext) -> Result<BashSpawnContext, ToolError> + Send + Sync>;
 /// `getShellEnv()` supplier; maho-core injects the agent-bin-on-PATH env (it owns `getBinDir`).
 pub type ShellEnvProvider = Arc<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
+/// The inherited environment with non-Unicode entries converted lossily.
+///
+/// `std::env::vars` panics on a key or value that is not valid Unicode, which a Unix environment may
+/// legally contain (any byte but NUL), so a single such variable would break every `bash` call.
+pub(crate) fn ambient_env() -> BTreeMap<String, String> {
+    lossy_env(std::env::vars_os())
+}
+
+/// Converts an environment iterator into a map, replacing non-Unicode bytes instead of panicking.
+pub(crate) fn lossy_env<I>(env: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    env.into_iter()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
+}
 #[derive(Default, Clone)]
 pub struct BashToolOptions {
     /// Redact credential-shaped output before streaming or spilling. Default: false.
@@ -310,8 +332,7 @@ pub fn resolve_spawn_context(
     context: Option<&dyn ToolContext>,
     shell_env: Option<&ShellEnvProvider>,
 ) -> Result<BashSpawnContext, ToolError> {
-    let mut env: BTreeMap<_, _> =
-        shell_env.map_or_else(|| std::env::vars().collect(), |shell_env| shell_env());
+    let mut env: BTreeMap<_, _> = shell_env.map_or_else(ambient_env, |shell_env| shell_env());
     for key in [
         "PI_SESSION_ID",
         "PI_SESSION_FILE",
@@ -1015,5 +1036,17 @@ mod redaction_tests {
         assert!(!text.contains("abcdef"), "{text}");
         assert!(text.contains("err line"), "{text}");
         assert!(text.contains("ok"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_environment_entries_are_converted_instead_of_panicking() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        // Any byte but NUL is legal in a Unix environment value, and `std::env::vars` panics on it.
+        let invalid = OsString::from_vec(vec![b'x', 0xff]);
+        let env = super::lossy_env([(invalid.clone(), invalid)]);
+        assert_eq!(env.len(), 1);
+        assert_eq!(env.get("x\u{fffd}"), Some(&"x\u{fffd}".to_string()));
     }
 }
