@@ -754,7 +754,17 @@ async fn startup_update(
             failure: None,
         };
     }
-    match crate::native_update::auto_update(&release).await {
+    let installed = crate::native_update::auto_update(&release).await;
+    update_notice(release, installed)
+}
+
+/// The notice an attempted background install leaves: the installed release, or the manual-update
+/// notice carrying why the install did not happen (`None` when this install cannot update itself).
+fn update_notice(
+    release: crate::native_update::release::Release,
+    installed: Result<Option<crate::native_update::install::Installed>, String>,
+) -> StartupNotice {
+    match installed {
         Ok(Some(installed)) => StartupNotice::Updated {
             installed,
             tag: release.tag,
@@ -1215,28 +1225,56 @@ mod tests {
         assert_eq!(super::poll_now(std::future::ready(7)), Some(7));
     }
 
-    #[tokio::test]
-    async fn startup_update_falls_back_to_the_manual_notice() {
-        let release = crate::native_update::release::Release {
+    fn test_release() -> crate::native_update::release::Release {
+        crate::native_update::release::Release {
             version: "2099.1.1".into(),
             tag: "v2099.1.1".into(),
             asset_url: "https://invalid.example/mhc.tar.gz".into(),
             checksum_url: "https://invalid.example/SHA256SUMS".into(),
             signature_url: None,
             asset_name: "mhc.tar.gz".into(),
+        }
+    }
+
+    /// `autoUpdate: false` returns the manual notice before any install is attempted.
+    #[tokio::test]
+    async fn auto_update_off_never_attempts_an_install() {
+        match super::startup_update(test_release(), false).await {
+            super::StartupNotice::NewVersion {
+                release,
+                failure: None,
+            } => assert_eq!(release, test_release()),
+            _ => panic!("autoUpdate off must leave the update to `mhc update`"),
+        }
+    }
+
+    #[test]
+    fn each_install_outcome_maps_to_its_notice() {
+        let installed = crate::native_update::install::Installed {
+            version: "2099.1.1".into(),
+            warnings: vec!["w".into()],
         };
-        // `autoUpdate: false`, and a test binary that is not a versioned install, both leave the
-        // update to `mhc update` without trying to install.
-        for auto_update in [false, true] {
-            match super::startup_update(release.clone(), auto_update).await {
-                super::StartupNotice::NewVersion {
-                    release: notified,
-                    failure: None,
-                } => {
-                    assert_eq!(notified, release);
-                }
-                _ => panic!("expected the manual update notice (autoUpdate {auto_update})"),
+        match super::update_notice(test_release(), Ok(Some(installed))) {
+            super::StartupNotice::Updated {
+                installed: got,
+                tag,
+            } => {
+                assert_eq!(got.version, "2099.1.1");
+                assert_eq!(got.warnings, ["w"]);
+                assert_eq!(tag, "v2099.1.1");
             }
+            _ => panic!("an install is reported as installed"),
+        }
+        match super::update_notice(test_release(), Ok(None)) {
+            super::StartupNotice::NewVersion { failure: None, .. } => {}
+            _ => panic!("a non-self-updatable install falls back to the manual notice"),
+        }
+        match super::update_notice(test_release(), Err("boom".into())) {
+            super::StartupNotice::NewVersion {
+                failure: Some(failure),
+                ..
+            } => assert_eq!(failure, "boom"),
+            _ => panic!("a failed install keeps its reason for the warning"),
         }
     }
 }
