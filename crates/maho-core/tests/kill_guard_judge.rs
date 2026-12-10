@@ -99,6 +99,18 @@ fn nested_shell_pipelines_only_connect_related_commands() {
     ] {
         assert_eq!(rule_tag(&judge_command(command, &f.context)), "R1");
     }
+    // An opaque wrapper's own script keeps its pipeline: a match-everything pgrep piped into kill
+    // inside busybox or nix-shell is refused, never allowed for losing the pipe.
+    for command in [
+        r#"busybox sh -c "pgrep -f '.*' | xargs kill""#,
+        r#"nix-shell --run "pgrep -f '.*' | xargs kill""#,
+    ] {
+        assert_ne!(
+            judge_command(command, &f.context),
+            KillGuardVerdict::Allow,
+            "{command}"
+        );
+    }
 }
 
 #[derive(Default)]

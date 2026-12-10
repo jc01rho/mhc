@@ -28,7 +28,11 @@ fn quote(text: &str) -> String {
 fn piped_into_kill(segment_index: usize, segments: &[BashCommandSegment]) -> bool {
     let segment = &segments[segment_index];
     segments.iter().skip(segment_index + 1).any(|other| {
-        is_kill_family(&other.name)
+        // A kill run through an opaque wrapper (`... | busybox kill`) still receives the pipe.
+        (is_kill_family(&other.name)
+            || unwrap_opaque(other)
+                .iter()
+                .any(|inner| is_kill_family(&inner.name)))
             && (other.pipeline == segment.pipeline
                 || other.pipeline_ancestors.contains(&segment.pipeline)
                 || segment.pipeline_ancestors.contains(&other.pipeline))
@@ -125,11 +129,25 @@ fn judge_segment(
             context,
             piped_into_kill(segment_index, segments),
         ),
-        _ => combine(
-            unwrap_opaque(segment)
-                .iter()
-                .map(|inner| judge_segment(inner, segment_index, segments, context)),
-        ),
+        _ => {
+            let inner = unwrap_opaque(segment);
+            // nix-shell and busybox run a whole script: its pipelines are read among its own
+            // segments. chroot and systemd-run run one command, which stays in the outer pipeline.
+            if segment.name == "nix-shell" || segment.name == "busybox" {
+                combine(
+                    inner
+                        .iter()
+                        .enumerate()
+                        .map(|(index, child)| judge_segment(child, index, &inner, context)),
+                )
+            } else {
+                combine(
+                    inner
+                        .iter()
+                        .map(|child| judge_segment(child, segment_index, segments, context)),
+                )
+            }
+        }
     }
 }
 
