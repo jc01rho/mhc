@@ -3709,12 +3709,38 @@ mod new_session_tests {
         let session = session();
         let dir = tempfile::tempdir().expect("directory");
         let path = held_session_file(dir.path());
-        let mut child = plant_foreign_holder(&path.to_string_lossy(), "held").await;
-        let command: RpcCommand =
+        // Holders are resolved from the session's own file, so the session has to own that file
+        // first: a fixture that plants a holder elsewhere leaves this assertion unable to fail.
+        let switch: RpcCommand = serde_json::from_value(
+            serde_json::json!({"id":"switch","type":"switch_session","sessionPath":path.to_string_lossy()}),
+        )
+        .expect("command");
+        let switched = serde_json::to_value(
+            handle_session_command(&session, &switch)
+                .await
+                .expect("response"),
+        )
+        .expect("wire");
+        assert_eq!(
+            switched["success"],
+            serde_json::Value::Bool(true),
+            "{switched}"
+        );
+        let mut child = plant_foreign_holder(&path.to_string_lossy(), &session.session_id()).await;
+        let read: RpcCommand =
             serde_json::from_value(serde_json::json!({"id":"snap","type":"get_snapshot"}))
                 .expect("command");
-        let response = serde_json::to_value(
-            handle_session_command(&session, &command)
+        let read_response = serde_json::to_value(
+            handle_session_command(&session, &read)
+                .await
+                .expect("response"),
+        )
+        .expect("wire");
+        let write: RpcCommand =
+            serde_json::from_value(serde_json::json!({"id":"p","type":"prompt","message":"hi"}))
+                .expect("command");
+        let write_response = serde_json::to_value(
+            handle_session_command(&session, &write)
                 .await
                 .expect("response"),
         )
@@ -3722,12 +3748,16 @@ mod new_session_tests {
         let _ = child.kill();
         let _ = child.wait();
         assert_ne!(
-            response["errorCode"],
+            read_response["errorCode"],
             crate::session_held::RPC_ERROR_SESSION_HELD,
-            "{response}"
+            "{read_response}"
+        );
+        assert_eq!(
+            write_response["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{write_response}"
         );
     }
-
     #[tokio::test]
     async fn switch_to_a_session_whose_cwd_is_gone_carries_the_missing_cwd_error_data() {
         let session = session();
