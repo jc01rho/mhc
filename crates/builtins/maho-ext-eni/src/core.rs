@@ -318,13 +318,32 @@ impl EniPaths {
     /// pi-eni install keeps working; the default agent dir follows the mhc brand instead of
     /// `~/.pi/agent`.
     pub fn from_env() -> Self {
-        let agent_dir = PathBuf::from(maho_core::config::get_agent_dir());
-        let eni_home =
-            std::env::var_os("PI_ENI_HOME").map_or_else(|| agent_dir.join("pi-eni"), PathBuf::from);
-        let spell_override = std::env::var_os("PI_ENI_SPELLS")
-            .or_else(|| std::env::var_os("PI_ENI_PERSONAS"))
-            .map(PathBuf::from);
+        Self::from_vars(
+            PathBuf::from(maho_core::config::get_agent_dir()),
+            std::env::var_os("PI_ENI_HOME"),
+            std::env::var_os("PI_ENI_SPELLS"),
+            std::env::var_os("PI_ENI_PERSONAS"),
+        )
+    }
+
+    /// [`Self::from_env`] over explicit values. An empty value counts as unset, as upstream's `||`
+    /// does: an empty `PI_ENI_HOME` must not turn every state file into a path relative to the
+    /// working directory.
+    pub fn from_vars(
+        agent_dir: PathBuf,
+        home: Option<std::ffi::OsString>,
+        spells: Option<std::ffi::OsString>,
+        personas: Option<std::ffi::OsString>,
+    ) -> Self {
+        let set = |value: Option<std::ffi::OsString>| value.filter(|value| !value.is_empty());
+        let eni_home = set(home).map_or_else(|| agent_dir.join("pi-eni"), PathBuf::from);
+        let spell_override = set(spells).or_else(|| set(personas)).map(PathBuf::from);
         Self::build(agent_dir, eni_home, spell_override)
+    }
+
+    /// Whether `PI_ENI_SPELLS`/`PI_ENI_PERSONAS` points the read root away from the synced tree.
+    pub fn has_spell_override(&self) -> bool {
+        self.spell_dir != self.bundled_spell_dir
     }
 
     fn build(agent_dir: PathBuf, eni_home: PathBuf, spell_override: Option<PathBuf>) -> Self {
@@ -1118,6 +1137,25 @@ mod tests {
         let parsed = parse_model_key("openai/gpt-5");
         assert_eq!(parsed.family, "gpt");
         assert_eq!(parsed.versions, ["5"]);
+    }
+
+    #[test]
+    fn empty_env_values_count_as_unset() {
+        let agent = PathBuf::from("/agent");
+        let empty = Some(std::ffi::OsString::new());
+        let paths = EniPaths::from_vars(agent.clone(), empty.clone(), empty.clone(), empty);
+        assert_eq!(paths.eni_home, agent.join("pi-eni"));
+        assert_eq!(paths.spell_dir, agent.join("pi-eni").join("spells"));
+        assert!(!paths.has_spell_override());
+        let custom = EniPaths::from_vars(
+            agent,
+            Some("/home-eni".into()),
+            None,
+            Some("/personas".into()),
+        );
+        assert_eq!(custom.eni_home, PathBuf::from("/home-eni"));
+        assert_eq!(custom.spell_dir, PathBuf::from("/personas"));
+        assert!(custom.has_spell_override());
     }
 
     #[test]

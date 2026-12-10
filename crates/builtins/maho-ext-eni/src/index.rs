@@ -48,14 +48,18 @@ pub const ENI_FLAG: &str = "eni";
 const MODE_CHOICES: [&str; 4] = ["on", "off", "auto", "status"];
 const IMPORT_HINTS: [&str; 3] = ["--pack", "creative", "technical"];
 
-fn flag_requested(args: impl IntoIterator<Item = String>) -> bool {
+/// Read from `args_os`: `std::env::args` panics on a non-UTF-8 argument, and this runs for every
+/// launch, `--eni` or not. A non-UTF-8 argument is never the flag.
+fn flag_requested(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
     let bare = format!("--{ENI_FLAG}");
-    args.into_iter().any(|arg| {
-        arg == bare
-            || arg
-                .strip_prefix(&bare)
-                .is_some_and(|value| matches!(value, "=true" | "=1"))
-    })
+    args.into_iter()
+        .filter_map(|arg| arg.into_string().ok())
+        .any(|arg| {
+            arg == bare
+                || arg
+                    .strip_prefix(&bare)
+                    .is_some_and(|value| matches!(value, "=true" | "=1"))
+        })
 }
 
 pub struct EniExtension {
@@ -66,7 +70,7 @@ pub struct EniExtension {
 impl EniExtension {
     /// Reads the gate from this process's command line and the spell paths from the environment.
     pub fn new() -> Self {
-        Self::with_state(flag_requested(std::env::args()), EniPaths::from_env())
+        Self::with_state(flag_requested(std::env::args_os()), EniPaths::from_env())
     }
 
     pub fn with_state(flag_on: bool, paths: EniPaths) -> Self {
@@ -696,7 +700,12 @@ impl Eni {
             return;
         }
         let first_start = !std::mem::replace(&mut self.state().synced, true);
-        if first_start {
+        // The refresh only feeds the synced tree: a spell override reads elsewhere and `Off` injects
+        // nothing, so neither waits on a clone.
+        if first_start
+            && !self.paths.has_spell_override()
+            && crate::core::get_mode(&self.paths) != crate::core::Mode::Off
+        {
             match sync::refresh(&self.paths, sync::DEFAULT_REPO, sync::DEFAULT_TIMEOUT).await {
                 sync::SyncOutcome::Updated { .. } => reset_content_cache(),
                 sync::SyncOutcome::Skipped { .. } => {}
@@ -1052,8 +1061,8 @@ impl Extension for EniExtension {
 mod tests {
     use super::*;
 
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_owned()).collect()
+    fn args(values: &[&str]) -> Vec<std::ffi::OsString> {
+        values.iter().map(std::ffi::OsString::from).collect()
     }
 
     #[test]
