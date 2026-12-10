@@ -79,8 +79,10 @@ pub fn install_spells(source: &Path, bundled: &Path) -> std::io::Result<()> {
         fs::rename(bundled, &backup)?;
     }
     if let Err(error) = fs::rename(source, bundled) {
-        if had_previous {
-            let _ = fs::rename(&backup, bundled);
+        if had_previous && fs::rename(&backup, bundled).is_err() && bundled.exists() {
+            // A concurrent install put its tree in place, so the backup can never be restored; drop it
+            // instead of leaving a `prev-<pid>` tree that only the next sweep would find.
+            let _ = fs::remove_dir_all(&backup);
         }
         return Err(error);
     }

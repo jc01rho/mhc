@@ -313,6 +313,10 @@ fn extract_with_limit(zip_path: &Path, target_dir: &Path, limit: usize) -> PackR
             result.skipped.push(entry.name.clone());
             continue;
         };
+        // The charge lands before the payload is read, so an entry that inflates and then fails still
+        // costs its declared size: otherwise 4096 declared-10MB entries that each mismatch by a byte
+        // inflate ~40GB while consuming no budget.
+        written_bytes = room;
         let data = read_zip_entry_data(&buffer, entry, central_start);
         // A size the payload does not match is a lie about what it holds, so nothing is written.
         if data.is_empty() || data.len() != entry.uncompressed_size {
@@ -323,7 +327,6 @@ fn extract_with_limit(zip_path: &Path, target_dir: &Path, limit: usize) -> PackR
             result.skipped.push(entry.name.clone());
             continue;
         }
-        written_bytes = room;
         result.written.push(relative);
     }
     result
