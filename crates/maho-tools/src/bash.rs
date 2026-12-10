@@ -276,7 +276,7 @@ pub type ShellEnvProvider = Arc<dyn Fn() -> BTreeMap<String, String> + Send + Sy
 ///
 /// `std::env::vars` panics on a key or value that is not valid Unicode, which a Unix environment may
 /// legally contain (any byte but NUL), so a single such variable would break every `bash` call.
-pub fn ambient_env() -> BTreeMap<String, String> {
+pub(crate) fn ambient_env() -> BTreeMap<String, String> {
     lossy_env(std::env::vars_os())
 }
 

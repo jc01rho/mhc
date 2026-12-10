@@ -63,21 +63,41 @@ pub fn apply(env: &mut BTreeMap<String, String>) {
 /// valid Unicode, and a Unix environment may legitimately contain one, so a single such variable
 /// would break every bash call that inherits this map.
 pub fn vars() -> BTreeMap<String, String> {
-    let mut env: BTreeMap<String, String> = std::env::vars_os()
+    let mut env = lossy_env(std::env::vars_os());
+    apply(&mut env);
+    env
+}
+
+/// Converts an environment iterator into a map, replacing non-Unicode bytes instead of panicking.
+fn lossy_env<I>(env: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    env.into_iter()
         .map(|(key, value)| {
             (
                 key.to_string_lossy().into_owned(),
                 value.to_string_lossy().into_owned(),
             )
         })
-        .collect();
-    apply(&mut env);
-    env
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_entries_become_lossy_instead_of_panicking() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        // `std::env::vars` would panic on this value, and any byte but NUL is legal here.
+        let invalid = OsString::from_vec(vec![b'x', 0xff]);
+        let env = lossy_env(std::iter::once((invalid.clone(), invalid)));
+        assert_eq!(env.len(), 1);
+        assert_eq!(env.get("x\u{fffd}"), Some(&"x\u{fffd}".to_string()));
+    }
 
     #[test]
     fn writes_and_deletes_reach_child_environments() {
