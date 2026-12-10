@@ -10822,7 +10822,7 @@ impl AgentSession {
         use maho_ai::utils::retry_hint::parse_retry_after_ms_marker;
         let mut overflow_compacted = false;
         let mut deferred_by_retry = false;
-        loop {
+        'turn: loop {
             self.agent.wait_for_idle().await;
             *retry_owned_deferred_queue = std::mem::take(&mut deferred_by_retry);
             let Some(message) = self
@@ -11030,7 +11030,7 @@ impl AgentSession {
                         self.settle_refused_continuation(error);
                         return Ok(());
                     }
-                    continue;
+                    continue 'turn;
                 }
             }
             // senpi `retryAfterRequiredCompaction`: a run ended by a failed required compaction runs
