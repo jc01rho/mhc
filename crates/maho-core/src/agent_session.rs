@@ -10345,6 +10345,8 @@ impl AgentSession {
     /// same model, or a Cursor zero-token payload `resource_exhausted`. A refusal before any output
     /// from the same model also compacts: the classifier scores the whole context, and resending it
     /// unchanged gets the same verdict, while a summarized context usually passes.
+    /// Like an overflow, it compacts only where automatic compaction is on (upstream's gate): a
+    /// session that turned it off keeps the plain retry path.
     fn is_overflow_for_compaction(
         &self,
         message: &maho_ai::types::AssistantMessage,
@@ -10989,9 +10991,25 @@ impl AgentSession {
                         // path below) instead of failing the turn with the compaction error.
                         if too_small
                             && maho_ai::utils::stop_details::is_pre_output_refusal(&message)
-                            && self.can_try_fallback().await
                         {
-                            break 'refusal_compaction;
+                            // Nothing was compacted, so nothing counts as an overflow compaction.
+                            overflow_compacted = false;
+                            if self.can_try_fallback().await {
+                                break 'refusal_compaction;
+                            }
+                            // No fallback either: end the episode with the refusal's own message, not
+                            // the compaction error, as the spent-rungs path does.
+                            self.emit(AgentSessionEvent::CompactionEnd {
+                                reason: maho_ext_api::CompactionReason::Overflow,
+                                request_id: None,
+                                result: None,
+                                aborted: false,
+                                will_retry: false,
+                                accepted: None,
+                                rejection_cause: None,
+                                error_message: Some(REFUSAL_RECOVERY_FAILED_MESSAGE.to_owned()),
+                            });
+                            return Ok(());
                         }
                         self.state().compaction_skipped_too_small = too_small;
                         return Err(error);

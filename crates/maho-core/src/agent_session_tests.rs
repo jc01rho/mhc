@@ -14022,6 +14022,53 @@ async fn a_pre_output_refusal_compacts_and_reruns_the_turn() {
     );
 }
 
+/// A refusal on a session too small to compact ends with the refusal message when no fallback is
+/// configured, never with the compaction error.
+#[tokio::test]
+async fn a_refusal_too_small_to_compact_ends_with_the_refusal_message() {
+    let session = refusal_recovery_session(vec![pre_output_refusal()], false).await;
+    let (log, _subscription) = record_refusal_recovery(&session);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("hi", Default::default()),
+    )
+    .await
+    .expect("bounded recovery")
+    .expect("prompt");
+    let log = lock(&log);
+    assert_eq!(
+        log.0.last().cloned().flatten().as_deref(),
+        Some(REFUSAL_RECOVERY_FAILED_MESSAGE)
+    );
+    assert_eq!((log.1, log.2), (0, 0));
+}
+
+/// A refusal on a session too small to compact goes straight to the configured fallback.
+#[tokio::test]
+async fn a_refusal_too_small_to_compact_walks_the_configured_fallback() {
+    let session = refusal_recovery_session(
+        vec![
+            pre_output_refusal(),
+            maho_ai::providers::faux::faux_assistant_message("rescued", Default::default()),
+        ],
+        true,
+    )
+    .await;
+    let (log, _subscription) = record_refusal_recovery(&session);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("hi", Default::default()),
+    )
+    .await
+    .expect("bounded recovery")
+    .expect("prompt");
+    assert_eq!(lock(&log).2, 1);
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("rescued")
+    );
+}
+
 /// Refusal recovery spends the overflow rungs: two compact-and-retries, then the refusal message,
 /// with no same-context resend through the retry loop in between.
 #[tokio::test]
