@@ -103,7 +103,8 @@ fn unapplied_flags(parsed: &Args) -> Vec<String> {
 }
 
 /// Flags that are accepted on the command line but deliberately absent from every user-facing
-/// surface: no `--help` entry, no completion, no conflict diagnostic, no held-session refusal.
+/// surface: no `--help` entry, no completion, no conflict diagnostic, and no held-session refusal
+/// that names them.
 ///
 /// The owning extension registers its flag through `maho_ext_api`'s hidden registration, and these
 /// checks run before (or without) extension loading — `mhc auth --eni` loads no extensions at all —
@@ -112,6 +113,32 @@ const HIDDEN_FLAGS: [&str; 1] = [maho_ext_eni::ENI_FLAG];
 
 pub fn is_hidden_flag(name: &str) -> bool {
     HIDDEN_FLAGS.contains(&name)
+}
+
+/// Hidden flags on this command line. They stay out of [`unapplied_flags`] so no message names one,
+/// but they cannot be applied here either: the extension reads the starting process's own argv, so on
+/// an attach the flag would be accepted and then silently dropped.
+fn hidden_flags_given(parsed: &Args) -> usize {
+    parsed
+        .unknown_flags
+        .keys()
+        .filter(|name| is_hidden_flag(name))
+        .count()
+}
+
+/// Why this terminal cannot start the session itself, or `None` when every option was applied.
+fn unapplied_refusal(unapplied: &[String], hidden: usize) -> Option<String> {
+    if !unapplied.is_empty() {
+        let pronoun = if unapplied.len() == 1 { "it" } else { "them" };
+        return Some(format!(
+            "{} cannot be applied to a session another process already runs; start without {pronoun}.",
+            unapplied.join(", ")
+        ));
+    }
+    (hidden > 0).then(|| {
+        "This command line carries an option that only the process starting the session can apply."
+            .to_owned()
+    })
 }
 
 fn refusal(reason: impl AsRef<str>) -> HeldSessionAttachPlan {
@@ -127,12 +154,8 @@ pub async fn held_session_attach_plan(
     auto_resize_images: Option<bool>,
 ) -> Result<HeldSessionAttachPlan, String> {
     let unapplied = unapplied_flags(parsed);
-    if !unapplied.is_empty() {
-        let pronoun = if unapplied.len() == 1 { "it" } else { "them" };
-        return Ok(refusal(format!(
-            "{} cannot be applied to a session another process already runs; start without {pronoun}.",
-            unapplied.join(", ")
-        )));
+    if let Some(reason) = unapplied_refusal(&unapplied, hidden_flags_given(parsed)) {
+        return Ok(refusal(reason));
     }
     let mut thinking = parsed.thinking.clone();
     let mut model = None;
@@ -221,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_flag_is_parsed_yet_never_reported_as_unapplied() {
+    fn a_hidden_flag_refuses_the_attach_without_naming_itself() {
         let flag = format!("--{}", maho_ext_eni::ENI_FLAG);
         let hidden = parse(&[flag.as_str()]);
         assert!(
@@ -229,17 +252,28 @@ mod tests {
             "the flag is unknown to the parser: {:?}",
             hidden.unknown_flags.keys().collect::<Vec<_>>()
         );
+        let unapplied = unapplied_flags(&hidden);
+        assert!(unapplied.is_empty(), "{unapplied:?}");
+        let reason = unapplied_refusal(&unapplied, hidden_flags_given(&hidden)).expect("refusal");
+        assert!(!reason.contains("--eni"), "{reason}");
         assert!(
-            !unapplied_flags(&hidden).iter().any(|flag| flag == "--eni"),
-            "a hidden flag stays out of the refusal string"
+            reason.contains("only the process starting the session"),
+            "{reason}"
         );
 
         let visible = parse(&["--not-a-flag"]);
+        let unapplied = unapplied_flags(&visible);
         assert!(
-            unapplied_flags(&visible)
-                .iter()
-                .any(|flag| flag == "--not-a-flag"),
-            "an ordinary unknown flag still refuses"
+            unapplied.iter().any(|flag| flag == "--not-a-flag"),
+            "an ordinary unknown flag still refuses by name: {unapplied:?}"
+        );
+        let reason = unapplied_refusal(&unapplied, hidden_flags_given(&visible)).expect("refusal");
+        assert!(reason.starts_with("--not-a-flag"), "{reason}");
+
+        assert_eq!(
+            unapplied_refusal(&[], 0),
+            None,
+            "nothing given, nothing refused"
         );
     }
 

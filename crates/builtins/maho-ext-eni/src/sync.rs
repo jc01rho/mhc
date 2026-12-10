@@ -107,15 +107,14 @@ pub async fn refresh(paths: &EniPaths, repo: &str, timeout: Duration) -> SyncOut
         let _ = fs::remove_dir_all(&repo_dir);
     }
 
-    let mut command = tokio::process::Command::new("git");
+    let mut command = git_command();
     command
+        .args(NO_CREDENTIAL_HELPER)
         .args(["clone", "--depth", "1", "--single-branch", "--quiet"])
         .arg(repo)
         .arg(&repo_dir)
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    command.kill_on_drop(true);
     let exit = match tokio::time::timeout(timeout, command.output()).await {
         Err(_) => {
             cleanup(&staging);
@@ -201,20 +200,44 @@ async fn pin_revision(repo_dir: &Path, rev: &str, timeout: Duration) -> Result<(
     Ok(())
 }
 
+/// Every git child is built here. A clone of a repository that 404s or turned private makes git ask
+/// for a username on `/dev/tty`, which `Stdio::null()` cannot close; that question would hold the
+/// terminal of a background sync for the whole timeout and a credential helper could raise a window.
+/// The caller's repository-selecting environment is cleared as well, so `-C` decides which repository
+/// is touched even when mhc runs inside a hook or another tool's shell.
+fn git_command() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_ASKPASS")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+const NO_CREDENTIAL_HELPER: [&str; 2] = ["-c", "credential.helper="];
+
 fn git_args(repo_dir: &Path, args: &[&str]) -> Vec<OsString> {
-    let mut out = vec![OsString::from("-C"), repo_dir.as_os_str().to_owned()];
+    let mut out: Vec<OsString> = NO_CREDENTIAL_HELPER
+        .iter()
+        .map(|arg| OsString::from(*arg))
+        .collect();
+    out.push(OsString::from("-C"));
+    out.push(repo_dir.as_os_str().to_owned());
     out.extend(args.iter().map(|arg| OsString::from(*arg)));
     out
 }
 
 async fn git_capture(args: &[OsString], timeout: Duration) -> Result<String, String> {
-    let mut command = tokio::process::Command::new("git");
+    let mut command = git_command();
     command
         .args(args)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command.kill_on_drop(true);
     match tokio::time::timeout(timeout, command.output()).await {
         Err(_) => Err(format!("git timed out after {}s", timeout.as_secs())),
         Ok(Err(error)) => Err(format!("cannot run git: {error}")),
@@ -244,6 +267,17 @@ mod tests {
             DEFAULT_REV.chars().all(|c| c.is_ascii_hexdigit()),
             "a revision must be hexadecimal"
         );
+    }
+
+    #[test]
+    fn every_git_call_disables_the_credential_helper() {
+        let args = git_args(Path::new("/tmp/x"), &["rev-parse", "HEAD"]);
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(rendered[..3], ["-c", "credential.helper=", "-C"]);
+        assert_eq!(rendered[rendered.len() - 2..], ["rev-parse", "HEAD"]);
     }
 
     #[test]

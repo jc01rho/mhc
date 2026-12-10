@@ -70,3 +70,28 @@ pub async fn resolve_help_extension_flags(
     }
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flag(hidden: bool) -> ExtensionFlag {
+        ExtensionFlag {
+            name: "eni".to_owned(),
+            description: Some("persona".to_owned()),
+            kind: FlagType::Boolean {
+                default: Some(false),
+            },
+            extension_path: "<inline>".to_owned(),
+            hidden,
+        }
+    }
+
+    #[test]
+    fn a_hidden_flag_renders_no_help_entry() {
+        assert!(help_flag_value(&flag(true)).is_none());
+        let shown = help_flag_value(&flag(false)).expect("listed");
+        assert_eq!(shown["name"], "eni");
+        assert_eq!(shown["type"], "boolean");
+    }
+}

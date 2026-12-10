@@ -7,7 +7,7 @@
 use std::{
     fs,
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 const MAX_ENTRY_BYTES: usize = 10 * 1024 * 1024;
@@ -268,14 +268,7 @@ fn contained_join(root: &Path, relative: &str) -> Option<PathBuf> {
             part => out.push(part),
         }
     }
-    let mut normalized = PathBuf::new();
-    for component in out.components() {
-        normalized.push(component);
-        if component == Component::RootDir {
-            continue;
-        }
-    }
-    normalized.starts_with(root).then_some(normalized)
+    out.starts_with(root).then_some(out)
 }
 
 pub fn extract_spell_pack(zip_path: &Path, target_dir: &Path) -> PackResult {
@@ -303,22 +296,31 @@ fn extract_with_limit(zip_path: &Path, target_dir: &Path, limit: usize) -> PackR
             result.skipped.push(entry.name.clone());
             continue;
         };
-        let data = read_zip_entry_data(&buffer, entry, central_start);
-        if data.is_empty() {
+        // The budget is charged from the declared size *before* the payload is read: a pack that has
+        // already spent it must cost nothing per remaining entry, or 4096 entries of 10 MB each turn a
+        // refused archive into a minute of inflating.
+        if written_bytes >= limit {
             result.skipped.push(entry.name.clone());
             continue;
         }
-        match written_bytes.checked_add(data.len()) {
-            Some(total) if total <= limit => written_bytes = total,
-            _ => {
-                result.skipped.push(entry.name.clone());
-                continue;
-            }
+        let Some(room) = written_bytes
+            .checked_add(entry.uncompressed_size)
+            .filter(|total| *total <= limit)
+        else {
+            result.skipped.push(entry.name.clone());
+            continue;
+        };
+        let data = read_zip_entry_data(&buffer, entry, central_start);
+        // A size the payload does not match is a lie about what it holds, so nothing is written.
+        if data.is_empty() || data.len() != entry.uncompressed_size {
+            result.skipped.push(entry.name.clone());
+            continue;
         }
         if crate::core::write_file_creating_dirs(&destination, &data).is_err() {
             result.skipped.push(entry.name.clone());
             continue;
         }
+        written_bytes = room;
         result.written.push(relative);
     }
     result
@@ -472,6 +474,25 @@ mod tests {
         let result = extract_spell_pack(&zip, &target);
         assert!(result.written.is_empty(), "{:?}", result.written);
         assert!(!target.exists() || fs::read_dir(&target).expect("dir").next().is_none());
+    }
+
+    #[test]
+    fn an_archive_whose_comment_ends_the_file_is_still_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zip = dir.path().join("pack.zip");
+        store_zip(&zip, &[("spells/claude/_default.md", "claude")]);
+        let mut data = fs::read(&zip).expect("read");
+        // A trailing comment is legal, and the record still has to be recognized as the end of the
+        // central directory: the scan checks the comment length, not the absence of one.
+        let comment = b"written by a tool";
+        let eocd = data.len() - 22;
+        data[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        data.extend_from_slice(comment);
+        fs::write(&zip, &data).expect("write");
+        let target = dir.path().join("spells");
+        let result = extract_spell_pack(&zip, &target);
+        assert_eq!(result.written, ["claude/_default.md"]);
+        assert!(result.skipped.is_empty(), "{:?}", result.skipped);
     }
 
     #[test]
