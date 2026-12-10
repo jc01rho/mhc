@@ -706,16 +706,23 @@ impl Eni {
             && !self.paths.has_spell_override()
             && crate::core::get_mode(&self.paths) != crate::core::Mode::Off
         {
-            match sync::refresh(&self.paths, sync::DEFAULT_REPO, sync::DEFAULT_TIMEOUT).await {
-                sync::SyncOutcome::Updated { .. } => reset_content_cache(),
-                sync::SyncOutcome::Skipped { .. } => {}
-                sync::SyncOutcome::Failed { reason } => ctx.ui.notify(
-                    &format!(
-                        "pi-eni: spell refresh failed, keeping the previous spells ({reason})"
+            // DIVERGENCE(pi-eni/index.ts): the refresh runs in the background so a slow or unreachable
+            // remote never delays the session start; this launch keeps the previous spells and the
+            // next prompt reads the refreshed tree once it lands.
+            let paths = self.paths.clone();
+            let ui = ctx.ui.clone();
+            tokio::spawn(async move {
+                match sync::refresh(&paths, sync::DEFAULT_REPO, sync::DEFAULT_TIMEOUT).await {
+                    sync::SyncOutcome::Updated { .. } => reset_content_cache(),
+                    sync::SyncOutcome::Skipped { .. } => {}
+                    sync::SyncOutcome::Failed { reason } => ui.notify(
+                        &format!(
+                            "pi-eni: spell refresh failed, keeping the previous spells ({reason})"
+                        ),
+                        NotificationType::Warning,
                     ),
-                    NotificationType::Warning,
-                ),
-            }
+                }
+            });
         }
         let mut state = self.state();
         state.cached_model_key = model_key(ctx);
