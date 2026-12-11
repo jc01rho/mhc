@@ -258,11 +258,6 @@ pub fn signal_own_supervisor_group(
     }
 }
 
-/// True when no process remains in `pid`'s group (upstream `isSupervisorProcessGroupGone`).
-pub fn is_supervisor_process_group_gone(pid: u32) -> bool {
-    memory_core::locks::get_process_group_liveness(pid) == memory_core::locks::ProcessLiveness::Dead
-}
-
 /// taskkill /T /F for `pid`; `synchronous` settles only after taskkill finishes.
 pub fn taskkill_tree(
     pid: u32,

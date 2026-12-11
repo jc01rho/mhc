@@ -308,7 +308,9 @@ impl MemoryIdentityRuntime {
                             slot.as_ref().map(|flight| flight.done.clone())
                         };
                         if let Some(mut done) = pending {
-                            let _ = done.wait_for(Option::is_some).await;
+                            // The third flight's outcome is not ours; any completion (or a
+                            // dropped driver) frees the slot for the retry below.
+                            let _settled = done.wait_for(Option::is_some).await;
                         }
                         throw_if_aborted(signal)?;
                         continue;

@@ -128,12 +128,20 @@ fn kill_windows_tree(child_pid: u32) {
         if let Ok(args) = crate::windows_taskkill_args::windows_taskkill_args(child_pid, true)
             && !args.is_empty()
         {
-            let _ = Command::new("taskkill")
+            match Command::new("taskkill")
                 .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn()
+            {
+                Ok(mut killer) => {
+                    if let Err(error) = killer.wait() {
+                        eprintln!("taskkill for hook pid {child_pid} failed: {error}");
+                    }
+                }
+                Err(error) => eprintln!("taskkill for hook pid {child_pid} failed: {error}"),
+            }
         }
     });
 }

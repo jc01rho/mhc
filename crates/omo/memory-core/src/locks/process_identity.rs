@@ -234,28 +234,65 @@ pub fn start_identities_comparable(recorded: &str, actual: &str) -> bool {
     identity_scheme(recorded) == identity_scheme(actual)
 }
 
-/// Probes whether a process *group* still has members: signal 0 to the negative pid. Only ESRCH
-/// (`Dead`) proves the whole group is gone; EPERM means something lives there and keeps the slot.
-/// Windows has no process groups, so this is always `Unknown` there.
+/// Probes whether a process *group* still has members. Only a proven-empty group is `Dead`;
+/// anything that still has a member (including one we cannot signal) is `Alive`, and a probe
+/// that cannot answer is `Unknown`. Windows has no process groups, so this is always
+/// `Unknown` there.
 pub fn get_process_group_liveness(pgid: u32) -> ProcessLiveness {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
-        let Ok(raw) = i32::try_from(pgid) else {
+        // /proc carries each process's group in stat field 5 (pgrp), so a group is empty iff
+        // no live entry names it — the same source get_pid_liveness reads, no fork needed.
+        let Ok(entries) = std::fs::read_dir("/proc") else {
             return ProcessLiveness::Unknown;
         };
-        // SAFETY: signal 0 performs only an existence/permission check; no signal is delivered.
-        if unsafe { libc::kill(-raw, 0) } == 0 {
-            return ProcessLiveness::Alive;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            // rest: state ppid pgrp ... (fields 3, 4, 5 overall)
+            let mut fields = rest.split_whitespace();
+            let _state = fields.next();
+            let _ppid = fields.next();
+            if fields
+                .next()
+                .is_some_and(|pgrp| pgrp.parse::<u32>().ok() == Some(pgid))
+            {
+                return ProcessLiveness::Alive;
+            }
         }
-        match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::ESRCH) => ProcessLiveness::Dead,
-            Some(libc::EPERM) => ProcessLiveness::Alive,
-            _ => ProcessLiveness::Unknown,
+        ProcessLiveness::Dead
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        #[allow(unsafe_code)]
+        fn group_probe(pgid: u32) -> ProcessLiveness {
+            let Ok(raw) = i32::try_from(pgid) else {
+                return ProcessLiveness::Unknown;
+            };
+            // SAFETY: signal 0 performs only an existence/permission check; no signal is delivered.
+            if unsafe { libc::kill(-raw, 0) } == 0 {
+                return ProcessLiveness::Alive;
+            }
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => ProcessLiveness::Dead,
+                Some(libc::EPERM) => ProcessLiveness::Alive,
+                _ => ProcessLiveness::Unknown,
+            }
         }
+        group_probe(pgid)
     }
     #[cfg(not(unix))]
     {
-        let _ = pgid;
+        let _pgid = pgid;
         ProcessLiveness::Unknown
     }
 }

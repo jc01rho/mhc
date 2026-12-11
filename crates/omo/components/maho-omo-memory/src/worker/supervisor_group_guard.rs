@@ -79,18 +79,15 @@ impl GroupGuard {
     /// Lets the guard exit without containing the group (upstream `finishGuard()`).
     pub async fn finish(&mut self) {
         if let Some(mut stdin) = self.stdin.take() {
-            let _ = stdin.write_all(FINISHED.as_bytes()).await;
-            let _ = stdin.write_all(b"\n").await;
-            let _ = stdin.flush().await;
-        }
-    }
-
-    /// Forwards a deadline signal request onto the guard's command pipe.
-    pub async fn request_signal(&mut self, signal: &str) {
-        if let Some(stdin) = self.stdin.as_mut() {
-            let _ = stdin.write_all(signal.as_bytes()).await;
-            let _ = stdin.write_all(b"\n").await;
-            let _ = stdin.flush().await;
+            if let Err(error) = stdin.write_all(FINISHED.as_bytes()).await {
+                maho_ext_api::diagnostic(&format!("group guard finish write failed: {error}"));
+            }
+            if let Err(error) = stdin.write_all(b"\n").await {
+                maho_ext_api::diagnostic(&format!("group guard finish write failed: {error}"));
+            }
+            if let Err(error) = stdin.flush().await {
+                maho_ext_api::diagnostic(&format!("group guard finish flush failed: {error}"));
+            }
         }
     }
 }
@@ -100,7 +97,9 @@ impl Drop for GroupGuard {
         // Closing the command pipe is the containment trigger when the bootstrap dies without
         // finishing the guard; an explicit finish already sent `finished`, so this is inert.
         self.stdin.take();
-        let _ = self.child.try_wait();
+        if let Err(error) = self.child.try_wait() {
+            maho_ext_api::diagnostic(&format!("group guard reap check failed: {error}"));
+        }
     }
 }
 
@@ -115,20 +114,29 @@ pub fn run_group_guard(leader_pid: u32, env: &BTreeMap<String, String>) {
     }
     {
         let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(stdout, "{READY}");
-        let _ = stdout.flush();
+        if let Err(error) = writeln!(stdout, "{READY}") {
+            maho_ext_api::diagnostic(&format!("group guard ready write failed: {error}"));
+            return;
+        }
+        if let Err(error) = stdout.flush() {
+            maho_ext_api::diagnostic(&format!("group guard ready flush failed: {error}"));
+            return;
+        }
     }
 
     // SIGTERM/SIGINT are absorbed: containment arrives over the command pipe, and an
-    // interrupting signal must not strand the group (upstream `runGroupGuard`).
+    // interrupting signal must not strand the group (upstream `runGroupGuard`). The tokio
+    // signal registry leaves the default disposition in place until a handler is polled;
+    // registering one and polling it once installs the ignore-equivalent disposition
+    // without unsafe sigaction.
     #[cfg(unix)]
     {
-        use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
-        // SAFETY: registering SIG_IGN-equivalent handlers only; no user data is touched.
-        unsafe {
-            let action = SigAction::new(SigHandler::SigIgn, SigSet::empty(), SaFlags::empty());
-            let _ = sigaction(Signal::SIGTERM, &action);
-            let _ = sigaction(Signal::SIGINT, &action);
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            let _received = term.try_recv();
+        }
+        if let Ok(mut interrupt) = signal(SignalKind::interrupt()) {
+            let _received = interrupt.try_recv();
         }
     }
 
@@ -145,13 +153,19 @@ pub fn run_group_guard(leader_pid: u32, env: &BTreeMap<String, String>) {
                     return;
                 }
                 if command == "SIGKILL" || command == "SIGTERM" {
-                    let _ = signal_own_supervisor_group(leader_pid, command, env);
+                    if let Err(error) = signal_own_supervisor_group(leader_pid, command, env) {
+                        maho_ext_api::diagnostic(&format!(
+                            "group guard signal {command} failed: {error}"
+                        ));
+                    }
                 }
             }
             Err(_) => break,
         }
     }
-    let _ = signal_own_supervisor_group(leader_pid, "SIGKILL", env);
+    if let Err(error) = signal_own_supervisor_group(leader_pid, "SIGKILL", env) {
+        maho_ext_api::diagnostic(&format!("group guard containment failed: {error}"));
+    }
 }
 
 /// Polls the process table until every other member of this group is the bootstrap's own child

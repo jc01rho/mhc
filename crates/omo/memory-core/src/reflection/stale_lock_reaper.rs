@@ -21,7 +21,6 @@ use crate::locks::domains::{reflection_scheduler_lock_path, run_finalization_loc
 use crate::locks::lock_record::{CreateLockRecordOptions, create_lock_record};
 use crate::locks::process_identity::ProcessLiveness;
 use crate::receipts::receipts::{MemoryReceiptInput, append_memory_receipt_once};
-use crate::support::host::hostname as read_hostname;
 use crate::support::time::{format_rfc3339_millis, now_millis, parse_rfc3339};
 
 use super::abandoned::{AbandonedLauncher, AbandonedReason, AbandonedRecord, write_abandoned};
@@ -171,10 +170,6 @@ impl<'a> StaleLockProbe<'a> {
     fn now(&self) -> f64 {
         self.now
             .map_or_else(|| now_millis() as f64, |clock| clock())
-    }
-
-    fn hostname(&self) -> String {
-        self.base.hostname.map_or_else(read_hostname, |host| host())
     }
 
     fn recorded_seams(&self) -> RecordedProcessSeams<'a> {
