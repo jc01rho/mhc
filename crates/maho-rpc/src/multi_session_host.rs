@@ -635,7 +635,7 @@ impl HostCore {
         }
         let decision = close_idle_drain_admission(
             instance_id,
-            &crate::protocol_identity::host_instance_id().to_owned(),
+            crate::protocol_identity::host_instance_id(),
             evidence,
         );
         if decision == crate::host_conditional_drain::ConditionalDrainDecision::Drained {

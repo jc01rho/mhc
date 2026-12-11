@@ -31,7 +31,8 @@ impl ConditionalDrainRefusal {
             Self::HostAttached => "host_attached",
         }
     }
-    pub fn from_str(reason: &str) -> Option<Self> {
+    /// The refusal a wire `reason` names, if it names one of the four this command answers with.
+    pub fn from_reason(reason: &str) -> Option<Self> {
         match reason {
             "unknown_owner" => Some(Self::UnknownOwner),
             "drain_unsupported" => Some(Self::DrainUnsupported),
@@ -122,7 +123,7 @@ pub fn conditional_drain_decision(data: &Value) -> Option<ConditionalDrainRefusa
         _ => data
             .get("reason")
             .and_then(Value::as_str)
-            .and_then(ConditionalDrainRefusal::from_str),
+            .and_then(ConditionalDrainRefusal::from_reason),
     }
 }
 
@@ -203,7 +204,7 @@ mod tests {
             assert_eq!(
                 close_idle_drain_admission("h", "h", changed),
                 ConditionalDrainDecision::Refused(
-                    ConditionalDrainRefusal::from_str(reason).expect("reason")
+                    ConditionalDrainRefusal::from_reason(reason).expect("reason")
                 )
             );
         }
