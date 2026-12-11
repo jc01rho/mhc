@@ -16,6 +16,11 @@ pub struct MemoryReflectionLiveWiring {
     pub rpc: Arc<Mutex<MemoryRpcBridge>>,
     pub footer: MemoryFooterStatusLive,
     session: Option<String>,
+    /// The bind-delivered live session (upstream `liveSession.current`): set only by `bind`,
+    /// cleared only by `retire` on the last outstanding bind. `shutdown()` early-returns while
+    /// this is set; `session` (the attach target) must not gate footer disposal, or a plain
+    /// attach+bind+shutdown would never dispose (#7114 port regression).
+    live_session: bool,
     /// Print mode can rebind the same id before the previous bind's shutdown arrives; the
     /// outstanding-bind count keeps a successor's live session from being retired early
     /// (upstream `outstandingBinds`, #7114).
@@ -164,6 +169,7 @@ impl MemoryReflectionLiveWiring {
         let mut ui = ui;
         let mut drained = false;
         let mut live = live;
+        self.live_session = true;
         let denied = context.memory_write_denied;
         if let Some(live) = live.as_mut() {
             live.refresh_initial_status(&context);
@@ -394,12 +400,15 @@ impl MemoryReflectionLiveWiring {
             return false;
         }
         self.session = None;
+        self.live_session = false;
         true
     }
     pub fn shutdown(&mut self, identity: Option<&str>) {
-        // A live successor session owns the footer and rpc bridge now; a stale shutdown must
-        // not tear them down (upstream `shutdown` early return, #7114).
-        if self.session.is_some() {
+        // Upstream `shutdown` early-returns only while a bind-delivered live session exists
+        // (`liveSession.current !== undefined`): a successor that already bound owns the footer
+        // and rpc bridge. A merely attached session does not block disposal, so the contract
+        // "shutdown disposes the footer; re-attach re-animates" holds for attach+bind runs.
+        if self.live_session {
             return;
         }
         if let Some(identity) = identity {
@@ -436,11 +445,26 @@ mod tests {
     fn retire_only_clears_the_live_session_never_a_successor() {
         let mut wiring = MemoryReflectionLiveWiring::default();
         wiring.attach("retiring");
+        wiring.live_session = true; // retiring session bound a live session
         wiring.attach("next");
+        wiring.live_session = true; // successor bound its own live session
         assert!(!wiring.retire("retiring"));
         assert_eq!(wiring.session(), Some("next"));
+        assert!(wiring.live_session, "successor live session untouched");
         // The stale shutdown leaves the successor's footer and rpc bridge alone.
         wiring.shutdown(None);
+        assert!(!wiring.footer.is_disposed());
+    }
+    /// Contract: shutdown disposes the footer and a re-attach re-animates it, even for a plain
+    /// attach+bind run with no retire in between (upstream `shutdown`/`attach`).
+    #[test]
+    fn shutdown_disposes_footer_without_retire() {
+        let mut wiring = MemoryReflectionLiveWiring::default();
+        wiring.attach("one");
+        wiring.live_session = true; // bind delivered a live session
+        wiring.shutdown(Some("agent"));
+        assert!(wiring.footer.is_disposed());
+        wiring.attach("two");
         assert!(!wiring.footer.is_disposed());
     }
     #[derive(Default)]
