@@ -144,6 +144,7 @@ pub mod host_session_wait;
 pub mod host_spawn_environment;
 pub mod host_stale_engine;
 pub mod host_stalled_evidence;
+pub mod host_startup_timeline;
 pub mod host_status;
 pub mod host_status_all;
 pub mod host_status_rows;

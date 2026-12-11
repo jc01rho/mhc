@@ -190,7 +190,19 @@ pub async fn ensure_outcome(
     agent_dir: &std::path::Path,
     request: EnsureRequest,
 ) -> std::io::Result<HostOutcome> {
-    let before = crate::host_probe::probe_protocol_info(socket, 10000).await;
+    // Where the ensure's time went (senpi#7818): its own steps, each one of a second or more named on stderr the
+    // moment it finishes (senpi#7898), and the phases of a generation it started.
+    let origin = std::time::Instant::now();
+    let mut timer = crate::host_startup_timeline::StepTimer::new(
+        move || origin.elapsed().as_secs_f64() * 1000.0,
+        |line: &str| crate::host_supervisor_log::write_stderr_line(line),
+    );
+    let before = timer
+        .step(
+            "probe_before",
+            crate::host_probe::probe_protocol_info(socket, 10000),
+        )
+        .await;
     if request.policy == crate::host_decision::HostDecisionPolicy::Fallback
         && let crate::host_decision::HostDecision::Fallback { reason, .. } =
             crate::host_decision::decide_host_action(
@@ -212,19 +224,27 @@ pub async fn ensure_outcome(
             ]),
         ));
     }
-    let prepared =
-        crate::host_ensure::prepare_ensure_host(socket, agent_dir, request.client, request.policy)
+    let EnsureRequest {
+        client,
+        policy,
+        launch,
+        start,
+        handoff,
+        env_keys,
+    } = request;
+    let ensured = timer
+        .step("ensure", async {
+            let prepared =
+                crate::host_ensure::prepare_ensure_host(socket, agent_dir, client, policy)
+                    .await
+                    .map_err(std::io::Error::other)?;
+            crate::host_ensure::ensure_prepared_host(
+                prepared, socket, agent_dir, &launch, start, handoff,
+            )
             .await
-            .map_err(std::io::Error::other)?;
-    let ensured = crate::host_ensure::ensure_prepared_host(
-        prepared,
-        socket,
-        agent_dir,
-        &request.launch,
-        request.start,
-        request.handoff,
-    )
-    .await?;
+        })
+        .await?;
+    let mut startup = Vec::new();
     let (pid, reused) = match ensured {
         crate::host_ensure::EnsuredHost::Refused(reason) => {
             return Ok(refusal(
@@ -251,6 +271,13 @@ pub async fn ensure_outcome(
         }
         crate::host_ensure::EnsuredHost::Reused { pid } => (pid, true),
         crate::host_ensure::EnsuredHost::Started(host) => {
+            // This start's one phase completed when its socket answered, just before the ensure returned.
+            for mark in &host.startup {
+                crate::host_supervisor_log::write_stderr_line(
+                    &crate::host_startup_timeline::startup_mark_line(mark),
+                );
+            }
+            startup = host.startup;
             (host.child.id().unwrap_or_default(), false)
         }
         crate::host_ensure::EnsuredHost::HandedOff(host) => {
@@ -261,15 +288,29 @@ pub async fn ensure_outcome(
     crate::host_gc_pass::schedule_opportunistic_host_gc(
         crate::host_gc_pass::OpportunisticGcOptions::new(agent_dir, socket),
     );
-    let host = crate::host_probe::probe_protocol_info(socket, 10000).await;
+    let host = timer
+        .step(
+            "probe_after",
+            crate::host_probe::probe_protocol_info(socket, 10000),
+        )
+        .await;
+    // Only a spawn grants an environment; a reuse inherited whatever the client that started it did.
     if !reused {
-        let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
-        crate::host_daemon_env::write_daemon_env_keys(&paths, &request.env_keys)
-            .map_err(|error| error.source)?;
+        timer
+            .step("env_scope", async {
+                let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
+                crate::host_daemon_env::write_daemon_env_keys(&paths, &env_keys)
+                    .map_err(|error| error.source)
+            })
+            .await?;
     }
     let mut payload = identity_payload(socket, pid, host.as_ref());
     payload["action"] = ensure_action(reused, before.as_ref(), host.as_ref()).into();
     payload["reused"] = reused.into();
+    payload["startup"] = serde_json::json!({
+        "steps_ms": timer.steps_ms(),
+        "phases": crate::host_startup_timeline::startup_phase_spans(&startup),
+    });
     Ok(HostOutcome {
         exit_code: HOST_EXIT_OK,
         payload,

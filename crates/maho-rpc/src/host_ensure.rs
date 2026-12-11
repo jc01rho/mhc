@@ -15,6 +15,8 @@ pub struct StartedHost {
     pub child: tokio::process::Child,
     pub protocol: crate::host_protocol_info::HostProtocolInfo,
     pub instance_id: String,
+    /// The start's completed phases, in ms after the spawn (senpi#7818).
+    pub startup: Vec<crate::host_startup_timeline::StartupMark>,
 }
 pub struct HostStartOptions {
     pub env: HashMap<String, String>,
@@ -382,6 +384,7 @@ pub fn start_host(
             configure(&mut command);
             (command.spawn()?, None::<tokio::task::JoinHandle<()>>)
         };
+        let spawned_at = tokio::time::Instant::now();
         let pid = child
             .id()
             .ok_or_else(|| std::io::Error::other("RPC socket host has no process identity"))?;
@@ -439,6 +442,10 @@ pub fn start_host(
                     child,
                     protocol,
                     instance_id: settings.instance_id,
+                    startup: vec![crate::host_startup_timeline::StartupMark {
+                        phase: crate::host_startup_timeline::PUBLIC_VERIFIED,
+                        at_ms: spawned_at.elapsed().as_secs_f64() * 1000.0,
+                    }],
                 })
             }
             Err(error) => {
