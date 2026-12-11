@@ -5515,9 +5515,26 @@ impl InteractiveMode {
         self.session
             .set_control_endpoint_host((self.control_endpoint_host_provider())());
         let session = self.session.clone();
+        let abort_session = self.session.weak_accessor();
+        let abort_ui = self.extension_ui.clone();
         let bindings = maho_core::agent_session::ExtensionBindings {
             ui_context: Some(self.extension_ui.clone()),
             mode: Some(maho_ext_api::ExtensionMode::Tui),
+            // senpi#5239/#7861: the TUI extension abort handler routes through
+            // abort_keep_queued so queued input is delivered, never drafted. The handler
+            // is sync (Arc<dyn Fn()>); the async abort runs on the mode's runtime.
+            abort_handler: Some(Arc::new(move || {
+                let Some(session) = abort_session() else {
+                    return;
+                };
+                let ui = abort_ui.clone();
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        session.abort_keep_queued().await;
+                        let _ = &ui;
+                    });
+                }
+            })),
             ..Default::default()
         };
         async move { session.bind_extensions(bindings).await }
