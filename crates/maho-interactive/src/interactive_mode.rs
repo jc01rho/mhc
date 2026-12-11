@@ -7561,6 +7561,22 @@ impl InteractiveMode {
         }
     }
 
+    async fn session_holder_pids(
+        path: &str,
+    ) -> Vec<maho_core::session_holder_records::SessionHolder> {
+        let native =
+            maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+                chrono::Utc::now().timestamp_millis().max(0) as u64
+            }));
+        let Ok(native) = native else {
+            return Vec::new();
+        };
+        let probes = maho_rpc::session_held::HostGenerationProbes::from_process_env(&native);
+        maho_core::foreign_session_holders::foreign_session_holders(Some(path), None, &probes)
+            .await
+            .unwrap_or_default()
+    }
+
     fn park_session_switch(
         &mut self,
         path: String,
