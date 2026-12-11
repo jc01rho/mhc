@@ -19,6 +19,18 @@ fn drain_wait_accepts_numeric_forms_and_rejects_nonpositive_or_unsafe_values() {
     }
 }
 
+// senpi#7814: `host stop --immediate` is an owner's hard stop; it is refused with --drain and on other commands.
+#[test]
+fn stop_immediate_is_a_hard_stop_flag_only() {
+    let immediate = ["stop", "--immediate"].map(str::to_owned);
+    assert!(parse_host_args(&immediate).unwrap().immediate);
+    assert!(!parse_host_args(&["stop".to_owned()]).unwrap().immediate);
+    let drained = ["stop", "--drain", "--immediate"].map(str::to_owned);
+    assert!(parse_host_args(&drained).is_err());
+    let ensure = ["ensure", "--immediate"].map(str::to_owned);
+    assert!(parse_host_args(&ensure).is_err());
+}
+
 #[test]
 fn host_stop_cli_accepts_exponent_wait_and_rejects_zero() {
     let temp = tempfile::tempdir().unwrap();
