@@ -27,6 +27,7 @@ use crate::terminal_colors::{
 use crate::utils::{
     extract_segments, normalize_terminal_output, slice_by_column, slice_with_width, visible_width,
 };
+use crate::viewport_shift::{inserted_above_viewport, moved_above_viewport};
 
 const MAX_RENDER_WRITE_CHARS: usize = 1024 * 1024;
 const VIEWPORT_RENDER_OVERSCAN: usize = 16;
@@ -3665,6 +3666,7 @@ impl TuiBase {
             prev_viewport_top,
             height,
             line_count_delta,
+            first_changed,
         );
         if let Some(plan) = insert_scroll_plan {
             self.render_viewport_insert_scroll(
@@ -3753,6 +3755,7 @@ impl TuiBase {
                             height,
                             prev_viewport_top,
                             hardware_cursor_row,
+                            first_changed,
                         )
                     {
                         // Held: rows above the old viewport stay stale until the catch-up replay.
@@ -3808,6 +3811,7 @@ impl TuiBase {
                             height,
                             prev_viewport_top,
                             hardware_cursor_row,
+                            first_changed,
                         )
                     {
                         // Held: rows above the old viewport stay stale until the catch-up replay.
@@ -3837,6 +3841,34 @@ impl TuiBase {
                     hardware_cursor_row,
                 );
                 return;
+            }
+
+            // Held: a visible-row diff would overwrite rows that moved up across the viewport top
+            // (senpi#3669).
+            {
+                let state = self.state.borrow();
+                if state.hold_scrollback_replay
+                    && !preserve_mux_scrollback
+                    && moved_above_viewport(
+                        &state.previous_lines,
+                        &new_lines,
+                        prev_viewport_top,
+                        height,
+                    ) > 0
+                    && self.render_held_repaint(
+                        terminal,
+                        new_lines,
+                        raw_lines,
+                        cursor_pos,
+                        width,
+                        height,
+                        prev_viewport_top,
+                        hardware_cursor_row,
+                        first_changed,
+                    )
+                {
+                    return;
+                }
             }
 
             first_changed = viewport_top + first_visible_changed;
@@ -3921,6 +3953,7 @@ impl TuiBase {
         prev_viewport_top: usize,
         height: usize,
         line_count_delta: i64,
+        first_changed: usize,
     ) -> Option<ViewportInsertScrollPlan> {
         if line_count_delta <= 0
             || line_count_delta >= height as i64
@@ -3944,6 +3977,26 @@ impl TuiBase {
             || next_visible.iter().any(|l| is_image_line(l))
         {
             return None;
+        }
+
+        let scrolled_out = viewport_top - prev_viewport_top;
+        for (row, previous) in previous_visible.iter().take(scrolled_out).enumerate() {
+            if Some(previous) != new_lines.get(prev_viewport_top + row) {
+                return None;
+            }
+        }
+        {
+            let state = self.state.borrow();
+            if crate::viewport_shift::shifted_block_check(
+                &state.previous_lines,
+                new_lines,
+                prev_viewport_top,
+                first_changed,
+                scrolled_out,
+            )(scrolled_out)
+            {
+                return None;
+            }
         }
 
         let mut stable_suffix_rows = 0usize;
@@ -4087,10 +4140,14 @@ impl TuiBase {
     }
 
     /// senpi `renderHeldRepaint` (#2836): rows above the old viewport stay as the terminal shows
-    /// them (possibly stale), and the frame is rewritten from the old viewport top down. Rows the
-    /// document grew by scroll naturally into scrollback in their current form, so nothing is lost
-    /// there and nothing is cleared, and a reader who scrolled up keeps their place. Returns
-    /// `false` when an image row is involved, so the caller replays as before.
+    /// them (possibly stale), and the frame is rewritten from the old viewport top down, or from
+    /// where the old viewport's rows moved to when rows were inserted above it (senpi#3649), so
+    /// rows already in the scrollback are not written into it again. When the old viewport's rows
+    /// may have moved up across its top (senpi#3669), the rewrite starts that many rows higher,
+    /// so no row that was on screen is overwritten without reaching the scrollback. Rows the
+    /// document grew by scroll naturally into scrollback in their current form, so nothing is
+    /// lost there and nothing is cleared, and a reader who scrolled up keeps their place.
+    /// Returns `false` when an image row is involved, so the caller replays as before.
     #[allow(clippy::too_many_arguments)]
     fn render_held_repaint(
         &mut self,
@@ -4102,8 +4159,28 @@ impl TuiBase {
         height: usize,
         prev_viewport_top: usize,
         hardware_cursor_row: usize,
+        first_changed: usize,
     ) -> bool {
-        let start = prev_viewport_top.min(new_lines.len().saturating_sub(height));
+        let (shift, moved_up) = {
+            let state = self.state.borrow();
+            let shift = inserted_above_viewport(
+                &state.previous_lines,
+                &new_lines,
+                prev_viewport_top,
+                height,
+                (new_lines.len() as isize - state.previous_lines.len() as isize),
+                first_changed,
+            );
+            let moved_up = if shift > 0 {
+                0
+            } else {
+                moved_above_viewport(&state.previous_lines, &new_lines, prev_viewport_top, height)
+            };
+            (shift, moved_up)
+        };
+        let start = (prev_viewport_top + shift)
+            .saturating_sub(moved_up)
+            .min(new_lines.len().saturating_sub(height));
         let row_count = height.max(new_lines.len().saturating_sub(start));
         let rows: Vec<String> = (0..row_count)
             .map(|index| new_lines.get(start + index).cloned().unwrap_or_default())
