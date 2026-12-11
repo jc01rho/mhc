@@ -84,6 +84,12 @@ fn main() {
         std::process::exit(1);
     }
 }
+#[cfg(feature = "omo")]
+const SENPI_INSTALL_USAGE: &str = "Usage: mhc senpi-install <install|uninstall>
+  install    register the Senpi companion plugin
+  uninstall  remove it again
+";
+
 fn output(text: &str) -> Result<(), String> {
     use std::io::Write;
     match std::io::stdout().lock().write_all(text.as_bytes()) {
@@ -131,9 +137,11 @@ fn root_metadata_output(argv: &[String], grok: bool) -> Result<Option<String>, S
             )
         )));
     }
-    if argv
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    // A command listed in help answers its own `--help`; only the root and chat argv get the top-level help.
+    if maho_cli::cli::command_words::leading_command_phrase(argv).is_none()
+        && argv
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         let agent = std::path::PathBuf::from(maho_core::config::get_agent_dir());
@@ -348,6 +356,9 @@ fn run() -> Result<(), String> {
     }
     #[cfg(feature = "omo")]
     if argv.first().is_some_and(|arg| arg == "senpi-install") {
+        if argv[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
+            return output(SENPI_INSTALL_USAGE);
+        }
         let action = argv
             .get(1)
             .map(String::as_str)
@@ -1260,6 +1271,23 @@ fn run_rpc_session_worker_entry() -> Result<(), String> {
 #[cfg(test)]
 mod metadata_tests {
     use super::root_metadata_output;
+
+    #[test]
+    fn command_help_belongs_to_the_command_handler() {
+        // Given help requests for listed commands, including one whose handler comes later in main.
+        for argv in [
+            vec!["doctor", "--help"],
+            vec!["host", "-h"],
+            vec!["models", "discover", "--help"],
+            vec!["schedule", "--help"],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(str::to_owned).collect();
+            // When considering the root metadata fast path.
+            let text = root_metadata_output(&argv, false).expect("metadata response");
+            // Then the top-level help does not answer them.
+            assert!(text.is_none(), "{argv:?}");
+        }
+    }
 
     #[test]
     fn version_when_unrelated_startup_flags_are_present() {
