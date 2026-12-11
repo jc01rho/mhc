@@ -542,6 +542,8 @@ fn with_path_lock(
     if next.is_none() {
         return Ok(());
     }
+    crate::config::assert_settings_write_allowed_in_tests(path, &crate::config::current_env())
+        .map_err(|error| error.to_string())?;
     if !Path::new(&directory).exists() {
         std::fs::create_dir_all(&directory)
             .map_err(|error| format!("Failed to write settings {path}: {error}"))?;
