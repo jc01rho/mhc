@@ -246,7 +246,9 @@ impl MemoryIdentityRuntime {
                     Some(_) => {
                         // A third caller opened this flight while the retry was waking up; the
                         // retry waits for it below and then drives its own flight.
-                        let displaced = slot.take().expect("flight present");
+                        let Some(displaced) = slot.take() else {
+                            unreachable!("flight present was just observed under the lock")
+                        };
                         Joined::Join(displaced.done, displaced.signal)
                     }
                     None => {

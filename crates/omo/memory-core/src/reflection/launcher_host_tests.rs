@@ -89,11 +89,13 @@ fn hash_never_carries_the_raw_hardware_id() {
 
 #[test]
 fn reader_retries_until_it_finds_an_id_then_memoizes() {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let reads = AtomicUsize::new(0);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_for_closure = reads.clone();
     let answers: Vec<Option<String>> = vec![None, Some(HARDWARE_ID.to_string())];
     let read = create_launcher_machine_id_reader(move || {
-        let index = reads.fetch_add(1, Ordering::SeqCst);
+        let index = reads_for_closure.fetch_add(1, Ordering::SeqCst);
         answers.get(index).cloned().flatten()
     });
     assert_eq!(read(), None);

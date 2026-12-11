@@ -57,8 +57,11 @@ where
     }
 }
 
-static PROCESS_READER: Mutex<Option<Box<dyn Fn() -> Option<String> + Send + Sync>>> =
-    Mutex::new(None);
+/// The process-wide machine-id reader: memoized after the first successful lookup
+/// (clippy::type_complexity wants the nested trait object factored out).
+type MachineIdReader = Box<dyn Fn() -> Option<String> + Send + Sync>;
+
+static PROCESS_READER: Mutex<Option<MachineIdReader>> = Mutex::new(None);
 
 /// This machine's launcher machine hash, memoized after the first successful lookup.
 pub fn current_launcher_machine_id() -> Option<String> {
