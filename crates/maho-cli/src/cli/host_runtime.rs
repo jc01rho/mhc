@@ -1395,6 +1395,29 @@ pub fn host_runtime_factory_with_mcp_registry(
             Box::pin(async move {
                 let mut profile = profile;
                 let mut session_manager = open_profile_session_manager(&config, &profile)?;
+                // senpi main.ts `createServices`: the open's `permissionPreset` decides Full-access trust.
+                let resolved = resolve_launch_project_trust(
+                    &config,
+                    &profile.runtime.cwd,
+                    to_project_trust_mode(config.app_mode),
+                    false,
+                    Box::new(|_, _| None),
+                    Some(&profile.runtime),
+                )
+                .await;
+                for warning in &resolved.warnings {
+                    maho_core::output_guard::maho_write_stderr(&format!("Warning: {warning}\n"));
+                }
+                let settings = resolved.settings_manager(&profile.runtime.cwd, &config.agent_dir);
+                // senpi#7570 `personaToolsUnsupported`: settings `defaultTools` restrict the built-ins at registration,
+                // which the persona's narrowing does not see, so an allowlist there is refused instead of widened.
+                if maho_rpc::session_persona::persona_tools_unsupported(
+                    profile.persona.as_ref(),
+                    None,
+                    settings.get_value("defaultTools").is_some(),
+                ) {
+                    return Err("persona_tools_unsupported: this host restricts its built-in tools by default (settings defaultTools), so open_session.persona.tools cannot be applied without risking a wider tool set".to_owned());
+                }
                 // senpi#7979 `durableSessionPersona`: the persona the session file records, else the opener's,
                 // recorded now; an open naming none of a persona session's file still runs under it.
                 profile.persona = maho_rpc::session_persona::durable_session_persona(
@@ -1430,29 +1453,6 @@ pub fn host_runtime_factory_with_mcp_registry(
                     &config.models,
                     &scope_models,
                 );
-                // senpi main.ts `createServices`: the open's `permissionPreset` decides Full-access trust.
-                let resolved = resolve_launch_project_trust(
-                    &config,
-                    &profile.runtime.cwd,
-                    to_project_trust_mode(config.app_mode),
-                    false,
-                    Box::new(|_, _| None),
-                    Some(&profile.runtime),
-                )
-                .await;
-                for warning in &resolved.warnings {
-                    maho_core::output_guard::maho_write_stderr(&format!("Warning: {warning}\n"));
-                }
-                let settings = resolved.settings_manager(&profile.runtime.cwd, &config.agent_dir);
-                // senpi#7570 `personaToolsUnsupported`: settings `defaultTools` restrict the built-ins at registration,
-                // which the persona's narrowing does not see, so an allowlist there is refused instead of widened.
-                if maho_rpc::session_persona::persona_tools_unsupported(
-                    profile.persona.as_ref(),
-                    None,
-                    settings.get_value("defaultTools").is_some(),
-                ) {
-                    return Err("persona_tools_unsupported: this host restricts its built-in tools by default (settings defaultTools), so open_session.persona.tools cannot be applied without risking a wider tool set".to_owned());
-                }
                 // The session's own tool policy narrows the host's (senpi `withSessionPersona`).
                 let persona_tools = maho_rpc::session_persona::with_session_persona(
                     maho_rpc::session_persona::PersonaToolFlags::default(),

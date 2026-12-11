@@ -3990,6 +3990,16 @@ impl HostCore {
                 |handle| self.worker_routes(workers, handle),
             )
             .await;
+        // Review MEDIUM 2: a worker session opened without a persona still runs under the one its file records
+        // (restored inside the worker), so the host entry adopts it for its own refusals and park records.
+        if let Ok(handle) = &opened {
+            match handle {
+                crate::worker_session_registry::WorkerOpen::Created(handle)
+                | crate::worker_session_registry::WorkerOpen::Attached(handle) => {
+                    workers.adopt_recorded_persona(handle, &requested)
+                }
+            }
+        }
         let (handle, attached) = match opened {
             Err(error) => return Err(OpenRefusal::from_registry(&error)),
             Ok(crate::worker_session_registry::WorkerOpen::Created(handle)) => (handle, false),
@@ -8585,7 +8595,52 @@ mod tests {
         (core, client_read, directory)
     }
 
-    // senpi#7580: a session opened with no tools (`persona.tools: []`) has its RPC `bash` refused with `tools_disabled`;
+    // Review MEDIUM 2: a worker-runtime open that names no persona adopts the persona its session file records onto
+    // the host entry, so the host-side `tools_disabled` bash refusal sees it.
+    #[tokio::test]
+    async fn a_worker_open_adopts_the_persona_its_file_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tools-none.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session","version":3,"id":"0199f0d4-nope-7000-8000-000000000099","cwd":directory.path()}),
+                serde_json::json!({"type":"custom","id":"e1","customType":crate::session_persona::SESSION_PERSONA_ENTRY_TYPE,"data":{"persona":{"tools":[]},"cwd":directory.path()}}),
+            ),
+        )
+        .unwrap();
+        let spawn: crate::session_worker_client::SpawnSessionWorker = std::sync::Arc::new(|| {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "no worker"))
+        });
+        let registry = crate::worker_session_registry::WorkerSessionRegistry::new(
+            serde_json::json!({}),
+            spawn,
+            1_000,
+        );
+        let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+        profile.runtime.cwd = directory.path().to_string_lossy().into_owned();
+        profile.session_path = Some(path.to_string_lossy().into_owned());
+        registry.adopt_recorded_persona("rpc-worker-1", &profile);
+        registry.insert_worker_entry_for_test("rpc-worker-1", &profile, false);
+        let before = registry
+            .with_entry("rpc-worker-1", |entry| {
+                crate::session_persona::session_tools_disabled(entry.profile.persona.as_ref())
+            })
+            .unwrap_or(false);
+        assert!(!before);
+        registry.adopt_recorded_persona("rpc-worker-1", &profile);
+        assert!(
+            registry
+                .with_entry("rpc-worker-1", |entry| {
+                    crate::session_persona::session_tools_disabled(entry.profile.persona.as_ref())
+                })
+                .unwrap_or(false),
+            "the host entry now refuses this session's bash"
+        );
+    }
+
+    // senpi#7580: a session opened with no tools (`persona.tools: []`) has its RPC `bash` refused with `tools_disabled`;`persona.tools: []`) has its RPC `bash` refused with `tools_disabled`;
     // a session with tools is not (control).
     #[tokio::test]
     async fn a_no_tools_session_bash_is_refused_with_tools_disabled() {
@@ -8680,6 +8735,36 @@ mod tests {
                 .starts_with(crate::rpc_types::RPC_ERROR_INVALID_LAUNCH_PROFILE)
         );
     }
+    // Review LOW 6: a claim naming a persona never takes a speculative park; a claim without one does.
+    #[tokio::test]
+    async fn a_claim_naming_a_persona_misses_a_parked_session() {
+        let (core, _client, directory) = test_core();
+        let cwd = directory.path().to_string_lossy().into_owned();
+        let parked = core
+            .park_speculative_session(Some(&cwd), None, None)
+            .await
+            .expect("a parked session");
+        assert_eq!(parked, crate::host_park_ledger::ParkOutcome::Parked);
+        let claim = |persona: Option<serde_json::Value>| {
+            let body = serde_json::json!({"id":"claim","type":"claim_session","cwd":cwd,"persona":persona});
+            body
+        };
+        let with_persona: crate::rpc_types::RpcCommand =
+            serde_json::from_value(claim(Some(serde_json::json!({"excludeTools":["write"]}))))
+                .unwrap();
+        let refused = core
+            .claim_speculative_session(None, &with_persona, &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(refused["claimed"], false);
+        let without: crate::rpc_types::RpcCommand = serde_json::from_value(claim(None)).unwrap();
+        let claimed = core
+            .claim_speculative_session(None, &without, &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(claimed["sessionId"].is_string());
+    }
+
     #[tokio::test]
     async fn session_listing_identifies_the_serving_host_generation() {
         use tokio::io::AsyncBufReadExt;
