@@ -351,7 +351,7 @@ fn keep_alive_is_supported() {
 fn default_timeouts_are_normalized() {
     let config = normalize_server(ServerConfigWire::default());
     assert_eq!(config.idle_timeout_min, Some(10.0));
-    assert_eq!(config.request_timeout_ms, Some(30000.0));
+    assert_eq!(config.request_timeout_ms, Some(60000.0));
     assert_eq!(config.startup_timeout_ms, Some(250.0));
 }
 #[test]

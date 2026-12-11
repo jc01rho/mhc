@@ -84,6 +84,8 @@ pub mod reconnect;
 pub mod register;
 #[path = "registration.rs"]
 pub mod registration;
+#[path = "request_timeout_progress.rs"]
+pub mod request_timeout_progress;
 #[path = "resources.rs"]
 pub mod resources;
 #[path = "schema_compat.rs"]

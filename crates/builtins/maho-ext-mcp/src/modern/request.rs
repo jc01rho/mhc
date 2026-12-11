@@ -636,10 +636,15 @@ pub async fn mcp_request_with_clock(
                 outgoing.insert(MODERN_PRIVACY_KEY.into(), Value::Bool(true));
             }
             operation.check()?;
-            let attempt_timeout = Duration::from_secs_f64((timeout_ms.min(remaining).max(0.0)) / 1000.0);
+            // With `reset_timeout_on_progress` the attempt runs to the operation deadline and its progress watch
+            // enforces the per-attempt timeout, restarting it on each report.
+            let idle = (options.reset_timeout_on_progress && operation.on_progress.is_some())
+                .then(|| Duration::from_secs_f64(timeout_ms.max(0.0) / 1000.0));
+            let attempt_ms = if idle.is_some() { remaining } else { timeout_ms.min(remaining) };
+            let attempt_timeout = Duration::from_secs_f64(attempt_ms.max(0.0) / 1000.0);
             let request = client.request_guarded(method, Value::Object(outgoing), attempt_timeout, Some(&attempt.signal), Some(operation.guard(true)));
             let response = match (progress_token, operation.on_progress.as_deref()) {
-                (Some((token, updates)), Some(on_progress)) => forward_progress(request, updates, &token, &operation, on_progress).await,
+                (Some((token, updates)), Some(on_progress)) => forward_progress(request, updates, &token, &operation, on_progress, idle).await,
                 _ => request.await,
             };
             let response = match response {
@@ -652,7 +657,7 @@ pub async fn mcp_request_with_clock(
                     }
                     relisted = true;
                     drop(attempt);
-                    relist_for_header_mismatch(client, params.get("name"), &state.signal, attempt_timeout).await?;
+                    relist_for_header_mismatch(client, params.get("name"), &state.signal, Duration::from_secs_f64(timeout_ms.min(remaining).max(0.0) / 1000.0)).await?;
                     continue;
                 }
             };
@@ -829,19 +834,26 @@ pub async fn mcp_request_with_clock(
 static NEXT_PROGRESS_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Upstream attempt `onprogress`: progress for this attempt reaches the caller only while the operation is
-/// still live, finite, and stripped to `{progress, total?}`; it never extends the operation deadline.
+/// still live, finite, and stripped to `{progress, total?}`; it never extends the operation deadline. With `idle`
+/// (upstream `resetTimeoutOnProgress`) the attempt times out after `idle` without a report.
 async fn forward_progress(
     request: impl std::future::Future<Output = Result<Value, McpError>>,
     mut updates: tokio::sync::broadcast::Receiver<Value>,
     token: &Value,
     operation: &Operation,
     on_progress: &(dyn Fn(Value) + Send + Sync),
+    idle: Option<Duration>,
 ) -> Result<Value, McpError> {
     tokio::pin!(request);
     let mut open = true;
+    let silence = tokio::time::sleep(idle.unwrap_or(Duration::from_secs(86_400)));
+    tokio::pin!(silence);
     loop {
         tokio::select! {
             biased;
+            () = &mut silence, if idle.is_some() => {
+                return Err(McpError::new(McpErrorKind::Timeout, "MCP request timed out without progress"));
+            }
             update = updates.recv(), if open => match update {
                 Ok(message) => {
                     let Some(params) = message.get("params").filter(|_| {
@@ -857,6 +869,9 @@ async fn forward_progress(
                         || params.get("total").is_some_and(|total| !finite(total))
                     {
                         continue;
+                    }
+                    if let Some(idle) = idle {
+                        silence.as_mut().reset(tokio::time::Instant::now() + idle);
                     }
                     let mut progress = Map::new();
                     progress.insert("progress".into(), params["progress"].clone());
