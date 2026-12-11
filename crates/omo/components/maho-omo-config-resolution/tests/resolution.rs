@@ -104,6 +104,52 @@ fn expands_catalog_and_inherits_attributes() -> Result<(), std::io::Error> {
 }
 
 #[test]
+fn an_agent_model_without_a_provider_is_named_as_ignored() -> Result<(), std::io::Error> {
+    // given (#11763): a catalog key, bare ids, and a provider-qualified id.
+    let result = resolve(
+        json!({
+            "models": { "opus": { "model": "anthropic/claude-opus-5-5" } },
+            "agents": {
+                "plan-consultant": {
+                    "model": "claude-opus-5-5",
+                    "models": ["claude-fable-5-1", "anthropic/claude-opus-5-5"]
+                },
+                "oracle": { "model": "opus" },
+                "explore": { "model": "anthropic/claude-haiku-5-5" }
+            }
+        }),
+        None,
+    )?;
+
+    // then: only the bare ids are diagnosed, in path order, and the catalog key still expands.
+    let bare: Vec<(&str, &str)> = result
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| match diagnostic {
+            maho_omo_config_resolution::SenpiConfigDiagnostic::Model(diagnostic)
+                if diagnostic.kind == "validation" =>
+            {
+                Some((diagnostic.path.as_str(), diagnostic.message.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        bare.iter().map(|(path, _)| *path).collect::<Vec<_>>(),
+        vec![
+            "agents.plan-consultant.model",
+            "agents.plan-consultant.models.0"
+        ]
+    );
+    assert!(bare[0].1.contains("claude-opus-5-5"), "{}", bare[0].1);
+    assert_eq!(
+        result.config["agents"]["oracle"]["model"],
+        "anthropic/claude-opus-5-5"
+    );
+    Ok(())
+}
+
+#[test]
 fn malformed_config_reports_diagnostic_without_panicking() -> Result<(), std::io::Error> {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
