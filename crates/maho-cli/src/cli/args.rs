@@ -1,7 +1,7 @@
 //! Port of cli/args.ts. Unknown long flags remain available to native extensions.
 use std::collections::BTreeMap;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlagValue {
     Boolean(bool),
     String(String),
