@@ -814,6 +814,7 @@ pub struct RefreshModelsContext {
 
 impl RefreshModelsContext {
     /// Builds a refresh context around a custom publish callback (crate tests only).
+    #[cfg(test)]
     pub(crate) fn new(
         credential: Option<Credential>,
         stored: Option<ModelsStoreEntry>,
