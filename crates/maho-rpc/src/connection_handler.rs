@@ -1639,6 +1639,8 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::AccountRemove{provider,name}=>{
             let result=session.model_registry().remove_credential_account(provider,name,&session.agent_dir()).await.map(|()|None);
+            // senpi#7900: a removal refused before anything changed carries its code (`account_not_found`, `env_account`).
+            if let Some((error,code))=result.as_ref().err().and_then(|error|Some((error,maho_core::credential_accounts::account_remove_refusal_code(error)?))){return Some(coded_error(command,"account_remove",error.clone(),code));}
             ("account_remove",result)
         },
         RpcCommandBody::AccountReset{provider,name}=>{
