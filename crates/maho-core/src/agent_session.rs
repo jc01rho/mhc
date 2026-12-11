@@ -8902,15 +8902,17 @@ impl AgentSession {
             self.finish_user_abort(pending).await;
         }
         self.state().keep_queued_abort = false;
-        if had_run && self.agent.has_queued_messages() && !self.automatic_input_hold_live() {
-            if let Err(error) = self.continue_session().await {
-                let refusal = if error.contains("already processing") {
-                    maho_agent::AgentContinueError::AlreadyProcessing
-                } else {
-                    maho_agent::AgentContinueError::NoMessages
-                };
-                self.settle_refused_continuation(refusal);
-            }
+        if had_run
+            && self.agent.has_queued_messages()
+            && !self.automatic_input_hold_live()
+            && let Err(error) = self.continue_session().await
+        {
+            let refusal = if error.contains("already processing") {
+                maho_agent::AgentContinueError::AlreadyProcessing
+            } else {
+                maho_agent::AgentContinueError::NoMessages
+            };
+            self.settle_refused_continuation(refusal);
         }
     }
 
