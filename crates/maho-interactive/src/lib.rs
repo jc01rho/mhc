@@ -39,6 +39,7 @@ pub mod session_control_endpoint;
 pub mod session_control_feed;
 pub mod session_control_host;
 pub mod session_control_lifecycle;
+pub mod session_control_method_exclusions;
 pub mod session_control_registry;
 pub mod session_control_rpc_commands;
 pub mod session_control_server;

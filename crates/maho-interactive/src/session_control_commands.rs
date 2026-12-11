@@ -81,13 +81,47 @@ const TUI_CONTROL_BASE_COMMANDS: [&str; 9] = [
     "extension_ui_response",
 ];
 
+/// Every command this endpoint accepts when it has a presenter surface: the base set, the
+/// session controls, the host observe-and-drive set and the presenter frames (senpi
+/// `TUI_CONTROL_COMMANDS`). `get_protocol_info` filters the frames out without a surface.
+pub const TUI_CONTROL_COMMANDS: &[&str] = &[
+    "get_protocol_info",
+    "list_sessions",
+    "get_state",
+    "get_messages",
+    "get_entries",
+    "set_session_name",
+    "subscribe",
+    "wake",
+    "extension_ui_response",
+    "get_available_models",
+    "get_available_thinking_levels",
+    "set_model",
+    "set_thinking_level",
+    "interrupt",
+    "open_session",
+    "park_session",
+    "claim_session",
+    "get_snapshot",
+    "subscribe_sessions",
+    "unsubscribe_sessions",
+    "steer",
+    "follow_up",
+    "prompt",
+    "get_effect_status",
+    "set_client_info",
+    "attach_session",
+    "release_attachment",
+    "abort",
+    "mcp_presenter_context",
+    "mcp_form_presented",
+    "mcp_form_response",
+    "mcp_form_sync",
+    "mcp_presenter_secret_answer",
+];
+
 fn tui_control_commands() -> Vec<&'static str> {
-    TUI_CONTROL_BASE_COMMANDS
-        .iter()
-        .chain(SESSION_CONTROL_COMMANDS.iter())
-        .chain(TUI_RPC_COMMANDS.iter())
-        .copied()
-        .collect()
+    TUI_CONTROL_COMMANDS.to_vec()
 }
 
 /// `TUI_CONTROL_COMMANDS` as `get_protocol_info` advertises it (senpi#5782): the presenter
@@ -454,7 +488,21 @@ mod tests {
             TUI_CONTROL_BASE_COMMANDS.len()
                 + SESSION_CONTROL_COMMANDS.len()
                 + TUI_RPC_COMMANDS.len()
+                + crate::terminal_presenter_surface::TERMINAL_PRESENTER_COMMANDS.len()
         );
+    }
+
+    #[test]
+    fn the_exported_command_list_matches_the_served_sets() {
+        let mut expected: Vec<&str> = TUI_CONTROL_BASE_COMMANDS.to_vec();
+        expected.extend(SESSION_CONTROL_COMMANDS.iter().copied());
+        expected.extend(TUI_RPC_COMMANDS.iter().copied());
+        expected.extend(
+            crate::terminal_presenter_surface::TERMINAL_PRESENTER_COMMANDS
+                .iter()
+                .copied(),
+        );
+        assert_eq!(TUI_CONTROL_COMMANDS, expected.as_slice());
     }
 
     #[test]
