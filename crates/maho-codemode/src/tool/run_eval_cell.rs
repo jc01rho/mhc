@@ -878,7 +878,7 @@ fn register_detached_cell_job(
             let manager = manager.clone();
             let cell_id = cell_id.clone();
             Box::pin(async move {
-                let _ = super::detached_cell_manager::EvalDetachedCellManager::stop(
+                let _stopped = super::detached_cell_manager::EvalDetachedCellManager::stop(
                     &manager,
                     &cell_id,
                     "stopped by interrupt",

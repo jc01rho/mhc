@@ -8933,7 +8933,7 @@ impl AgentSession {
         let session = self.clone();
         let guard = self.work_barrier.begin();
         tokio::spawn(async move {
-            let _ = session.continue_kept_person_queue().await;
+            let _kept = session.continue_kept_person_queue().await;
             drop(guard);
             session.restore_parked_queued(parked);
         });

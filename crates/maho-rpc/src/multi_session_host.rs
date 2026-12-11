@@ -4371,10 +4371,11 @@ impl HostCore {
                     let record = serde_json::json!({
                         "type":"extension_event","name":name,"data":data, "sessionId":session_id
                     });
-                    let _ = fanout
+                    let enqueued = fanout
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .enqueue_for_attachment(session_id, connection, &record);
+                    let _enqueued = enqueued;
                 });
         }
         let Some(runtime) = runtime else {

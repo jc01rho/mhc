@@ -112,7 +112,7 @@ async fn api_key_login_logout_and_unmatched_cancel_follow_rpc_contract() {
     let handler = RpcConnectionHandler::create(
         session,
         Arc::new(move |event| {
-            let _ = event_tx.send(event);
+            let _sent = event_tx.send(event);
         }),
         Vec::new(),
     )
@@ -176,7 +176,7 @@ async fn login_cancel_closes_prompt_and_emits_one_terminal_event() {
     let handler = RpcConnectionHandler::create(
         session,
         Arc::new(move |event| {
-            let _ = event_tx.send(event);
+            let _sent = event_tx.send(event);
         }),
         Vec::new(),
     )
@@ -259,7 +259,7 @@ async fn login_start_prompt_response_emits_exact_url_and_success_events() {
     let handler = RpcConnectionHandler::create(
         session,
         Arc::new(move |event| {
-            let _ = event_tx.send(event);
+            let _sent = event_tx.send(event);
         }),
         Vec::new(),
     )
@@ -470,7 +470,7 @@ async fn login_start_supplies_this_installations_device_id() {
     let handler = RpcConnectionHandler::create(
         session.clone(),
         Arc::new(move |event| {
-            let _ = event_tx.send(event);
+            let _sent = event_tx.send(event);
         }),
         Vec::new(),
     )
@@ -595,7 +595,7 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
     let prompt = {
         let handler = &handler;
         tokio::spawn(async move {
-            let _ = handler
+            let _handled = handler
                 .handle_input_line(
                     &json!({"id":"p","type":"prompt","message":"hang","clientMessageId":"hung-input"})
                         .to_string(),
@@ -643,7 +643,7 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
     tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
         .await
         .expect("the kept run settles");
-    let _ = prompt.await;
+    let _prompt_done = prompt.await;
     let state = send(&handler, json!({"id":"state","type":"get_state"})).await;
     assert_eq!(state["data"]["paused"], true);
     let texts = seen
