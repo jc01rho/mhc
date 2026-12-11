@@ -39,6 +39,8 @@ pub enum HostRequest {
         target: HostTarget,
         drain: bool,
         force: bool,
+        /// An owner's stop: no stall wait for the host child (senpi#7811).
+        immediate: bool,
         /// The registration the operator saw and authorized; a stop refuses with `stale_generation` before probing when it no longer matches.
         expected_generation: Option<HostStopGeneration>,
         /// With `drain`: the generation to drain, by instance id (senpi#3653).
@@ -134,6 +136,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
             target,
             drain,
             force,
+            immediate,
             expected_generation,
             instance_id,
             wait_ms,
@@ -144,6 +147,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
                 StopOptions {
                     drain,
                     force,
+                    immediate,
                     expected_generation,
                     instance_id,
                     wait_ms,
@@ -247,6 +251,21 @@ pub async fn ensure_outcome(
                 serde_json::Map::from_iter([
                     ("reason".into(), reason.into()),
                     ("socket".into(), socket.into()),
+                ]),
+            ));
+        }
+        crate::host_ensure::EnsuredHost::Stopping {
+            detail,
+            retry_after_ms,
+        } => {
+            return Ok(refusal(
+                false,
+                before.as_ref(),
+                serde_json::Map::from_iter([
+                    ("reason".into(), "host_stopping".into()),
+                    ("socket".into(), socket.into()),
+                    ("detail".into(), detail.into()),
+                    ("retry_after_ms".into(), retry_after_ms.into()),
                 ]),
             ));
         }
@@ -509,6 +528,7 @@ pub async fn stop_outcome(
 pub struct StopOptions {
     pub drain: bool,
     pub force: bool,
+    pub immediate: bool,
     pub expected_generation: Option<HostStopGeneration>,
     pub instance_id: Option<String>,
     pub wait_ms: Option<u64>,
@@ -521,10 +541,27 @@ pub async fn stop_outcome_with(
     let StopOptions {
         drain,
         force,
+        immediate,
         expected_generation,
         instance_id,
         wait_ms,
     } = options;
+    // `immediate` is a hard stop, never a drain (senpi#7811): refused here too, not only in the CLI parser, so a
+    // caller that skips the parser cannot drain an owner's stop into a stall wait.
+    if immediate && drain {
+        return Ok(refusal(
+            false,
+            None,
+            serde_json::Map::from_iter([
+                ("reason".into(), "invalid_argument".into()),
+                ("socket".into(), socket.into()),
+                (
+                    "detail".into(),
+                    "immediate is for a hard stop, not drain".into(),
+                ),
+            ]),
+        ));
+    }
     if let Some(expected) = &expected_generation
         && let Some(reason) = stale_stop_generation(socket, agent_dir, expected)?
     {
@@ -549,6 +586,7 @@ pub async fn stop_outcome_with(
             instance_id,
             wait_ms,
             force,
+            immediate,
             timeout_ms: Some(HOST_PROBE_TIMEOUT_MS),
             expected_generation: if drain { None } else { expected_generation },
             ..Default::default()
@@ -824,5 +862,27 @@ mod tests {
             "upgrade_unsupported"
         );
         assert_eq!(upgrade_refusal("unknown_owner"), "unknown_owner");
+    }
+    // senpi#7811: the runner refuses immediate+drain before any probe, so the core contract holds without the CLI.
+    #[tokio::test]
+    async fn an_immediate_drain_is_refused_invalid_argument() {
+        let temp = tempfile::tempdir().unwrap();
+        let outcome = stop_outcome_with(
+            temp.path().join("absent.sock").to_str().unwrap(),
+            temp.path(),
+            StopOptions {
+                drain: true,
+                immediate: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.exit_code, HOST_EXIT_REFUSED);
+        assert_eq!(outcome.payload["reason"], "invalid_argument");
+        assert_eq!(
+            outcome.payload["detail"],
+            "immediate is for a hard stop, not drain"
+        );
     }
 }

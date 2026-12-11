@@ -207,6 +207,7 @@ pub mod rpc_session_state;
 pub mod rpc_types;
 pub mod run_hold_commands;
 pub mod runtime_build_id;
+pub mod runtime_digest_cache;
 pub mod security_presentations;
 pub mod session_acceptance_lane;
 pub mod session_attach_order;

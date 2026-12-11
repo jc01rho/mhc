@@ -111,6 +111,9 @@ pub struct HostStopIntent {
     pub reason: String,
     pub signal: String,
     pub at: String,
+    /// An owner's stop: the supervisor skips the stall wait (SIGTERM, then SIGKILL after the ordinary window;
+    /// senpi#7811).
+    pub immediate: bool,
 }
 impl HostStopIntent {
     fn to_value(&self) -> Value {
@@ -126,6 +129,9 @@ impl HostStopIntent {
         object.insert("reason".into(), self.reason.clone().into());
         object.insert("signal".into(), self.signal.clone().into());
         object.insert("at".into(), self.at.clone().into());
+        if self.immediate {
+            object.insert("immediate".into(), true.into());
+        }
         Value::Object(object)
     }
 }
@@ -155,6 +161,7 @@ fn parse_stop_intent(raw: &Map<String, Value>) -> Option<HostStopIntent> {
             .unwrap_or("SIGTERM")
             .to_owned(),
         at: raw.get("at")?.as_str()?.to_owned(),
+        immediate: raw.get("immediate") == Some(&Value::Bool(true)),
     })
 }
 fn age_of(at: Option<&Value>, now_ms: i64) -> Option<i64> {
@@ -223,6 +230,7 @@ pub fn layered_supervisor_intent(
             reason: reason.to_owned(),
             signal: "SIGTERM".into(),
             at: at.to_owned(),
+            immediate: false,
         };
     };
     let mut chain = outer
@@ -237,6 +245,7 @@ pub fn layered_supervisor_intent(
         reason: format!("{} -> {reason}", outer.reason),
         signal: "SIGTERM".into(),
         at: at.to_owned(),
+        immediate: outer.immediate,
     }
 }
 
@@ -394,6 +403,25 @@ mod tests {
         );
         assert_eq!(consume_stop_intent(&generation, now + 1_000), Some(intent));
         assert_eq!(read_stop_intent(&generation, now + 1_000, None), None);
+    }
+    // senpi#7814: an owner's immediate stop survives the record and the supervisor's layering over it.
+    #[test]
+    fn an_immediate_intent_round_trips_and_the_supervisor_layer_keeps_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let generation = generation(temp.path());
+        std::fs::create_dir_all(&generation.dir).unwrap();
+        let at = "2026-10-30T00:00:00.000Z";
+        let now = chrono::DateTime::parse_from_rfc3339(at)
+            .unwrap()
+            .timestamp_millis();
+        let mut outer = layered_supervisor_intent(None, sender(), 42, "operator_stop", at);
+        outer.immediate = true;
+        write_stop_intent(&generation, &outer, |_| panic!("write failed"));
+        let read = read_stop_intent(&generation, now + 1_000, None).unwrap();
+        assert!(read.immediate);
+        let layered = layered_supervisor_intent(Some(&read), sender(), 43, "signal:SIGTERM", at);
+        assert!(layered.immediate);
+        assert!(!layered_supervisor_intent(None, sender(), 43, "idle", at).immediate);
     }
     #[test]
     fn a_stale_stop_intent_is_removed_and_reads_as_none() {

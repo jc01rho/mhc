@@ -227,6 +227,17 @@ async fn ensure_for_open(
     .await;
     let ensured = match ensured {
         Ok(ensured) => ensured,
+        Err(error @ EnsureHostError::Stopping { .. }) => {
+            let mut entries = vec![
+                ("reason", Value::from(error.reason())),
+                ("socket", socket.as_str().into()),
+                ("detail", error.to_string().into()),
+            ];
+            if let Some(retry_after_ms) = error.retry_after_ms() {
+                entries.push(("retry_after_ms", retry_after_ms.into()));
+            }
+            return Err(refusal(false, None, body(entries)));
+        }
         Err(EnsureHostError::Refused(reason)) => {
             return Err(refusal(
                 false,

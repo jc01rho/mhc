@@ -10133,6 +10133,7 @@ impl AgentSession {
             && !maho_ai::utils::overflow::is_cursor_payload_resource_exhausted(&probe, 0)
             && !maho_ai::utils::overflow::is_cursor_zero_token_resource_exhausted(&probe)
             && !maho_ai::utils::stop_details::is_classifier_refusal(message)
+            && !maho_ai::is_tool_call_recovery_stream_failure(message)
             && !message
                 .content
                 .iter()
