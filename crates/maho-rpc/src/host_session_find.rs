@@ -191,15 +191,13 @@ async fn carrying(files: &[PathBuf], durable_session_id: &str) -> Vec<(PathBuf, 
     matches
 }
 
-/// senpi `findSessionFile`: the hosted rows first (an engine holds those), then the session files named for the id whose
-/// header carries it, or when none does every session file whose header carries it (senpi#7136). One file answers
-/// `found`; two answer `ambiguous` and name neither.
-async fn find_session_file(
+/// The session files of this host whose header carries `durable_session_id`, with the folder each header names: files
+/// named for the id are read first, every other header only when none of them carries it (senpi#7136).
+async fn files_carrying(
     agent_dir: &Path,
     durable_session_id: &str,
-    hosted: &[Value],
     limit: usize,
-) -> Result<Lookup, TooMany> {
+) -> Result<Vec<(PathBuf, String)>, TooMany> {
     let files = session_files(agent_dir, limit).await?;
     let suffix = format!("_{durable_session_id}.jsonl");
     let named: Vec<PathBuf> = files
@@ -210,10 +208,35 @@ async fn find_session_file(
         })
         .cloned()
         .collect();
-    let mut matches = carrying(&named, durable_session_id).await;
-    if matches.is_empty() {
-        matches = carrying(&files, durable_session_id).await;
+    let matches = carrying(&named, durable_session_id).await;
+    if !matches.is_empty() {
+        return Ok(matches);
     }
+    Ok(carrying(&files, durable_session_id).await)
+}
+
+/// senpi `sessionFilesCarrying` (senpi#6973): the one durable-id lookup `find_session` and the CLI's session references
+/// share, so `host session <durable id>` finds the same files, the session root included, under the same file bound.
+/// `Err` is the too-many detail.
+pub async fn session_files_carrying(
+    agent_dir: &Path,
+    durable_session_id: &str,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    files_carrying(agent_dir, durable_session_id, FIND_SESSION_FILE_LIMIT)
+        .await
+        .map_err(TooMany::detail)
+}
+
+/// senpi `findSessionFile`: the hosted rows first (an engine holds those), then the session files named for the id whose
+/// header carries it, or when none does every session file whose header carries it (senpi#7136). One file answers
+/// `found`; two answer `ambiguous` and name neither.
+async fn find_session_file(
+    agent_dir: &Path,
+    durable_session_id: &str,
+    hosted: &[Value],
+    limit: usize,
+) -> Result<Lookup, TooMany> {
+    let matches = files_carrying(agent_dir, durable_session_id, limit).await?;
     let mut by_path: BTreeMap<PathBuf, Candidate> = BTreeMap::new();
     for row in hosted {
         if row.get("durableSessionId").and_then(Value::as_str) != Some(durable_session_id) {

@@ -338,7 +338,19 @@ async fn act(
     let mut durable_session_id = None;
     if let Some(reference) = request.action.reference() {
         let rows = client.list_sessions(ListSessionsOptions::default()).await?;
-        let reopen = match resolve_session_ref(&rows, reference, &request.target.agent_dir) {
+        let reopen = match resolve_session_ref(&rows, reference, &request.target.agent_dir).await {
+            ResolvedSessionRef::TooMany(detail) => {
+                return Ok(refusal(
+                    false,
+                    None,
+                    body(vec![
+                        ("reason", "find_session_too_many".into()),
+                        ("ref", reference.into()),
+                        ("detail", detail.into()),
+                        ("socket", socket.into()),
+                    ]),
+                ));
+            }
             ResolvedSessionRef::Unknown => {
                 return Ok(refusal(
                     false,
