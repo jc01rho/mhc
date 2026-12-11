@@ -99,16 +99,11 @@ impl maho_ext_api::Extension for WebsearchExtension {
                         } else {
                             state
                         };
-                        // Upstream senpi `searchableConfig` gates only on a context that can answer the
-                        // trust fresh; with no such context it keeps the loaded config, it does not discard
-                        // it for the user's own (which is what hid the session's invalid config here).
-                        let state = searchable_config(
-                            state,
-                            &ctx.cwd,
-                            &home,
-                            Some(ctx.is_project_trusted()),
-                        )
-                        .await?;
+                        // Upstream senpi `searchableConfig`: the project's own config serves a search only
+                        // while the session's live trust read says trusted.
+                        let state =
+                            searchable_config(state, &ctx.cwd, &home, ctx.is_project_trusted())
+                                .await?;
                         let tool = crate::websearch::tool::create_web_search_tool_with_registry(
                             state,
                             ctx.model.clone(),
@@ -437,13 +432,14 @@ type ConfigProvider = std::sync::Arc<dyn Fn() -> ConfigLoadResult + Send + Sync>
 /// senpi `searchableConfig` (`8e1723e7af`, `29e148b912`): a search is a gated action. A config loaded from the
 /// project's own websearch.json runs only while a fresh trust read says trusted; otherwise the search uses the
 /// user's own config, so the project's key never reaches the project's endpoint after trust is gone. This port
-/// has no `refreshProjectTrust` surface, so `is_project_trusted()` is that live read; `None` (no context) keeps
-/// the loaded config, matching upstream's `ctx === undefined` branch in `8e1723e7af`.
+/// has no `refreshProjectTrust` surface, so `is_project_trusted()` is that live read. Like upstream's final form
+/// (`refreshProjectTrust?.() === true`), only a read that says trusted keeps the project's config: the trust is a
+/// required decision here, never assumed.
 async fn searchable_config(
     loaded: ConfigProvider,
     cwd: &std::path::Path,
     home: &std::path::Path,
-    project_trusted: Option<bool>,
+    project_trusted: bool,
 ) -> Result<ConfigProvider, maho_ext_api::ExtensionFailure> {
     let source = match loaded() {
         ConfigLoadResult::Ok { source, .. } => Some(source),
@@ -454,7 +450,7 @@ async fn searchable_config(
             .iter()
             .any(|path| path.to_string_lossy() == source.as_str())
     });
-    if !from_project || project_trusted.unwrap_or(true) {
+    if !from_project || project_trusted {
         return Ok(loaded);
     }
     let own = crate::websearch::config::load_websearch_config_for(cwd, home, false)
@@ -671,26 +667,18 @@ mod tests {
         let loaded = refresh_state(&cwd, &home, false, true).await.expect("load");
         let provider: ConfigProvider = std::sync::Arc::new(move || loaded.clone());
 
-        let kept = searchable_config(provider.clone(), &cwd, &home, Some(true))
+        let kept = searchable_config(provider.clone(), &cwd, &home, true)
             .await
             .expect("trusted");
         assert!(
             matches!(kept(), ConfigLoadResult::Ok { source, .. } if source == cwd.join(".senpi/websearch.json").to_string_lossy())
         );
 
-        let own = searchable_config(provider.clone(), &cwd, &home, Some(false))
+        let own = searchable_config(provider, &cwd, &home, false)
             .await
             .expect("untrusted");
         assert!(
             matches!(own(), ConfigLoadResult::Ok { source, .. } if source == home.join("websearch.json").to_string_lossy())
-        );
-
-        // Upstream `ctx === undefined`: with no context to read the trust from, the loaded config is kept.
-        let kept_without_context = searchable_config(provider, &cwd, &home, None)
-            .await
-            .expect("no context");
-        assert!(
-            matches!(kept_without_context(), ConfigLoadResult::Ok { source, .. } if source == cwd.join(".senpi/websearch.json").to_string_lossy())
         );
     }
     #[tokio::test]

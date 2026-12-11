@@ -5993,36 +5993,56 @@ impl InteractiveMode {
 
     /// senpi `withdrawLapsedTrust` (`e4a8434643`): a trust nobody decided (the launch cwd held nothing that asks for a
     /// decision) lapses once the folder holds content that does, so that content waits for a decision instead of
-    /// loading under the open's trust; it is never saved on the person's behalf. True when it lapsed here.
+    /// loading under the open's trust; it is never saved on the person's behalf. The trust stays implicit (senpi
+    /// `needsProjectTrustDecision`) until a decision is saved, so a reload that is vetoed, fails or is dismissed asks
+    /// again on the next one. True when the person is to be asked.
     fn withdraw_lapsed_project_trust(&mut self) -> bool {
         let cwd = self
             .session
             .with_session_manager(|manager| manager.cwd().to_owned());
-        if self.auto_trust_on_reload_cwd.as_deref() != Some(cwd.as_str())
-            || !self
-                .session
-                .with_settings_manager(|settings| settings.is_project_trusted())
-            || !maho_core::trust_manager::has_trust_requiring_project_resources_for_agent_dir(
+        if self.auto_trust_on_reload_cwd.as_deref() != Some(cwd.as_str()) {
+            return false;
+        }
+        let needs_decision =
+            maho_core::trust_manager::has_trust_requiring_project_resources_for_agent_dir(
                 &cwd,
                 None,
                 Some(self.session.agent_dir().as_str()),
-            )
-        {
-            return false;
+            );
+        let from_full_access = self
+            .session
+            .with_settings_manager(|settings| settings.is_trust_from_full_access());
+        let saved = if needs_decision && !from_full_access {
+            maho_core::trust_manager::ProjectTrustStore::new(&self.session.agent_dir()).get(&cwd)
+        } else {
+            Ok(None)
+        };
+        match project_trust_lapse(needs_decision, from_full_access, saved) {
+            ProjectTrustLapse::Unchanged => false,
+            ProjectTrustLapse::Decided(trusted) => {
+                self.auto_trust_on_reload_cwd = None;
+                // A saved "Trust" takes effect at the next start (the /trust notice says so); a saved "Do not trust"
+                // ends the implicit trust now.
+                if !trusted {
+                    self.session
+                        .with_settings_manager_mut(|settings| settings.set_project_trusted(false));
+                }
+                false
+            }
+            ProjectTrustLapse::Ask => {
+                self.session
+                    .with_settings_manager_mut(|settings| settings.set_project_trusted(false));
+                true
+            }
+            ProjectTrustLapse::Unreadable(error) => {
+                self.session
+                    .with_settings_manager_mut(|settings| settings.set_project_trusted(false));
+                self.show_warning(&format!(
+                    "Project trust withdrawn: the saved trust decision could not be read ({error}). /reload asks again."
+                ));
+                false
+            }
         }
-        self.auto_trust_on_reload_cwd = None;
-        // Trust someone decided does not lapse: a saved "Trust" for the folder, or a Full access session's trust.
-        let store = maho_core::trust_manager::ProjectTrustStore::new(&self.session.agent_dir());
-        if matches!(store.get(&cwd), Ok(Some(true)))
-            || self
-                .session
-                .with_settings_manager(|settings| settings.is_trust_from_full_access())
-        {
-            return false;
-        }
-        self.session
-            .with_settings_manager_mut(|settings| settings.set_project_trusted(false));
-        true
     }
 
     /// senpi `askForProjectTrustAfterReload`: a reload that found trust-requiring project content in a folder this
@@ -7965,12 +7985,16 @@ impl InteractiveMode {
         self.drain_events();
         self.reload_box = None;
         match reload {
-            Ok(decision) if decision.cancelled => self.show_warning(
-                decision
-                    .reason
-                    .as_deref()
-                    .unwrap_or("Reload blocked by an extension."),
-            ),
+            Ok(decision) if decision.cancelled => {
+                self.show_warning(
+                    decision
+                        .reason
+                        .as_deref()
+                        .unwrap_or("Reload blocked by an extension."),
+                );
+                // The lapse already withdrew the trust; the decision is asked for whether or not the reload ran.
+                self.ask_for_project_trust_after_reload(trust_needed_decision);
+            }
             Ok(_) => {
                 self.autocomplete_wrappers.clear();
                 let (padding, max_visible) = self.session.with_settings_manager(|settings| {
@@ -8021,7 +8045,10 @@ impl InteractiveMode {
                 );
                 self.ask_for_project_trust_after_reload(trust_needed_decision);
             }
-            Err(error) => self.show_error(&format!("Reload failed: {error}")),
+            Err(error) => {
+                self.show_error(&format!("Reload failed: {error}"));
+                self.ask_for_project_trust_after_reload(trust_needed_decision);
+            }
         }
     }
 
@@ -16677,9 +16704,75 @@ impl crate::unknown_command_feedback::UnknownCommandFeedbackTarget for Interacti
     }
 }
 
+/// What a reload does with a session's implicit project trust whose folder it re-checks (senpi
+/// `needsProjectTrustDecision`, `withdrawLapsedTrust`, `askForProjectTrustAfterReload`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProjectTrustLapse {
+    /// The folder asks for no decision, or the trust is a Full access session's: nothing changes.
+    Unchanged,
+    /// A decision is saved for the folder: the trust is no longer implicit, and a saved "Do not trust" ends it.
+    Decided(bool),
+    /// No decision is saved: the trust lapses and the person is asked; it stays implicit until they decide.
+    Ask,
+    /// The saved decision could not be read: the trust lapses (fail closed) with a warning naming the error, and it
+    /// stays implicit so the next reload tries again.
+    Unreadable(String),
+}
+
+fn project_trust_lapse(
+    needs_decision: bool,
+    from_full_access: bool,
+    saved: Result<maho_core::trust_manager::ProjectTrustDecision, String>,
+) -> ProjectTrustLapse {
+    if !needs_decision || from_full_access {
+        return ProjectTrustLapse::Unchanged;
+    }
+    match saved {
+        Ok(Some(trusted)) => ProjectTrustLapse::Decided(trusted),
+        Ok(None) => ProjectTrustLapse::Ask,
+        Err(error) => ProjectTrustLapse::Unreadable(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_implicit_trust_lapses_only_when_the_folder_needs_an_undecided_decision() {
+        let unreadable = || Err::<Option<bool>, String>("trust.json: bad json".into());
+        for (needs_decision, from_full_access, saved, expected) in [
+            (false, false, Ok(None), ProjectTrustLapse::Unchanged),
+            (false, false, unreadable(), ProjectTrustLapse::Unchanged),
+            (true, true, Ok(None), ProjectTrustLapse::Unchanged),
+            (true, true, unreadable(), ProjectTrustLapse::Unchanged),
+            (
+                true,
+                false,
+                Ok(Some(true)),
+                ProjectTrustLapse::Decided(true),
+            ),
+            (
+                true,
+                false,
+                Ok(Some(false)),
+                ProjectTrustLapse::Decided(false),
+            ),
+            (true, false, Ok(None), ProjectTrustLapse::Ask),
+            (
+                true,
+                false,
+                unreadable(),
+                ProjectTrustLapse::Unreadable("trust.json: bad json".into()),
+            ),
+        ] {
+            assert_eq!(
+                project_trust_lapse(needs_decision, from_full_access, saved.clone()),
+                expected,
+                "needs_decision={needs_decision} from_full_access={from_full_access} saved={saved:?}"
+            );
+        }
+    }
 
     #[test]
     fn chatgpt_logout_status_warns_only_when_remote_revocation_is_unconfirmed() {

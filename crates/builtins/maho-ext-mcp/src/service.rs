@@ -927,6 +927,16 @@ impl McpService {
                 .map_or(decl.scope.as_deref() == Some("project"), |provenance| {
                     provenance.kind != "user"
                 });
+            // A project skill of a project the person has not trusted starts no server at all, whatever it declares and
+            // whenever it declared it (senpi#8433): refused here on every turn's re-read, before any reuse, resolve or spawn.
+            if project && !self.project_trusted {
+                let refusal =
+                    crate::skill_server::untrusted_skill_server_refusal(&decl.skill_name, name);
+                if self.skill_server_warnings.insert(refusal.clone()) {
+                    warnings.push(refusal);
+                }
+                continue;
+            }
             if project
                 && let Some(existing) = existing
                 && crate::project_skill_policy::reuse_project_skill_server(

@@ -192,7 +192,9 @@ fn invalid_project() {
 }
 #[test]
 fn child_propagation_preset_is_only_the_explicit_non_default_one() {
-    use maho_ext_permission_system::settings::explicit_non_default_preset as effective;
+    let effective = |manager: &SettingsManager, cli| {
+        maho_ext_permission_system::settings::explicit_non_default_preset(manager, cli, true)
+    };
     assert_eq!(effective(&manager(json!({}), json!({})), None), None);
     assert_eq!(
         effective(
@@ -340,6 +342,62 @@ fn an_incomparable_untrusted_preset_is_clamped() {
             .as_deref()
             .is_some_and(|notice| notice.contains("\"auto\""))
     );
+}
+#[test]
+fn children_inherit_an_untrusted_projects_narrowing_but_never_its_widening() {
+    use maho_ext_permission_system::settings::explicit_non_default_preset;
+    let narrowing = manager(
+        json!({"permissionPreset":"workspace"}),
+        json!({"permissionPreset":"read-only"}),
+    );
+    assert_eq!(
+        explicit_non_default_preset(&narrowing, None, false),
+        Some(PermissionPresetName::ReadOnly)
+    );
+    let widening = manager(
+        json!({"permissionPreset":"workspace"}),
+        json!({"permissionPreset":"full-access"}),
+    );
+    assert_eq!(
+        explicit_non_default_preset(&widening, None, false),
+        Some(PermissionPresetName::Workspace)
+    );
+    assert_eq!(explicit_non_default_preset(&widening, None, true), None);
+}
+#[test]
+fn an_untrusted_project_keeps_only_its_deny_rules() {
+    let loaded = clamped(
+        json!({"permission":{"webfetch":"deny"}}),
+        json!({"permission":{"webfetch":"allow","bash":"deny"}}),
+        false,
+    );
+    assert_eq!(
+        evaluate("webfetch", "target-1", &[&loaded.rules]).action,
+        Action::Deny
+    );
+    assert_eq!(
+        evaluate("bash", "ls", &[&loaded.rules]).action,
+        Action::Deny
+    );
+    assert!(
+        loaded
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("webfetch") && !notice.contains("bash"))
+    );
+}
+#[test]
+fn a_trusted_project_applies_all_its_rules() {
+    let loaded = clamped(
+        json!({"permission":{"webfetch":"deny"}}),
+        json!({"permission":{"webfetch":"allow"}}),
+        true,
+    );
+    assert_eq!(
+        evaluate("webfetch", "target-1", &[&loaded.rules]).action,
+        Action::Allow
+    );
+    assert_eq!(loaded.notice, None);
 }
 #[test]
 fn a_trusted_project_may_widen_the_persons_preset() {

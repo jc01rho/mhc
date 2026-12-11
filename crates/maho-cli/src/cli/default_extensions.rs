@@ -869,8 +869,9 @@ impl Extension for Task {
                         _ => None,
                     };
                     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
-                    let manager = maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(), &ctx.agent_dir.to_string_lossy(), &home, ctx.is_project_trusted());
-                    maho_ext_permission_system::settings::explicit_non_default_preset(&manager, cli)
+                    // senpi#8324: the project file is read whatever was decided, so a declined project's narrowing reaches children too.
+                    let manager = maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(), &ctx.agent_dir.to_string_lossy(), &home, true);
+                    maho_ext_permission_system::settings::explicit_non_default_preset(&manager, cli, ctx.is_project_trusted())
                         .and_then(|preset| serde_json::to_value(preset).ok())
                         .and_then(|value| value.as_str().map(str::to_owned))
                 };

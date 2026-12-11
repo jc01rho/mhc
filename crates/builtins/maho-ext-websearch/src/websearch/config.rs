@@ -268,13 +268,6 @@ pub fn project_websearch_config_paths(cwd: &Path) -> [PathBuf; 2] {
         cwd.join(".pi/websearch.json"),
     ]
 }
-/// [`load_websearch_config_for`] with the project's files included.
-pub async fn load_websearch_config(
-    cwd: &Path,
-    home: &Path,
-) -> Result<ConfigLoadResult, std::io::Error> {
-    load_websearch_config_for(cwd, home, true).await
-}
 /// Every location the loader reads, in order; the project's files only once the project is trusted.
 pub async fn load_websearch_config_for(
     cwd: &Path,
@@ -389,7 +382,7 @@ mod tests {
                 std::fs::write(path, r#"{"provider":"duckduckgo-html","id":"project"}"#).unwrap();
             }
             let ConfigLoadResult::Ok { config, source } =
-                load_websearch_config(cwd.path(), home.path())
+                load_websearch_config_for(cwd.path(), home.path(), true)
                     .await
                     .unwrap()
             else {
@@ -483,7 +476,7 @@ mod tests {
             .unwrap();
             let ConfigLoadResult::Err {
                 reason, message, ..
-            } = load_websearch_config(cwd.path(), home.path())
+            } = load_websearch_config_for(cwd.path(), home.path(), true)
                 .await
                 .unwrap()
             else {
@@ -543,7 +536,7 @@ mod tests {
         tokio::fs::write(cwd.join(".senpi/websearch.json"), bytes)
             .await
             .unwrap();
-        let result = load_websearch_config(&cwd, &home).await.unwrap();
+        let result = load_websearch_config_for(&cwd, &home, true).await.unwrap();
         match result {
             ConfigLoadResult::Ok { config, .. } => {
                 assert_eq!(config.providers[0].config.id.as_deref(), Some("\u{fffd}"))
@@ -567,7 +560,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let result = load_websearch_config(&cwd, &home).await.unwrap();
+        let result = load_websearch_config_for(&cwd, &home, true).await.unwrap();
         match result {
             ConfigLoadResult::Err { reason, source, .. } => {
                 assert_eq!(reason, ConfigLoadFailureReason::InvalidConfig);

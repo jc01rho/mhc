@@ -937,6 +937,16 @@ impl SettingsManager {
             .or_else(|| self.settings_paths.get(&scope).cloned())
     }
 
+    fn record_load_error(&mut self, scope: SettingsScope, error: Option<String>) {
+        if let Some(error) = error {
+            self.errors.push(SettingsError {
+                scope,
+                path: self.settings_paths.get(&scope).cloned(),
+                error,
+            });
+        }
+    }
+
     fn record_warnings(&mut self, scope: SettingsScope, warnings: Vec<String>) {
         for warning in warnings {
             self.errors.push(SettingsError {
@@ -1023,6 +1033,9 @@ impl SettingsManager {
         }
         self.project_trusted = trusted;
         self.trust_epoch += 1;
+        // The project scope's diagnostics come from the load this change replaces.
+        self.errors
+            .retain(|entry| entry.scope != SettingsScope::Project);
         if !trusted {
             self.project_settings = Settings::new();
             self.project_settings_load_error = None;
@@ -1042,13 +1055,7 @@ impl SettingsManager {
         );
         self.project_settings = project_settings;
         self.project_settings_load_error = error.clone();
-        if let Some(error) = error {
-            self.errors.push(SettingsError {
-                scope: SettingsScope::Project,
-                path: self.settings_paths.get(&SettingsScope::Project).cloned(),
-                error,
-            });
-        }
+        self.record_load_error(SettingsScope::Project, error);
         self.record_warnings(SettingsScope::Project, warnings);
         self.settings = deep_merge_settings(
             &deep_merge_settings(&self.global_settings, &self.project_settings),
@@ -2182,6 +2189,15 @@ impl SettingsManager {
             self.project_trusted,
             project_path.as_deref(),
         );
+        // Every scope's diagnostics come from its load, so a reload rebuilds them: a repeated reload does not duplicate
+        // them, and a fixed file drops its old ones.
+        self.errors.clear();
+        for (scope, error) in [
+            (SettingsScope::Global, &global_load.1),
+            (SettingsScope::Project, &project_load.1),
+        ] {
+            self.record_load_error(scope, error.clone());
+        }
         self.record_warnings(SettingsScope::Global, global_load.2);
         self.record_warnings(SettingsScope::Project, project_load.2);
         self.global_settings = global_load.0;
@@ -3129,6 +3145,54 @@ mod tests {
                 )
             )]
         );
+    }
+
+    #[test]
+    fn repeated_reloads_keep_one_diagnostic_per_problem_and_a_fix_clears_it() {
+        let (_tmp, home, agent, project) =
+            non_array_fixture("{\"extensions\":7}", "{\"prompts\":\"p.md\"}");
+        let mut manager = SettingsManager::create(&project, &agent, &home, true);
+        let initial = error_messages(&manager);
+        assert_eq!(initial.len(), 2, "{initial:?}");
+
+        manager.reload();
+        manager.reload();
+        assert_eq!(error_messages(&manager), initial);
+
+        std::fs::write(
+            Path::new(&agent).join("settings.json"),
+            "{\"extensions\":[]}",
+        )
+        .expect("write");
+        manager.reload();
+        assert_eq!(
+            error_messages(&manager),
+            vec![initial[1].clone()],
+            "only the still-broken project file keeps its diagnostic"
+        );
+
+        std::fs::write(
+            Path::new(&project)
+                .join(config_dir_name())
+                .join("settings.json"),
+            "{\"prompts\":[]}",
+        )
+        .expect("write");
+        manager.reload();
+        assert!(manager.errors().is_empty(), "{:?}", manager.errors());
+    }
+
+    #[test]
+    fn toggling_project_trust_does_not_duplicate_project_diagnostics() {
+        let (_tmp, home, agent, project) = non_array_fixture("{}", "{\"themes\":3}");
+        let mut manager = SettingsManager::create(&project, &agent, &home, true);
+        let trusted = error_messages(&manager);
+        assert_eq!(trusted.len(), 1, "{trusted:?}");
+
+        manager.set_project_trusted(false);
+        assert!(manager.errors().is_empty(), "{:?}", manager.errors());
+        manager.set_project_trusted(true);
+        assert_eq!(error_messages(&manager), trusted);
     }
 
     #[test]

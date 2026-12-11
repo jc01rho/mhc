@@ -537,6 +537,14 @@ mod tests {
         )
         .expect("write");
         assert!(asks(), "an imported root .mcp.json asks for a decision");
+        // The MCP loader rejects an importConfigs entry other than "claude" (maho-ext-mcp config.rs), so a mixed list
+        // leaves the whole mcp.json invalid and imports nothing.
+        std::fs::write(
+            agent.join("mcp.json"),
+            "{\"settings\":{\"importConfigs\":[\"claude\",\"cursor\"]}}",
+        )
+        .expect("write");
+        assert!(!asks(), "a mixed import list imports nothing");
     }
 
     #[cfg(unix)]

@@ -1,5 +1,5 @@
 use maho_ext_api::*;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 struct BlockingUi {
     entered: tokio::sync::mpsc::UnboundedSender<AbortSignal>,
     calls: std::sync::atomic::AtomicUsize,
@@ -57,8 +57,10 @@ impl ExtensionUi for BlockingUi {
         Theme::default()
     }
 }
+/// senpi#8433 (upstream 3796 "offers no grant and spawns nothing"): an untrusted project's skill server is refused at
+/// attach, before any grant prompt, spawn or grant write, and every later re-read refuses it again without a new warning.
 #[tokio::test]
-async fn real_service_reauthorization_disable_cancels_prompt_and_prevents_spawn() {
+async fn real_service_refuses_an_untrusted_project_skill_server_before_any_prompt() {
     let root = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -81,50 +83,46 @@ async fn real_service_reauthorization_disable_cancels_prompt_and_prevents_spawn(
         .await
         .unwrap();
     let (entered, mut events) = tokio::sync::mpsc::unbounded_channel();
-    service.set_elicitation_ui(Some(Arc::new(BlockingUi {
+    let ui = Arc::new(BlockingUi {
         entered,
         calls: Default::default(),
-    })));
-    // Initial denial is followed by a fresh-spawn reauthorization.
-    service
+    });
+    let presented: Arc<dyn ExtensionUi> = ui.clone();
+    service.set_elicitation_ui(Some(presented));
+    let warnings = service
         .attach_skill_mcp_servers(&declarations)
         .await
         .unwrap();
-    // The cold service attach has already consumed the first materialization
-    // while racing its startup connect. Reconnect itself must reauthorize.
-    let connection = service.connections["probe"]
-        .entry
-        .lock()
-        .await
-        .connection
-        .clone();
-    let pending = tokio::spawn({
-        let connection = connection.clone();
-        async move { connection.connect().await }
-    });
-    let signal = tokio::time::timeout(Duration::from_secs(3), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    connection.disable().await.unwrap();
-    // Disable must synchronously abort the same signal supplied to the UI,
-    // without waiting for the pending connect task to be scheduled again.
-    assert!(signal.is_aborted());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("not trusted"), "{}", warnings[0]);
+    assert!(warnings[0].contains("(skill fixture)"), "{}", warnings[0]);
+    assert!(!service.connections.contains_key("probe"));
     assert!(
-        tokio::time::timeout(Duration::from_secs(3), pending)
+        service
+            .config
+            .as_ref()
+            .is_none_or(|config| !config.servers.contains_key("probe"))
+    );
+    assert!(
+        service
+            .attach_skill_mcp_servers(&declarations)
             .await
             .unwrap()
-            .unwrap()
-            .is_err()
+            .is_empty()
     );
-    assert!(connection.get_root_pid().is_none());
+    assert!(!service.connections.contains_key("probe"));
+    assert_eq!(ui.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(events.try_recv().is_err());
+    assert!(!agent.path().join("mcp-env-grants.json").exists());
     service.dispose().await.unwrap();
     registry.dispose().await.unwrap();
 }
 
+/// A trusted project's skill server (the only kind that starts, senpi#8433) keeps one authority across re-reads, and
+/// an edit to its declaration is seen before the next spawn.
 #[tokio::test]
-async fn service_reload_reuses_identity_but_revoke_and_edit_are_seen_before_spawn() {
-    use maho_ext_mcp::{env_grants_store::*, project_skill_policy::*};
+async fn service_reload_reuses_identity_but_an_edit_is_seen_before_spawn() {
+    use maho_ext_mcp::project_skill_policy::*;
     let root = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
     let source = root.path().join("mcp.json");
@@ -147,7 +145,7 @@ async fn service_reload_reuses_identity_but_revoke_and_edit_are_seen_before_spaw
             root.path(),
             agent.path(),
             &BTreeMap::from([("TOKEN".into(), "secret".into())]),
-            false,
+            true,
             &[],
         )
         .await
@@ -187,25 +185,9 @@ async fn service_reload_reuses_identity_but_revoke_and_edit_are_seen_before_spaw
         &connection,
         &service.connections["probe"].entry.lock().await.connection
     ));
-    add_grant(
-        &authority.store_path,
-        &authority.identity,
-        GrantLabel {
-            project: "p".into(),
-            skill: "fixture".into(),
-            server: "probe".into(),
-        },
-        &["TOKEN".into()],
-    )
-    .unwrap();
     assert_eq!(
         authority.resolve().await.unwrap().config.args.unwrap(),
         ["secret"]
-    );
-    revoke(&authority.store_path, &authority.identity, None).unwrap();
-    assert_eq!(
-        authority.resolve().await.unwrap().config.args.unwrap(),
-        ["${TOKEN}"]
     );
     std::fs::write(
         &source,

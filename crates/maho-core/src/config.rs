@@ -493,4 +493,27 @@ mod tests {
         env.remove("SENPI_TEST_AGENT_DIR_GUARD");
         assert!(assert_settings_write_allowed_in_tests(&real.to_string_lossy(), &env).is_ok());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_path_through_a_symlink_to_the_real_home_is_refused_before_it_exists() {
+        let mut env = HashMap::new();
+        env.insert("SENPI_TEST_AGENT_DIR_GUARD".to_owned(), "1".to_owned());
+        let Some(home) = real_home_dir() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let link = tmp.path().join("home-link");
+        std::os::unix::fs::symlink(&home, &link).expect("symlink");
+        // Nothing below the link needs to exist: its deepest existing ancestor resolves into the real home.
+        let through_link = link
+            .join(config_dir_name())
+            .join("not-written-yet")
+            .join("settings.json");
+        let refused = assert_settings_write_allowed_in_tests(&through_link.to_string_lossy(), &env)
+            .expect_err("a symlinked parent does not hide the real config dir");
+        assert_eq!(refused.what, "settings file");
+        let outside = link.join("not-a-config-dir").join("settings.json");
+        assert!(assert_settings_write_allowed_in_tests(&outside.to_string_lossy(), &env).is_ok());
+    }
 }

@@ -264,9 +264,10 @@ impl Extension for PermissionSystem {
             let preset_retirement=Arc::clone(&start_preset_retirement);
             Box::pin(async move{
                 let home=home_dir()?;
-                // senpi#8324: the attached session's own trust decision decides whether the project preset may widen.
+                // senpi#8324: the rules' manager reads the project file whatever was decided, so a declined project can
+                // still narrow; the attached session's own trust decision alone decides whether its preset and rules may widen.
                 let project_trusted=ctx.is_project_trusted();
-                let manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,project_trusted);
+                let manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,true);
                 let cli=match runtime.get_flag("permission"){Some(FlagValue::String(value))=>cli::parse_permission_flag(&value),_=>Vec::new()};
                 let preset=match runtime.get_flag("permission-preset"){
                     Some(FlagValue::String(value))=>Some(cli::parse_permission_preset_flag(&value).ok_or_else(||ExtensionFailure::new(format!("Invalid --permission-preset \"{value}\". Expected one of: guarded, full-access, workspace, accept-edits, auto, read-only, ask.")))?),_=>None,

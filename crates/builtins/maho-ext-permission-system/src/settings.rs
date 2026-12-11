@@ -78,6 +78,31 @@ fn honoured_project_preset(
         _ => (project_preset, None),
     }
 }
+/// The project `permission` rules as honoured under the same trust clamp as its preset: an untrusted project's deny
+/// rules can only narrow and are kept; its allow and ask rules could widen and are ignored, and the notice names them.
+fn honoured_project_rules(project_trusted: bool, rules: Ruleset) -> (Ruleset, Option<String>) {
+    if project_trusted {
+        return (rules, None);
+    }
+    let (kept, ignored): (Ruleset, Ruleset) = rules
+        .into_iter()
+        .partition(|rule| rule.action == Action::Deny);
+    if ignored.is_empty() {
+        return (kept, None);
+    }
+    let mut names = ignored
+        .iter()
+        .map(|rule| rule.permission.as_str())
+        .collect::<Vec<_>>();
+    names.dedup();
+    (
+        kept,
+        Some(format!(
+            "Project permission rules for {} ignored: the project is not trusted, so only its deny rules apply.",
+            names.join(", ")
+        )),
+    )
+}
 /// The session's effective permission configuration: the merged rules (default preset, global, project,
 /// CLI preset, CLI rules, in that order) and the preset that is in force (CLI, else project, else global, else default).
 #[derive(Clone, Debug)]
@@ -123,12 +148,20 @@ pub fn resolve_permission_config_for(
 ) -> Result<ResolvedPermissionConfig, SettingsError> {
     let global_preset = scope_preset(manager.get_global(), "global")?;
     let global_rules = scope_config_rules(manager.get_global(), home)?;
-    let (project_preset, notice) = honoured_project_preset(
+    let (project_preset, preset_notice) = honoured_project_preset(
         project_trusted,
         scope_preset(manager.get_project(), "project")?,
         global_preset,
     );
-    let project_rules = scope_config_rules(manager.get_project(), home)?;
+    let (project_rules, rules_notice) = honoured_project_rules(
+        project_trusted,
+        scope_config_rules(manager.get_project(), home)?,
+    );
+    let notices = [preset_notice, rules_notice]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let notice = (!notices.is_empty()).then(|| notices.join(" "));
     let mut rules = rules_for_preset(DEFAULT_PERMISSION_PRESET);
     for (layer_preset, layer_rules) in [
         (global_preset, global_rules),
@@ -211,9 +244,11 @@ pub fn load_permission_settings_for(
 
 /// The preset a session runs under when it is not the default: `--permission-preset`, else project, else global `permissionPreset`.
 /// `None` means the default (full-access) applies, so children must not be handed a preset.
+/// `project_trusted` is the session's own trust decision, as in [`resolve_permission_config_for`].
 pub fn explicit_non_default_preset(
     manager: &SettingsManager,
     cli: Option<PermissionPresetName>,
+    project_trusted: bool,
 ) -> Option<PermissionPresetName> {
     let from = |settings: &Map<String, Value>| {
         settings
@@ -223,11 +258,8 @@ pub fn explicit_non_default_preset(
     };
     let global = from(manager.get_global());
     // senpi#8324: an untrusted project's preset that would widen the person's is not the one in force.
-    let (project, _) = honoured_project_preset(
-        manager.is_project_trusted(),
-        from(manager.get_project()),
-        global,
-    );
+    let (project, _) =
+        honoured_project_preset(project_trusted, from(manager.get_project()), global);
     cli.or(project)
         .or(global)
         .filter(|preset| *preset != DEFAULT_PERMISSION_PRESET)
