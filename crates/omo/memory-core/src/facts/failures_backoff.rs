@@ -153,6 +153,19 @@ fn truncate_to_bytes(value: &str, max_bytes: usize) -> String {
     value[..end].to_string()
 }
 
+/// Whether reaching [`PARK_AT_STREAK`] parks the record.
+///
+/// DIVERGENCE(omo, upstream mhc 2401b7c21): an unavailable model (a provider outage, an exhausted
+/// account pool) and a child that never answers are the failures waiting does fix, however long they
+/// last. Parking them would drop the conversation's facts for good after a few hours of outage, so
+/// they keep backing off at the longest step instead.
+fn parks_on_streak(reason: FactsFailureReason) -> bool {
+    !matches!(
+        reason,
+        FactsFailureReason::QuickCategoryUnavailable | FactsFailureReason::DeadlineExceeded
+    )
+}
+
 fn delay_for(streak: u64) -> i64 {
     let index = (streak.clamp(1, BACKOFF_MS.len() as u64) - 1) as usize;
     BACKOFF_MS[index]
@@ -172,7 +185,7 @@ fn next_record(
     let parks = was_parked
         || input.reason == FactsFailureReason::PayloadEntryOversize
         || input.reason == FactsFailureReason::SecretLikeContent
-        || streak >= PARK_AT_STREAK;
+        || (streak >= PARK_AT_STREAK && parks_on_streak(input.reason));
 
     let now_millis = parse_rfc3339(&input.now).unwrap_or(0);
     let first_failure_at = previous

@@ -576,6 +576,14 @@ impl FactsExtractorRunner {
                     warn,
                     runtime_dir: Some(&self.identity.paths.runtime),
                 };
+                // A chain a provider refused for now is an unavailable model: it keeps backing off
+                // instead of parking (upstream mhc 2401b7c21).
+                let reason = if error.provider_unavailable() {
+                    memory_core::facts::FactsFailureReason::QuickCategoryUnavailable
+                } else {
+                    memory_core::facts::FactsFailureReason::ChildExit
+                };
+                let detail = error.to_string();
                 crate::facts_terminal_writes::FactsTerminalWrites {
                     failures: &self.failures,
                     io: &mut io,
@@ -585,8 +593,8 @@ impl FactsExtractorRunner {
                     run_id: run,
                     batch_id: batch,
                     targets: &targets,
-                    reason: memory_core::facts::FactsFailureReason::ChildExit,
-                    detail: &error,
+                    reason,
+                    detail: &detail,
                     outcome: None,
                 })
                 .map_err(|error| error.to_string())?;
