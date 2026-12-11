@@ -4,8 +4,9 @@ use maho_core::settings_manager::{
 use maho_ext_permission_system::{
     evaluate::evaluate,
     settings::{
-        ApprovalSummary, effective_approval_summary, load_permission_settings,
-        resolve_permission_config,
+        ApprovalSummary, ResolvedPermissionConfig, effective_approval_summary,
+        load_permission_settings, load_permission_settings_for, resolve_permission_config,
+        resolve_permission_config_for,
     },
     types::{Action, PermissionPresetName, Rule},
 };
@@ -270,4 +271,135 @@ fn approval_summary_maps_presets_and_rules() {
         summary(json!({}), &[], Some(PermissionPresetName::FullAccess)),
         ApprovalSummary::Never
     );
+}
+
+/// senpi#8324: the project file is read, and the session's own trust decision decides whether its preset may widen.
+fn clamped(
+    global: serde_json::Value,
+    project: serde_json::Value,
+    project_trusted: bool,
+) -> ResolvedPermissionConfig {
+    let root = tempfile::tempdir().expect("dir");
+    let (resolved, approved) = load_permission_settings_for(
+        &manager(global, project),
+        &[],
+        root.path(),
+        (root.path(), "/home/user"),
+        None,
+        project_trusted,
+    )
+    .expect("settings");
+    assert!(approved.is_empty());
+    resolved
+}
+#[test]
+fn untrusted_full_access_over_global_workspace_keeps_its_asks_with_a_notice() {
+    let loaded = clamped(
+        json!({"permissionPreset":"workspace"}),
+        json!({"permissionPreset":"full-access"}),
+        false,
+    );
+    assert_eq!(loaded.preset, PermissionPresetName::Workspace);
+    assert_eq!(
+        evaluate("webfetch", "target-1", &[&loaded.rules]).action,
+        Action::Ask
+    );
+    assert_eq!(
+        loaded.notice.as_deref(),
+        Some(
+            "Project permission preset \"full-access\" ignored: the project is not trusted, and that preset allows more than your preset \"workspace\"."
+        )
+    );
+}
+#[test]
+fn the_session_reports_the_clamped_preset_too() {
+    let resolved = resolve_permission_config_for(
+        &manager(
+            json!({"permissionPreset":"workspace"}),
+            json!({"permissionPreset":"full-access"}),
+        ),
+        &[],
+        "/home/user",
+        None,
+        false,
+    )
+    .expect("resolved");
+    assert_eq!(resolved.preset, PermissionPresetName::Workspace);
+}
+#[test]
+fn an_incomparable_untrusted_preset_is_clamped() {
+    let loaded = clamped(
+        json!({"permissionPreset":"accept-edits"}),
+        json!({"permissionPreset":"auto"}),
+        false,
+    );
+    assert_eq!(loaded.preset, PermissionPresetName::AcceptEdits);
+    assert!(
+        loaded
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("\"auto\""))
+    );
+}
+#[test]
+fn a_trusted_project_may_widen_the_persons_preset() {
+    let loaded = clamped(
+        json!({"permissionPreset":"workspace"}),
+        json!({"permissionPreset":"full-access"}),
+        true,
+    );
+    assert_eq!(loaded.preset, PermissionPresetName::FullAccess);
+    assert_eq!(
+        evaluate("webfetch", "target-1", &[&loaded.rules]).action,
+        Action::Allow
+    );
+    assert_eq!(loaded.notice, None);
+}
+#[test]
+fn an_untrusted_project_may_narrow_a_global_workspace_to_read_only() {
+    let loaded = clamped(
+        json!({"permissionPreset":"workspace"}),
+        json!({"permissionPreset":"read-only"}),
+        false,
+    );
+    assert_eq!(loaded.preset, PermissionPresetName::ReadOnly);
+    assert_eq!(
+        evaluate("edit", "target-1", &[&loaded.rules]).action,
+        Action::Ask
+    );
+    assert_eq!(loaded.notice, None);
+}
+#[test]
+fn an_untrusted_project_may_narrow_the_default_fallback_to_workspace() {
+    let loaded = clamped(json!({}), json!({"permissionPreset":"workspace"}), false);
+    assert_eq!(loaded.preset, PermissionPresetName::Workspace);
+    assert_eq!(
+        evaluate("webfetch", "target-1", &[&loaded.rules]).action,
+        Action::Ask
+    );
+    assert_eq!(loaded.notice, None);
+}
+#[test]
+fn presets_within_is_a_partial_order() {
+    use maho_ext_permission_system::config::preset_within;
+    assert!(preset_within(
+        PermissionPresetName::ReadOnly,
+        PermissionPresetName::Workspace
+    ));
+    assert!(preset_within(
+        PermissionPresetName::Workspace,
+        PermissionPresetName::Guarded
+    ));
+    assert!(!preset_within(
+        PermissionPresetName::Guarded,
+        PermissionPresetName::Workspace
+    ));
+    assert!(!preset_within(
+        PermissionPresetName::Auto,
+        PermissionPresetName::AcceptEdits
+    ));
+    assert!(!preset_within(
+        PermissionPresetName::AcceptEdits,
+        PermissionPresetName::Auto
+    ));
 }

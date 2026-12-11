@@ -1,6 +1,6 @@
 use crate::{
     cli::parse_permission_preset_name,
-    config::{DEFAULT_PERMISSION_PRESET, from_config, rules_for_preset},
+    config::{DEFAULT_PERMISSION_PRESET, from_config, preset_within, rules_for_preset},
     evaluate::evaluate,
     storage::load_approved,
     types::{Action, PermissionPresetName, PermissionValue, Ruleset},
@@ -18,34 +18,65 @@ pub enum SettingsError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
-fn scope_rules(
+fn scope_preset(
     settings: &Map<String, Value>,
     scope: &str,
-    home: &str,
-) -> Result<Ruleset, SettingsError> {
-    let mut rules = Vec::new();
-    if let Some(value) = settings.get("permissionPreset") {
-        let Some(name) = value.as_str() else {
-            return Err(SettingsError::InvalidPreset(format!(
-                "Invalid {scope} permissionPreset {value}. Expected a string."
-            )));
-        };
-        let preset=parse_permission_preset_name(name).ok_or_else(||SettingsError::InvalidPreset(format!("Invalid {scope} permissionPreset \"{name}\". Expected one of: guarded, full-access, workspace, accept-edits, auto, read-only, ask.")))?;
-        rules.extend(rules_for_preset(preset));
+) -> Result<Option<PermissionPresetName>, SettingsError> {
+    let Some(value) = settings.get("permissionPreset") else {
+        return Ok(None);
+    };
+    let Some(name) = value.as_str() else {
+        return Err(SettingsError::InvalidPreset(format!(
+            "Invalid {scope} permissionPreset {value}. Expected a string."
+        )));
+    };
+    parse_permission_preset_name(name).map(Some).ok_or_else(||SettingsError::InvalidPreset(format!("Invalid {scope} permissionPreset \"{name}\". Expected one of: guarded, full-access, workspace, accept-edits, auto, read-only, ask.")))
+}
+fn scope_config_rules(settings: &Map<String, Value>, home: &str) -> Result<Ruleset, SettingsError> {
+    let Some(config) = settings.get("permission").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    let config = config
+        .iter()
+        .map(|(key, value)| {
+            Ok((
+                key.clone(),
+                serde_json::from_value::<PermissionValue>(value.clone())?,
+            ))
+        })
+        .collect::<Result<Vec<_>, serde_json::Error>>()?;
+    Ok(from_config(&config, home)?)
+}
+fn preset_name(preset: PermissionPresetName) -> &'static str {
+    match preset {
+        PermissionPresetName::Guarded => "guarded",
+        PermissionPresetName::FullAccess => "full-access",
+        PermissionPresetName::Workspace => "workspace",
+        PermissionPresetName::AcceptEdits => "accept-edits",
+        PermissionPresetName::Auto => "auto",
+        PermissionPresetName::ReadOnly => "read-only",
+        PermissionPresetName::Ask => "ask",
     }
-    if let Some(config) = settings.get("permission").and_then(Value::as_object) {
-        let config = config
-            .iter()
-            .map(|(key, value)| {
-                Ok((
-                    key.clone(),
-                    serde_json::from_value::<PermissionValue>(value.clone())?,
-                ))
-            })
-            .collect::<Result<Vec<_>, serde_json::Error>>()?;
-        rules.extend(from_config(&config, home)?);
+}
+/// The project preset as honoured (senpi#8324): an untrusted project may only narrow the person's own preset (global,
+/// else the default). A wider or incomparable one is ignored, with its rules, and the notice names it.
+fn honoured_project_preset(
+    project_trusted: bool,
+    project_preset: Option<PermissionPresetName>,
+    global_preset: Option<PermissionPresetName>,
+) -> (Option<PermissionPresetName>, Option<String>) {
+    let own_preset = global_preset.unwrap_or(DEFAULT_PERMISSION_PRESET);
+    match project_preset {
+        Some(preset) if !project_trusted && !preset_within(preset, own_preset) => (
+            None,
+            Some(format!(
+                "Project permission preset \"{}\" ignored: the project is not trusted, and that preset allows more than your preset \"{}\".",
+                preset_name(preset),
+                preset_name(own_preset)
+            )),
+        ),
+        _ => (project_preset, None),
     }
-    Ok(rules)
 }
 /// The session's effective permission configuration: the merged rules (default preset, global, project,
 /// CLI preset, CLI rules, in that order) and the preset that is in force (CLI, else project, else global, else default).
@@ -53,6 +84,8 @@ fn scope_rules(
 pub struct ResolvedPermissionConfig {
     pub rules: Ruleset,
     pub preset: PermissionPresetName,
+    /// The ignored untrusted project preset (senpi#8324), shown as a warning when a context attaches.
+    pub notice: Option<String>,
 }
 /// The session's effective approval behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,32 +103,54 @@ impl ApprovalSummary {
         }
     }
 }
+/// [`resolve_permission_config_for`] with the trust decision `manager` holds.
 pub fn resolve_permission_config(
     manager: &SettingsManager,
     cli: &[crate::types::Rule],
     home: &str,
     preset: Option<PermissionPresetName>,
 ) -> Result<ResolvedPermissionConfig, SettingsError> {
+    resolve_permission_config_for(manager, cli, home, preset, manager.is_project_trusted())
+}
+/// The effective configuration under the session's trust decision for the project (senpi#8324): an untrusted
+/// project's `permissionPreset` may narrow the person's preset but never widen it.
+pub fn resolve_permission_config_for(
+    manager: &SettingsManager,
+    cli: &[crate::types::Rule],
+    home: &str,
+    preset: Option<PermissionPresetName>,
+    project_trusted: bool,
+) -> Result<ResolvedPermissionConfig, SettingsError> {
+    let global_preset = scope_preset(manager.get_global(), "global")?;
+    let global_rules = scope_config_rules(manager.get_global(), home)?;
+    let (project_preset, notice) = honoured_project_preset(
+        project_trusted,
+        scope_preset(manager.get_project(), "project")?,
+        global_preset,
+    );
+    let project_rules = scope_config_rules(manager.get_project(), home)?;
     let mut rules = rules_for_preset(DEFAULT_PERMISSION_PRESET);
-    rules.extend(scope_rules(manager.get_global(), "global", home)?);
-    rules.extend(scope_rules(manager.get_project(), "project", home)?);
+    for (layer_preset, layer_rules) in [
+        (global_preset, global_rules),
+        (project_preset, project_rules),
+    ] {
+        if let Some(layer_preset) = layer_preset {
+            rules.extend(rules_for_preset(layer_preset));
+        }
+        rules.extend(layer_rules);
+    }
     if let Some(preset) = preset {
         rules.extend(rules_for_preset(preset));
     }
     rules.extend_from_slice(cli);
-    let from = |settings: &Map<String, Value>| {
-        settings
-            .get("permissionPreset")
-            .and_then(Value::as_str)
-            .and_then(parse_permission_preset_name)
-    };
     let effective = preset
-        .or_else(|| from(manager.get_project()))
-        .or_else(|| from(manager.get_global()))
+        .or(project_preset)
+        .or(global_preset)
         .unwrap_or(DEFAULT_PERMISSION_PRESET);
     Ok(ResolvedPermissionConfig {
         rules,
         preset: effective,
+        notice,
     })
 }
 /// `untrusted` for the read-only and ask presets. Otherwise the rules are evaluated last-match-wins (as the runtime
@@ -130,8 +185,28 @@ pub fn load_permission_settings(
     project: (&Path, &str),
     preset: Option<PermissionPresetName>,
 ) -> Result<(Ruleset, Ruleset), SettingsError> {
-    let resolved = resolve_permission_config(manager, cli, project.1, preset)?;
-    Ok((resolved.rules, load_approved(agent_dir, project.0)))
+    let (resolved, approved) = load_permission_settings_for(
+        manager,
+        cli,
+        agent_dir,
+        project,
+        preset,
+        manager.is_project_trusted(),
+    )?;
+    Ok((resolved.rules, approved))
+}
+/// The resolved configuration (rules, preset in force, ignored-preset notice) and the approved rules, under the
+/// session's trust decision for the project (senpi#8324).
+pub fn load_permission_settings_for(
+    manager: &SettingsManager,
+    cli: &[crate::types::Rule],
+    agent_dir: &Path,
+    project: (&Path, &str),
+    preset: Option<PermissionPresetName>,
+    project_trusted: bool,
+) -> Result<(ResolvedPermissionConfig, Ruleset), SettingsError> {
+    let resolved = resolve_permission_config_for(manager, cli, project.1, preset, project_trusted)?;
+    Ok((resolved, load_approved(agent_dir, project.0)))
 }
 
 /// The preset a session runs under when it is not the default: `--permission-preset`, else project, else global `permissionPreset`.
@@ -146,7 +221,14 @@ pub fn explicit_non_default_preset(
             .and_then(Value::as_str)
             .and_then(parse_permission_preset_name)
     };
-    cli.or_else(|| from(manager.get_project()))
-        .or_else(|| from(manager.get_global()))
+    let global = from(manager.get_global());
+    // senpi#8324: an untrusted project's preset that would widen the person's is not the one in force.
+    let (project, _) = honoured_project_preset(
+        manager.is_project_trusted(),
+        from(manager.get_project()),
+        global,
+    );
+    cli.or(project)
+        .or(global)
         .filter(|preset| *preset != DEFAULT_PERMISSION_PRESET)
 }
