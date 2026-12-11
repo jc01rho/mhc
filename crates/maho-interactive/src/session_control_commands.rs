@@ -454,18 +454,6 @@ fn question_response(command: &ControlCommand, questions: &[Value]) -> QuestionP
 mod tests {
     use super::*;
 
-    const TUI_CONTROL_BASE_COMMANDS: [&str; 9] = [
-        "get_protocol_info",
-        "list_sessions",
-        "get_state",
-        "get_messages",
-        "get_entries",
-        "set_session_name",
-        "subscribe",
-        "wake",
-        "extension_ui_response",
-    ];
-
     const QUESTION: &str =
         r#"{"id":"q1","header":"Ship","question":"Ship it?","options":[],"multiSelect":false}"#;
 
@@ -516,16 +504,17 @@ mod tests {
     }
 
     #[test]
-    fn the_exported_command_list_matches_the_served_sets() {
-        let mut expected: Vec<&str> = TUI_CONTROL_BASE_COMMANDS.to_vec();
-        expected.extend(SESSION_CONTROL_COMMANDS.iter().copied());
-        expected.extend(TUI_RPC_COMMANDS.iter().copied());
-        expected.extend(
-            crate::terminal_presenter_surface::TERMINAL_PRESENTER_COMMANDS
-                .iter()
-                .copied(),
+    fn the_exported_command_list_matches_what_is_served() {
+        // LOW 2: compare against the production composition itself, never a test copy,
+        // so drifting the base set in production cannot pass both sides.
+        assert_eq!(TUI_CONTROL_COMMANDS, tui_control_commands().as_slice());
+        assert_eq!(
+            TUI_CONTROL_COMMANDS.len(),
+            TUI_CONTROL_BASE_COMMANDS.len()
+                + SESSION_CONTROL_COMMANDS.len()
+                + TUI_RPC_COMMANDS.len()
+                + crate::terminal_presenter_surface::TERMINAL_PRESENTER_COMMANDS.len()
         );
-        assert_eq!(TUI_CONTROL_COMMANDS, expected.as_slice());
     }
 
     #[test]

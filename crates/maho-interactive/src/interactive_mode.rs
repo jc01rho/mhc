@@ -2941,10 +2941,8 @@ impl InteractiveMode {
         let control_surface = control_surface_slot.clone();
         // senpi#5782: the endpoint advertises the presenter frames only when enforcement is on
         // and a local presenter factory was injected (the same gate as the private forms).
-        let presenter_surface = has_presenter_surface(
-            options.mcp_presenter_enforcement,
-            options.local_mcp_presenter.is_some(),
-        );
+        let presenter_factory = options.local_mcp_presenter.clone();
+        let presenter_enforcement = options.mcp_presenter_enforcement;
         let session_control_host =
             crate::session_control_host::TuiSessionControlHost::new(Arc::new(move || {
                 // Set right after the host is built, before any extension can register.
@@ -2957,7 +2955,10 @@ impl InteractiveMode {
                     control_session.clone(),
                     control_session.agent_dir(),
                     surface,
-                    presenter_surface,
+                    Arc::new({
+                        let factory = presenter_factory.clone();
+                        move || has_presenter_surface(presenter_enforcement, factory.is_some())
+                    }) as Arc<dyn Fn() -> bool + Send + Sync>,
                 )
             }));
         let in_flight_host = session_control_host.clone();
@@ -3723,11 +3724,13 @@ impl InteractiveMode {
             async move {
                 let controller = maho_ai::utils::abort::AbortController::new();
                 let signal = controller.signal();
+                let env = maho_core::config::current_env();
+                let allow_network = crate::model_catalog_refresh::allow_network_for_request(&env);
                 let start = move |signal: maho_ai::utils::abort::AbortSignal| async move {
                     let mut runtime = runtime;
                     runtime
                         .refresh(maho_ai::models::ModelsRefreshOptions {
-                            allow_network: Some(true),
+                            allow_network: Some(allow_network),
                             signal: Some(signal),
                             ..Default::default()
                         })
@@ -3737,7 +3740,6 @@ impl InteractiveMode {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     controller.abort(None);
                 });
-                let env = maho_core::config::current_env();
                 let outcome = crate::model_catalog_refresh::refresh_model_catalogs_on_request(
                     runtime_key,
                     &signal,
@@ -6667,6 +6669,9 @@ impl InteractiveMode {
     /// Poll work parked so this frame could paint first, including the first poll of a turn started
     /// in this iteration. The production loop calls this after `do_render`.
     pub fn poll_after_paint(&mut self, waker: &std::task::Waker) {
+        // The frame was painted: pended after-first-render effects (credential notices
+        // seen-recording, senpi#3499) run now, never during render (LOW 3).
+        self.run_after_first_render();
         self.defer_turn_poll = false;
         self.drain_queued_settings_writes();
         for action in &mut self.parked_actions {
@@ -10720,17 +10725,19 @@ impl InteractiveMode {
                                 task_controller.abort(None);
                             })
                         };
+                        let env = maho_core::config::current_env();
+                        let allow_network =
+                            crate::model_catalog_refresh::allow_network_for_request(&env);
                         let start = move |signal: maho_ai::utils::abort::AbortSignal| async move {
                             let mut runtime = runtime;
                             runtime
                                 .refresh(maho_ai::models::ModelsRefreshOptions {
-                                    allow_network: Some(true),
+                                    allow_network: Some(allow_network),
                                     signal: Some(signal),
                                     ..Default::default()
                                 })
                                 .await
                         };
-                        let env = maho_core::config::current_env();
                         let outcome =
                             crate::model_catalog_refresh::refresh_model_catalogs_on_request(
                                 runtime_key,
@@ -16064,9 +16071,6 @@ impl InteractiveMode {
         self.drain_events();
         self.tick(self.clock.elapsed().as_secs_f64() * 1000.0);
         let rendered = (self.render_document(width), self.render_dock(width));
-        // The frame lines are composed; the loop writes them next, so credential notices
-        // may now be recorded as seen (senpi#3499).
-        self.run_after_first_render();
         // senpi `renderNow(); markMcpFormPresented(opts)`: the private form's selector is on screen.
         if let Some(presented) = self.pending_mcp_form_presented.take()
             && self.ui_reply.borrow().is_some()
@@ -16091,6 +16095,15 @@ impl InteractiveMode {
     /// the TUI loop writes them before the next frame, so the notices are seen only once a
     /// frame holding them exists. Showing a failure appends to the chat and marks the frame
     /// dirty so the loop re-renders it.
+    /// Run after the TUI loop has successfully written the frame lines composed by the
+    /// last `render` (LOW 3): only then were the credential notices actually painted, so
+    /// only then may they be recorded as seen (senpi#3499). The loop calls this after
+    /// `do_render`/`pump` succeeds; a failed or discarded write leaves the effects pended
+    /// for the next successful frame.
+    pub fn after_frame_written(&mut self) {
+        self.run_after_first_render();
+    }
+
     pub(crate) fn run_after_first_render(&mut self) {
         let Some((queue, outcome)) = &self.pending_notice_failures else {
             return;

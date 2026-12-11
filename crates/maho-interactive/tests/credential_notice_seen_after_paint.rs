@@ -137,11 +137,15 @@ fn credential_notices_are_marked_seen_only_after_the_frame_holding_them() {
         frame.contains("Warning: openrouter: an API key saved earlier"),
         "{frame}"
     );
-    // The first render composed the frame and then ran the pended effect exactly once:
-    // seen only after a frame holding the notice existed (senpi#3499).
+    // Render only composed the frame; the effect is pended until the loop reports the
+    // frame written (LOW 3): still not seen.
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    mode.after_frame_written();
+    // Seen exactly once, after the painted frame holding the notice (senpi#3499).
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // The failed record is shown as a warning too, and mark_seen is not re-run.
+    // The failed record is shown as a warning too (queued by the after-frame drain,
+    // painted on the next frame), and mark_seen is not re-run.
     let frame = rendered(&mut mode);
     assert!(
         frame.contains(

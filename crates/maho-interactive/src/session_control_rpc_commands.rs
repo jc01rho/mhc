@@ -677,6 +677,16 @@ fn admit_input(
     );
     let editor = (context.editor_hold)();
     let ownership_session = session.clone();
+    let accept_ownership = move || {
+        let ownership = ownership_session.with_session_manager(|manager| {
+            maho_core::session_move::ownership::session_ownership(&manager.entries())
+        });
+        maho_core::session_move::ownership::moved_away_error(
+            ownership,
+            ownership_session.session_file().as_deref(),
+        )
+        .is_none()
+    };
     let result = session.admit_external_message_guarded(
         &json!({
             "delivery_id": delivery_id,
@@ -687,16 +697,7 @@ fn admit_input(
             "whenIdle": if when_idle == "start" { "start" } else { "queue" },
         }),
         &editor,
-        move || {
-            let ownership = ownership_session.with_session_manager(|manager| {
-                maho_core::session_move::ownership::session_ownership(&manager.entries())
-            });
-            maho_core::session_move::ownership::moved_away_error(
-                ownership,
-                ownership_session.session_file().as_deref(),
-            )
-            .is_none()
-        },
+        &accept_ownership,
     );
     let ownership_refused = matches!(&result, Err(error) if error == maho_core::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED);
     if ownership_refused {

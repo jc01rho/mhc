@@ -51,11 +51,36 @@ impl ActiveRefresh {
 pub struct ModelCatalogRefreshCoordinator {
     active: Mutex<HashMap<u64, Arc<ActiveRefresh>>>,
     next_token: AtomicU64,
+    /// Bumped on every waiter-count change so tests can await a count deterministically
+    /// instead of polling (LOW 6).
+    waiters_watch: tokio::sync::watch::Sender<u64>,
 }
 
 impl ModelCatalogRefreshCoordinator {
     pub fn new() -> Self {
-        Self::default()
+        let (waiters_watch, _) = tokio::sync::watch::channel(0);
+        Self {
+            active: Mutex::new(HashMap::new()),
+            next_token: AtomicU64::new(0),
+            waiters_watch,
+        }
+    }
+
+    fn bump_waiters(&self) {
+        self.waiters_watch
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Await until `runtime_key` has at least `count` live waiters (deterministic signal,
+    /// LOW 6): resolves on the watch bump that reaches the count.
+    pub async fn wait_for_waiters(&self, runtime_key: u64, count: usize) {
+        let mut receiver = self.waiters_watch.subscribe();
+        loop {
+            if self.active_waiters(runtime_key) >= count {
+                return;
+            }
+            let _ = receiver.changed().await;
+        }
     }
 
     /// Number of live waiters sharing the refresh for `runtime_key` (0 when idle).
@@ -115,12 +140,16 @@ impl ModelCatalogRefreshCoordinator {
         let mut active = self.lock();
         if let Some(existing) = active.get(&runtime_key) {
             existing.waiters.fetch_add(1, Ordering::SeqCst);
+            drop(active);
+            self.bump_waiters();
             return (Arc::clone(existing), false);
         }
         let created = Arc::new(ActiveRefresh::new(
             self.next_token.fetch_add(1, Ordering::SeqCst),
         ));
         active.insert(runtime_key, Arc::clone(&created));
+        drop(active);
+        self.bump_waiters();
         (created, true)
     }
 
@@ -135,6 +164,7 @@ impl ModelCatalogRefreshCoordinator {
     }
 
     fn decrement_waiters(&self, runtime_key: u64, active: &Arc<ActiveRefresh>) {
+        self.bump_waiters();
         if active.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
             let map = self.lock();
             if map
@@ -197,6 +227,13 @@ where
             .refresh(runtime_key, signal, start)
             .await
     }
+}
+
+/// Whether an explicit user-requested refresh may fetch over the network: yes unless
+/// OFFLINE is set (senpi#839). Coordinator pool selection alone does not gate the fetch —
+/// the refresh options must carry this too.
+pub fn allow_network_for_request(env: &std::collections::HashMap<String, String>) -> bool {
+    maho_core::brand::env_value("OFFLINE", env).is_none()
 }
 
 /// `describe_model_refresh_errors` over a refresh result's error map (insertion order kept).
@@ -273,20 +310,6 @@ mod tests {
         let _ = receiver.wait_for(|open| *open).await;
     }
 
-    async fn wait_for_waiters(
-        coordinator: &ModelCatalogRefreshCoordinator,
-        key: u64,
-        count: usize,
-    ) {
-        for _ in 0..1_000_000 {
-            if coordinator.active_waiters(key) >= count {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("waiters never reached {count}");
-    }
-
     #[tokio::test]
     async fn concurrent_refreshes_share_one_operation() {
         let coordinator = Arc::new(ModelCatalogRefreshCoordinator::new());
@@ -325,7 +348,7 @@ mod tests {
             let make = make.clone();
             tokio::spawn(async move { coordinator.refresh(7, &signal, make).await })
         };
-        wait_for_waiters(&coordinator, 7, 2).await;
+        coordinator.wait_for_waiters(7, 2).await;
         release_tx.send_replace(true);
 
         assert!(first.await.expect("join").is_ok());
@@ -372,11 +395,11 @@ mod tests {
 
         // The only waiter cancels, so the zero-waiter branch aborts the shared operation.
         controller.abort(None);
-        for _ in 0..1_000_000 {
-            if coordinator.active_waiters(3) == 0 {
-                break;
+        {
+            let mut receiver = coordinator.waiters_watch.subscribe();
+            while coordinator.active_waiters(3) != 0 {
+                let _ = receiver.changed().await;
             }
-            tokio::task::yield_now().await;
         }
         assert_eq!(coordinator.active_waiters(3), 0);
         let shared = shared_signal
@@ -427,11 +450,24 @@ mod tests {
             let make = make.clone();
             tokio::spawn(async move { coordinator.refresh(9, &signal, make).await })
         };
-        wait_for_waiters(&coordinator, 9, 2).await;
+        coordinator.wait_for_waiters(9, 2).await;
         drop_me.abort(None);
         assert_eq!(dropped.await.expect("join").unwrap_err().name, "AbortError");
         release_tx.send_replace(true);
         assert!(kept.await.expect("join").is_ok());
+    }
+
+    #[test]
+    fn allow_network_for_request_is_false_only_when_offline_is_set() {
+        // MEDIUM 2/3: explicit-refresh call sites pass this into
+        // `ModelsRefreshOptions.allow_network`; inverting it would fetch under OFFLINE.
+        let online: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        assert!(allow_network_for_request(&online));
+        for name in ["MAHO_OFFLINE", "PI_OFFLINE", "SENPI_OFFLINE", "OMO_OFFLINE"] {
+            let offline: std::collections::HashMap<String, String> =
+                [(name.to_owned(), "1".to_owned())].into_iter().collect();
+            assert!(!allow_network_for_request(&offline), "{name}");
+        }
     }
 
     #[test]
@@ -520,12 +556,7 @@ mod tests {
             })
         };
         // The explicit request joined nothing: it is the network pool's sole waiter now.
-        for _ in 0..1_000_000 {
-            if network_coordinator().active_waiters(key) >= 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        network_coordinator().wait_for_waiters(key, 1).await;
         assert_eq!(network_coordinator().active_waiters(key), 1);
         assert_eq!(offline_coordinator().active_waiters(key), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -580,12 +611,7 @@ mod tests {
                 refresh_model_catalogs_on_request(key, &signal, &offline_env, make).await
             })
         };
-        for _ in 0..1_000_000 {
-            if offline_coordinator().active_waiters(key) >= 2 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        offline_coordinator().wait_for_waiters(key, 2).await;
         assert_eq!(offline_coordinator().active_waiters(key), 2);
         assert_eq!(network_coordinator().active_waiters(key), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 1);

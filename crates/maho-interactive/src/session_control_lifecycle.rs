@@ -32,8 +32,9 @@ pub struct TuiControlContext {
     pub agent_dir: String,
     pub surface: Arc<dyn TuiControlSurface>,
     pub editor_revision: Arc<dyn Fn() -> u64 + Send + Sync>,
-    /// Whether this terminal has a presenter surface (MCP presenter enforcement on), so
-    /// `get_protocol_info` may advertise the presenter frames (senpi#5782).
+    /// Whether this terminal has a presenter surface: MCP presenter enforcement is on
+    /// AND a local presenter factory was injected, both evaluated at registration time.
+    /// Only then may `get_protocol_info` advertise the presenter frames (senpi#5782).
     pub presenters: bool,
 }
 

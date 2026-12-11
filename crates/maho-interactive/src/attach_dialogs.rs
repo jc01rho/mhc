@@ -64,7 +64,6 @@ impl EditorTuiHost for AttachEditorHost {
 /// means local: `None`. The name is wire data, so control characters are dropped before it
 /// reaches the terminal.
 fn origin_device(origin: &Value) -> Option<String> {
-    origin.get("deviceId")?;
     let clean = |value: &Value| {
         value
             .as_str()

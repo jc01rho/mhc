@@ -301,18 +301,23 @@ impl ModelSelectorComponent {
     }
 
     /// senpi's `refreshModels`: shared refresh with a 15s timeout, then reload and re-filter.
+    /// `start` receives the OFFLINE-gated network permission (MEDIUM 3): the caller builds
+    /// `ModelsRefreshOptions { allow_network: Some(allow_network) }` from it, so pool
+    /// selection alone never fetches under OFFLINE.
     pub async fn refresh_models<F, Fut>(&mut self, timeout_ms: u64, start: F)
     where
-        F: FnOnce(AbortSignal) -> Fut + Send + 'static,
+        F: FnOnce(AbortSignal, bool) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ModelsRefreshResult> + Send + 'static,
     {
         let controller = AbortController::new();
         let signal = controller.signal();
         let mut timed_out = false;
         let env = maho_core::config::current_env();
+        let allow_network = crate::model_catalog_refresh::allow_network_for_request(&env);
+        let gated_start = move |signal: AbortSignal| start(signal, allow_network);
         let outcome = tokio::select! {
             biased;
-            result = refresh_model_catalogs_on_request(self.runtime_key, &signal, &env, start) => result.ok(),
+            result = refresh_model_catalogs_on_request(self.runtime_key, &signal, &env, gated_start) => result.ok(),
             () = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
                 timed_out = true;
                 controller.abort(None);
@@ -807,6 +812,37 @@ mod tests {
             },
             Some(24),
         )
+    }
+
+    #[tokio::test]
+    async fn explicit_refresh_passes_the_offline_gated_network_permission_to_start() {
+        // MEDIUM 3: the selector wraps `start` so the captured permission is the
+        // OFFLINE-gated one; inverting the gate would fetch under OFFLINE.
+        let seen: std::sync::Arc<std::sync::Mutex<Option<bool>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_start = std::sync::Arc::clone(&seen);
+        let mut selector = selector(vec![], FavoriteModelIds::default(), vec![]);
+        let key = selector.runtime_key;
+        let start = move |_signal: AbortSignal, allow_network: bool| {
+            let seen = std::sync::Arc::clone(&seen_start);
+            async move {
+                *seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(allow_network);
+                ModelsRefreshResult::default()
+            }
+        };
+        selector.refresh_models(50, start).await;
+        let expected = crate::model_catalog_refresh::allow_network_for_request(
+            &maho_core::config::current_env(),
+        );
+        assert_eq!(
+            *seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(expected),
+            "runtime_key {key}"
+        );
     }
 
     fn ranked_ids(selector: &ModelSelectorComponent, query: &str) -> Vec<String> {

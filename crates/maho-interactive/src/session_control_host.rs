@@ -49,7 +49,7 @@ pub type ControlContextProvider = Arc<
             Arc<maho_core::agent_session::AgentSession>,
             String,
             Option<Arc<dyn crate::session_control_commands::TuiControlSurface>>,
-            bool,
+            Arc<dyn Fn() -> bool + Send + Sync>,
         ) + Send
         + Sync,
 >;
@@ -156,6 +156,9 @@ impl TuiSessionControlHost {
         // notices, so there is no rejection to turn into "control endpoint teardown failed".)
         self.dispose_active().await;
         let (session, agent_dir, surface, presenters) = (self.state.context)();
+        // Evaluated at registration time (LOW 4): a later enforcement/factory change must
+        // not desync the advertised list from the live private-forms gate.
+        let presenters = presenters();
         let Some(surface) = surface else {
             return SessionControlRegistration::Failed {
                 reason: "the terminal is not ready to serve a control endpoint".into(),
