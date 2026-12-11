@@ -27,7 +27,7 @@ pub enum CreditWaitSite {
 }
 
 impl CreditWaitSite {
-    pub const ALL: [CreditWaitSite; 5] = [
+    pub const ALL: [CreditWaitSite; 6] = [
         CreditWaitSite::ExchangeSend,
         CreditWaitSite::ReserveWriteSend,
         CreditWaitSite::SessionExchange,
