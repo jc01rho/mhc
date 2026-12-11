@@ -1171,7 +1171,11 @@ pub fn merge_refreshed_slot(
     let Some(target) = accounts.iter().find(|slot| slot.name == name).cloned() else {
         return current.clone();
     };
-    let mirrors_flat = slot_mirrors_flat(current, &target);
+    // senpi#3407: the primary slot mirrors the flat projection even when an external write desynced its tokens.
+    let mirrors_flat = slot_mirrors_flat(current, &target)
+        || accounts
+            .first()
+            .is_some_and(|first| first.name == target.name);
     let mut rotation = slot_from_flat_credential_named(refreshed, name);
     rotation.extra.remove("loginId");
     let rotated_accounts: Vec<CredentialSlot> = accounts
@@ -1224,9 +1228,12 @@ pub fn merge_refreshed(current: &PooledCredential, refreshed: &Credential) -> Po
     if current.credential_type != PooledCredentialType::OAuth {
         return refreshed.clone().into();
     }
+    // senpi#3407: when neither access nor refresh matches the flat tokens, fall back to the primary slot
+    // instead of leaving its expired tokens behind while only the flat fields rotate.
     let target = accounts
         .iter()
         .find(|slot| slot_mirrors_flat(current, slot))
+        .or_else(|| accounts.first())
         .cloned();
     let mut rotation = slot_from_flat_credential_named(refreshed, DEFAULT_SLOT_NAME);
     rotation.extra.remove("loginId");
@@ -1443,6 +1450,50 @@ mod tests {
         let repaired =
             repair_managed_sentinel_slots("anthropic-subscription", &credential).unwrap();
         assert_eq!(repaired.pinned.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn merge_refreshed_updates_primary_slot_even_when_flat_tokens_desynced() {
+        // senpi#3407: an external write desynced the flat tokens from accounts[0]; the primary slot still rotates.
+        let current = oauth_pool(
+            "desynced-top-access",
+            "desynced-top-refresh",
+            vec![
+                slot("default", "old-slot-access", "old-slot-refresh"),
+                slot("secondary", "sec-access", "sec-refresh"),
+            ],
+        );
+        let refreshed =
+            Credential::OAuth(OAuthCredential::new("fresh-access", "fresh-refresh", 200.0));
+        let merged = merge_refreshed(&current, &refreshed);
+        assert_eq!(merged.access.as_deref(), Some("fresh-access"));
+        assert_eq!(merged.refresh.as_deref(), Some("fresh-refresh"));
+        assert_eq!(merged.expires, Some(200.0));
+        let accounts = merged.accounts.expect("accounts");
+        assert_eq!(accounts[0].access.as_deref(), Some("fresh-access"));
+        assert_eq!(accounts[0].refresh.as_deref(), Some("fresh-refresh"));
+        assert_eq!(accounts[0].expires, Some(200.0));
+        assert_eq!(accounts[1].access.as_deref(), Some("sec-access"));
+    }
+
+    #[test]
+    fn merge_refreshed_slot_keeps_flat_projection_and_primary_slot_in_sync() {
+        // senpi#3407: rotating the primary slot by name keeps the flat projection in sync.
+        let current = oauth_pool(
+            "old-access",
+            "old-refresh",
+            vec![
+                slot("default", "old-access", "old-refresh"),
+                slot("secondary", "sec-access", "sec-refresh"),
+            ],
+        );
+        let refreshed =
+            Credential::OAuth(OAuthCredential::new("fresh-access", "fresh-refresh", 200.0));
+        let merged = merge_refreshed_slot(&current, "default", &refreshed);
+        assert_eq!(merged.access.as_deref(), Some("fresh-access"));
+        let accounts = merged.accounts.expect("accounts");
+        assert_eq!(accounts[0].access.as_deref(), Some("fresh-access"));
+        assert_eq!(accounts[1].access.as_deref(), Some("sec-access"));
     }
 
     #[test]
