@@ -32,6 +32,7 @@ use recovery_stream_wrapper::{InvokeRecoveryOptions, wrap_stream_with_invoke_rec
 use types::ToolCallFormat;
 
 pub use context_transformer::{get_protocol, transform_context};
+pub use recovery_stream_failure::is_tool_call_recovery_stream_failure;
 pub use stream_wrapper::wrap_stream_with_tool_call_middleware;
 
 /// The Claude-family identifier pattern (case-insensitive, ASCII-alphanumeric delimited).

@@ -2122,6 +2122,13 @@ async fn drive(
             )
         });
     github_copilot_tool_limit::record_github_copilot_tool_limit(output, omitted);
+    let reasoning_replay =
+        crate::api::openai_responses_unissued_reasoning::UnissuedReasoningReplay::new(
+            &model.base_url,
+            &model.id,
+            options.session_id.as_deref(),
+        );
+    params = reasoning_replay.strip(&params);
     if siwc {
         shape_siwc_request(&mut params);
     }
@@ -2227,6 +2234,7 @@ async fn drive(
         .clone()
         .unwrap_or_else(crate::utils::http_client::shared_http_client);
     let attempt_params = Arc::new(Mutex::new(params));
+    let reasoning_replay = Arc::new(Mutex::new(reasoning_replay));
     let retried_allowed_tools = Arc::new(AtomicBool::new(false));
     let timeout_ms = options.request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
     let signal = options.request.signal.clone();
@@ -2235,6 +2243,7 @@ async fn drive(
     let attempt_url = url.clone();
     let attempt_headers = headers.clone();
     let request_params = attempt_params.clone();
+    let request_reasoning_replay = reasoning_replay.clone();
     let request_retried = retried_allowed_tools.clone();
     let forced_target = model.clone();
     let attempt_provenance: ResponsesFailureSlot = Arc::default();
@@ -2246,6 +2255,7 @@ async fn drive(
         let url = attempt_url.clone();
         let headers = attempt_headers.clone();
         let params = request_params.clone();
+        let reasoning_replay = request_reasoning_replay.clone();
         let retried = request_retried.clone();
         let target = forced_target.clone();
         let provenance = request_provenance.clone();
@@ -2338,6 +2348,27 @@ async fn drive(
                     Err(failure) => {
                         let before_content = failure.in_band_before_content;
                         let failure = failure.failure;
+                        if !before_content
+                            && crate::api::openai_responses_unissued_reasoning::is_unissued_reasoning_error(
+                                &failure,
+                            )
+                        {
+                            let stripped = {
+                                let mut replay = reasoning_replay
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner());
+                                if replay.learn_from(&failure, &sent_params) {
+                                    Some(replay.strip(&sent_params))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(stripped) = stripped {
+                                *params.lock().unwrap_or_else(|poison| poison.into_inner()) =
+                                    stripped;
+                                continue;
+                            }
+                        }
                         if !retried.load(Ordering::SeqCst) && crate::api::openai_responses_allowed_tools::is_allowed_tools_choice_refusal(&failure, &sent_params, before_content) {
                     *params.lock().unwrap_or_else(|poison| poison.into_inner()) = crate::api::openai_responses_allowed_tools::restrict_to_allowed_tools(&sent_params);
                     retried.store(true, Ordering::SeqCst);
