@@ -1952,12 +1952,38 @@ mod tests {
             crate::host_reservations::read_process_start_time(pid)
         );
         // senpi#7925: this process is no child of itself, so its osStart cannot be proven and is recorded null.
-        assert!(record["osStart"].is_null());
+        assert!(
+            record
+                .get("osStart")
+                .is_some_and(serde_json::Value::is_null)
+        );
         let stopped = temp.path().join("stopped.pid");
         record_child_pid(&stopped, pid, || false).await;
         let record: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&stopped).unwrap()).unwrap();
         assert!(record["processStartTime"].is_null());
+    }
+    // senpi#7925: a real child spawned here records the osStart one fresh observation of it still proves - the
+    // positive path the hand-written generation fixtures cannot reach.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn a_real_child_records_its_os_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("host-child.pid");
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id().expect("child pid");
+        let expected = crate::host_child_observation::child_os_start(pid, std::process::id());
+        assert!(expected.is_some(), "a live child must be observable");
+        record_child_pid(&file, pid, || true).await;
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(record["pid"], pid);
+        assert_eq!(record["osStart"].as_str(), expected.as_deref());
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
     #[test]
     fn persistent_never_idle_exits() {

@@ -359,6 +359,10 @@ impl HostCore {
         options: HostCoreOptions,
         default_writer: std::sync::Arc<crate::session_event_writer::SessionWriterActor>,
     ) -> Self {
+        // Resolve the install root at construction, while it is still on disk (senpi#7086): a host that reports
+        // its install through `get_protocol_info` must have resolved it before a removal could make the exe link
+        // read as deleted. Idempotent across cores in one process.
+        let _ = crate::host_install::resolve_running_install_path();
         let presenters =
             std::sync::Arc::<crate::session_event_writer::SessionMcpPresenters>::default();
         let fanout = std::sync::Arc::new(std::sync::Mutex::new(
@@ -460,6 +464,9 @@ impl HostCore {
         endpoint: crate::host_handover_wire::HostEndpoint,
         runtime_build_id: String,
     ) {
+        // Resolve the install root now, while it is still on disk: a first resolution after its removal would
+        // cache a deleted/missing path and the host could never report its install gone (senpi#7086).
+        let _ = crate::host_install::resolve_running_install_path();
         let idle = std::sync::Arc::downgrade(self);
         let identity_build = runtime_build_id.clone();
         let performer = std::sync::Arc::downgrade(self);

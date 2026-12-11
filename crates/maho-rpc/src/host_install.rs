@@ -19,9 +19,20 @@ pub fn install_gone_replaces(install_present: Option<bool>) -> bool {
     install_present == Some(false)
 }
 
-/// The runtime root this process loaded, read once: on Linux the executable link of a process whose binary was
-/// removed names a path that no longer exists, so it is resolved while the install is still there.
+/// The runtime root this process loaded.
+///
+/// Resolved eagerly by [`resolve_running_install_path`] at host startup, and lazily on first use otherwise: on
+/// Linux `/proc/self/exe` of a process whose binary was already removed resolves to a ` (deleted)`-suffixed path
+/// (or fails), so a first call after the removal would cache a wrong path - and `installPath` would then read as
+/// absent rather than gone, which the replacement rule treats as present. The eager resolve is what makes the
+/// "resolved while the install is still there" invariant real.
 pub fn running_install_path() -> Option<PathBuf> {
+    resolve_running_install_path()
+}
+
+/// Resolves and remembers the runtime root this process loaded; call it at host startup, before anything can
+/// remove the install. Idempotent: the first resolution wins.
+pub fn resolve_running_install_path() -> Option<PathBuf> {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
     PATH.get_or_init(|| {
         crate::runtime_build_id::loaded_runtime_source()
