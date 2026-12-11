@@ -29,6 +29,24 @@ fn clear_tokens(
     extra.insert("signedOut".to_owned(), true.into());
 }
 
+/// A sign-out named an account the provider does not hold; nothing changed and nothing was revoked
+/// (senpi#5107). Carries the requested slot id beside the stable `auth` code.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("No {provider_id} account named '{slot_id}'; nothing was signed out")]
+pub struct UnknownCredentialAccountError {
+    pub provider_id: String,
+    pub slot_id: String,
+}
+
+impl UnknownCredentialAccountError {
+    pub fn new(provider_id: impl Into<String>, slot_id: impl Into<String>) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            slot_id: slot_id.into(),
+        }
+    }
+}
+
 /// Capture and clear locally under the store's write lock before attempting remote revocation.
 pub async fn revoke_stored_oauth(
     credentials: &dyn CredentialStore,
@@ -76,6 +94,13 @@ pub async fn revoke_stored_oauth(
                         }
                         *captured.lock().unwrap_or_else(|p| p.into_inner()) = Some(tokens);
                         if slots.is_empty() {
+                            if let Some(slot_id) = &slot_id {
+                                return Err(UnknownCredentialAccountError::new(
+                                    provider_id.to_owned(),
+                                    slot_id.clone(),
+                                )
+                                .into());
+                            }
                             return Ok(None);
                         }
                         if slot_id.is_none()

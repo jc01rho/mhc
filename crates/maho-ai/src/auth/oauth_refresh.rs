@@ -396,6 +396,70 @@ fn assert_account_continuity(
     Ok(())
 }
 
+/// Whether `error` is senpi's permanent reauthorization verdict (senpi#5033). Accepts the unified
+/// utils error and the OpenAI file-local one so both refresh paths clear alike.
+fn is_reauthorization_required(error: &anyhow::Error) -> bool {
+    if error.is::<crate::utils::oauth_refresh_error::OAuthReauthorizationRequiredError>() {
+        return true;
+    }
+    if error.is::<crate::auth::oauth::openai_chatgpt::OAuthReauthorizationRequiredError>() {
+        return true;
+    }
+    // Cursor wraps the unified error in its own variant; the source chain carries it.
+    error.chain().any(|cause| {
+        cause.is::<crate::utils::oauth_refresh_error::OAuthReauthorizationRequiredError>()
+    })
+}
+
+/// When the token endpoint refuses the refresh grant, remove that dead refresh token from storage so
+/// it is never sent again (senpi#5033). The write compares on the refused token: a slot another writer
+/// rotated meanwhile keeps what it holds now. Any other failure leaves storage untouched.
+async fn forget_refused_refresh(
+    credentials: &Arc<dyn CredentialStore>,
+    provider_id: &str,
+    slot_name: Option<&str>,
+    refused: &OAuthCredential,
+) {
+    let refused_refresh = refused.refresh.clone();
+    let slot_name_owned = slot_name.map(str::to_owned);
+    let result = credentials
+        .modify(
+            provider_id,
+            Box::new(move |stored| {
+                Box::pin(async move {
+                    let Some(stored) = stored else {
+                        return Ok(None);
+                    };
+                    let pooled: PooledCredential = stored.into();
+                    let view = match &slot_name_owned {
+                        None => pooled.to_stored_credential().into_oauth(),
+                        Some(name) => project_oauth_slot(&pooled, name),
+                    };
+                    let Some(account) = view else {
+                        return Ok(None);
+                    };
+                    if account.refresh != refused_refresh {
+                        return Ok(None);
+                    }
+                    let mut cleared = account.clone();
+                    cleared.refresh = String::new();
+                    let merged = match &slot_name_owned {
+                        None => merge_refreshed(&pooled, &Credential::OAuth(cleared)),
+                        Some(name) => {
+                            merge_refreshed_slot(&pooled, name, &Credential::OAuth(cleared))
+                        }
+                    };
+                    Ok(Some(merged.to_stored_credential()))
+                })
+            }),
+            None,
+        )
+        .await;
+    if result.is_err() {
+        eprintln!("OAuth refused refresh token not cleared for {provider_id}");
+    }
+}
+
 async fn serialize_exchange(
     request: &OAuthRefreshRequest,
     signal: AbortSignal,
@@ -512,7 +576,16 @@ async fn exchange_and_store(
     )
     .await;
     let refreshed = match exchanged {
-        Ok(result) => result.map_err(|e| RefreshError::Exchange(e.to_string()))?,
+        Ok(result) => match result {
+            Ok(refreshed) => refreshed,
+            Err(error) => {
+                // senpi#5033: a refused grant's dead refresh token is removed from storage, never resent.
+                if is_reauthorization_required(&error) {
+                    forget_refused_refresh(credentials, provider_id, slot_name, &current).await;
+                }
+                return Err(RefreshError::Exchange(error.to_string()));
+            }
+        },
         Err(_elapsed) => return Err(RefreshError::Exchange("timed out".into())),
     };
     let can_revoke = oauth.has_revoke();
@@ -717,6 +790,7 @@ mod tests {
         release: Option<Notify>,
         release_revoke: Option<Notify>,
         unconfirmed: bool,
+        refuse: bool,
     }
 
     #[async_trait]
@@ -738,6 +812,15 @@ mod tests {
             self.started.notify_one();
             if let Some(release) = &self.release {
                 release.notified().await;
+            }
+            if self.refuse {
+                return Err(
+                    crate::utils::oauth_refresh_error::OAuthReauthorizationRequiredError::new(
+                        "refresh_token_reused",
+                        401,
+                    )
+                    .into(),
+                );
             }
             let mut next = credential.clone();
             next.access = "rotated-a".into();
@@ -1333,6 +1416,38 @@ mod tests {
         );
         assert!(result.is_ok());
         assert_eq!(oauth.seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn refused_refresh_clears_the_dead_token_and_keeps_the_registration() {
+        // senpi#5033: the endpoint refusal removes the dead refresh token; a concurrent rotation survives.
+        let store = Arc::new(GateStore::default());
+        let oauth = Arc::new(ControlledOAuth {
+            refuse: true,
+            ..Default::default()
+        });
+        let original = seed(
+            store.as_ref(),
+            serde_json::json!({
+                "type": "oauth", "access": "stale-a", "refresh": "refused-r", "expires": 0.0,
+                "clientId": "oaiapp_synthetic"
+            }),
+        )
+        .await
+        .into_oauth()
+        .unwrap();
+        let result =
+            refresh_oauth_credential(request(store.clone(), oauth.clone(), original, None)).await;
+        assert!(matches!(result, Err(RefreshError::Exchange(_))));
+        let stored = store
+            .read("p", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_oauth()
+            .unwrap();
+        assert_eq!(stored.refresh, "");
+        assert_eq!(stored.get_extra_str("clientId"), Some("oaiapp_synthetic"));
     }
 
     #[test]

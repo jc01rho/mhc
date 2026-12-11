@@ -701,6 +701,14 @@ impl OAuthAuth for OpenAIChatGPTOAuth {
         credential: &OAuthCredential,
         signal: &AbortSignal,
     ) -> anyhow::Result<OAuthCredential> {
+        // senpi#5033: a refused grant's refresh token was cleared from storage; only a new sign-in renews it.
+        if credential.refresh.is_empty() {
+            return Err(OAuthReauthorizationRequiredError {
+                code: "invalid_grant".into(),
+                status: 400,
+            }
+            .into());
+        }
         let client_id = credential.get_extra_str("clientId").filter(|s| !s.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("Stored OpenAI OAuth credential does not contain an issued client ID; reconnect ChatGPT"))?;
         let token = request_token(
