@@ -295,6 +295,11 @@ async fn answer(
             return;
         }
     };
+    // `internal_error_answer` reads only the id and type, so capture them before the move.
+    let error_reply: Value = json!({
+        "id": command.get("id"),
+        "type": command["type"].as_str().unwrap_or_default(),
+    });
     let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
         handlers.command(connection.clone(), command),
     ))
@@ -304,7 +309,7 @@ async fn answer(
     let answer = match outcome {
         Ok(answer) => answer,
         Err(panic) => Some(internal_error_answer(
-            &command,
+            &error_reply,
             &panic_reason(panic.as_ref()),
         )),
     };

@@ -251,7 +251,7 @@ async fn open_endpoint(
     let released_effects = release_effects.clone();
     cleanups.push(Box::pin(async move { released_effects() }));
     let commands = Arc::new(ControlCommandContext {
-        presenters,
+        presenters: *presenters,
         instance_id: instance_id.clone(),
         session: session.clone(),
         surface: surface.clone(),

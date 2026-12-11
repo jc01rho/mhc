@@ -200,7 +200,7 @@ pub struct AuthNotices {
     pub messages: Vec<String>,
     /// Runs after the first frame showing the messages was written; returns any failure to
     /// record them as seen, which startup shows too (senpi#3499).
-    pub mark_seen: Option<Box<dyn FnOnce() -> Vec<String>>>,
+    pub mark_seen: Option<Box<dyn FnOnce() -> Vec<String> + Send>>,
 }
 
 type AuthUiEvents = tokio::sync::mpsc::UnboundedReceiver<AuthUiEvent>;
@@ -3726,10 +3726,11 @@ impl InteractiveMode {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     controller.abort(None);
                 });
+                let env = maho_core::config::current_env();
                 let outcome = crate::model_catalog_refresh::refresh_model_catalogs_on_request(
                     runtime_key,
                     &signal,
-                    &maho_core::config::current_env(),
+                    &env,
                     start,
                 )
                 .await;
@@ -10718,11 +10719,12 @@ impl InteractiveMode {
                                 })
                                 .await
                         };
+                        let env = maho_core::config::current_env();
                         let outcome =
                             crate::model_catalog_refresh::refresh_model_catalogs_on_request(
                                 runtime_key,
                                 &signal,
-                                &maho_core::config::current_env(),
+                                &env,
                                 start,
                             )
                             .await;

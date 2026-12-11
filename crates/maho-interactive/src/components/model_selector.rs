@@ -309,9 +309,10 @@ impl ModelSelectorComponent {
         let controller = AbortController::new();
         let signal = controller.signal();
         let mut timed_out = false;
+        let env = maho_core::config::current_env();
         let outcome = tokio::select! {
             biased;
-            result = refresh_model_catalogs_on_request(self.runtime_key, &signal, &maho_core::config::current_env(), start) => result.ok(),
+            result = refresh_model_catalogs_on_request(self.runtime_key, &signal, &env, start) => result.ok(),
             () = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
                 timed_out = true;
                 controller.abort(None);

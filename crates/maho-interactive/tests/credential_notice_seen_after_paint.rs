@@ -27,7 +27,7 @@ fn theme() -> Theme {
     Theme::builtin("dark", ColorMode::Truecolor).expect("dark theme")
 }
 
-fn mode_with_notices(mark_seen: Box<dyn FnOnce() -> Vec<String>>) -> InteractiveMode {
+fn mode_with_notices(mark_seen: Box<dyn FnOnce() -> Vec<String> + Send>) -> InteractiveMode {
     let dir = tempfile::tempdir().expect("temp dir");
     let cwd = dir.path().to_string_lossy().into_owned();
     let provider = faux_provider(RegisterFauxProviderOptions {
