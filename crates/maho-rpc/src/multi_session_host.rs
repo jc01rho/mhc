@@ -4253,6 +4253,28 @@ impl HostCore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .attach(connection, session_id);
         self.presenters.attach(connection, session_id);
+        // senpi#7212 `attachWithState`: an attach joins a session whose extension-event subscription already
+        // exists, so the attaching connection, when it takes extension events, gets that state for itself.
+        if capabilities
+            .iter()
+            .any(|capability| capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY)
+            && runtime.is_some()
+        {
+            let fanout = std::sync::Arc::clone(&self.fanout);
+            runtime
+                .as_ref()
+                .expect("runtime")
+                .session()
+                .replay_extension_events(&move |name, data| {
+                    let record = serde_json::json!({
+                        "type":"extension_event","name":name,"data":data, "sessionId":session_id
+                    });
+                    let _ = fanout
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .enqueue_for_attachment(session_id, connection, &record);
+                });
+        }
         let Some(runtime) = runtime else {
             return Ok(());
         };
