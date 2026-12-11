@@ -195,7 +195,9 @@ impl Extension for OmoExtension {
         }
         // Shell children inherit this environment: a bundled skill's Python must not write
         // __pycache__ into a signed app, so bytecode goes to <user cache>/omo-senpi/pycache unless
-        // the user set either variable, even to an empty string.
+        // the user set either variable, even to an empty string. When omo chose that prefix, one
+        // bounded prune per process is deferred (#11389); a user prefix is never pruned.
+        let mut owned_python_bytecode_cache: Option<std::path::PathBuf> = None;
         if self.provisioning.read("PYTHONDONTWRITEBYTECODE").is_none()
             && self.provisioning.read("PYTHONPYCACHEPREFIX").is_none()
         {
@@ -208,11 +210,15 @@ impl Extension for OmoExtension {
             let cache_dir =
                 default_comment_checker_cache_dir(platform, Some(&env), Some("omo-senpi"));
             if let Some(root) = cache_dir.parent() {
-                let prefix = root.join("pycache").to_string_lossy().into_owned();
+                let prefix = root.join("pycache");
                 if let Some(sink) = &self.provisioning.sink {
-                    sink("PYTHONPYCACHEPREFIX", Some(&prefix));
+                    sink("PYTHONPYCACHEPREFIX", Some(&prefix.to_string_lossy()));
                 }
-                environment.insert("PYTHONPYCACHEPREFIX".to_owned(), prefix);
+                environment.insert(
+                    "PYTHONPYCACHEPREFIX".to_owned(),
+                    prefix.to_string_lossy().into_owned(),
+                );
+                owned_python_bytecode_cache = Some(prefix);
             }
         }
         drop(environment);
@@ -266,6 +272,12 @@ impl Extension for OmoExtension {
             }
         };
         *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&runtime));
+        // One bounded prune per process, deferred past first paint, only for the prefix omo chose.
+        if let Some(prefix) = owned_python_bytecode_cache {
+            runtime
+                .startup_deferral()
+                .schedule(crate::python_bytecode_cache::prune_task(prefix));
+        }
         // Upstream `compose.ts`: retire the shared injection queue on session shutdown, so a flush
         // armed before a reload can never call `sendMessage` on a stale API; every still-queued
         // injection is handed back to its producer as a delivery failure. Registered before the
