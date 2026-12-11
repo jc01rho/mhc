@@ -22,6 +22,8 @@ pub enum CreditWaitSite {
     SessionExchange,
     SessionReserveWrite,
     WorkerExchange,
+    /// A plain host request (`WorkerPort::request`): the 5 s control wait, not a credit wait.
+    ControlRequest,
 }
 
 impl CreditWaitSite {
@@ -31,10 +33,14 @@ impl CreditWaitSite {
         CreditWaitSite::SessionExchange,
         CreditWaitSite::SessionReserveWrite,
         CreditWaitSite::WorkerExchange,
+        CreditWaitSite::ControlRequest,
     ];
 
     pub fn bound_ms(self) -> u64 {
-        let bound = SESSION_WORKER_LIMITS.credit_deadlock_ms;
+        let bound = match self {
+            CreditWaitSite::ControlRequest => SESSION_WORKER_LIMITS.control_ms,
+            _ => SESSION_WORKER_LIMITS.credit_deadlock_ms,
+        };
         #[cfg(test)]
         CREDIT_WAIT_TRACE.with(|trace| trace.borrow_mut().push((self, bound)));
         bound
@@ -267,11 +273,16 @@ mod tests {
             CreditWaitSite::SessionExchange,
             CreditWaitSite::SessionReserveWrite,
             CreditWaitSite::WorkerExchange,
+            CreditWaitSite::ControlRequest,
         ];
         assert_eq!(named, CreditWaitSite::ALL);
         for site in named {
-            assert_eq!(site.bound_ms(), SESSION_WORKER_LIMITS.credit_deadlock_ms);
-            assert!(site.bound_ms() > SESSION_WORKER_LIMITS.control_ms);
+            let expected = if site == CreditWaitSite::ControlRequest {
+                SESSION_WORKER_LIMITS.control_ms
+            } else {
+                SESSION_WORKER_LIMITS.credit_deadlock_ms
+            };
+            assert_eq!(site.bound_ms(), expected);
         }
         assert_eq!(
             WorkerCreditError::Deadlock.to_string(),

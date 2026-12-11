@@ -89,7 +89,7 @@ impl WorkerPort {
     ) -> (i32, crate::session_worker_signals::WorkerSignal) {
         self.request_bounded(
             build,
-            crate::session_worker_protocol::SESSION_WORKER_LIMITS.control_ms,
+            crate::session_worker_credit::CreditWaitSite::ControlRequest,
         )
     }
     /// senpi#4696: a credit exchange waits on the deadlock backstop, not the 5 s control wait: a host stall only
