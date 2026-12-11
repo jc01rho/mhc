@@ -295,9 +295,45 @@ async fn answer(
             return;
         }
     };
-    if let Some(answer) = handlers.command(connection.clone(), command).await {
+    let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+        handlers.command(connection.clone(), command),
+    ))
+    .await;
+    // A handler that throws still owes the request its answer, as on a host (senpi#6483,
+    // senpi#6074): dropped, the client waited forever.
+    let answer = match outcome {
+        Ok(answer) => answer,
+        Err(panic) => Some(internal_error_answer(
+            &command,
+            &panic_reason(panic.as_ref()),
+        )),
+    };
+    if let Some(answer) = answer {
         connection.send(answer);
     }
+}
+
+/// The host's `internal_error` answer for a command whose handler failed unexpectedly:
+/// `errorData.detail` carries the cause (senpi#6483).
+fn internal_error_answer(command: &Value, detail: &str) -> Value {
+    let mut answer = failure(
+        command.get("id"),
+        command["type"].as_str().unwrap_or_default(),
+        RPC_ERROR_INTERNAL,
+    );
+    answer["errorCode"] = RPC_ERROR_INTERNAL.into();
+    answer["errorData"] = json!({"detail": detail});
+    answer
+}
+
+const RPC_ERROR_INTERNAL: &str = "internal_error";
+
+fn panic_reason(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|reason| (*reason).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "command handler panicked".to_owned())
 }
 
 fn with_id(id: Option<&Value>, mut record: Map<String, Value>) -> Value {
@@ -331,6 +367,21 @@ pub fn success(id: Option<&Value>, command: &str, data: Option<Value>) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicking_handler_is_answered_with_internal_error() {
+        // senpi#6074/#6483: the answer is built from the command alone, so a handler failure
+        // never leaves the client without a reply.
+        let command = json!({"id": "thrown", "type": "steer", "message": "x"});
+        let answer = internal_error_answer(&command, "custody refused");
+        assert_eq!(answer["id"], "thrown");
+        assert_eq!(answer["command"], "steer");
+        assert_eq!(answer["success"], false);
+        assert_eq!(answer["errorCode"], "internal_error");
+        assert_eq!(answer["errorData"], json!({"detail": "custody refused"}));
+        assert_eq!(panic_reason(&"nope"), "nope");
+        assert_eq!(panic_reason(&42_i32), "command handler panicked");
+    }
 
     #[test]
     fn answers_omit_an_absent_id_and_carry_data_only_when_given() {
