@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn recovery_stream_failure_diagnostics_are_recognized() {
-        for (kind, message) in [
+        for (kind, error_text) in [
             (
                 "text_tool_call_recovery_invalid_content_event",
                 "Invalid assistant content event order",
@@ -200,7 +200,7 @@ mod tests {
         ] {
             let mut failed = message();
             failed.stop_reason = StopReason::Error;
-            failed.error_message = Some(message.into());
+            failed.error_message = Some(error_text.into());
             failed.diagnostics = Some(vec![crate::types::AssistantMessageDiagnostic {
                 kind: kind.into(),
                 timestamp: 0,
