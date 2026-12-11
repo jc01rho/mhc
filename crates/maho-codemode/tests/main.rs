@@ -87,6 +87,8 @@ mod js_rewrite_imports;
 mod js_run_queue;
 #[path = "json_tree.rs"]
 mod json_tree;
+#[path = "kernel_path_env.rs"]
+mod kernel_path_env;
 #[path = "kernel_registry.rs"]
 mod kernel_registry;
 #[path = "kernel_registry_ownership.rs"]

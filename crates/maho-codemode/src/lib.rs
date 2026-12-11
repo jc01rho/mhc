@@ -241,10 +241,11 @@ pub fn register(
                         host.runtime.clone(),
                     ))
                 };
-                let runtime_host = extension::runtime_factory::runtime_host_from_api(
+                let runtime_host = extension::runtime_factory::runtime_host_from_api_with_env(
                     runtime_api,
                     &context,
                     bridge_complete,
+                    kernels::session_env::session_environment_from_extension_context(&context),
                 )?;
                 let runtime = extension::runtime_factory::create_runtime(prepared, runtime_host)
                     .await
