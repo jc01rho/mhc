@@ -39,11 +39,12 @@ pub use agent_loop::{
     run_agent_loop_continue,
 };
 pub use assistant_terminal_state::{
-    AgentStreamError, EMPTY_TOOL_USE_DEMOTION_DIAGNOSTIC, ProviderRetryWatchdogAbortError,
+    AgentStreamError, COMPACTION_ABORT_ERROR_NAME, CompactionAbortError,
+    EMPTY_TOOL_USE_DEMOTION_DIAGNOSTIC, ProviderRetryWatchdogAbortError,
     TerminalAssistantMessageEvent, create_terminal_failure_assistant_message,
     demote_tool_use_without_tool_calls, is_stream_idle_timeout_error,
-    normalize_terminal_assistant_message, promote_stop_with_pending_tool_calls, settle_stop_reason,
-    should_finalize_idle_as_stop, should_terminate_assistant_turn,
+    normalize_terminal_assistant_message, owned_abort_source, promote_stop_with_pending_tool_calls,
+    settle_stop_reason, should_finalize_idle_as_stop, should_terminate_assistant_turn,
 };
 pub use empty_assistant_recovery::with_empty_assistant_recovery;
 pub use internal_events::{

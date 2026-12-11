@@ -1018,6 +1018,8 @@ pub struct ConfigurationUpdateMessage {
 #[serde(rename_all = "lowercase")]
 pub enum AbortSource {
     Provider,
+    /// The session's compaction stopped the turn to rebuild its context (senpi#4172).
+    Compaction,
 }
 
 #[path = "utils/tool_name_match.rs"]

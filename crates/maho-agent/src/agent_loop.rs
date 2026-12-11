@@ -1724,6 +1724,11 @@ fn abort_error(signal: Option<&AbortSignal>) -> AgentStreamError {
                 .unwrap_or(0);
             AgentStreamError::TransportSilent { timeout_ms }
         }
+        Some(reason)
+            if reason.name == crate::assistant_terminal_state::COMPACTION_ABORT_ERROR_NAME =>
+        {
+            AgentStreamError::CompactionAbort
+        }
         Some(reason) if reason.name == PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME => {
             AgentStreamError::ProviderRetryWatchdogAbort {
                 provider_cause: reason.message,

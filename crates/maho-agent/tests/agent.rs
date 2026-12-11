@@ -754,3 +754,51 @@ async fn a_silent_keep_alive_route_ends_with_a_retryable_stall() {
         &provider_message
     ));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_abort_reason_pauses_the_turn_instead_of_failing_it() {
+    let agent = agent_with(Arc::new(|_model, _context, options| {
+        let stream = AssistantMessageEventStream::assistant();
+        let signal = options
+            .as_ref()
+            .and_then(|options| options.simple.stream.request.signal.clone());
+        let stream_for_task = stream.clone();
+        tokio::spawn(async move {
+            if let Some(signal) = signal {
+                signal.cancelled().await;
+            }
+            let _ = &stream_for_task;
+        });
+        stream
+    }));
+    let prompt_agent = agent.clone();
+    let prompt = tokio::spawn(async move {
+        prompt_agent.prompt(AgentPromptInput::text("go")).await;
+    });
+    // Abort with the compaction reason once the run is streaming.
+    for _ in 0..200 {
+        if agent.state().is_streaming {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    agent.abort(Some(
+        maho_agent::CompactionAbortError::new().into_abort_reason(),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(10), prompt)
+        .await
+        .expect("compaction pause settles the run")
+        .expect("prompt task");
+    let last = agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("assistant message");
+    assert_eq!(last.stop_reason, StopReason::Aborted);
+    assert_eq!(
+        last.abort_source,
+        Some(maho_ai::types::AbortSource::Compaction)
+    );
+}

@@ -9212,19 +9212,25 @@ impl AgentSession {
             session: self,
             controller: pending.clone(),
         };
-        // senpi `_abortActiveAgentAndRetry("system")`: the cut-off turn is owned by the system, so it
-        // renders as "System operation aborted" instead of a provider failure.
+        // senpi `_abortActiveAgentAndRetry("system", new CompactionAbortError())`: the cut-off
+        // turn is owned by the system, and the compaction reason makes it read as a pause
+        // (senpi#4172) instead of a provider failure.
         let streaming = self.is_streaming();
+        let compaction_reason = Some(maho_agent::CompactionAbortError::new().into_abort_reason());
         if lock(&self.user_abort_wait).is_some() {
-            self.state()
+            let joined = self
+                .state()
                 .abort_provenance
                 .join(maho_ext_api::AbortSource::System, streaming);
+            if joined.abort_current_agent {
+                self.agent.abort(compaction_reason.clone());
+            }
         } else if streaming {
             self.state()
                 .abort_provenance
                 .begin(maho_ext_api::AbortSource::System);
+            self.agent.abort(compaction_reason);
         }
-        self.agent.abort(None);
         self.abort_retry();
         let signal = pending.signal();
         let admission = tokio::select! {
