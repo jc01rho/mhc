@@ -4744,6 +4744,9 @@ impl InteractiveMode {
         }
         // senpi `renderProjectTrustWarningIfNeeded`, called by `renderInitialMessages`.
         self.render_project_trust_warning_if_needed();
+        // senpi#6425: the pending region is derived each frame from the queues, so a repaint
+        // keeps still-queued input visible as queued instead of losing it from view.
+        self.frame_dirty = true;
     }
 
     /// senpi `renderProjectTrustWarningIfNeeded`: an untrusted project with resources that require

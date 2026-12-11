@@ -51,6 +51,8 @@ mod mermaid_golden;
 mod mermaid_transformer;
 #[path = "presentation.rs"]
 mod presentation;
+#[path = "queued_repaint.rs"]
+mod queued_repaint;
 #[path = "runtime35_entry_replacement.rs"]
 mod runtime35_entry_replacement;
 #[path = "runtime35_external_editor.rs"]
