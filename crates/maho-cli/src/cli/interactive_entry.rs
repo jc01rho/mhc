@@ -105,9 +105,12 @@ pub async fn run(
     };
     let (notice_sender, mut notices) = tokio::sync::mpsc::unbounded_channel::<StartupNotice>();
     let version_sender = notice_sender.clone();
+    let auto_update = session
+        .with_settings_manager(|settings| settings.get_bool("autoUpdate"))
+        .unwrap_or(true);
     tokio::spawn(async move {
         if let Some(release) = crate::native_update::release::available_cached().await {
-            let _ = version_sender.send(StartupNotice::NewVersion(release));
+            let _ = version_sender.send(startup_update(release, auto_update).await);
         }
     });
     let theme_setting = parsed
@@ -411,15 +414,33 @@ pub async fn run(
             }
             while let Ok(notice) = notices.try_recv() {
                 match notice {
-                    StartupNotice::NewVersion(release) => {
+                    StartupNotice::NewVersion { release, failure } => {
+                        if let Some(failure) = failure {
+                            mode.show_warning(&format!(
+                                "Automatic update to {} failed: {failure}",
+                                release.version
+                            ));
+                        }
                         // senpi `BRAND?.update?.command ?? `${APP_NAME} update``. The shell
                         // command is the executable (`app_command`, `mhc`), not the display name.
                         let action = maho_core::brand::brand_profile()
                             .update
                             .map(|channel| channel.command)
                             .unwrap_or_else(|| format!("{} update", maho_core::config::app_command()));
-                        let url = format!("https://github.com/Indosaram/mhc/releases/tag/{}", release.tag);
-                        mode.show_new_version_notification(&release.version, &action, &url);
+                        mode.show_new_version_notification(
+                            &release.version,
+                            &action,
+                            &release_url(&release.tag),
+                        );
+                    }
+                    StartupNotice::Updated { installed, tag } => {
+                        mode.show_update_installed_notification(
+                            &installed.version,
+                            &release_url(&tag),
+                        );
+                        for warning in &installed.warnings {
+                            mode.show_warning(warning);
+                        }
                     }
                     StartupNotice::Warning(warning) => mode.show_warning(&warning),
                 }
@@ -708,8 +729,77 @@ pub async fn run(
 
 /// A startup check result delivered to the render loop (senpi's `.then` callbacks in `run()`).
 enum StartupNotice {
-    NewVersion(crate::native_update::release::Release),
+    /// A newer release the user installs with `mhc update`; `failure` is why auto-update did not.
+    NewVersion {
+        release: crate::native_update::release::Release,
+        failure: Option<String>,
+    },
+    /// Auto-update installed a release; new sessions use it.
+    Updated {
+        installed: crate::native_update::install::Installed,
+        tag: String,
+    },
     Warning(String),
+}
+
+/// The notice for a newer `release`: installed in the background when `auto_update` (the `autoUpdate`
+/// setting, default on) allows it and this install can update itself, else the manual-update notice.
+async fn startup_update(
+    release: crate::native_update::release::Release,
+    auto_update: bool,
+) -> StartupNotice {
+    startup_update_with(release, auto_update, |release| async move {
+        crate::native_update::auto_update(&release).await
+    })
+    .await
+}
+
+/// [`startup_update`] with the installer passed in: `autoUpdate: false` never calls it.
+async fn startup_update_with<F, Fut>(
+    release: crate::native_update::release::Release,
+    auto_update: bool,
+    install: F,
+) -> StartupNotice
+where
+    F: FnOnce(crate::native_update::release::Release) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<Option<crate::native_update::install::Installed>, String>,
+        >,
+{
+    if !auto_update {
+        return StartupNotice::NewVersion {
+            release,
+            failure: None,
+        };
+    }
+    let installed = install(release.clone()).await;
+    update_notice(release, installed)
+}
+
+/// The notice an attempted background install leaves: the installed release, or the manual-update
+/// notice carrying why the install did not happen (`None` when this install cannot update itself).
+fn update_notice(
+    release: crate::native_update::release::Release,
+    installed: Result<Option<crate::native_update::install::Installed>, String>,
+) -> StartupNotice {
+    match installed {
+        Ok(Some(installed)) => StartupNotice::Updated {
+            installed,
+            tag: release.tag,
+        },
+        Ok(None) => StartupNotice::NewVersion {
+            release,
+            failure: None,
+        },
+        Err(error) => StartupNotice::NewVersion {
+            release,
+            failure: Some(error),
+        },
+    }
+}
+
+fn release_url(tag: &str) -> String {
+    format!("https://github.com/Indosaram/mhc/releases/tag/{tag}")
 }
 
 /// The renderer the interactive loop draws into, with its mounted root and, in fullscreen, the
@@ -1151,5 +1241,77 @@ mod tests {
         );
         drop(guard);
         assert_eq!(super::poll_now(std::future::ready(7)), Some(7));
+    }
+
+    fn test_release() -> crate::native_update::release::Release {
+        crate::native_update::release::Release {
+            version: "2099.1.1".into(),
+            tag: "v2099.1.1".into(),
+            asset_url: "https://invalid.example/mhc.tar.gz".into(),
+            checksum_url: "https://invalid.example/SHA256SUMS".into(),
+            signature_url: None,
+            asset_name: "mhc.tar.gz".into(),
+        }
+    }
+
+    /// `autoUpdate: false` returns the manual notice without calling the installer; `true` calls it
+    /// and reports what it installed.
+    #[tokio::test]
+    async fn auto_update_off_never_calls_the_installer_and_on_does() {
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let notice = super::startup_update_with(test_release(), false, |_| {
+            called.store(true, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(None) }
+        })
+        .await;
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            notice,
+            super::StartupNotice::NewVersion { failure: None, .. }
+        ));
+        let notice = super::startup_update_with(test_release(), true, |release| async move {
+            Ok(Some(crate::native_update::install::Installed {
+                version: release.version,
+                warnings: Vec::new(),
+            }))
+        })
+        .await;
+        match notice {
+            super::StartupNotice::Updated { installed, tag } => {
+                assert_eq!(installed.version, "2099.1.1");
+                assert_eq!(tag, "v2099.1.1");
+            }
+            _ => panic!("autoUpdate on installs through the installer"),
+        }
+    }
+
+    #[test]
+    fn each_install_outcome_maps_to_its_notice() {
+        let installed = crate::native_update::install::Installed {
+            version: "2099.1.1".into(),
+            warnings: vec!["w".into()],
+        };
+        match super::update_notice(test_release(), Ok(Some(installed))) {
+            super::StartupNotice::Updated {
+                installed: got,
+                tag,
+            } => {
+                assert_eq!(got.version, "2099.1.1");
+                assert_eq!(got.warnings, ["w"]);
+                assert_eq!(tag, "v2099.1.1");
+            }
+            _ => panic!("an install is reported as installed"),
+        }
+        match super::update_notice(test_release(), Ok(None)) {
+            super::StartupNotice::NewVersion { failure: None, .. } => {}
+            _ => panic!("a non-self-updatable install falls back to the manual notice"),
+        }
+        match super::update_notice(test_release(), Err("boom".into())) {
+            super::StartupNotice::NewVersion {
+                failure: Some(failure),
+                ..
+            } => assert_eq!(failure, "boom"),
+            _ => panic!("a failed install keeps its reason for the warning"),
+        }
     }
 }
