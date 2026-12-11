@@ -355,6 +355,7 @@ mod filesystem_tests {
             crate::restore::RestoreOutcome::Restored
         );
         assert_eq!(registry.snapshot()[0].expires_at, monitor.expires_at);
+        assert_eq!(registry.snapshot()[0].started_at_ms, monitor.created_at);
         assert_eq!(registry.snapshot()[0].persistent, Some(true));
         assert!(registry.snapshot()[0].deadline_ms.is_none());
         assert!(

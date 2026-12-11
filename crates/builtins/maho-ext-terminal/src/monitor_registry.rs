@@ -450,6 +450,9 @@ impl MonitorRegistry {
             .get_mut(&registered.0)
         {
             snapshot.expires_at = monitor.expires_at;
+            if ephemeral_time_left.is_none() {
+                snapshot.started_at_ms = monitor.created_at;
+            }
         }
         self.publish_state();
         Ok(registered)
