@@ -5,6 +5,7 @@
 
 pub mod alt_screen_search; // todo 7
 pub mod autocomplete; // todo 8
+pub mod clipboard; // senpi clipboard.ts OSC 52 transport
 pub mod colors; // ledger sync-5152
 pub mod components; // todo 7-9
 pub mod dollar_invocation_autocomplete; // todo 8

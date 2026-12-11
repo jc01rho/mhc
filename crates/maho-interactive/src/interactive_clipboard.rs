@@ -64,12 +64,16 @@ fn is_remote_session() -> bool {
         .iter()
         .any(|key| std::env::var(key).is_ok_and(|value| !value.is_empty()))
 }
-fn encode_osc52(text: &str) -> Result<String, String> {
+fn emit_osc52(text: &str) -> Result<Option<String>, String> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
     if encoded.len() > 100_000 {
         return Err("Clipboard unavailable: text exceeds the OSC 52 size limit".into());
     }
-    Ok(format!("\x1b]52;c;{encoded}\x07"))
+    maho_tui::clipboard::write_clipboard_osc52(
+        text,
+        maho_tui::clipboard::ClipboardOsc52Options::default(),
+    );
+    Ok(None)
 }
 
 pub async fn copy(text: &str) -> Result<Option<String>, String> {
@@ -135,10 +139,10 @@ pub async fn copy(text: &str) -> Result<Option<String>, String> {
         && std::env::var_os("WSL_INTEROP").is_some()
         && std::env::var_os("WT_SESSION").is_some();
     if !copied && use_wsl_osc52 {
-        return encode_osc52(text).map(Some);
+        return emit_osc52(text);
     }
     if !copied && (is_remote_session() || headless) {
-        return encode_osc52(text).map(Some);
+        return emit_osc52(text);
     }
     if copied {
         return Ok(None);
@@ -169,11 +173,8 @@ mod clipboard_fallback_tests {
     use super::*;
     #[test]
     fn osc52_enforces_encoded_size_limit() {
-        let encoded = encode_osc52("hello").expect("small clipboard text");
-        assert!(encoded.starts_with("\x1b]52;c;"));
-        assert!(encoded.ends_with('\u{7}'));
         let large = "x".repeat(75_001);
-        assert!(encode_osc52(&large).is_err());
+        assert!(emit_osc52(&large).is_err());
     }
 }
 

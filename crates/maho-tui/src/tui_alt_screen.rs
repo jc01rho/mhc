@@ -2616,8 +2616,27 @@ impl TuiAltScreen {
             self.pending_copy_results.push(receiver);
             return true;
         }
-        let encoded = base64_encode::encode_base64(text.as_bytes());
-        terminal.write(&format!("\x1b]52;c;{encoded}\x07"));
+        let opened_tty = terminal.open_osc52_tty();
+        crate::clipboard::write_clipboard_osc52(
+            &text,
+            crate::clipboard::ClipboardOsc52Options {
+                write: Some(Box::new(move |data: &str| terminal.write(data))),
+                open_tty: opened_tty.map(|tty| {
+                    let mut held = Some(tty);
+                    Box::new(move || match held.take() {
+                        Some(tty) => Ok(tty),
+                        None => Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "tty already opened",
+                        )),
+                    })
+                        as Box<
+                            dyn FnMut() -> std::io::Result<Box<dyn crate::clipboard::ClipboardTty>>,
+                        >
+                }),
+                ..Default::default()
+            },
+        );
         self.flash("Copied!", None, self.now_ms);
         true
     }
@@ -2900,31 +2919,4 @@ fn get_selection_columns(
         };
     }
     (start_col.max(min_column), end_col.min(max_column))
-}
-/// Minimal RFC 4648 base64 encoder for OSC 52 clipboard payloads; no external crate is pulled
-/// in for one small, dependency-free encode.
-mod base64_encode {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    pub fn encode_base64(data: &[u8]) -> String {
-        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-        for chunk in data.chunks(3) {
-            let b0 = chunk[0];
-            let b1 = *chunk.get(1).unwrap_or(&0);
-            let b2 = *chunk.get(2).unwrap_or(&0);
-            out.push(ALPHABET[(b0 >> 2) as usize] as char);
-            out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                ALPHABET[(b2 & 0x3f) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
-    }
 }
