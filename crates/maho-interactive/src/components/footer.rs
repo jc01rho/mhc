@@ -357,7 +357,7 @@ impl FooterComponent {
             .filter(|cost| cost.is_finite() && *cost > 0.0)
             .unwrap_or(0.0);
         let using_subscription = s.subscription || s.provider.as_deref() == Some("kimi-coding");
-        if s.cost == 0. && !using_subscription && subagent_cost <= 0.0 {
+        if s.cost == 0. && !s.cost_unknown && !using_subscription && subagent_cost <= 0.0 {
             return None;
         }
         let subagent = if subagent_cost > 0.0 {
@@ -996,6 +996,13 @@ mod tests {
         snapshot.cost = 0.004;
         snapshot.subagent_cost = None;
         assert!(plain(&snapshot, 160)[0].contains("$0.004   ctx"));
+
+        // senpi#4075: an all-unpriced session shows its zero lower bound instead of hiding.
+        snapshot.cost = 0.0;
+        snapshot.cost_unknown = true;
+        assert!(plain(&snapshot, 160)[0].contains("$0.000+?   ctx"));
+        snapshot.cost_unknown = false;
+        assert!(!plain(&snapshot, 160)[0].contains("$0.000"));
     }
 
     #[test]

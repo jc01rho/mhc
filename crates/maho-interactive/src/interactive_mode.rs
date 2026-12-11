@@ -11044,7 +11044,7 @@ impl InteractiveMode {
                 label("Total:"),
                 count(tokens.total)
             );
-            if stats.cost > 0.0 || waste.missed_tokens > 0.0 {
+            if stats.cost > 0.0 || stats.cost_unknown || waste.missed_tokens > 0.0 {
                 let unpriced = if stats.cost_unknown {
                     format!(" {}", label("+ unpriced turns"))
                 } else {
