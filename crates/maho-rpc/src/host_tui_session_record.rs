@@ -26,20 +26,15 @@ pub struct TuiSessionRecord {
     pub process_start_time: Option<String>,
 }
 
-/// Writes the record whole (temporary name, rename into place), so a reader never sees it torn.
+/// Writes the record whole (`write_state_file` stages it and renames it into place), so a reader never sees it torn.
 pub fn write_tui_session_record(
     paths: &HostDaemonPaths,
     session: &TuiEndpointSession,
     pid: u32,
     process_start_time: Option<&str>,
 ) -> Result<(), crate::host_daemon_paths::HostDaemonStateError> {
-    let temporary = std::path::PathBuf::from(format!(
-        "{}.{}.tmp",
-        paths.tui_session_file.display(),
-        std::process::id()
-    ));
     crate::host_daemon_state::write_state_file(
-        &temporary,
+        &paths.tui_session_file,
         &json!({
             "id": session.id,
             "path": session.path,
@@ -48,13 +43,7 @@ pub fn write_tui_session_record(
             "pid": pid,
             "processStartTime": process_start_time,
         }),
-    )?;
-    std::fs::rename(&temporary, &paths.tui_session_file).map_err(|source| {
-        crate::host_daemon_paths::HostDaemonStateError {
-            path: paths.tui_session_file.clone(),
-            source,
-        }
-    })
+    )
 }
 
 /// The recorded session, or nothing when the directory holds none a reader may trust.
