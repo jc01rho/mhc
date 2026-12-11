@@ -194,15 +194,15 @@ pub fn with_parked_choices(command: &mut Value, parks: &[HandoverParkedEntry]) {
     };
     let recorded = parked_open_command(entry);
     let absent = |command: &Value, key: &str| command.get(key).is_none_or(Value::is_null);
-    if absent(command, "provider")
-        && absent(command, "modelId")
+    if absent(&*command, "provider")
+        && absent(&*command, "modelId")
         && recorded.get("provider").is_some()
     {
         command["provider"] = recorded["provider"].clone();
         command["modelId"] = recorded["modelId"].clone();
     }
     for key in ["thinkingLevel", "permissionPreset"] {
-        if absent(command, key)
+        if absent(&*command, key)
             && let Some(value) = recorded.get(key)
         {
             command[key] = value.clone();
