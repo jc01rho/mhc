@@ -1,0 +1,31 @@
+ee5998673d [check] maho-core | Revert "Merge pull request #8139 from code-yeongyu/fix/6246-project-settings-real-home"
+67acd85390 [port] maho-core | fix(coding-agent): reland real settings write guard without new supervisor module
+2c40a72c54 [port] maho-core | fix(permissions): an untrusted project preset may only narrow the person's preset
+7889a4b313 [port] maho-core | fix(settings): project trust is true only from a real decision
+e02b8b330e [check] maho-core | test(settings): fixtures that model a trusted project say so
+c774ccb9df [port] maho-core | fix(settings): reading a saved trust decision creates no agent directory (refs #8324)
+0038a9ec99 [port] maho-core | fix(settings): warn when a retry key sits at the top level of settings.json (#6673)
+292f9aa9e7 [port] maho-core | fix(coding-agent): fix the #8334 main reds without weakening the trust clamp (senpi#8324)
+181a22cbd1 [port] maho-core | fix(coding-agent): bind the loopless runtime's trust decision; keep the trust tests on code-bearing skills (senpi#8422)
+c9a929968d [port] maho-core | fix(skills,mcp): an untrusted project's skill never starts an MCP server (#8433)
+6cb6fce448 [port] maho-core | fix(mcp): refuse a project skill server reconnect after live trust is withdrawn (#8433)
+e6589ba3f0 [port] maho-core | fix(settings): ignore non-array resource list settings with a diagnostic (#8439)
+872c07aecd [port] maho-core | fix(settings): name the selected file when a late trust grant or reload loads settings (#8439)
+c3d449bb4c [port] maho-core | fix(trust): project hooks, settings.jsonc and a root .mcp.json ask for a trust decision
+6012717aa3 [port] maho-core | fix(trust): a root .mcp.json asks only when imported; trust nobody decided lapses with new project config
+e4a8434643 [port] maho-core | fix(trust): an implicit trust asks once project config appears; untrusted folders run no project hooks
+82c5d43b65 [port] maho-core | fix(hooks): an untrusted folder's held-back project hooks are still named in the session-start notice
+50129d4168 [port] maho-core | fix(trust): gated actions read project trust fresh; the cache takes no file I/O
+f222586175 [port] maho-core | fix(trust): the turn-start trust refresh no longer holds the turn's events
+7474e84c04 [port] maho-core | fix(trust): withdrawn trust refuses calls on connected project MCP servers; trust keys agree across symlinks
+a9b4720fab [port] maho-core | fix(coding-agent): create the agent dir 0700 whatever the umask, without the Windows hang (#6560)
+e2c68e1367 [port] maho-core | fix(trust): a Do not trust saved by another process withdraws trust at the next gated action; every MCP request is gated
+b817cb2d32 [port] maho-core | fix(trust): a Do not trust saved after the trust was decided, or across a failed read, withdraws it; every request across a project MCP connection is gated both ways
+058b654086 [port] maho-core | fix(trust): creating a settings manager reads the trust store synchronously at most once, never with a decision; the no-sync audit counts new calls into sync work
+8e1723e7af [port] maho-core | fix(websearch): a search that would use a project's websearch.json reads the project trust fresh first
+29e148b912 [port] maho-core | fix(websearch): a search whose context cannot read the project trust fresh uses the user's own config
+243828491f [port] maho-core | fix(trust): project trust covers every settings file the engine loads
+da3b860254 [port] maho-core | fix(trust): gated-content probes answer for the session's agent dir
+e04572c385 [port] maho-core, maho-rpc | fix(trust): the RPC trust probe makes no synchronous call; test_provider_account reads the session's trust fresh
+cc107c12c3 [port] maho-core | fix(trust): a Do not trust saved after the open ends a vacuous trust
+77f162a024 [check] maho-core | fix(extensions): trust stat identity only on known local Linux filesystems (#6261)

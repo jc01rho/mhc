@@ -1,0 +1,27 @@
+567ab22196 [port] maho-core | fix(mcp): drop the unreachable refresh-answer issuer check and pin the grant to the issuing server
+939d578bcb [port] maho-core | fix(moved-path-guard): scan empty-authority URLs and substitutions, bound the fallback walk, never probe a network root (review of #5533)
+4a194605c9 [port] maho-core | fix(accounts): account summaries carry lastSuccessAt; get_provider_accounts names the soonest unblock
+014ca3fdcc [port] maho-core | fix(anthropic-subscription): a FIFO swapped in for the claude CLI credential file is refused, not blocked on (#5768)
+9d100db644 [port] maho-core | fix(credential-pool): a newer usage reading lifts a stale ChatGPT pool block; /gpt-account try re-checks it (#3803)
+de348d1fae [check] maho-core | test(anthropic-subscription): swap the credential file for a FIFO through readFileAsChecked, not a node:fs/promises module mock (#5768)
+ca1a6134a2 [port] maho-core | fix(mcp): awaitMcpConnected waits for the connect outcome, not a clock (#8310)
+0e2dcd0d51 [port] maho-ai,maho-core | fix(diagnostics): keep an account pool's detail true to each account and its scope (#8286)
+506fa14301 [port] maho-core,maho-rpc | fix(credential-pool): /gpt-account try clears only the block its reading covers and refreshes in RPC workers (#3803)
+26a17466c8 [port] maho-core | fix(auth): keep the caller's appName on login and give mini worker logins the device id (part of #5107)
+b2acaedf22 [port] maho-core, maho-rpc | fix(mcp): bound a form answer's size and depth before the presenter handler (#8337)
+86a9d1ef24 [port] maho-core | fix(credential-pool): pin the blockedAt fail-closed guard and bound the worker usage_refresh request (#8341)
+75bb85d4d7 [port] maho-core | fix(anthropic-subscription): refuse adding an already-connected Claude account (#3928)
+095815eeed [port] maho-core | fix(mcp): refuse a form answer with more entries than the byte cap before walking it (#8337)
+94a3d5663d [port] maho-core, maho-rpc | fix(mcp): floor task polling at 250 ms and let Esc settle without awaiting tasks/cancel (part of #4376)
+b59b71462f [port] maho-core | fix(mcp): #4376 remaining LOWs - task status line, outputSchema task coverage, era mutual-version kind, contract docs
+dcfcfcc1ec [port] maho-core | fix(retry-fallback): scope gateway holds to the failing upstream; a served response releases what it disproves (#4577)
+fc2a4e9ab3 [port] maho-core | fix(auth): #3499 keyed credential notice ids, pruning, model-listing write failure; real-TUI two-launch test
+a02d1ef517 [port] maho-core | fix(retry-fallback): retire a recovered family's pending probe; only an identified vendor proves a gateway (#4577)
+f8bd9617dc [port] maho-core | fix(coding-agent): share one cached child-task index across a host's sessions
+e94803f298 [port] maho-core | fix(coding-agent): put the MCP grants owner token beside the resolved lock directory
+af0f16bce0 [port] maho-core | fix(coding-agent): release every probe lease a failover pass listed, even when a release fails (#5894)
+eadb86d7df [port] maho-core | fix(coding-agent): let the account-hold refusal remove its durable inputs (#6868)
+9110081ac3 [port] maho-core | fix(accounts): announce a failed reset only when it cleared sidecar state (#4884)
+4e7ee491ce [check] maho-core | Revert "fix(accounts): announce a failed reset only when it cleared sidecar state (#4884)"
+4816f14a53 [port] maho-core | fix(accounts): a failed reset restores the cleared sidecar block instead of announcing it (#4884)
+8f3c69cc1c [port] maho-core | fix(accounts): write auth.json before the sidecar so a failed reset needs no rollback (#4884)

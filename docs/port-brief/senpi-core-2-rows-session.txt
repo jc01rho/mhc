@@ -1,0 +1,17 @@
+d41f8bc706 [check] maho-core | Revert "Merge pull request #7264 from code-yeongyu/fix/6626-session-header-engine-version"
+d1e16d3d6e [check] maho-core | Revert "Merge pull request #7245 from code-yeongyu/fix/3904-adopt-matching-first-flush-header"
+31eecc87a6 [port] maho-core | fix(session-move): an import that lost the move lock settles nothing (#6519)
+fdc8396321 [port] maho-core, maho-rpc | fix(session-move): seal-time id check, expiry before commit, early chunk_without_ready (#3680)
+2fda4abf3c [port] maho-core | fix(session-move): prepare refuses an occupied landing file before the source releases (#6471)
+3a87147550 [port] maho-core | fix(session-move): input a move put back is queued when the session opens (#6481)
+76c7d4b18a [port] maho-core | fix(session-move): a queue clear during the journal opening retires moved input instead of restoring it (#6481)
+f1a1e80084 [port] maho-core | fix(session-move): a link at the landing place keeps it, even one to a sealed copy (#8288 review)
+50cbf32ebe [port] maho-core | Reapply "Merge pull request #7245 from code-yeongyu/fix/3904-adopt-matching-first-flush-header"
+6227dec124 [port] maho-core | Reapply "Merge pull request #7264 from code-yeongyu/fix/6626-session-header-engine-version"
+30b5a558f0 [port] maho-core | fix(session-move): finish names the session by its validated id; assert the decoy blob on its own (#3680)
+8a235f52a2 [port] maho-core | fix(session): reland engineVersion in session headers with fused-EQ goldens (#6626)
+4766ce9f49 [port] maho-core | fix(session): adopt a matching first-flush header asynchronously, no new sync fs (#3904)
+49816e9a0a [port] maho-core | fix(session): adopt a first-flush header by compare-and-append, never cutting another writer's entry (#3904)
+af146fb657 [port] maho-core | fix(session): adoption never truncates; append-at-truncate probes for both paths (#3904)
+fc4e6459de [port] maho-core | fix(session): load an entry another writer appended after a torn fragment (#3904)
+a9999c8678 [port] maho-core | fix(session): report a guarded notice resume only after admission (#7104)

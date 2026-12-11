@@ -1,0 +1,25 @@
+019bb4803e [port] maho-core | fix(coding-agent): ask the compaction owner inside the compaction lifecycle (review of #5560)
+f484aacffd [port] maho-core, maho-interactive | fix(coding-agent): label expected continuity rebuilds and carry turn cache cost
+55a77bb2fc [port] maho-core | fix(coding-agent): count the request prefix in projection-only admission
+e2dcea141d [port] maho-core | fix(coding-agent): retry post-turn auto-compaction with split-turn budget and surface uncompactable failure (#7495)
+d7c8d6a79d [port] maho-core | fix(compaction): mark each omitted gap in place, CJK-aware fit check, cut over-budget shell output; move the summary bound into core (#4079)
+e770675e75 [check] maho-core | test(compaction): give pressure fixtures a minimal request prefix (#3159)
+92a2cb09c7 [port] maho-core | fix(compaction): keep the session's first user message verbatim across compaction (oh-my-openagent#9570)
+1fc26d3789 [port] maho-agent, maho-core | fix(compaction): pin the task brief on OpenAI remote compaction and packages/agent compaction (#8307)
+d43eb8807d [port] maho-core | fix(lifecycle): write a run's terminal record after its tool-call extension work settles (#5470)
+77f892b0e3 [port] maho-core | fix(compaction): pin the first user message the session projection still carries (oh-my-openagent#9570)
+747e090f59 [port] maho-core | fix(compaction): recover an explicit overflow of an oversized turn when earlier history exists (#8308)
+14ef6158a1 [port] maho-core | fix(compaction): weigh the previous summary and custom instructions for CJK in the summary fit check (#4079)
+72fb5186f3 [port] maho-core | fix(compaction): locate the replay brief through the session projection
+38725aa016 [port] maho-agent, maho-core | fix(coding-agent): count declared-but-inactive tool schemas the request sends in projection admission
+99b03a89d7 [port] maho-core | fix(coding-agent): scope tool-call work to the run that started it (refs #5470)
+7095dcc33c [port] maho-core | fix(coding-agent): a compaction releases the conversation and stale markers before its window
+5ed729e40b [port] maho-core | fix(anthropic-subscription): strip the API-key descriptor and gateway switch on the ambient lane, case-insensitively (#8135)
+44c1d471a8 [port] maho-core, maho-interactive, maho-rpc | fix(coding-agent): cap the named background waits in lifecycle records and snapshots (#5612)
+df431889b7 [port] maho-core | fix(model-switch): count the kept first user message in the switch fit prediction (#8411)
+b53c5d3644 [port] maho-core | fix(coding-agent): write a model_switch marker on every fallback switch and revert (#6524)
+d51d8fc146 [port] maho-core | fix: kept first message floors the switch requirement before fits-now (#8411)
+212ed6e887 [port] maho-core | fix: charge the kept first message only where a switch carries a fit charge (#8411)
+b6ff31fae9 [port] maho-core | fix: charge the kept first message on every downswitch, keyed on an explicit fit charge (#8411)
+47d0fadb2b [port] maho-core | fix(coding-agent): read the compaction's reply language from hydrated user content (#11527)
+b5eb40090f [port] maho-core | fix(coding-agent): a compaction append reads no history for the reply language (#8472)

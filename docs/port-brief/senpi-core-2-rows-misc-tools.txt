@@ -1,0 +1,24 @@
+8bfeb56655 [port] maho-core | fix(coding-agent): a clear removes input a failed claim still holds (review of #4056)
+8b1f6709a9 [port] maho-core | fix(bash): one Windows nul-redirect mapping for every shell spawn, POSIX shells only, fail-closed (#7352 review)
+3737e98744 [port] maho-core | test(bash): run the nul-redirect regression on a machine that reports Windows; close two scanner gaps (#7352 review)
+c4f6d1630d [check] maho-core | fix(coding-agent): the test-run config guard resolves links, looks the home up lazily and fails closed (LEAD review of #8139)
+11c1a7f1cc [port] maho-core | fix(tool-pair-guard): keep Mistral tool results paired with their calls
+de0ef1923a [port] maho-core | fix(coding-agent): guide models discover when no provider is declared
+6e397db97e [check] maho-agent, maho-core | Revert "Merge pull request #4080 from code-yeongyu/fix/4054-bounded-agent-listeners"
+f7cff1fa8c [check] maho-core | Revert "Merge pull request #7294 from code-yeongyu/fix/5345-render-core-bash-timeout"
+a37e369ea0 [port] maho-core | fix(skills): missing or unreadable project skill files are load errors, not blocked links; close lock-scanner tokenizer LOWs (#4035)
+82893a4386 [port] maho-core | fix(experimental): refuse a server directory whose socket path exceeds the Unix limit (#6522)
+7b47e10ba2 [port] maho-core | feat(terminal): one terminal bundle per execution scope (S16a, #5828)
+44cb58a10c [port] maho-core | fix(egress): an abort cancels the row a redial just dispatched; retired rows claim no chunks (#6241)
+1c4632b945 [port] maho-core | fix(webfetch): a short static page with a script is not an app shell without a shell signal (#6048)
+8f1a54e160 [port] maho-core | fix(webfetch): a mount point or noscript notice outranks a loading image; find the notice across the document (#6048)
+ea5e80f7a4 [port] maho-core | fix(terminal): a teardown joins spawns still starting, so a released scope leaves no live PTY (#8297 review)
+3317aba750 [port] maho-core,maho-cli | fix(agent): link a selected hand with the session UI planes; a dialog-serving port is never presentation-only (#5823)
+94959cd09e [check] maho-core | fix(hand): resume a returning device on its own transport, report early carrier errors, bind proofs to a per-connection nonce and link (#5924)
+0c638249d3 [check] maho-core | test(terminal): gate the spawn-race boot read through an injected reader, not a module mock (#8297)
+c7366db958 [port] maho-core | fix(webfetch): return browser reads at their deadline and parse HTML once (#6048)
+0131f20090 [port] maho-core | Reapply "Merge pull request #7294 from code-yeongyu/fix/5345-render-core-bash-timeout"
+1c365f2868 [port] maho-core | fix(tools): stop the skill-root walk at the temp root itself and key its cache by temp root (#4405)
+8889f4e54d [port] maho-core | Merge origin/main into fix/2852-serialize-reloads; address review
+73bbaacdcd [port] maho-core | Merge origin/main into fix/3726-extension-cache-stat-path; address review
+aced915915 [port] maho-core | fix(job-widgets): a number joined to a meter unit by a hyphen is part of the unit (#4697)

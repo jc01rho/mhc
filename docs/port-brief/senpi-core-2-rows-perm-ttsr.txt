@@ -1,0 +1,18 @@
+4f5aa80079 [port] maho-core | feat(coding-agent): a typed message answers a waiting blocking question (Fixes #3774)
+7a8db5a135 [port] maho-core | fix(coding-agent): a messenger delivery answers a waiting blocking question (Fixes #3786)
+4cd8659b2e [port] maho-core | fix(extensions): the editor dialog honours its signal and timeout, so a session close no longer rejects an abandoned one
+a1f5457ad4 [port] maho-core | fix(kill-guard): restore a deleted shim directory off the environment hand-out path (no sync fs in the session path)
+9423789805 [port] maho-core | fix(ttsr): prioritize explicit interrupting rules over repetitive-turns (fixes #8255)
+12756ec45b [port] maho-core | fix(prompt-preset): GPT presets read a file wide once and batch known independent calls (#5161, #5162)
+757b9ab790 [check] maho-core | fix(permission-system): autoApproveAsk approves only an ask the user did not write (#6918)
+2c5474fe32 [port] maho-core | Revert "Merge pull request #8265 from code-yeongyu/fix/5161-5162-gpt-preset-read-batch"
+49c16eeee8 [port] maho-core | fix(prompt-preset): reland read and batch rules with E27 goldens
+21dc9cd5ea [port] maho-core | fix(permissions): a user ask always prompts regardless of later preset layers (refs #6918)
+deb017f199 [port] maho-core | fix(permissions): a project-set full-access preset never silences a user ask; pin later-deny precedence (refs #6918)
+c9041b4a8f [port] maho-core | fix(permissions): a preset always carries its layer; an unknown layer never collapses an ask (refs #6918)
+da5a5328ea [port] maho-core | fix(goal): narrow the result-noise mask so real progress stays visible (#3580)
+b2a3da607d [port] maho-core | fix(ttsr): corroborate a collapse only with unquoted control tokens, judged at the collapse event (fixes #3883)
+962a28be37 [port] maho-core | fix(ttsr): stop a direct control-token run after the collapse from taking it over (#3883)
+85e455da99 [port] maho-core | fix(ttsr): a box-drawing divider streamed as JSON escapes is not a collapse loop (#8260)
+3242729f7e [port] maho-core | fix(kill-guard): resolve a kernel's layer through the shared registry across engine copies (senpi#5369)
+7ce367a5e9 [port] maho-core | fix(kill-guard): fail closed when the shared registry cannot name a kernel's own layer (senpi#7311)
