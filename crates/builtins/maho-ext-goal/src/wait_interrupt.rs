@@ -67,7 +67,7 @@ pub fn register_goal_wait_interrupt(
             true
         }))
         .ok()?;
-    Some(unsubscribe?)
+    unsubscribe
 }
 
 #[cfg(test)]

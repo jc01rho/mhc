@@ -88,7 +88,7 @@ impl ExtensionUi for Ui {
         handler: maho_ext_api::IdleEscapeHandler,
     ) -> Result<Option<maho_ext_api::UiUnsubscribe>, ExtensionFailure> {
         self.idle_handlers.lock().unwrap().push(handler.clone());
-        let handlers = self.idle_handlers.clone();
+        let handlers = self.idle_handlers.lock().unwrap().clone();
         Ok(Some(Box::new(move || {
             handlers
                 .lock()
