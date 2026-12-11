@@ -13001,17 +13001,16 @@ impl InteractiveMode {
             AgentSessionEvent::ProviderWait { silent_since } => {
                 self.provider_wait.update(*silent_since);
                 match self.provider_wait.tick_line_now() {
-                    Some(Some(line)) => {
+                    Some(Some(line))
                         if self.active_status_indicator.is_none()
-                            || self.active_status_indicator.as_ref().is_some_and(|indicator| indicator.borrow().kind == StatusIndicatorKind::Working)
-                        {
-                            self.working_message = Some(line);
-                        }
+                            || self.active_status_indicator.as_ref().is_some_and(|indicator| indicator.borrow().kind == StatusIndicatorKind::Working) =>
+                    {
+                        self.working_message = Some(line);
                     }
                     Some(None) => {
                         self.working_message = None;
                     }
-                    None => {}
+                    Some(Some(_)) | None => {}
                 }
             }
             AgentSessionEvent::AgentIdle | AgentSessionEvent::AgentSettled => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; }

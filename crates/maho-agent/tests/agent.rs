@@ -529,7 +529,7 @@ async fn a_timed_out_subscriber_settles_as_a_local_failure_and_accepts_another_p
         last.failure_source,
         Some(maho_ai::types::AssistantFailureSource::Local)
     );
-    assert!(agent.state().is_streaming == false);
+    assert!(!agent.state().is_streaming);
     let _ = release_tx.send(());
     agent.prompt(AgentPromptInput::text("second")).await;
     assert!(ends.load(Ordering::SeqCst) >= 2);
@@ -620,11 +620,12 @@ async fn emitted_events_carry_the_usage_as_of_their_own_push() {
     use maho_ai::utils::event_stream::AssistantMessageEventStream;
 
     fn usage(input: u64, output: u64) -> Usage {
-        let mut value = Usage::default();
-        value.input = input;
-        value.output = output;
-        value.total_tokens = input + output;
-        value
+        Usage {
+            input,
+            output,
+            total_tokens: input + output,
+            ..Default::default()
+        }
     }
     for mode in ["replaced", "mutated"] {
         let stream_fn: StreamFn = Arc::new(move |_model, _context, _options| {

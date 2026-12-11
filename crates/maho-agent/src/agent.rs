@@ -2015,6 +2015,22 @@ fn unused_marker(
 ) {
 }
 
+/// The TS `event.type` discriminant for an agent lifecycle event.
+pub fn agent_event_type_name(event: &AgentEvent) -> &'static str {
+    match event {
+        AgentEvent::AgentStart => "agent_start",
+        AgentEvent::AgentEnd { .. } => "agent_end",
+        AgentEvent::TurnStart => "turn_start",
+        AgentEvent::TurnEnd { .. } => "turn_end",
+        AgentEvent::MessageStart { .. } => "message_start",
+        AgentEvent::MessageUpdate { .. } => "message_update",
+        AgentEvent::MessageEnd { .. } => "message_end",
+        AgentEvent::ToolExecutionStart { .. } => "tool_execution_start",
+        AgentEvent::ToolExecutionUpdate { .. } => "tool_execution_update",
+        AgentEvent::ToolExecutionEnd { .. } => "tool_execution_end",
+    }
+}
+
 #[cfg(test)]
 mod queue_ownership_tests {
     use super::*;
@@ -2140,21 +2156,5 @@ mod queue_ownership_tests {
         assert!(!(give_back.restorable)());
         assert!(!(give_back.restore)());
         assert!(!agent.has_queued_messages());
-    }
-}
-
-/// The TS `event.type` discriminant for an agent lifecycle event.
-pub fn agent_event_type_name(event: &AgentEvent) -> &'static str {
-    match event {
-        AgentEvent::AgentStart => "agent_start",
-        AgentEvent::AgentEnd { .. } => "agent_end",
-        AgentEvent::TurnStart => "turn_start",
-        AgentEvent::TurnEnd { .. } => "turn_end",
-        AgentEvent::MessageStart { .. } => "message_start",
-        AgentEvent::MessageUpdate { .. } => "message_update",
-        AgentEvent::MessageEnd { .. } => "message_end",
-        AgentEvent::ToolExecutionStart { .. } => "tool_execution_start",
-        AgentEvent::ToolExecutionUpdate { .. } => "tool_execution_update",
-        AgentEvent::ToolExecutionEnd { .. } => "tool_execution_end",
     }
 }
