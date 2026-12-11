@@ -246,6 +246,7 @@ pub fn build_host_request(
             target,
             drain: parsed.drain,
             force: parsed.force,
+            immediate: parsed.immediate,
             expected_generation: parsed.expected_generation.clone(),
             instance_id: parsed.instance_id.clone(),
             wait_ms: parsed.wait_ms,
