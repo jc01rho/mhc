@@ -135,6 +135,83 @@ fn claude_config_requires_opt_in() {
     );
 }
 #[test]
+fn the_claude_user_state_file_contributes_only_its_mcp_servers() {
+    // Given Claude Code's own ~/.claude.json: a server next to state that is not MCP configuration
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"settings":{"importConfigs":["claude"]}}),
+    );
+    write(
+        &root.path().join(".claude.json"),
+        json!({
+            "numStartups": 7,
+            "installMethod": "native",
+            "projects": {"/work": {"allowedTools": []}},
+            "mcpServers": {"user": {"command": "user"}}
+        }),
+    );
+
+    // When the MCP config loads with that file as the user's
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+
+    // Then the server is imported and the other keys are not validated as MCP configuration
+    assert_eq!(result.servers["user"].source, McpServerSource::Claude);
+    assert_eq!(result.servers.len(), 1);
+}
+#[test]
+fn the_users_claude_files_are_found_through_the_given_environment() {
+    // Given a user file in a home, and a Claude directory config, that only an environment names
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"settings":{"importConfigs":["claude"]}}),
+    );
+    let home = root.path().join("home");
+    write(
+        &home.join(".claude.json"),
+        json!({"mcpServers": {"user": {"command": "user"}}}),
+    );
+    let claude = root.path().join("claude");
+    write(
+        &claude.join(".mcp.json"),
+        json!({"mcpServers": {"directed": {"command": "directed"}}}),
+    );
+    let load_with = |pairs: &[(&str, &Path)]| {
+        let env: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(key, path)| ((*key).to_owned(), path.display().to_string()))
+            .collect();
+        load_mcp_config(LoadMcpConfigOptions {
+            cwd: &root.path().join("project"),
+            agent_dir: &root.path().join("agent"),
+            env: &env,
+            project_trusted: false,
+            home_dir: None,
+            claude_config_dir: None,
+        })
+        .unwrap()
+    };
+
+    // When HOME, or USERPROFILE without HOME, names the home, then the user's servers are imported
+    assert!(load_with(&[("HOME", &home)]).servers.contains_key("user"));
+    assert!(
+        load_with(&[("USERPROFILE", &home)])
+            .servers
+            .contains_key("user")
+    );
+
+    // When CLAUDE_CONFIG_DIR names the Claude directory, then its config is imported
+    assert!(
+        load_with(&[("CLAUDE_CONFIG_DIR", &claude)])
+            .servers
+            .contains_key("directed")
+    );
+
+    // When the environment names neither, then no user-level Claude file is read
+    assert!(load_with(&[]).servers.is_empty());
+}
+#[test]
 fn explicit_sse_configuration_resolves_to_http() {
     let root = tempfile::tempdir().unwrap();
     write(
