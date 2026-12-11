@@ -30,9 +30,13 @@ pub fn build_provider(
         config.url.as_deref().unwrap_or(""),
     ));
     provider.redirect_url = Some(callback_url.unwrap_or("http://127.0.0.1:0/callback").into());
+    provider.server_name = name.into();
     if let Some(oauth) = &config.oauth {
         provider.client_id = oauth.client_id.clone();
+        provider.client_secret = oauth.client_secret.clone();
         provider.client_metadata_url = oauth.client_metadata_url.clone();
+        provider.client_registration = oauth.client_registration;
+        provider.client_name = oauth.client_name.clone();
         provider.scopes = oauth.scopes.clone();
     }
     Ok(provider)
