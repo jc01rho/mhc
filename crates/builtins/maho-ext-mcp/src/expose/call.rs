@@ -181,8 +181,11 @@ async fn call_offered(
             }
         };
         if let Some(runtime) = &entry.runtime {
+            // While the call is on the wire no liveness probe is sent; its answer counts as one.
             crate::health::with_mcp_retriable_failed_send_retry(&runtime.connection, || {
-                send(entry, args, call_id, signal, on_update)
+                runtime
+                    .health
+                    .track_mcp_request(send(entry, args, call_id, signal, on_update))
             })
             .await
         } else {
