@@ -104,10 +104,9 @@ fn ensure_owned_fallback_root(directory: &Path) -> Result<(), String> {
         if let Err(error) = std::fs::DirBuilder::new()
             .mode(PRIVATE_DIRECTORY_MODE)
             .create(directory)
+            && error.kind() != std::io::ErrorKind::AlreadyExists
         {
-            if error.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(error.to_string());
-            }
+            return Err(error.to_string());
         }
         let file = std::fs::OpenOptions::new()
             .read(true)
