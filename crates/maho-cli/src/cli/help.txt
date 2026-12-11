@@ -32,7 +32,7 @@ Commands:
   mhc gateway <list|send>       List or message live gateway sessions (MIT profile build only)
   mhc usage [--json]            Show the local usage ledger (MIT profile build only)
   mhc home | setup | init-deep  Agent home, first-run setup, project context files (MIT profile build only)
-  mhc <command> --help          Show help for install/remove/uninstall/update/list/config/auth
+  mhc <command> --help          Every command above accepts --help (or -h) and prints its own usage
 
 Options:
   -                              Wait for stdin to close and prepend it to the prompt (a silent stdin pipe is otherwise skipped after 2 s when a prompt argument is given)
