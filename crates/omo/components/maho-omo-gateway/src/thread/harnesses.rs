@@ -98,6 +98,59 @@ pub fn harnesses_result(fork: bool, version: Option<String>) -> HarnessesOk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thread::adapter::BoxFuture;
+    use crate::thread::host_view::{ThreadHost, ThreadHostSession, ThreadHostView};
+    use std::sync::Arc;
+
+    struct CapsHost(Vec<String>);
+
+    impl crate::thread::host_view::SessionCommandPort for CapsHost {
+        fn send(
+            &self,
+            _command: serde_json::Value,
+        ) -> BoxFuture<Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({ "success": true })) })
+        }
+    }
+
+    impl ThreadHost for CapsHost {
+        fn list_view(&self) -> BoxFuture<Result<ThreadHostView, String>> {
+            Box::pin(async { Ok(ThreadHostView::default()) })
+        }
+        fn session_port(
+            &self,
+            _session: &ThreadHostSession,
+        ) -> Arc<dyn crate::thread::host_view::SessionCommandPort> {
+            Arc::new(CapsHost(Vec::new()))
+        }
+        fn capabilities(&self) -> BoxFuture<Result<Vec<String>, String>> {
+            let caps = self.0.clone();
+            Box::pin(async move { Ok(caps) })
+        }
+    }
+
+    #[test]
+    fn the_harnesses_body_mirrors_the_hosts_fork_capability() {
+        futures::executor::block_on(async {
+            for (caps, expected) in [
+                (vec!["open_session_fork".to_owned()], true),
+                (Vec::new(), false),
+            ] {
+                let host: Arc<dyn ThreadHost> = Arc::new(CapsHost(caps));
+                let session_host =
+                    crate::thread::control::local_session_host::LocalSessionHost::new(
+                        host,
+                        Vec::new(),
+                        String::new(),
+                    );
+                use crate::thread::control::port::SessionHost as _;
+                let fork = session_host.forks().await.expect("forks");
+                assert_eq!(fork, expected);
+                let result = harnesses_result(fork, None);
+                assert_eq!(result.harnesses[0].capabilities.fork, expected);
+            }
+        });
+    }
 
     #[test]
     fn omo_is_the_one_harness_and_binary_is_never_named() {

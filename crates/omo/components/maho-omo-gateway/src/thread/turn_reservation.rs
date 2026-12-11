@@ -2,8 +2,10 @@
 //!
 //! Upstream counterpart: `thread/gateway/turn-reservation.ts`. A follow-up queued for a session is promised the next
 //! id above every id the session reported issuing and every id already promised to any of its deliveries, inside the
-//! enqueue's own transaction, so two senders never promise one id. The drain tells the session's engine the floor
-//! (`reserveTurnsThrough`), so no other run takes a promised id, and starts each follow-up at its own id.
+//! enqueue's own transaction, so two senders never promise one id, and starts each follow-up at its own id. This
+//! fork's engine takes no `reserveTurnsThrough` floor (upstream's drain tells its engine the reserved-through id so
+//! no other run takes a promised id), so when a run does take one the drain rereserves the follow-up onto the next
+//! free id in the same step instead of the sender keeping a stale promise.
 
 use super::constants::QUEUED_TTL_MS;
 use super::store_ops::{
@@ -29,23 +31,6 @@ pub fn reserve_turn(ctx: &StoreContext, target_durable_id: &str) -> Result<i64, 
     let issued = row.as_ref().map_or(0, |row| row_i64(row, "issued"));
     let reserved = row.as_ref().map_or(0, |row| row_i64(row, "reserved"));
     Ok(issued.max(reserved) + 1)
-}
-
-/// What a session's drain tells its engine: the highest id it reported issuing, and the highest one still promised
-/// to an open follow-up.
-pub fn turn_floor(ctx: &StoreContext, target_durable_id: &str) -> Result<(i64, i64), StoreError> {
-    let row = ctx.one(
-        &format!(
-            "SELECT \
-               COALESCE((SELECT turn_epoch_issued FROM session_meta WHERE durable_id = ?), 0) AS issued, \
-               COALESCE((SELECT MAX(reserved_turn_epoch) FROM deliveries WHERE target_durable_id = ? AND state IN {}), 0) AS reserved",
-            super::store_ops::OPEN_STATES
-        ),
-        &[v_str(target_durable_id), v_str(target_durable_id)],
-    )?;
-    let issued = row.as_ref().map_or(0, |row| row_i64(row, "issued"));
-    let reserved = row.as_ref().map_or(0, |row| row_i64(row, "reserved"));
-    Ok((issued, reserved))
 }
 
 /// The engine refused a follow-up's promised id because a run already took it (a run began before the store learned
@@ -102,4 +87,143 @@ pub fn hold_queued(
         )?;
         Ok(written > 0)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::thread::store::{GatewayStoreOptions, create_gateway_store};
+    use crate::thread::store_api::GatewayStoreApi;
+    use crate::thread::types::{
+        DeliveryState, EnqueueOutcome, EnqueueRequest, EnvelopeOrigin, GatewayDeliveryMode,
+        Provenance, ReceiptRef,
+    };
+
+    fn fixture() -> (tempfile::TempDir, Arc<dyn GatewayStoreApi>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
+            dir.path().to_string_lossy().into_owned(),
+        ))
+        .expect("store");
+        (dir, store)
+    }
+
+    fn enqueue(store: &dyn GatewayStoreApi, id: &str, mode: GatewayDeliveryMode) {
+        let outcome = store
+            .enqueue(&EnqueueRequest {
+                provenance: Provenance {
+                    workspace: "w".into(),
+                    project: "p".into(),
+                    lane: None,
+                    session: None,
+                },
+                now: 1_000,
+                delivery_id: id.into(),
+                target_durable_id: "receiver".into(),
+                sender_principal: "session:sender".into(),
+                rate_principal: None,
+                sender_node: "sender".into(),
+                sender_turn: None,
+                cause_delivery_id: None,
+                claimed_root_id: None,
+                origin: EnvelopeOrigin::Session {
+                    session: "sender".into(),
+                },
+                actor: "planner".into(),
+                body: id.into(),
+                mode,
+                expected_turn_id: None,
+                receipt: ReceiptRef {
+                    idempotency_key: id.into(),
+                    args_hash: id.into(),
+                },
+                endpoint_kind: None,
+                collapse_key: None,
+            })
+            .expect("enqueue");
+        assert!(
+            matches!(outcome, EnqueueOutcome::Inserted { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    fn reserved(store: &dyn GatewayStoreApi, id: &str) -> Option<i64> {
+        store
+            .delivery_view(id)
+            .expect("view")
+            .map(|view| view.row.reserved_turn_epoch)
+            .flatten()
+    }
+
+    #[test]
+    fn follow_ups_get_distinct_promised_turns_and_other_modes_get_none() {
+        let (_dir, store) = fixture();
+        enqueue(store.as_ref(), "d-1", GatewayDeliveryMode::FollowUp);
+        enqueue(store.as_ref(), "d-2", GatewayDeliveryMode::FollowUp);
+        enqueue(store.as_ref(), "d-3", GatewayDeliveryMode::Auto);
+
+        let first = reserved(store.as_ref(), "d-1").expect("first promised");
+        let second = reserved(store.as_ref(), "d-2").expect("second promised");
+        assert_eq!(second, first + 1, "two senders never promise one id");
+        assert_eq!(
+            reserved(store.as_ref(), "d-3"),
+            None,
+            "only follow-ups are promised"
+        );
+    }
+
+    #[test]
+    fn rereserve_records_the_issued_id_and_promises_the_next_free_one() {
+        let (_dir, store) = fixture();
+        enqueue(store.as_ref(), "d-1", GatewayDeliveryMode::FollowUp);
+        let promised = reserved(store.as_ref(), "d-1").expect("promised");
+
+        let next = store
+            .rereserve_turn("d-1", "receiver", promised + 4)
+            .expect("rereserve");
+        assert!(next > promised + 4, "next promise clears every issued id");
+        assert_eq!(reserved(store.as_ref(), "d-1"), Some(next));
+
+        // A later enqueue never reuses an issued or promised id.
+        enqueue(store.as_ref(), "d-2", GatewayDeliveryMode::FollowUp);
+        assert!(reserved(store.as_ref(), "d-2").expect("promised") > next);
+    }
+
+    #[test]
+    fn hold_queued_writes_only_when_the_wait_changes_or_half_lifetime_passes() {
+        let (_dir, store) = fixture();
+        enqueue(store.as_ref(), "d-1", GatewayDeliveryMode::FollowUp);
+        let initial_expiry = store
+            .delivery_view("d-1")
+            .expect("view")
+            .expect("row")
+            .row
+            .expires_at;
+
+        // A held pass well inside the first half writes nothing.
+        let written = store.hold_queued(1_001, "d-1", None).expect("hold");
+        assert!(!written);
+        assert_eq!(
+            store
+                .delivery_view("d-1")
+                .expect("view")
+                .expect("row")
+                .row
+                .expires_at,
+            initial_expiry
+        );
+
+        // Once past half the queued lifetime the hold renews the row's expiry.
+        let later = initial_expiry / 2 + 1;
+        let written = store.hold_queued(later, "d-1", None).expect("hold");
+        assert!(written);
+        let held = store.delivery_view("d-1").expect("view").expect("row").row;
+        assert_eq!(held.state, DeliveryState::Queued);
+        assert!(held.expires_at > initial_expiry);
+        assert_eq!(
+            held.mode_effective,
+            Some(crate::thread::types::EffectiveLane::FollowUp)
+        );
+    }
 }

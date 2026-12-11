@@ -119,7 +119,7 @@ impl SameDeviceWake {
                     kind: "wake".to_owned(),
                     device: None,
                 }),
-                turn_id: None,
+                turn_id: turn_id.clone(),
             },
             effective_mode: effective_mode.clone(),
             endpoint_kind: *endpoint_kind,

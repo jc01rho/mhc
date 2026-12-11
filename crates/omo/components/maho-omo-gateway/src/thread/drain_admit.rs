@@ -150,8 +150,10 @@ impl InboxDrain {
                 start_turn_epoch: reserved,
             })
         };
-        let admitted = admit_once(reserved);
-        let result = match admitted {
+        // Every attempt runs the same outcome handling: a reserved row whose promised id a run already took is
+        // re-promised and retried in this same step, and a retry that comes back busy/held is held like the first
+        // attempt, never recorded admitted though the engine took nothing.
+        let mut result = match admit_once(reserved) {
             Ok(result) => result,
             Err(error) => {
                 self.record(row, OutcomeRecord::Requeue)?;
@@ -162,87 +164,89 @@ impl InboxDrain {
                 return Ok(AdmitStep::Stop);
             }
         };
-        // senpi#7890: the engine took nothing (`busy`/`held` enqueued nothing); the delivery stays with its
-        // sender, so it waits for the next drain. A reserved follow-up the session cannot open alone now waits in
-        // the store for the next idle pass (#15871): the row is held instead of refused, under its promised id.
-        if matches!(
-            result.kind,
-            ExternalAdmissionKind::Busy | ExternalAdmissionKind::Held
-        ) && reserved.is_none()
-        {
-            self.record(row, OutcomeRecord::Requeue)?;
-            self.log(&format!(
-                "admission closed for {}: engine is busy",
-                self.options.durable_id
-            ));
-            return Ok(AdmitStep::Stop);
-        }
-        if matches!(
-            result.kind,
-            ExternalAdmissionKind::Busy | ExternalAdmissionKind::Held
-        ) && reserved.is_some()
-        {
-            self.record(row, OutcomeRecord::Requeue)?;
-            let wait_kind =
-                ((runtime.phase)() == RuntimePhase::WaitingQuestion).then_some("approval");
-            self.options
-                .store
-                .hold_queued(self.now(), &row.delivery_id, wait_kind)?;
-            self.notice_queued(row);
-            out.admitted.push(Admission {
-                delivery_id: row.delivery_id.clone(),
-                kind: ExternalAdmissionKind::Queued,
-            });
-            return Ok(AdmitStep::Next);
-        }
-        if result.kind == ExternalAdmissionKind::HeldDraft {
-            self.record(row, OutcomeRecord::Requeue)?;
-            if let Ok(mut held) = self.held.lock() {
-                held.insert(
-                    row.delivery_id.clone(),
-                    (runtime.admission_gate)().editor_revision,
-                );
+        loop {
+            // senpi#7890: the engine took nothing (`busy`/`held` enqueued nothing); the delivery stays with its
+            // sender, so it waits for the next drain. A reserved follow-up the session cannot open alone now waits
+            // in the store for the next idle pass (#15871): the row is held instead of refused, under its promised id.
+            if matches!(
+                result.kind,
+                ExternalAdmissionKind::Busy | ExternalAdmissionKind::Held
+            ) && reserved.is_none()
+            {
+                self.record(row, OutcomeRecord::Requeue)?;
+                self.log(&format!(
+                    "admission closed for {}: engine is busy",
+                    self.options.durable_id
+                ));
+                return Ok(AdmitStep::Stop);
             }
-            self.notice_queued(row);
-            out.admitted.push(Admission {
-                delivery_id: row.delivery_id.clone(),
-                kind: ExternalAdmissionKind::HeldDraft,
-            });
-            out.outcomes
-                .push((row.delivery_id.clone(), GatewayAdmissionKind::HeldDraft));
-            return Ok(AdmitStep::Stop);
-        }
-        // A run took the promised id before the store learned of it: promise the next free id and start there, in
-        // this same step, so the follow-up keeps its place ahead of every later one (#15871). A reserved turn start
-        // needs the engine's `start_turn_epoch` seat; when this engine cannot seat it, the conflict stands.
-        let result = if result.kind == ExternalAdmissionKind::TurnConflict
-            && let Some(_seat) = reserved
-        {
+            if matches!(
+                result.kind,
+                ExternalAdmissionKind::Busy | ExternalAdmissionKind::Held
+            ) && reserved.is_some()
+            {
+                self.record(row, OutcomeRecord::Requeue)?;
+                let wait_kind =
+                    ((runtime.phase)() == RuntimePhase::WaitingQuestion).then_some("approval");
+                self.options
+                    .store
+                    .hold_queued(self.now(), &row.delivery_id, wait_kind)?;
+                self.notice_queued(row);
+                out.admitted.push(Admission {
+                    delivery_id: row.delivery_id.clone(),
+                    kind: ExternalAdmissionKind::Queued,
+                });
+                return Ok(AdmitStep::Next);
+            }
+            if result.kind == ExternalAdmissionKind::HeldDraft {
+                self.record(row, OutcomeRecord::Requeue)?;
+                if let Ok(mut held) = self.held.lock() {
+                    held.insert(
+                        row.delivery_id.clone(),
+                        (runtime.admission_gate)().editor_revision,
+                    );
+                }
+                self.notice_queued(row);
+                out.admitted.push(Admission {
+                    delivery_id: row.delivery_id.clone(),
+                    kind: ExternalAdmissionKind::HeldDraft,
+                });
+                out.outcomes
+                    .push((row.delivery_id.clone(), GatewayAdmissionKind::HeldDraft));
+                return Ok(AdmitStep::Stop);
+            }
+            if result.kind != ExternalAdmissionKind::TurnConflict {
+                break;
+            }
+            // A run took the promised id before the store learned of it: promise the next free id and start there,
+            // in this same step, so the follow-up keeps its place ahead of every later one (#15871). A reserved
+            // turn start needs the engine's `start_turn_epoch` seat; when this engine cannot seat it, the conflict
+            // stands and is handled below.
+            if reserved.is_none() {
+                break;
+            }
             let issued = result.turn_epoch.max((runtime.admission_gate)().turn_epoch);
-            match self.options.store.rereserve_turn(
+            let next = match self.options.store.rereserve_turn(
                 &row.delivery_id,
                 &self.options.durable_id,
                 issued,
             ) {
-                Ok(next) => {
-                    reserved = Some(next);
-                    match admit_once(reserved) {
-                        Ok(retried) => retried,
-                        Err(error) => {
-                            self.record(row, OutcomeRecord::Requeue)?;
-                            self.log(&format!(
-                                "admission closed for {}: {error}",
-                                self.options.durable_id
-                            ));
-                            return Ok(AdmitStep::Stop);
-                        }
-                    }
+                Ok(next) => next,
+                Err(_) => break,
+            };
+            reserved = Some(next);
+            result = match admit_once(reserved) {
+                Ok(retried) => retried,
+                Err(error) => {
+                    self.record(row, OutcomeRecord::Requeue)?;
+                    self.log(&format!(
+                        "admission closed for {}: {error}",
+                        self.options.durable_id
+                    ));
+                    return Ok(AdmitStep::Stop);
                 }
-                Err(_) => result,
-            }
-        } else {
-            result
-        };
+            };
+        }
         if result.kind == ExternalAdmissionKind::TurnConflict {
             if row.mode_requested == GatewayDeliveryMode::Auto {
                 self.record(row, OutcomeRecord::Requeue)?;

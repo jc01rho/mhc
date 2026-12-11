@@ -100,3 +100,138 @@ pub fn retract_queued_turn(
         latest.state == DeliveryState::Refused && latest.reason.as_deref() == Some("retracted");
     Ok(answer(thread, turn_id, retracted, &latest))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::thread::store::{GatewayStoreOptions, create_gateway_store};
+    use crate::thread::store_api::GatewayStoreApi;
+    use crate::thread::types::{
+        DeliveryRow, EnqueueOutcome, EnqueueRequest, EnvelopeOrigin, GatewayDeliveryMode,
+        Provenance, ReceiptRef,
+    };
+
+    use super::retract_queued_turn;
+
+    fn store() -> (tempfile::TempDir, Arc<dyn GatewayStoreApi>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
+            dir.path().to_string_lossy().into_owned(),
+        ))
+        .expect("store");
+        (dir, store)
+    }
+
+    fn enqueue_follow_up(store: &dyn GatewayStoreApi, id: &str, sender: &str) -> DeliveryRow {
+        let outcome = store
+            .enqueue(&EnqueueRequest {
+                provenance: Provenance {
+                    workspace: "w".into(),
+                    project: "p".into(),
+                    lane: None,
+                    session: None,
+                },
+                now: 1_000,
+                delivery_id: id.into(),
+                target_durable_id: "receiver".into(),
+                sender_principal: sender.into(),
+                rate_principal: None,
+                sender_node: "sender".into(),
+                sender_turn: None,
+                cause_delivery_id: None,
+                claimed_root_id: None,
+                origin: EnvelopeOrigin::Session {
+                    session: "sender".into(),
+                },
+                actor: "planner".into(),
+                body: id.into(),
+                mode: GatewayDeliveryMode::FollowUp,
+                expected_turn_id: None,
+                receipt: ReceiptRef {
+                    idempotency_key: id.into(),
+                    args_hash: id.into(),
+                },
+                endpoint_kind: None,
+                collapse_key: None,
+            })
+            .expect("enqueue");
+        match outcome {
+            EnqueueOutcome::Inserted { row } => *row,
+            other => panic!("expected inserted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_the_follow_ups_own_sender_can_withdraw_it() {
+        let (_dir, store) = store();
+        let row = enqueue_follow_up(store.as_ref(), "d-1", "session:sender");
+        let turn_id = row.reserved_turn_epoch.expect("promised").to_string();
+
+        let intruder =
+            retract_queued_turn(store.as_ref(), "receiver", &turn_id, "session:intruder")
+                .expect("retract");
+        assert_eq!(intruder["kind"], "error");
+        assert_eq!(intruder["error"]["code"], "scope_denied");
+        assert_eq!(intruder["error"]["details"]["reason"], "not_sender");
+
+        let withdrawn = retract_queued_turn(store.as_ref(), "receiver", &turn_id, "session:sender")
+            .expect("retract");
+        assert_eq!(withdrawn["kind"], "ok");
+        assert_eq!(withdrawn["retracted"], true);
+        assert_eq!(withdrawn["reason"], "retracted");
+        assert_eq!(withdrawn["status"], "canceled");
+    }
+
+    #[test]
+    fn a_second_retract_of_the_same_turn_is_idempotent_canceled() {
+        let (_dir, store) = store();
+        let row = enqueue_follow_up(store.as_ref(), "d-1", "session:sender");
+        let turn_id = row.reserved_turn_epoch.expect("promised").to_string();
+
+        let first = retract_queued_turn(store.as_ref(), "receiver", &turn_id, "session:sender")
+            .expect("retract");
+        assert_eq!(first["retracted"], true);
+
+        let second = retract_queued_turn(store.as_ref(), "receiver", &turn_id, "session:sender")
+            .expect("retract");
+        assert_eq!(second["kind"], "ok");
+        assert_eq!(
+            second["retracted"], true,
+            "re-retract reads the refused row"
+        );
+        assert_eq!(second["status"], "canceled");
+    }
+
+    #[test]
+    fn a_turn_that_already_started_answers_too_late() {
+        let (_dir, store) = store();
+        let row = enqueue_follow_up(store.as_ref(), "d-1", "session:sender");
+        let turn_id = row.reserved_turn_epoch.expect("promised").to_string();
+        // The drain claimed the row: the retract loses the race and reports its running status.
+        store
+            .claim(&crate::thread::types::ClaimRequest {
+                now: 1_001,
+                delivery_id: "d-1".into(),
+                self_identity: store.identity().expect("identity"),
+                lane: crate::thread::types::EffectiveLane::Start,
+            })
+            .expect("claim");
+
+        let answer = retract_queued_turn(store.as_ref(), "receiver", &turn_id, "session:sender")
+            .expect("retract");
+        assert_eq!(answer["kind"], "ok");
+        assert_eq!(answer["retracted"], false);
+        assert_eq!(answer["reason"], "too_late");
+        assert_eq!(answer["status"], "running");
+    }
+
+    #[test]
+    fn an_unknown_turn_id_is_not_found() {
+        let (_dir, store) = store();
+        enqueue_follow_up(store.as_ref(), "d-1", "session:sender");
+        let answer = retract_queued_turn(store.as_ref(), "receiver", "999", "session:sender")
+            .expect("retract");
+        assert_eq!(answer["error"]["code"], "not_found");
+    }
+}

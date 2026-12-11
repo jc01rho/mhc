@@ -476,9 +476,9 @@ pub struct ReconcileOutcome {
     pub queued: Vec<DeliveryRow>,
     pub transitions: Vec<DeliveryTransition>,
     pub dual_runtime: Vec<String>,
-    /// The highest turn id the session reported issuing, and the highest one reserved for its open follow-ups (#15871).
-    pub turn_epoch_issued: i64,
-    pub reserved_through: i64,
+    // The reconcile floor (issued ids, reserved-through) has no consumer in this fork: the engine
+    // (`maho-core` external admission) takes no `reserveTurnsThrough` seat, so a promised id another run took is
+    // re-promised by the drain's rereserve instead (#15871).
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

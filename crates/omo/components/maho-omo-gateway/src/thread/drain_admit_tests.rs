@@ -23,6 +23,10 @@ struct World {
     calls: Vec<(&'static str, String)>,
     pending: Vec<String>,
     when_idle: Vec<(String, Option<WhenIdle>)>,
+    /// Scripted admission answers, one per admit call, before the default behaviour.
+    scripted: std::collections::VecDeque<ExternalAdmissionKind>,
+    /// The `start_turn_epoch` seats the drain asked the engine to open at, in call order.
+    seats: Vec<Option<i64>>,
 }
 
 fn world() -> Arc<Mutex<World>> {
@@ -34,6 +38,8 @@ fn world() -> Arc<Mutex<World>> {
         calls: Vec::new(),
         pending: Vec::new(),
         when_idle: Vec::new(),
+        scripted: std::collections::VecDeque::new(),
+        seats: Vec::new(),
     }))
 }
 
@@ -50,6 +56,10 @@ fn admit_into(world: &mut World, input: &AdmitExternalMessageInput) -> Result<Ad
     if world.conflicts > 0 {
         world.conflicts -= 1;
         return answer(ExternalAdmissionKind::TurnConflict);
+    }
+    world.seats.push(input.start_turn_epoch);
+    if let Some(kind) = world.scripted.pop_front() {
+        return answer(kind);
     }
     let id = input.delivery_id.clone();
     if world.pending.contains(&id) {
@@ -549,4 +559,143 @@ fn a_turn_pinned_steer_whose_turn_ended_never_joins_a_new_turn_and_is_refused() 
     let refused = row(&fixture.store, "d-1");
     assert_eq!(refused.state, DeliveryState::Refused);
     assert_eq!(refused.reason.as_deref(), Some("not_steerable"));
+}
+
+#[test]
+fn a_reserved_follow_up_starts_at_its_promised_turn() {
+    let fixture = fixture();
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let promised = queued.reserved_turn_epoch.expect("promised at enqueue");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(world.seats, vec![Some(promised)]);
+    assert_eq!(world.calls, vec![("start", "d-1".to_owned())]);
+    assert_eq!(
+        out.outcomes,
+        vec![("d-1".to_owned(), GatewayAdmissionKind::Started)]
+    );
+}
+
+#[test]
+fn a_reserved_follow_up_the_engine_answers_busy_waits_held_not_admitted() {
+    let fixture = fixture();
+    fixture.world.lock().expect("world").scripted =
+        std::collections::VecDeque::from([ExternalAdmissionKind::Busy]);
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let held = row(&fixture.store, "d-1");
+    assert_eq!(
+        held.state,
+        DeliveryState::Queued,
+        "busy retry never records admitted"
+    );
+    assert_eq!(held.reserved_turn_epoch, queued.reserved_turn_epoch);
+    assert_eq!(
+        out.admitted,
+        vec![Admission {
+            delivery_id: "d-1".to_owned(),
+            kind: ExternalAdmissionKind::Queued,
+        }]
+    );
+    assert!(
+        out.outcomes.is_empty(),
+        "nothing was admitted: {:?}",
+        out.outcomes
+    );
+}
+
+#[test]
+fn a_reserved_follow_up_rereserved_after_a_conflict_starting_busy_waits_held() {
+    let fixture = fixture();
+    fixture.world.lock().expect("world").scripted = std::collections::VecDeque::from([
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::Busy,
+    ]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let held = row(&fixture.store, "d-1");
+    assert_eq!(
+        held.state,
+        DeliveryState::Queued,
+        "retry-Busy must hold, never admit"
+    );
+    assert!(held.reserved_turn_epoch.expect("re-promised") > queued.reserved_turn_epoch.unwrap());
+    assert!(
+        out.outcomes.is_empty(),
+        "nothing admitted: {:?}",
+        out.outcomes
+    );
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.seats.len(),
+        2,
+        "first attempt plus the rereserved retry"
+    );
+    assert_eq!(world.seats[1], held.reserved_turn_epoch);
+}
+
+#[test]
+fn a_reserved_follow_up_rereserved_after_a_conflict_starting_held_waits_held() {
+    let fixture = fixture();
+    fixture.world.lock().expect("world").scripted = std::collections::VecDeque::from([
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::Held,
+    ]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let held = row(&fixture.store, "d-1");
+    assert_eq!(held.state, DeliveryState::Queued);
+    assert!(
+        out.outcomes.is_empty(),
+        "nothing admitted: {:?}",
+        out.outcomes
+    );
+}
+
+#[test]
+fn two_follow_ups_are_promised_distinct_turns_in_enqueue_order() {
+    let fixture = fixture();
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    send(&fixture.store, "d-2", GatewayDeliveryMode::FollowUp, None);
+    let first = row(&fixture.store, "d-1")
+        .reserved_turn_epoch
+        .expect("first promised");
+    let second = row(&fixture.store, "d-2")
+        .reserved_turn_epoch
+        .expect("second promised");
+    assert_eq!(second, first + 1, "two senders never promise one id");
 }

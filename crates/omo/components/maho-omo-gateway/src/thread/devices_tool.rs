@@ -83,9 +83,17 @@ pub async fn omo_devices(remote: Option<&RemoteThreadSurface>) -> DevicesOk {
         return here_only("host_unavailable");
     };
     let here_id = ready.here.as_deref();
+    // With no account id for this device, its roster entry is the one named as this device; either way it is the
+    // local entry, never also a remote one.
     let own = roster
         .iter()
-        .find(|device| Some(device.device.as_str()) == here_id);
+        .find(|device| Some(device.device.as_str()) == here_id)
+        .or_else(|| {
+            here_name
+                .as_deref()
+                .and_then(|name| roster.iter().find(|device| device.label == name))
+        });
+    let own_id = own.map(|device| device.device.as_str());
     let here_label = own
         .map(|device| device.label.clone())
         .or(here_name)
@@ -96,10 +104,9 @@ pub async fn omo_devices(remote: Option<&RemoteThreadSurface>) -> DevicesOk {
         true,
         own.and_then(|device| device.platform.as_deref()),
     )];
-    for device in roster
-        .iter()
-        .filter(|device| Some(device.device.as_str()) != here_id)
-    {
+    for device in roster.iter().filter(|device| {
+        Some(device.device.as_str()) != here_id && Some(device.device.as_str()) != own_id
+    }) {
         devices.push(entry(
             &device.label,
             device.online,
@@ -154,5 +161,151 @@ mod tests {
         assert_eq!(listed.state, "offline");
         assert!(!listed.local);
         assert_eq!(listed.relay[0].platform.as_deref(), Some("darwin"));
+    }
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    use crate::thread::adapter::BoxFuture;
+    use crate::thread::remote::ports::{
+        ClientDeviceRow, RemoteClient, RemoteDevice, RemoteFailure, RemoteListing,
+        RemoteSessionsPort, RemoteThreadSurface, ServiceStatus,
+    };
+    use std::sync::Arc;
+
+    struct FakeClient {
+        state: String,
+        device_id: Option<String>,
+    }
+
+    impl RemoteClient for FakeClient {
+        fn devices_list(&self) -> BoxFuture<Result<Vec<ClientDeviceRow>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn service_status(&self) -> BoxFuture<Result<ServiceStatus, RemoteFailure>> {
+            Box::pin(async {
+                Ok(ServiceStatus {
+                    state: self.state.clone(),
+                    device_id: self.device_id.clone(),
+                })
+            })
+        }
+    }
+
+    struct FakeSessions {
+        here_name: Option<String>,
+        roster: Vec<RemoteDevice>,
+    }
+
+    impl RemoteSessionsPort for FakeSessions {
+        fn this_device_name(&self) -> BoxFuture<Option<String>> {
+            let name = self.here_name.clone();
+            Box::pin(async move { name })
+        }
+        fn devices(&self) -> BoxFuture<Result<Vec<RemoteDevice>, String>> {
+            let roster = self.roster.clone();
+            Box::pin(async move { Ok(roster) })
+        }
+        fn sessions(
+            &self,
+            _device: Option<String>,
+        ) -> BoxFuture<Result<Vec<crate::thread::remote::ports::RemoteSessionRow>, String>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn listing(&self, _device: Option<String>) -> BoxFuture<Result<RemoteListing, String>> {
+            Box::pin(async { Ok(RemoteListing::default()) })
+        }
+    }
+
+    fn surface(
+        state: &str,
+        device_id: Option<&str>,
+        here_name: Option<&str>,
+        roster: Vec<RemoteDevice>,
+    ) -> RemoteThreadSurface {
+        RemoteThreadSurface::new(
+            Arc::new(FakeSessions {
+                here_name: here_name.map(str::to_owned),
+                roster,
+            }),
+            Arc::new(FakeClient {
+                state: state.to_owned(),
+                device_id: device_id.map(str::to_owned),
+            }),
+            None,
+        )
+    }
+
+    fn device(id: &str, label: &str, online: bool) -> RemoteDevice {
+        RemoteDevice {
+            device: id.to_owned(),
+            label: label.to_owned(),
+            online,
+            platform: None,
+            kind: None,
+            last_seen_ms: Some(0),
+        }
+    }
+
+    #[test]
+    fn omo_devices_lists_this_device_first_by_name_without_ids() {
+        let surface = surface(
+            "connected",
+            Some("dev-here"),
+            Some("this mac"),
+            vec![
+                device("dev-here", "this mac", true),
+                device("dev-studio", "studio", false),
+            ],
+        );
+        let answer = futures::executor::block_on(omo_devices(Some(&surface)));
+        assert_eq!(answer.kind, "ok");
+        assert_eq!(answer.transport, "relay");
+        assert_eq!(answer.devices.len(), 2);
+        assert_eq!(answer.devices[0].name, "this mac");
+        assert!(answer.devices[0].local);
+        assert_eq!(answer.devices[1].name, "studio");
+        assert_eq!(answer.devices[1].state, "offline");
+        assert!(answer.relay_error.is_none());
+        let text = serde_json::to_string(&answer).expect("serialize");
+        assert!(!text.contains("dev-here"), "no device id leaks: {text}");
+        assert!(!text.contains("dev-studio"), "no device id leaks: {text}");
+    }
+
+    #[test]
+    fn omo_devices_without_a_here_id_never_duplicates_this_device() {
+        let surface = surface(
+            "connected",
+            None,
+            Some("this mac"),
+            vec![
+                device("dev-here", "this mac", true),
+                device("dev-studio", "studio", true),
+            ],
+        );
+        let answer = futures::executor::block_on(omo_devices(Some(&surface)));
+        assert_eq!(
+            answer.devices.len(),
+            2,
+            "local entry once, studio once: {:?}",
+            answer.devices
+        );
+        assert_eq!(answer.devices[0].name, "this mac");
+        assert!(answer.devices[0].local);
+        assert_eq!(answer.devices[1].name, "studio");
+    }
+
+    #[test]
+    fn omo_devices_on_an_unpaid_plan_lists_only_this_device_with_the_reason() {
+        let surface = surface("plan_required", None, None, Vec::new());
+        let answer = futures::executor::block_on(omo_devices(Some(&surface)));
+        assert_eq!(answer.devices.len(), 1);
+        assert_eq!(answer.devices[0].name, "local");
+        assert_eq!(
+            answer.relay_error.as_deref(),
+            Some("relay_requires_paid_plan")
+        );
     }
 }

@@ -219,7 +219,9 @@ pub(crate) async fn deliver_thread_send(
     let answered = delivery_result(result, thread_link(&target, thread));
     // #15901: a send's answer names the gap when its target is a thread on this device running an older engine
     // than the installed one; the message still delivered. Another device's thread claims nothing here.
-    let local_engine = async {
+    let local_engine = if answered.get("kind").and_then(Value::as_str) == Some("ok")
+        && options.installed_engine().is_some()
+    {
         match super::control_tools::thread_call(options).await {
             Ok(call) => call
                 .view
@@ -229,8 +231,9 @@ pub(crate) async fn deliver_thread_send(
                 .and_then(|session| session.engine_version.clone()),
             Err(_) => None,
         }
-    }
-    .await;
+    } else {
+        None
+    };
     crate::thread::engine_outdated::with_target_engine_outdated(
         answered,
         local_engine.as_deref(),

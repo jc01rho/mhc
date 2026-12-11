@@ -1757,8 +1757,6 @@ pub fn reconcile(
                 &[v_str(target), v_str(target), v_i64(issued)],
             )?;
         }
-        let (turn_epoch_issued, reserved_through) =
-            crate::thread::turn_reservation::turn_floor(ctx, target)?;
         let queued = select_rows(
             ctx,
             "target_durable_id = ? AND state = 'queued'",
@@ -1769,8 +1767,6 @@ pub fn reconcile(
             queued,
             transitions,
             dual_runtime: dual,
-            turn_epoch_issued,
-            reserved_through,
         })
     })
 }
