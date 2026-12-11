@@ -100,6 +100,5 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o775);
         }
-        let _ = &nested;
     }
 }

@@ -489,8 +489,11 @@ impl TaskRecordStore {
                 ..fresh.clone()
             };
             let sidecar = self.spawn_failure_path(task_id);
-            let payload = serde_json::to_string(&to_storable_task_record(&failed)?)
-                .map_err(|error| StoreError::Parse(error.to_string()))?;
+            let payload = serde_json::to_string(
+                &to_storable_task_record(&failed)
+                    .map_err(|error| StoreError::Parse(error.to_string()))?,
+            )
+            .map_err(|error| StoreError::Parse(error.to_string()))?;
             write_atomic_at(&sidecar, &payload)?;
             // The cache is keyed by the resolved path; drop the stale primary entry so the
             // next read resolves the sidecar.
@@ -967,15 +970,17 @@ fn write_atomic_at(path: &Path, payload: &str) -> Result<(), StoreError> {
         uuid::Uuid::new_v4()
     ));
     let tmp = PathBuf::from(tmp);
-    let write = std::fs::write(&tmp, payload).and_then(|()| {
-        with_windows_retry(&mut || std::fs::rename(&tmp, path)).map_err(|error| {
-            if is_windows_sharing(&error) {
-                StoreError::RecordWrite(describe_io_error(&error))
-            } else {
-                StoreError::Io(error)
-            }
-        })
-    });
+    let write: Result<(), StoreError> = std::fs::write(&tmp, payload)
+        .map_err(StoreError::Io)
+        .and_then(|()| {
+            with_windows_retry(&mut || std::fs::rename(&tmp, path)).map_err(|error| {
+                if is_windows_sharing(&error) {
+                    StoreError::RecordWrite(describe_io_error(&error, Some(path)))
+                } else {
+                    StoreError::Io(error)
+                }
+            })
+        });
     if let Err(error) = with_windows_retry(&mut || std::fs::remove_file(&tmp)) {
         if error.kind() != std::io::ErrorKind::NotFound {
             // Cleanup must never replace the write's cause. A held tmp is ignored by readers.
@@ -983,7 +988,7 @@ fn write_atomic_at(path: &Path, payload: &str) -> Result<(), StoreError> {
                 "senpi-task temporary record cleanup failed",
                 Some(&serde_json::json!({
                     "file": tmp.file_name().map(|name| name.to_string_lossy().into_owned()),
-                    "error": describe_io_error(&error),
+                    "error": describe_io_error(&error, Some(&tmp)),
                 })),
             );
         }
@@ -998,27 +1003,27 @@ fn is_windows_sharing(error: &std::io::Error) -> bool {
         || matches!(error.raw_os_error(), Some(13 | 16) if cfg!(windows))
 }
 
-fn describe_io_error(error: &std::io::Error) -> String {
+fn describe_io_error(error: &std::io::Error, path: Option<&Path>) -> String {
     let code = error
         .raw_os_error()
         .map_or_else(|| error.kind().to_string(), |errno| errno.to_string());
-    let path = error
-        .path()
-        .map(|path| {
+    let path = match path {
+        Some(path) => {
             let name = path.to_string_lossy().replace('\\', "/");
             format!(" file={}", name.rsplit('/').next().unwrap_or(&name))
-        })
-        .unwrap_or_default();
+        }
+        None => String::new(),
+    };
     format!(
         "{code}{path}: {}",
         sanitize_record_error_paths(&error.to_string())
     )
 }
 
-pub(crate) fn describe_store_error(error: &StoreError) -> String {
+pub fn describe_store_error(error: &StoreError) -> String {
     match error {
         StoreError::RecordWrite(message) => message.clone(),
-        StoreError::Io(io) => describe_io_error(io),
+        StoreError::Io(io) => describe_io_error(io, None),
         StoreError::Collision { path, .. } => format!(
             "collision file={}",
             path.file_name()

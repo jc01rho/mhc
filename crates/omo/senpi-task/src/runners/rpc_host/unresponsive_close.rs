@@ -42,6 +42,10 @@ pub enum UnresponsiveProbe {
 }
 
 pub struct UnresponsiveClose {
+    inner: Arc<UnresponsiveCloseInner>,
+}
+
+struct UnresponsiveCloseInner {
     input: UnresponsiveCloseInput,
     disconnected: AtomicBool,
     reopened: AtomicBool,
@@ -59,12 +63,14 @@ struct CloseAttempt {
 
 pub fn create_unresponsive_close(input: UnresponsiveCloseInput) -> UnresponsiveClose {
     UnresponsiveClose {
-        input,
-        disconnected: AtomicBool::new(false),
-        reopened: AtomicBool::new(false),
-        reconnecting: Mutex::new(()),
-        closing: Mutex::new(None),
-        stop_requested: AtomicBool::new(false),
+        inner: Arc::new(UnresponsiveCloseInner {
+            input,
+            disconnected: AtomicBool::new(false),
+            reopened: AtomicBool::new(false),
+            reconnecting: Mutex::new(()),
+            closing: Mutex::new(None),
+            stop_requested: AtomicBool::new(false),
+        }),
     }
 }
 
@@ -79,7 +85,7 @@ fn close_port(port: &dyn HostSessionPort) -> Result<(), HostError> {
         .unwrap_or_else(|| Err(host_session_unresponsive_error()))
 }
 
-impl UnresponsiveClose {
+impl UnresponsiveCloseInner {
     pub fn stop(&self) {
         self.stop_requested.store(true, Ordering::Release);
     }
@@ -130,7 +136,7 @@ impl UnresponsiveClose {
     /// The terminal-pending close: a bounded abort, then the confirmed close. One attempt at a
     /// time per handle (#11347): a caller that arrives while an attempt is in flight joins it
     /// and shares its result; a settled failure clears the slot for the next tick.
-    pub fn close(&self) -> Result<(), HostError> {
+    fn close_shared(self: &Arc<Self>) -> Result<(), HostError> {
         let attempt = {
             let mut slot = self.closing.lock().unwrap_or_else(PoisonError::into_inner);
             match slot.as_ref() {
@@ -143,7 +149,7 @@ impl UnresponsiveClose {
                     *slot = Some(Arc::clone(&created));
                     drop(slot);
                     let worker = Arc::clone(&created);
-                    let this = self;
+                    let this = Arc::clone(self);
                     std::thread::spawn(move || {
                         let result = this.run_close();
                         {
@@ -200,6 +206,24 @@ impl UnresponsiveClose {
         }
         // Parent shutdown's best-effort helper swallows this failure. Liveness cannot.
         close_port(port.as_ref())
+    }
+}
+
+impl UnresponsiveClose {
+    pub fn stop(&self) {
+        self.inner.stop();
+    }
+
+    pub fn transport_lost(&self) {
+        self.inner.transport_lost();
+    }
+
+    pub fn probe(&self) -> Result<UnresponsiveProbe, HostError> {
+        self.inner.probe()
+    }
+
+    pub fn close(&self) -> Result<(), HostError> {
+        self.inner.close_shared()
     }
 }
 

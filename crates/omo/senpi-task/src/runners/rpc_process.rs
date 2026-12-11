@@ -88,7 +88,6 @@ pub struct RpcProcessRunner {
     model_admission: RpcModelAdmission,
     inherited_extensions: Vec<String>,
     designated_chain_only: bool,
-    on_warning: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl RpcProcessRunner {
@@ -135,7 +134,6 @@ impl RpcProcessRunner {
                 .unwrap_or_else(|| create_rpc_model_admission(RpcModelAdmissionOptions::default())),
             inherited_extensions: options.inherited_extensions,
             designated_chain_only: options.designated_chain_only,
-            on_warning: options.on_warning,
         }
     }
 
