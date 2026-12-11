@@ -39,9 +39,12 @@ impl Extension for AskUser {
                 Box::pin(async move {
                     if kind == EventKind::SessionStart {
                         let session_id = ctx.session_manager.session_id().to_owned();
+                        let reader_session_id = session_id.clone();
                         let _ = register_blocking_question_reader(
                             &session_id,
-                            Arc::new(move || crate::registry::has_blocking_question(&session_id)),
+                            Arc::new(move || {
+                                crate::registry::has_blocking_question(&reader_session_id)
+                            }),
                         );
                         *state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = AskUserState::default();
                         let owner = QuestionOwner { sender: sender.clone(), context: ctx.clone(), state: state.clone() };

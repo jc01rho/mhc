@@ -384,7 +384,7 @@ pub(crate) async fn start_question(
                 let mut response = match answer_pending.submit_with_resolved_by(
                     draft.answers.clone().unwrap_or_default(),
                     Some(comment),
-                    maho_ext_api::QuestionResolvedBy::TypedMessage,
+                    Some(maho_ext_api::QuestionResolvedBy::TypedMessage),
                 ) {
                     Some(response) => response,
                     None => return false,
