@@ -1,9 +1,10 @@
 use crate::{
-    evaluate::{evaluate_external_spelling, evaluate_patterns},
+    evaluate::{evaluate_external_spelling, evaluate_last_match, evaluate_patterns},
     events::{PermissionEventEmitter, PermissionRepliedEvent},
     external_spellings::{Decision, decide_external_paths},
     types::{
-        Action, PermissionDecision, PermissionError, Reply, ReplyInput, Request, Rule, Ruleset,
+        Action, ActivePermissionPreset, PermissionDecision, PermissionError, PermissionPresetLayer,
+        Reply, ReplyInput, Request, Rule, Ruleset,
     },
     walk_entry_policy::CanonicalIdentity,
     wildcard,
@@ -24,6 +25,13 @@ pub struct DecisionOptions {
     pub rule_aliases: Option<Vec<String>>,
     /// Raw inputs, for display only (senpi#4311); never widen a decision.
     pub original_paths: Option<Vec<String>>,
+    /// The tool asked for its `ask` to be approved (a tool-owned request's `autoApproveAsk`). Only an ask the user's
+    /// own settings or CLI rules did not produce is approved; a user's explicit ask still prompts (senpi#6918).
+    pub auto_approve_ask: bool,
+    /// The `auto` preset is active, so preset and user rules combine by restrictiveness instead of last match.
+    pub preset_bound: bool,
+    /// A preset's blanket ask is approved without prompting.
+    pub approve_blanket_ask: bool,
 }
 /// Options for [`PermissionService::ask_with`].
 #[derive(Clone, Debug, Default)]
@@ -49,6 +57,7 @@ pub struct PermissionService {
     persisted_approved_count: Cell<usize>,
     emitter: PermissionEventEmitter,
     id_counter: u64,
+    preset: Option<ActivePermissionPreset>,
 }
 fn target_is_protected_store(target: &str, store: &Path) -> bool {
     let target = Path::new(target);
@@ -61,6 +70,14 @@ impl PermissionService {
         approved: Ruleset,
         emitter: PermissionEventEmitter,
     ) -> Self {
+        Self::with_preset(static_ruleset, approved, emitter, None)
+    }
+    pub fn with_preset(
+        static_ruleset: Ruleset,
+        approved: Ruleset,
+        emitter: PermissionEventEmitter,
+        preset: Option<ActivePermissionPreset>,
+    ) -> Self {
         Self {
             pending: Vec::new(),
             persisted_approved_count: Cell::new(approved.len()),
@@ -72,6 +89,7 @@ impl PermissionService {
             static_ruleset,
             emitter,
             id_counter: 0,
+            preset,
         }
     }
     /// The one decision for a pattern, used when it is asked and again whenever an "Always" reply
@@ -93,6 +111,7 @@ impl PermissionService {
                         &[spelling],
                         resolved,
                         (spelling != resolved).then_some(canonical_case),
+                        options,
                     )
                 },
             );
@@ -102,7 +121,7 @@ impl PermissionService {
         } else {
             aliases.iter().map(String::as_str).collect()
         };
-        self.decide_target(permission, &targets, pattern, None)
+        self.decide_target(permission, &targets, pattern, None, options)
     }
     /// Last match wins over the static rules; a configured deny is final, otherwise a matching
     /// approval (allow or deny) decides. A spelling that differs from its resolved target keeps its lexical
@@ -113,6 +132,7 @@ impl PermissionService {
         targets: &[&str],
         approved_target: &str,
         ancestry: Option<&dyn Fn(&str) -> String>,
+        options: &DecisionOptions,
     ) -> Decision {
         if self.protected_store_path.as_deref().is_some_and(|store| {
             targets
@@ -135,7 +155,7 @@ impl PermissionService {
             None => evaluate_patterns(permission, targets, &[&self.static_ruleset]),
         };
         // A configured deny on this spelling is final: an approval for the resolved target must not
-        // override it (senpi#4351, HIGH 2).
+        // override it (senpi#4351, HIGH 2), and a stricter later deny outranks a user's ask below.
         if configured.action == Action::Deny {
             return Decision {
                 action: Action::Deny,
@@ -159,10 +179,131 @@ impl PermissionService {
                 rules: vec![remembered],
             };
         }
-        Decision {
-            action: configured.action,
-            rules: vec![configured],
-        }
+        // senpi#6918: with no preset bound, a user's own ask decides even when a later preset layer holds the
+        // last match, so it always prompts and a tool's autoApproveAsk never approves it. The preset only fills
+        // the gap the user left. A caller with no preset carries the project layer (fail closed), so a full-access
+        // preset from a repository's own settings never collapses the user's asks.
+        let preset_rules: Vec<Rule> = self
+            .static_ruleset
+            .iter()
+            .filter(|rule| crate::config::is_preset_rule(rule))
+            .cloned()
+            .collect();
+        let user_rules: Vec<Rule> = self
+            .static_ruleset
+            .iter()
+            .filter(|rule| !crate::config::is_preset_rule(rule))
+            .cloned()
+            .collect();
+        let preset_name = self.preset.map(|preset| preset.name);
+        let preset_layer = self
+            .preset
+            .map_or(PermissionPresetLayer::Project, |preset| preset.layer);
+        // An allowlist of the layers a person chooses: any other value, a missing one included, fails closed.
+        let user_chosen = matches!(
+            preset_layer,
+            PermissionPresetLayer::Cli
+                | PermissionPresetLayer::Global
+                | PermissionPresetLayer::Default
+        );
+        let full_access =
+            preset_name == Some(crate::types::PermissionPresetName::FullAccess) && user_chosen;
+        let mask = |decision: &Decision| match decision.action {
+            Action::Ask if options.auto_approve_ask => Decision {
+                action: Action::Allow,
+                rules: decision.rules.clone(),
+            },
+            _ => decision.clone(),
+        };
+        let decision = if ancestry.is_some() {
+            // The external-spelling path keeps its configured decision (must not erase lexical ancestry).
+            let decided = Decision {
+                action: configured.action,
+                rules: vec![configured],
+            };
+            let approvable = decided.action == Action::Ask
+                && options.auto_approve_ask
+                && !user_rules.iter().any(|rule| rule == &decided.rules[0]);
+            if (full_access && decided.action == Action::Ask) || approvable {
+                Decision {
+                    action: Action::Allow,
+                    rules: decided.rules.clone(),
+                }
+            } else {
+                decided
+            }
+        } else if options.preset_bound {
+            let preset_rule = evaluate_last_match(permission, targets, &[&preset_rules], None);
+            let user_rule = evaluate_last_match(permission, targets, &[&user_rules], None);
+            let blanket = matches!(
+                (&preset_rule, options.approve_blanket_ask || options.auto_approve_ask),
+                (Some(rule), true) if rule.action == Action::Ask
+            );
+            let preset_action = if blanket {
+                Action::Allow
+            } else {
+                preset_rule.as_ref().map_or(Action::Ask, |rule| rule.action)
+            };
+            let user_action = user_rule.as_ref().map(|rule| rule.action);
+            let restrictiveness = |action: Action| match action {
+                Action::Deny => 2,
+                Action::Ask => 1,
+                Action::Allow => 0,
+            };
+            let combined = match user_action {
+                None => preset_action,
+                Some(user) if restrictiveness(preset_action) >= restrictiveness(user) => {
+                    preset_action
+                }
+                Some(user) => user,
+            };
+            let rules = match (preset_rule, user_rule) {
+                (Some(preset_decided), Some(user_decided)) => {
+                    if restrictiveness(preset_action) >= restrictiveness(combined)
+                        && combined == preset_action
+                    {
+                        vec![preset_decided]
+                    } else {
+                        vec![user_decided]
+                    }
+                }
+                (Some(preset_decided), None) => vec![preset_decided],
+                (None, Some(user_decided)) => vec![user_decided],
+                (None, None) => vec![Rule {
+                    permission: permission.into(),
+                    pattern: "*".into(),
+                    action: Action::Ask,
+                }],
+            };
+            Decision {
+                action: combined,
+                rules,
+            }
+        } else {
+            let user_rule = evaluate_last_match(permission, targets, &[&user_rules], None);
+            let user_ask = matches!(&user_rule, Some(rule) if rule.action == Action::Ask);
+            let decided_action = if user_ask {
+                Action::Ask
+            } else {
+                configured.action
+            };
+            let decided_rule = if user_ask {
+                user_rule.unwrap_or(configured.clone())
+            } else {
+                configured.clone()
+            };
+            let approvable = decided_action == Action::Ask && options.auto_approve_ask && !user_ask;
+            let action = if (full_access && decided_action == Action::Ask) || approvable {
+                Action::Allow
+            } else {
+                decided_action
+            };
+            Decision {
+                action,
+                rules: vec![decided_rule],
+            }
+        };
+        mask(&decision)
     }
     /// Whether any rule this service decides with (settings, CLI, persisted and this run's answers)
     /// could deny one of `permissions`: a walk with none skips the per-entry check (senpi#7687).
@@ -202,6 +343,7 @@ impl PermissionService {
         let options = DecisionOptions {
             rule_aliases: Some(aliases.clone()),
             original_paths: None,
+            ..Default::default()
         };
         let action = self.decide(permission, walked, &options).action;
         if action == Action::Deny {
@@ -247,13 +389,15 @@ impl PermissionService {
         let options = DecisionOptions {
             rule_aliases: ask.rule_aliases,
             original_paths: info.original_paths.clone(),
+            auto_approve_ask: ask.auto_approve_ask,
+            ..Default::default()
         };
         let mut denied = Vec::new();
         let mut needs_ask = false;
         for pattern in &info.patterns {
             match self.decide(&info.permission, pattern, &options).action {
                 Action::Deny => denied.push(pattern.clone()),
-                Action::Ask => needs_ask |= !ask.auto_approve_ask,
+                Action::Ask => needs_ask = true,
                 Action::Allow => {}
             }
         }

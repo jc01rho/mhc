@@ -3,7 +3,7 @@ use crate::{
     config::{DEFAULT_PERMISSION_PRESET, from_config, rules_for_preset},
     evaluate::evaluate,
     storage::load_approved,
-    types::{Action, PermissionPresetName, PermissionValue, Ruleset},
+    types::{Action, PermissionPresetLayer, PermissionPresetName, PermissionValue, Ruleset},
 };
 use maho_core::settings_manager::SettingsManager;
 use serde_json::{Map, Value};
@@ -53,6 +53,8 @@ fn scope_rules(
 pub struct ResolvedPermissionConfig {
     pub rules: Ruleset,
     pub preset: PermissionPresetName,
+    /// The settings layer the preset came from; a project's own full-access never collapses user asks (senpi#6918).
+    pub preset_layer: PermissionPresetLayer,
 }
 /// The session's effective approval behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,13 +91,19 @@ pub fn resolve_permission_config(
             .and_then(Value::as_str)
             .and_then(parse_permission_preset_name)
     };
-    let effective = preset
-        .or_else(|| from(manager.get_project()))
-        .or_else(|| from(manager.get_global()))
-        .unwrap_or(DEFAULT_PERMISSION_PRESET);
+    let (effective, preset_layer) = if let Some(preset) = preset {
+        (preset, PermissionPresetLayer::Cli)
+    } else if let Some(preset) = from(manager.get_project()) {
+        (preset, PermissionPresetLayer::Project)
+    } else if let Some(preset) = from(manager.get_global()) {
+        (preset, PermissionPresetLayer::Global)
+    } else {
+        (DEFAULT_PERMISSION_PRESET, PermissionPresetLayer::Default)
+    };
     Ok(ResolvedPermissionConfig {
         rules,
         preset: effective,
+        preset_layer,
     })
 }
 /// `untrusted` for the read-only and ask presets. Otherwise the rules are evaluated last-match-wins (as the runtime

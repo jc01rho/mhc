@@ -281,7 +281,8 @@ impl Extension for PermissionSystem {
                 let mut registry = parsers::create_builtin_parser_registry_in(&ctx.agent_dir);
                 let rt = runtime.clone();
                 registry.set_definition_resolver(Arc::new(move |name: &str| rt.live_tool_definition(name)));
-                *lock_state(&state)=Some(SessionPolicy{service:service::PermissionService::new(rules.clone(),approved,events::PermissionEventEmitter{bus}).with_store_paths(&ctx.agent_dir,&ctx.cwd),registry,preset_bound,initial_approved,cwd:ctx.cwd.clone()});
+                let active_preset=types::ActivePermissionPreset{name:preset_in_force,layer:resolved.preset_layer};
+                *lock_state(&state)=Some(SessionPolicy{service:service::PermissionService::with_preset(rules.clone(),approved,events::PermissionEventEmitter{bus},Some(active_preset)).with_store_paths(&ctx.agent_dir,&ctx.cwd),registry,preset_bound,initial_approved,cwd:ctx.cwd.clone()});
                 let previous=retirement.lock().expect("dispatch retirement lock").replace(dispatch::register_dispatch_authorizer(&ctx.session_manager,authorizer));
                 if let Some(previous)=previous{previous.retire();}
                 Ok(EventResult::None)

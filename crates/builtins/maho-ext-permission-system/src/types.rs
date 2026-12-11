@@ -33,6 +33,21 @@ pub enum PermissionPresetName {
     ReadOnly,
     Ask,
 }
+/// The settings layer the active preset came from; `project` is the repository's own settings file (senpi#6918).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionPresetLayer {
+    Default,
+    Global,
+    Project,
+    Cli,
+}
+/// An enforced preset and the layer that chose it; the layer is required, so no caller can name a preset without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivePermissionPreset {
+    pub name: PermissionPresetName,
+    pub layer: PermissionPresetLayer,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reply {
