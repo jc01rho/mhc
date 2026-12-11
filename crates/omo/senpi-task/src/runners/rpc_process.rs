@@ -63,6 +63,9 @@ pub struct RpcProcessRunnerOptions {
     /// `task.parent_model_fallback: false` (omo #12006, #12759): a child whose engine cannot hold its
     /// designated chain is never started. `false` keeps the manager-fallback behaviour.
     pub designated_chain_only: bool,
+    /// Spawn diagnostics sink (a rejected launch candidate, a dropped `--spawned-by`,
+    /// 07f062a8a2): the default spawn builder routes them here instead of building silently.
+    pub on_warning: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 type StartRefusal = (
@@ -85,6 +88,7 @@ pub struct RpcProcessRunner {
     model_admission: RpcModelAdmission,
     inherited_extensions: Vec<String>,
     designated_chain_only: bool,
+    on_warning: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl RpcProcessRunner {
@@ -114,7 +118,9 @@ impl RpcProcessRunner {
                 Arc::new(|descriptor| Arc::new(RpcChildProcess::spawn(descriptor)))
             }),
             build_spawn: options.build_spawn.unwrap_or_else(|| {
-                let runtime = RpcSpawnRuntime::default();
+                let mut runtime = RpcSpawnRuntime::default();
+                // Spawn diagnostics reach this runner's warning sink (07f062a8a2).
+                runtime.on_warning = options.on_warning.clone();
                 Arc::new(move |spec| build_rpc_spawn(spec, &runtime))
             }),
             heartbeat_interval_ms: options
@@ -129,6 +135,7 @@ impl RpcProcessRunner {
                 .unwrap_or_else(|| create_rpc_model_admission(RpcModelAdmissionOptions::default())),
             inherited_extensions: options.inherited_extensions,
             designated_chain_only: options.designated_chain_only,
+            on_warning: options.on_warning,
         }
     }
 

@@ -43,6 +43,7 @@ fn runtime(parent_env: BTreeMap<String, String>) -> RpcSpawnRuntime {
         parent_env,
         resolve_rpc_entry: Arc::new(|| "/rpc-entry.js".to_string()),
         resolve_senpi_executable: None,
+        on_warning: None,
     }
 }
 
@@ -276,6 +277,7 @@ fn windows_runtime(path: &Path) -> RpcSpawnRuntime {
         parent_env: env(&[("PATH", &path.to_string_lossy())]),
         resolve_rpc_entry: Arc::new(|| "/fallback/rpc-entry.js".to_string()),
         resolve_senpi_executable: None,
+        on_warning: None,
     }
 }
 
@@ -671,4 +673,46 @@ fn cli_spawn_omits_spawned_by_when_the_task_has_no_parent_session() {
     spec.parent_session_id = None;
     let descriptor = build_rpc_spawn_for_engine(&spec, &runtime, Some(PINNED));
     assert!(!descriptor.args.iter().any(|arg| arg == "--spawned-by"));
+}
+
+#[test]
+fn a_dropped_spawned_by_on_the_cli_path_names_the_target_and_version() {
+    // omo 234e7d30b6 (#11352): the CLI spawn path reports one warning naming the launch
+    // target and engine version when the flag is dropped.
+    use crate::runners::rpc::spawn::build_rpc_spawn_for_engine;
+    use std::sync::Mutex;
+    let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&warnings);
+    let mut runtime = runtime(env(&[("PATH", "")]));
+    runtime.resolve_rpc_entry = Arc::new(|| "/synthetic/rpc-entry.js".to_string());
+    runtime.on_warning = Some(Arc::new(move |message| {
+        sink.lock().expect("warnings").push(message);
+    }));
+    let runtime = no_executable(runtime);
+    let descriptor = build_rpc_spawn_for_engine(&ancestry_spec(), &runtime, None);
+    assert!(!descriptor.args.iter().any(|arg| arg == "--spawned-by"));
+    let warnings = warnings.lock().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("launching /synthetic/rpc-entry.js without --spawned-by"),
+        "{}",
+        warnings[0]
+    );
+    assert!(warnings[0].contains("unknown"), "{}", warnings[0]);
+}
+
+#[test]
+fn an_accepted_spawned_by_emits_no_warning() {
+    use crate::runners::rpc::spawn::build_rpc_spawn_for_engine;
+    use std::sync::Mutex;
+    let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&warnings);
+    let mut runtime = runtime(env(&[("PATH", "")]));
+    runtime.resolve_rpc_entry = Arc::new(|| "/synthetic/rpc-entry.js".to_string());
+    runtime.on_warning = Some(Arc::new(move |message| {
+        sink.lock().expect("warnings").push(message);
+    }));
+    let runtime = no_executable(runtime);
+    let _descriptor = build_rpc_spawn_for_engine(&ancestry_spec(), &runtime, Some(PINNED));
+    assert!(warnings.lock().expect("warnings").is_empty());
 }
