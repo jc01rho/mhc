@@ -21,6 +21,18 @@ const PREPARED_CELL_PREFIX = "/*senpi:prepared-cell*/";
 const CHILD_TERMINATION_GRACE_MS = 1_000;
 const INTERNAL_URL = /^([a-z][a-z0-9+.-]*):\/\/(.*)$/iu;
 
+// A cell (or a module it imports) calling process.exit must not take the kernel and every global with it. The
+// override is installed once in the realm that runs cells; kernel infrastructure that really has to exit keeps the
+// reference it saved before any cell ran. process.exitCode is left alone.
+function installProcessExitGuard() {
+	process.exit = function exit(code) {
+		const shown = code === undefined ? "0" : String(code);
+		const error = new Error(`process.exit(${shown}) ran inside an eval cell; the kernel kept running and its globals are intact`);
+		error.name = "ProcessExitInCell";
+		throw error;
+	};
+}
+
 export class JsWorkerRuntime {
 	#cwd;
 	#parallelPoolWidth;
@@ -149,6 +161,7 @@ export class JsWorkerRuntime {
 	}
 
 	#installGlobals() {
+		installProcessExitGuard();
 		globalThis.print = (...values) => this.#emitText("stdout", `${values.map(formatValue).join(" ")}\n`);
 		globalThis.display = value => this.#display(value);
 		globalThis.log = message => this.#hooks?.emit({ type: "log", message: String(message) });

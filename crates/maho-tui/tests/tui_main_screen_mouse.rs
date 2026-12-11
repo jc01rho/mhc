@@ -61,7 +61,7 @@ fn first_wheel_yields_and_only_key_press_rearms() {
     assert_eq!(screen.mouse_capture_state(), "yielded");
     assert!(!screen.handle_mouse_input("a", 0, &mut terminal));
     assert_eq!(screen.mouse_capture_state(), "armed");
-    assert!(terminal.out.ends_with(MouseTracking::INLINE));
+    assert!(terminal.out.ends_with(MouseTracking::INLINE_BUTTON_MOTION));
 }
 #[test]
 fn released_capture_does_not_rearm_after_yield() {
@@ -73,9 +73,9 @@ fn released_capture_does_not_rearm_after_yield() {
         is_termux: false,
         is_windows_without_wt: false,
     };
-    screen.acquire_mouse_capture("test", &support, &mut terminal);
+    let token = screen.acquire_mouse_capture("test", &support, &mut terminal);
     screen.handle_mouse_input("\x1b[<65;1;1M", 0, &mut terminal);
-    screen.release_mouse_capture(&support, &mut terminal);
+    screen.release_mouse_capture(token, &support, &mut terminal);
     screen.handle_mouse_input("a", 0, &mut terminal);
     assert_eq!(screen.mouse_capture_state(), "off");
 }
@@ -90,11 +90,11 @@ fn nested_main_screen_captures_disable_tracking_after_the_last_release() {
         is_termux: false,
         is_windows_without_wt: false,
     };
-    screen.acquire_mouse_capture("outer", &support, &mut terminal);
-    screen.acquire_mouse_capture("inner", &support, &mut terminal);
-    screen.release_mouse_capture(&support, &mut terminal);
+    let outer = screen.acquire_mouse_capture("outer", &support, &mut terminal);
+    let inner = screen.acquire_mouse_capture("inner", &support, &mut terminal);
+    screen.release_mouse_capture(outer, &support, &mut terminal);
     assert_eq!(screen.mouse_capture_state(), "armed");
-    screen.release_mouse_capture(&support, &mut terminal);
+    screen.release_mouse_capture(inner, &support, &mut terminal);
     assert_eq!(screen.mouse_capture_state(), "off");
     assert!(terminal.out.ends_with(MouseTracking::DISABLE));
 }

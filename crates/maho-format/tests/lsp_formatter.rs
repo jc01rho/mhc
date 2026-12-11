@@ -43,9 +43,10 @@ async fn out_of_range_formatter_edits_leave_the_file_unchanged() {
             timings: ClientTimings::immediate(),
             ..LspManagerOptions::default()
         }),
+        // A project file cannot name a server command, so the fake server is a user-level entry.
         ConfigPaths {
-            project: vec![config],
-            user: vec![],
+            project: vec![],
+            user: vec![config],
         },
     );
     let good = cwd.join("good.zig");
