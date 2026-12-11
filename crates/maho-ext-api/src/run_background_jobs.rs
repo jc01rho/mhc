@@ -151,28 +151,47 @@ impl RunBackgroundJobs {
     /// turn waits for the in-flight one and returns its outcome instead of an empty one, so the caller can
     /// tell "nothing was running" from "still settling".
     pub async fn stop(&self, turn_id: &str) -> RunBackgroundStopOutcome {
-        let (jobs, slot) = {
+        enum Decision {
+            Wait(Arc<tokio::sync::Mutex<Option<RunBackgroundStopOutcome>>>),
+            Lead(
+                Vec<(u64, RunBackgroundJob)>,
+                Arc<tokio::sync::Mutex<Option<RunBackgroundStopOutcome>>>,
+            ),
+            Empty,
+        }
+        let decision = {
             let mut registered = lock(&self.registered);
             if let Some(slot) = registered.in_flight.get(turn_id).cloned() {
-                drop(registered);
-                return slot.lock().await.clone().unwrap_or_default();
-            }
-            let slot = Arc::new(tokio::sync::Mutex::new(None));
-            registered
-                .in_flight
-                .insert(turn_id.to_owned(), Arc::clone(&slot));
-            let Some(entries) = registered.by_turn.get_mut(turn_id) else {
-                registered.in_flight.remove(turn_id);
-                return RunBackgroundStopOutcome::default();
-            };
-            let mut picked = Vec::new();
-            for (id, job, stopping) in entries.iter_mut() {
-                if !*stopping {
-                    *stopping = true;
-                    picked.push((*id, job.clone()));
+                Decision::Wait(slot)
+            } else {
+                let slot = Arc::new(tokio::sync::Mutex::new(None));
+                registered
+                    .in_flight
+                    .insert(turn_id.to_owned(), Arc::clone(&slot));
+                match registered.by_turn.get_mut(turn_id) {
+                    None => {
+                        registered.in_flight.remove(turn_id);
+                        Decision::Empty
+                    }
+                    Some(entries) => {
+                        let mut picked = Vec::new();
+                        for (id, job, stopping) in entries.iter_mut() {
+                            if !*stopping {
+                                *stopping = true;
+                                picked.push((*id, job.clone()));
+                            }
+                        }
+                        Decision::Lead(picked, slot)
+                    }
                 }
             }
-            (picked, slot)
+        };
+        let (jobs, slot) = match decision {
+            Decision::Wait(slot) => {
+                return slot.lock().await.clone().unwrap_or_default();
+            }
+            Decision::Empty => return RunBackgroundStopOutcome::default(),
+            Decision::Lead(jobs, slot) => (jobs, slot),
         };
         let mut outcome = RunBackgroundStopOutcome::default();
         let mut pending: Vec<StoppingGuard> = jobs
