@@ -3,8 +3,8 @@ use crate::{session_worker_protocol::SESSION_WORKER_LIMITS, session_worker_signa
 pub enum WorkerCreditError {
     #[error("{0}")]
     Denied(String),
-    #[error("session_worker_credit_timeout")]
-    Timeout,
+    #[error("session_worker_credit_deadlock")]
+    Deadlock,
     #[error("session_path_in_use")]
     PathInUse,
     #[error("session_reservation_limit")]
@@ -18,7 +18,7 @@ pub fn exchange(
     let signal = signal.unwrap_or_default();
     send(&signal);
     let result = signal.wait(std::time::Duration::from_millis(
-        SESSION_WORKER_LIMITS.control_ms,
+        SESSION_WORKER_LIMITS.credit_deadlock_ms,
     ));
     match result {
         1 => Ok(()),
@@ -27,19 +27,19 @@ pub fn exchange(
                 .unwrap_or("session_worker_output_denied")
                 .into(),
         )),
-        _ => Err(WorkerCreditError::Timeout),
+        _ => Err(WorkerCreditError::Deadlock),
     }
 }
 pub fn reserve_write(send: impl FnOnce(&WorkerSignal)) -> Result<(), WorkerCreditError> {
     let signal = WorkerSignal::default();
     send(&signal);
     match signal.wait(std::time::Duration::from_millis(
-        SESSION_WORKER_LIMITS.control_ms,
+        SESSION_WORKER_LIMITS.credit_deadlock_ms,
     )) {
         1 => Ok(()),
         2 => Err(WorkerCreditError::PathInUse),
         3 => Err(WorkerCreditError::ReservationLimit),
-        _ => Err(WorkerCreditError::Timeout),
+        _ => Err(WorkerCreditError::Deadlock),
     }
 }
 /// Synchronous host credit for a session worker (senpi `createWorkerCredit`): every exchange
@@ -59,7 +59,7 @@ impl WorkerCredit {
         let signal = signal.unwrap_or_default();
         (self.send)(build(&signal));
         match signal.wait(std::time::Duration::from_millis(
-            SESSION_WORKER_LIMITS.control_ms,
+            SESSION_WORKER_LIMITS.credit_deadlock_ms,
         )) {
             1 => Ok(()),
             2 => Err(WorkerCreditError::Denied(
@@ -67,7 +67,7 @@ impl WorkerCredit {
                     .unwrap_or("session_worker_output_denied")
                     .into(),
             )),
-            _ => Err(WorkerCreditError::Timeout),
+            _ => Err(WorkerCreditError::Deadlock),
         }
     }
     /// Asks the host for a session-write grant on `path`; both denials are session-level
@@ -81,12 +81,12 @@ impl WorkerCredit {
             },
         );
         match signal.wait(std::time::Duration::from_millis(
-            SESSION_WORKER_LIMITS.control_ms,
+            SESSION_WORKER_LIMITS.credit_deadlock_ms,
         )) {
             1 => Ok(()),
             2 => Err(WorkerCreditError::PathInUse),
             3 => Err(WorkerCreditError::ReservationLimit),
-            _ => Err(WorkerCreditError::Timeout),
+            _ => Err(WorkerCreditError::Deadlock),
         }
     }
 }
@@ -158,7 +158,7 @@ mod tests {
         );
     }
     #[test]
-    fn generic_exchange_denies_conflict_and_treats_limit_as_timeout() {
+    fn generic_exchange_denies_conflict_and_treats_limit_as_deadlock() {
         assert_eq!(
             exchange(|signal| signal.acknowledge(false), None, None),
             Err(WorkerCreditError::Denied(
@@ -171,7 +171,18 @@ mod tests {
                 None,
                 None
             ),
-            Err(WorkerCreditError::Timeout)
+            Err(WorkerCreditError::Deadlock)
+        );
+    }
+
+    /// senpi#4696: a credit wait that is never answered is the deadlock backstop, not the 5 s control wait: the
+    /// bound sits far past any real host stall so a merely stalled host only delays the answer.
+    #[test]
+    fn a_credit_wait_is_bounded_by_the_deadlock_backstop_not_the_control_wait() {
+        assert!(SESSION_WORKER_LIMITS.credit_deadlock_ms > SESSION_WORKER_LIMITS.control_ms * 10);
+        assert_eq!(
+            WorkerCreditError::Deadlock.to_string(),
+            "session_worker_credit_deadlock"
         );
     }
     #[test]

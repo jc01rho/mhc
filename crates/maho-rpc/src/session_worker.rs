@@ -87,13 +87,23 @@ impl WorkerPort {
         &self,
         build: impl FnOnce(u64) -> crate::session_worker_protocol::SessionWorkerWire,
     ) -> (i32, crate::session_worker_signals::WorkerSignal) {
+        self.request_bounded(
+            build,
+            crate::session_worker_protocol::SESSION_WORKER_LIMITS.control_ms,
+        )
+    }
+    /// senpi#4696: a credit exchange waits on the deadlock backstop, not the 5 s control wait: a host stall only
+    /// delays the answer, and a host that ends the worker interrupts the wait with the thread.
+    fn request_bounded(
+        &self,
+        build: impl FnOnce(u64) -> crate::session_worker_protocol::SessionWorkerWire,
+        bound_ms: u64,
+    ) -> (i32, crate::session_worker_signals::WorkerSignal) {
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let signal = crate::session_worker_signals::WorkerSignal::default();
         lock(&self.pending).insert(id, signal.clone());
         self.send(&build(id));
-        let code = signal.wait(std::time::Duration::from_millis(
-            crate::session_worker_protocol::SESSION_WORKER_LIMITS.control_ms,
-        ));
+        let code = signal.wait(std::time::Duration::from_millis(bound_ms));
         lock(&self.pending).remove(&id);
         (code, signal)
     }
@@ -102,12 +112,15 @@ impl WorkerPort {
         build: impl FnOnce(u64) -> crate::session_worker_protocol::SessionWorkerWire,
         denied: &str,
     ) -> crate::session_worker_signals::WorkerSignal {
-        let (code, signal) = self.request(build);
+        let (code, signal) = self.request_bounded(
+            build,
+            crate::session_worker_protocol::SESSION_WORKER_LIMITS.credit_deadlock_ms,
+        );
         if code == crate::session_worker_protocol::WORKER_CREDIT_CODES.conflict {
             self.fail(denied);
         }
         if code != crate::session_worker_protocol::WORKER_CREDIT_CODES.granted {
-            self.fail("session_worker_credit_timeout");
+            self.fail("session_worker_credit_deadlock");
         }
         signal
     }
@@ -651,7 +664,7 @@ pub async fn run_session_worker(configure: ConfigureSessionWorker) -> Result<(),
             Some(crate::session_worker_protocol::SessionWriteGrant::Limit) => {
                 reserve.fail("session_reservation_limit")
             }
-            None => reserve.fail("session_worker_credit_timeout"),
+            None => reserve.fail("session_worker_credit_deadlock"),
         }
     })?;
     let state = std::sync::Arc::new(WorkerState {

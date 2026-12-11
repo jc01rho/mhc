@@ -15,9 +15,30 @@ pub fn host_watchdog_binding() -> Option<HostWatchdogConfig> {
     BINDING
         .get_or_init(|| {
             let mut env: HashMap<String, String> = std::env::vars().collect();
-            crate::host_watchdog::consume_host_watchdog_env(&mut env)
+            let inherited = crate::host_watchdog::consume_host_watchdog_env(&mut env);
+            // The CLI entry should have run the bootstrap first; running it here, once, is equivalent when it has
+            // not, and a host launched without the marker reads nothing.
+            let _ = crate::internal_bootstrap::init_internal_host_bootstrap(&env);
+            supervisor_binding(
+                inherited,
+                crate::internal_bootstrap::get_internal_host_bootstrap().is_some(),
+            )
         })
         .clone()
+}
+
+/// senpi `supervisorBinding` (senpi#4176): on POSIX the binding belongs only to a host its supervisor bootstrapped
+/// with the internal key. A host without it inherited the variables from an ancestor that never removed them (one from
+/// before senpi#3815) and takes no public socket, handover target or watchdog from them. Windows has no stdin
+/// bootstrap to prove it by, so the variables stay its binding there.
+fn supervisor_binding(
+    inherited: Option<HostWatchdogConfig>,
+    bootstrapped: bool,
+) -> Option<HostWatchdogConfig> {
+    if cfg!(windows) || bootstrapped {
+        return inherited;
+    }
+    None
 }
 
 pub struct InternalHostTransport {
@@ -200,5 +221,25 @@ mod tests {
         let (hop, client) = tokio::join!(transport.admit(socket), client);
         assert!(hop.is_none());
         assert_eq!(client.err().expect("refused").0, "host_identity_unproven");
+    }
+
+    /// senpi#4176: on POSIX only a host its supervisor bootstrapped with the internal key takes the
+    /// binding; inherited watch variables from an ancestor that never removed them are not one. Windows has no
+    /// stdin bootstrap to prove it by, so the variables stay its binding there.
+    #[test]
+    fn a_host_without_the_internal_key_takes_no_supervisor_binding() {
+        let inherited = HostWatchdogConfig {
+            ppid: Some(7),
+            ..HostWatchdogConfig::default()
+        };
+        let bound = supervisor_binding(Some(inherited.clone()), true);
+        assert_eq!(bound, Some(inherited.clone()));
+        let unproven = supervisor_binding(Some(inherited.clone()), false);
+        if cfg!(windows) {
+            assert_eq!(unproven, Some(inherited));
+        } else {
+            assert_eq!(unproven, None);
+        }
+        assert_eq!(supervisor_binding(None, true), None);
     }
 }
