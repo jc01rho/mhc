@@ -303,18 +303,23 @@ async fn answer(
     if let Some(id) = command.get("id").filter(|id| !id.is_null()) {
         error_reply["id"] = id.clone();
     }
-    let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-        handlers.command(connection.clone(), command),
-    ))
-    .await;
     // A handler that throws still owes the request its answer, as on a host (senpi#6483,
-    // senpi#6074): dropped, the client waited forever.
+    // senpi#6074): dropped, the client waited forever. The handler future runs on its own
+    // task so a panic after an await is contained (`catch_unwind` on the polling future
+    // does not stop between polls in the same shape senpi's try/catch guarantees).
+    let handler_future = handlers.command(connection.clone(), command);
+    let outcome = tokio::spawn(handler_future).await;
     let answer = match outcome {
         Ok(answer) => answer,
-        Err(panic) => Some(internal_error_answer(
-            &error_reply,
-            &panic_reason(panic.as_ref()),
-        )),
+        Err(join_error) => {
+            let detail = if join_error.is_panic() {
+                let panic = join_error.into_panic();
+                panic_reason(panic.as_ref())
+            } else {
+                "command handler panicked".to_owned()
+            };
+            Some(internal_error_answer(&error_reply, &detail))
+        }
     };
     if let Some(answer) = answer {
         connection.send(answer);

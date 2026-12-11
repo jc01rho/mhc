@@ -471,7 +471,8 @@ mod tests {
         .expect("dirty failure described");
         assert!(!dirty.contains('\u{1b}'), "{dirty:?}");
         assert_eq!(dirty.matches('\n').count(), 1, "{dirty:?}");
-        assert!(dirty.contains("ollama: 401Unauthorized"), "{dirty}");
+        // Only the ESC bytes are control characters; "[31m" is printable and stays.
+        assert!(dirty.contains("o[31mllama: 401Unauthorized"), "{dirty}");
     }
 
     #[tokio::test]

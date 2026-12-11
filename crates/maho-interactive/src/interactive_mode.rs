@@ -1052,7 +1052,7 @@ pub struct InteractiveMode {
     /// then drains the failures. `done` marks completion so a success clears the pending
     /// state instead of locking the cell on every frame.
     pending_notice_failures: Option<(
-        std::sync::Arc<std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
+        crate::components::after_first_render::EffectQueue,
         std::sync::Arc<std::sync::Mutex<(bool, Vec<String>)>>,
     )>,
     share_requests: Option<tokio::sync::mpsc::UnboundedReceiver<ShareUiRequest>>,

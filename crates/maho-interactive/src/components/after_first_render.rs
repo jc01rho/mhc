@@ -10,12 +10,15 @@
 use maho_tui::tui::Component;
 use std::sync::{Arc, Mutex};
 
+/// One pended after-first-render effect.
+pub type AfterFirstRenderEffect = Box<dyn FnOnce() + Send>;
+/// The shared drain queue the loop owner runs after a frame was written.
+pub type EffectQueue = Arc<Mutex<Vec<AfterFirstRenderEffect>>>;
+
 /// senpi `afterFirstRender`: a component whose first `render` pends `effect` for the loop
 /// to run after that frame. Returns the component and the shared drain queue.
-pub fn after_first_render(
-    effect: Box<dyn FnOnce() + Send>,
-) -> (AfterFirstRender, Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>) {
-    let queue: Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(Vec::new()));
+pub fn after_first_render(effect: AfterFirstRenderEffect) -> (AfterFirstRender, EffectQueue) {
+    let queue: EffectQueue = Arc::new(Mutex::new(Vec::new()));
     (
         AfterFirstRender {
             pending: Some((effect, Arc::clone(&queue))),
@@ -26,8 +29,8 @@ pub fn after_first_render(
 
 /// Run every pended after-first-render effect in order. Called by the TUI loop owner
 /// after a frame was successfully written; effects must not run during `render`.
-pub fn run_after_first_render_effects(queue: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>) {
-    let effects: Vec<Box<dyn FnOnce() + Send>> = std::mem::take(
+pub fn run_after_first_render_effects(queue: &EffectQueue) {
+    let effects: Vec<AfterFirstRenderEffect> = std::mem::take(
         &mut *queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
@@ -39,10 +42,7 @@ pub fn run_after_first_render_effects(queue: &Arc<Mutex<Vec<Box<dyn FnOnce() + S
 
 /// The `afterFirstRender` component.
 pub struct AfterFirstRender {
-    pending: Option<(
-        Box<dyn FnOnce() + Send>,
-        Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
-    )>,
+    pending: Option<(AfterFirstRenderEffect, EffectQueue)>,
 }
 
 impl Component for AfterFirstRender {
