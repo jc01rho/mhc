@@ -58,6 +58,14 @@ async fn isolation_cache_is_shared_by_executor_not_cell() {
     );
 }
 async fn invoke(args: Value, fixture: &Fixture) -> Result<Value, AgentBridgeError> {
+    invoke_with(args, fixture, None, None).await
+}
+async fn invoke_with(
+    args: Value,
+    fixture: &Fixture,
+    tools: Option<&[EvalSchemaToolInfo]>,
+    emit_status: Option<AgentStatusEmitter>,
+) -> Result<Value, AgentBridgeError> {
     AgentBridge::default()
         .run(
             &args,
@@ -65,13 +73,55 @@ async fn invoke(args: Value, fixture: &Fixture) -> Result<Value, AgentBridgeErro
                 call_id: "call",
                 task_tool_name: "task",
                 executor: fixture,
-                tools: None,
+                tools,
                 execute_options: ExecuteToolOptions::default(),
-                emit_status: None,
+                emit_status,
             },
         )
         .await
 }
+/// A `task` tool whose schema lists exactly `properties`.
+fn task_schema(properties: &[&str]) -> Vec<EvalSchemaToolInfo> {
+    let properties = properties
+        .iter()
+        .map(|name| ((*name).to_owned(), json!({})))
+        .collect::<serde_json::Map<_, _>>();
+    vec![EvalSchemaToolInfo {
+        name: "task".into(),
+        description: None,
+        parameters: Some(json!({"properties": properties})),
+        kernel_prelude: None,
+        exposure: None,
+        eval_only: false,
+    }]
+}
+
+#[tokio::test]
+async fn given_a_schema_without_tools_when_tools_are_requested_then_they_are_dropped_with_one_warning()
+ {
+    let fixture = fixture("ok", json!({}));
+    let tools = task_schema(&["prompt", "run_in_background", "subagent_type"]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    invoke_with(
+        json!({"prompt":"p","tools":["a"]}),
+        &fixture,
+        Some(&tools),
+        Some(Arc::new(move |event| seen.lock().unwrap().push(event))),
+    )
+    .await
+    .unwrap();
+    assert!(fixture.calls.lock().unwrap()[0].get("tools").is_none());
+    let warnings = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["warning"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("tools"), "{}", warnings[0]);
+}
+
 #[tokio::test]
 async fn schema_mapping_and_json_parsing() {
     let fixture = fixture("{\"answer\":42}", json!({}));
@@ -185,14 +235,7 @@ async fn advertised_isolation_and_progress_forwarded() {
         "ok",
         json!({"task_id":"st_ab","status":"completed","subagent_type":"reviewer"}),
     );
-    let tools = vec![EvalSchemaToolInfo {
-        name: "task".into(),
-        description: None,
-        parameters: Some(json!({"properties":{"isolated":{}}})),
-        kernel_prelude: None,
-        exposure: None,
-        eval_only: false,
-    }];
+    let tools = task_schema(&["isolated", "apply", "merge"]);
     let events = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&events);
     AgentBridge::default()
@@ -235,9 +278,15 @@ async fn forwards_requested_kernel_tool_names_and_still_denies_unknown_arguments
         invoke(json!({"prompt":"x","extra":true}), &fixture).await,
         Err(AgentBridgeError::Arguments(_))
     ));
-    let value = invoke(json!({"prompt":"x","tools":["lookup","pair"]}), &fixture)
-        .await
-        .unwrap();
+    let tools = task_schema(&["tools"]);
+    let value = invoke_with(
+        json!({"prompt":"x","tools":["lookup","pair"]}),
+        &fixture,
+        Some(&tools),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(value, json!({"text":"ok"}));
     assert_eq!(
         *fixture.calls.lock().unwrap(),
