@@ -218,7 +218,7 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                                 "github-copilot",
                                 "opencode",
                             ],
-                            "gpt-5-nano",
+                            "gpt-6-luna",
                             None,
                         ),
                     ],
