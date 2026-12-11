@@ -145,3 +145,27 @@ fn a_persona_allowlist_on_a_host_with_restricted_defaults_is_unsupported() {
         true
     ));
 }
+
+// senpi#7979: the first `session-persona` record decides; a malformed one is `persona_record_invalid`.
+#[test]
+fn the_first_persona_record_of_the_history_decides() {
+    let record = |persona: serde_json::Value, cwd: &str| json!({"type":"custom","customType":SESSION_PERSONA_ENTRY_TYPE,"data":{"persona":persona,"cwd":cwd}});
+    assert!(recorded_session_persona(&[json!({"type":"message"})]).is_none());
+    let entries = [
+        json!({"type":"message"}),
+        record(json!({"excludeTools":["write"]}), "/w"),
+        record(json!({"tools":[]}), "/other"),
+    ];
+    let (persona, cwd) = recorded_session_persona(&entries).unwrap().unwrap();
+    assert_eq!(persona.exclude_tools, names(&["write"]));
+    assert_eq!(cwd, "/w");
+    let invalid = [record(json!({"tools":"read"}), "/w")];
+    assert!(
+        recorded_session_persona(&invalid)
+            .unwrap()
+            .unwrap_err()
+            .starts_with("persona_record_invalid")
+    );
+    let no_folder = [record(json!({}), "")];
+    assert!(recorded_session_persona(&no_folder).unwrap().is_err());
+}

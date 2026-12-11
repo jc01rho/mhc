@@ -199,6 +199,93 @@ pub fn persona_tools_unsupported(
         && host_restricts_defaults
 }
 
+/// The custom entry a session's persona is recorded in, in its own file (senpi#7979 `session-persona`).
+pub const SESSION_PERSONA_ENTRY_TYPE: &str = "session-persona";
+/// HOST capability: a persona session's file holds its persona, so every open of the file restores it (senpi#7982).
+pub const SESSION_PERSONA_DURABLE_CAPABILITY: &str = "session_persona_durable";
+
+/// The first `session-persona` record of a session's whole history: `None` without one, `Some(Err)` for one this
+/// engine cannot restore (`persona_record_invalid`), else the persona and the folder it was recorded for.
+pub fn recorded_session_persona(
+    entries: &[Value],
+) -> Option<Result<(SessionPersona, String), String>> {
+    let data = entries.iter().find(|entry| {
+        entry.get("type").and_then(Value::as_str) == Some("custom")
+            && entry.get("customType").and_then(Value::as_str) == Some(SESSION_PERSONA_ENTRY_TYPE)
+    })?;
+    let data = data.get("data");
+    let persona = data.and_then(|data| data.get("persona"));
+    let cwd = data
+        .and_then(|data| data.get("cwd"))
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.is_empty());
+    Some(
+        match (persona, cwd) {
+            (Some(persona), Some(cwd)) if session_persona_error(Some(persona)).is_none() => {
+                parse_session_persona(Some(persona)).map(|persona| (persona, cwd.to_owned()))
+            }
+            _ => None,
+        }
+        .ok_or_else(|| {
+            "persona_record_invalid: the session file records a persona this engine cannot restore"
+                .to_owned()
+        }),
+    )
+}
+
+/// The persona a session runs under (senpi#7979 `durableSessionPersona`): the one its file records, else the one its
+/// opener names, recorded now before any turn so every later open of the file restores it. Refused rather than ever
+/// running with less than the file records: another persona (`persona_mismatch`), another folder
+/// (`persona_cwd_mismatch`), a record it cannot read (`persona_record_invalid`) or one it could not write
+/// (`persona_record_unwritten`).
+pub fn durable_session_persona(
+    manager: &mut maho_core::session_manager::SessionManager,
+    requested: Option<&SessionPersona>,
+    cwd: &str,
+) -> Result<Option<SessionPersona>, String> {
+    if let Some(recorded) = recorded_session_persona(&manager.entries()) {
+        let (persona, recorded_cwd) = recorded?;
+        if requested.is_some_and(|requested| !same_persona(Some(requested), Some(&persona))) {
+            return Err("persona_mismatch: the session file records another persona".to_owned());
+        }
+        if !same_folder(cwd, &recorded_cwd) {
+            return Err(format!(
+                "persona_cwd_mismatch: the session's persona was recorded for {recorded_cwd}, not {cwd}"
+            ));
+        }
+        return Ok(Some(persona));
+    }
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    // The header is forced so the record reaches the file itself, and it is no startup bookkeeping, so the file
+    // outlives a close before any turn. A session without persistence keeps the record in memory.
+    if manager.is_persisted() {
+        manager
+            .persist_header_now()
+            .map_err(|error| format!("persona_record_unwritten: {error}"))?;
+    }
+    manager.append_custom(
+        SESSION_PERSONA_ENTRY_TYPE,
+        Some(serde_json::json!({"persona": requested, "cwd": cwd})),
+    );
+    Ok(Some(requested.clone()))
+}
+
+fn same_folder(cwd: &str, recorded: &str) -> bool {
+    let normal = |path: &str| {
+        std::path::Path::new(path)
+            .components()
+            .collect::<std::path::PathBuf>()
+    };
+    let here = normal(cwd);
+    here == normal(recorded)
+        || here
+            == normal(&maho_core::session_manager::resolve_moved_session_path(
+                recorded,
+            ))
+}
+
 #[cfg(test)]
 #[path = "session_persona_tests.rs"]
 mod tests;

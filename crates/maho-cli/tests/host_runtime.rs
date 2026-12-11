@@ -2194,3 +2194,78 @@ async fn host_factory_refuses_a_persona_allowlist_under_default_tools() {
     .expect("a deny-only persona opens");
     deny_only.dispose().await;
 }
+
+/// senpi#7982 (senpi#7979): a persona session's file records its persona and folder, so an open of the file that names
+/// none (an unload, a park, a handoff, a fresh host) runs under it; another persona or another folder is refused.
+#[tokio::test]
+async fn a_persona_session_file_restores_its_persona_on_every_open() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("other folder");
+    std::fs::create_dir_all(dir.path().join("sessions")).expect("sessions folder");
+    let session_path = dir
+        .path()
+        .join("sessions")
+        .join("persona.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let open = |folder: &str, persona: Option<SessionPersona>| {
+        maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: folder.to_owned(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                ..Default::default()
+            },
+            session_path: Some(session_path.clone()),
+            persona,
+            ..Default::default()
+        }
+    };
+    let denying = SessionPersona {
+        exclude_tools: Some(vec!["write".into()]),
+        ..Default::default()
+    };
+    let first = factory(open(&cwd, Some(denying.clone())))
+        .await
+        .expect("persona open");
+    assert!(
+        !first
+            .session()
+            .get_active_tool_names()
+            .contains(&"write".to_owned())
+    );
+    first.dispose().await;
+
+    let reopened = factory(open(&cwd, None))
+        .await
+        .expect("an open naming no persona");
+    assert!(
+        !reopened
+            .session()
+            .get_active_tool_names()
+            .contains(&"write".to_owned()),
+        "the recorded persona is restored"
+    );
+    reopened.dispose().await;
+
+    let other = match factory(open(&cwd, Some(SessionPersona::default()))).await {
+        Ok(_) => panic!("another persona is refused"),
+        Err(error) => error,
+    };
+    assert!(other.contains("persona_mismatch"), "{other}");
+    let moved = match factory(open(&elsewhere.to_string_lossy(), None)).await {
+        Ok(_) => panic!("another folder is refused"),
+        Err(error) => error,
+    };
+    assert!(moved.contains("persona_cwd_mismatch"), "{moved}");
+}

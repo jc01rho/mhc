@@ -515,6 +515,15 @@ impl RpcSessionRegistry {
             entry.durable_session_id = Some(runtime.session().session_id());
         }
         entry.session_path = runtime.session().session_file();
+        // senpi#7979 `adoptRuntimePersona`: an open that named no persona of a file that records one runs under the
+        // recorded one, and the attach check and a park record read it off the entry's profile.
+        if entry.profile.persona.is_none()
+            && let Some(Ok((persona, _))) = runtime.session().with_session_manager(|manager| {
+                crate::session_persona::recorded_session_persona(&manager.entries())
+            })
+        {
+            entry.profile.persona = Some(persona);
+        }
         // senpi `openSession`: the lane bootstraps from the manager's journal before admission.
         let compact_updates = self
             .compact_updates

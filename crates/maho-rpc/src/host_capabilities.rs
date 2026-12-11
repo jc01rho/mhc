@@ -195,6 +195,8 @@ pub fn multi_session_host_capabilities(
         RETRY_FALLBACK_PROFILE_CAPABILITY,
         // Each session's instructions and tool policy narrow its own runtime, held on its launch profile (senpi#7570).
         crate::session_persona::SESSION_PERSONA_CAPABILITY,
+        // A persona session's file records its persona, so every open of the file restores it (senpi#7982).
+        crate::session_persona::SESSION_PERSONA_DURABLE_CAPABILITY,
         "permission_preset_accept_edits",
         "permission_preset_auto",
     ] {

@@ -1393,7 +1393,15 @@ pub fn host_runtime_factory_with_mcp_registry(
             let model_runtime = model_runtime.clone();
             let mcp_registry = mcp_registry.clone();
             Box::pin(async move {
-                let session_manager = open_profile_session_manager(&config, &profile)?;
+                let mut profile = profile;
+                let mut session_manager = open_profile_session_manager(&config, &profile)?;
+                // senpi#7979 `durableSessionPersona`: the persona the session file records, else the opener's,
+                // recorded now; an open naming none of a persona session's file still runs under it.
+                profile.persona = maho_rpc::session_persona::durable_session_persona(
+                    &mut session_manager,
+                    profile.persona.as_ref(),
+                    &profile.runtime.cwd,
+                )?;
                 let is_continuing = !session_manager.current_context().messages.is_empty();
                 // The profile's per-session startup choices feed the same resolver as
                 // `--provider/--model/--thinking`: an open that names none keeps the CLI's own
