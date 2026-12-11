@@ -10,7 +10,7 @@ use serde_json::Value;
 use maho_omo_post_mutation::PostMutationEvent;
 use maho_omo_post_mutation::post_mutation::{MUTATION_TOOL_NAMES, extract_mutated_file_paths};
 
-use crate::cell_commands::{CellCheckKind, cell_invoked_kinds};
+use crate::cell_commands::CellCheckKind;
 use crate::invocations::{InvokedKind, NO_CHECK_SCRIPT, ProjectScripts, invoked_kinds_with};
 use crate::signatures::{is_relevant_path, judge_output, judge_structured};
 

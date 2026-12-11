@@ -104,7 +104,6 @@ fn goal_active_cached(runtime: &FooterRuntime, cache: &mut GoalJsonCache) -> boo
 #[derive(Default)]
 pub struct FooterStatus {
     runtime: Option<FooterRuntime>,
-    frame: usize,
     now_ms: i64,
     published: bool,
     active: bool,
@@ -212,7 +211,6 @@ impl FooterStatus {
             self.stop();
             return;
         }
-        self.frame = self.frame.wrapping_add(1);
         self.now_ms = now_ms;
         self.publish();
     }
@@ -248,6 +246,5 @@ impl FooterStatus {
             runtime.ui.set_status("ulw-loop", None);
         }
         self.published = false;
-        self.frame = 0;
     }
 }

@@ -35,7 +35,6 @@ pub trait MemoryFooterProbe {
 struct ActiveFrame {
     identity: String,
     run_id: String,
-    frame_index: usize,
 }
 /// Footer paint state, keyed by session.
 ///
@@ -71,7 +70,6 @@ impl MemoryFooterLive {
             }
             frame.identity = identity.into();
             frame.run_id = run_id.into();
-            frame.frame_index = 0;
             self.publish(session, ui);
             return;
         }
@@ -80,7 +78,6 @@ impl MemoryFooterLive {
             ActiveFrame {
                 identity: identity.into(),
                 run_id: run_id.into(),
-                frame_index: 0,
             },
         );
         self.publish(session, ui);
@@ -144,7 +141,6 @@ impl MemoryFooterLive {
                     ActiveFrame {
                         identity: identity.into(),
                         run_id: String::new(),
-                        frame_index: 0,
                     },
                 );
             }
@@ -165,10 +161,9 @@ impl MemoryFooterLive {
         if self.disposed {
             return;
         }
-        let Some(frame) = self.frames.get_mut(session) else {
+        if !self.frames.contains_key(session) {
             return;
-        };
-        frame.frame_index = (frame.frame_index + 1) % MEMORY_REFLECTING_FRAMES.len();
+        }
         self.now_ms += utils::LOADING_SPINNER_FRAME_MS;
         self.publish(session, ui);
     }
