@@ -19,16 +19,24 @@ use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+/// FreeBSD `EMLINK` (63) for a symlinked final component; Linux reports `ELOOP`.
+#[cfg(unix)]
+const BSD_EMLINK: i32 = 63;
 const REGISTRY_LOCK_WAIT_MS: u64 = 5_000;
 /// senpi `process.platform` for the lock address.
 const PLATFORM: &str = if cfg!(windows) { "win32" } else { "linux" };
 
 /// `<agentDir>/rpc/tui/t-<16hex>.sock`, or - when the agent directory is too deep for `sun_path` -
-/// the same name under `/tmp/senpi-rpc-<sha256(agentDir)[:8]>/tui/`. The fallback root is
-/// predictable, so it is used only when it is a real directory owned by this user with no group or
-/// other access; anything else fails the registration instead of binding into it. On win32 the path
-/// is only the logical address (the listener binds a named pipe hashed from it), so it never moves
-/// (senpi#4267).
+/// the same name directly in `<tmpdir>/senpi-rpc-<sha256(agentDir)[:8]>/`, or in
+/// `/tmp/senpi-rpc-<8hex>/` when even that is too long. The directory holds only TUI sockets and
+/// their secrets, so it has no `tui/` level: every byte it saves keeps the socket inside an owned
+/// temp root a little longer (senpi#3758). The fallback root is predictable, so it is used only
+/// when it is a real directory owned by this user with no group or other access; anything else
+/// fails the registration instead of binding into it. The trust decision never follows a symlink:
+/// the final component is opened with O_NOFOLLOW and judged by fstat on that descriptor, and its
+/// mode is never changed through the path, so a name another local user planted in a shared temp
+/// directory is refused (senpi row 57). On win32 the path is only the logical address (the
+/// listener binds a named pipe hashed from it), so it never moves (senpi#4267).
 pub fn resolve_tui_socket(agent_dir: &str, instance_id: &str) -> Result<String, String> {
     let name = maho_rpc::tui_socket::tui_socket_name(instance_id);
     let primary = Path::new(agent_dir).join("rpc").join("tui").join(&name);
@@ -47,18 +55,13 @@ pub fn resolve_tui_socket(agent_dir: &str, instance_id: &str) -> Result<String, 
     let scoped_root = std::env::temp_dir().join(&fallback_name);
     // Test launchers supply a short owned TMPDIR. A normal user's long macOS temp path still needs
     // the original short system fallback to fit sun_path.
-    let root =
-        if scoped_root.join("tui").join(&name).to_string_lossy().len() <= MAX_SOCKET_PATH_BYTES {
-            scoped_root
-        } else {
-            PathBuf::from("/tmp").join(&fallback_name)
-        };
-    let tui_root = root.join("tui");
-    make_private_directory(&tui_root)?;
-    for directory in [&root, &tui_root] {
-        assert_private_directory(directory)?;
-    }
-    let fallback = tui_root.join(&name).to_string_lossy().into_owned();
+    let root = if scoped_root.join(&name).to_string_lossy().len() <= MAX_SOCKET_PATH_BYTES {
+        scoped_root
+    } else {
+        PathBuf::from("/tmp").join(&fallback_name)
+    };
+    ensure_owned_fallback_root(&root)?;
+    let fallback = root.join(&name).to_string_lossy().into_owned();
     if fallback.len() > MAX_SOCKET_PATH_BYTES {
         return Err(format!(
             "socket path {fallback} exceeds {MAX_SOCKET_PATH_BYTES} bytes"
@@ -88,28 +91,52 @@ fn make_private_directory(directory: &Path) -> Result<(), String> {
     }
 }
 
-fn assert_private_directory(directory: &Path) -> Result<(), String> {
+fn ensure_owned_fallback_root(directory: &Path) -> Result<(), String> {
     let unsafe_root = || {
         format!(
             "alt_root_unsafe: {} is not a private directory of this user",
             directory.display()
         )
     };
-    let real = std::fs::canonicalize(directory).map_err(|error| error.to_string())?;
-    let stat = std::fs::symlink_metadata(real).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+        if let Err(error) = std::fs::DirBuilder::new()
+            .mode(PRIVATE_DIRECTORY_MODE)
+            .create(directory)
+        {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error.to_string());
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(directory)
+            .map_err(|error| match error.raw_os_error() {
+                Some(code)
+                    if code == libc::ELOOP || code == BSD_EMLINK || code == libc::ENOTDIR =>
+                {
+                    unsafe_root()
+                }
+                _ => error.to_string(),
+            })?;
+        let stat = file.metadata().map_err(|error| error.to_string())?;
         let owned_by_us = stat.uid() == rustix::process::getuid().as_raw();
         if !stat.is_dir() || !owned_by_us || stat.mode() & 0o077 != 0 {
             return Err(unsafe_root());
         }
+        Ok(())
     }
     #[cfg(not(unix))]
-    if !stat.is_dir() {
-        return Err(unsafe_root());
+    {
+        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        let stat = std::fs::metadata(directory).map_err(|error| error.to_string())?;
+        if !stat.is_dir() {
+            return Err(unsafe_root());
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -206,5 +233,60 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+    #[cfg(unix)]
+    fn fallback_root_for(root: &Path, agent_dir: &str) -> std::path::PathBuf {
+        let digest = Sha256::digest(agent_dir.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        root.join(format!("senpi-rpc-{}", digest.get(..8).unwrap_or(&digest)))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_fallback_root_is_refused_and_its_target_mode_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().expect("base");
+        let root = base.path().join("r");
+        std::fs::create_dir(&root).expect("root");
+        let agent_dir = root.join("deep-".repeat(40)).to_string_lossy().into_owned();
+        let target = base.path().join("target");
+        std::fs::create_dir(&target).expect("target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::os::unix::fs::symlink(&target, fallback_root_for(&root, &agent_dir)).expect("symlink");
+        std::env::set_var("TMPDIR", &root);
+        let error =
+            resolve_tui_socket(&agent_dir, "instance").expect_err("planted symlink must refuse");
+        std::env::remove_var("TMPDIR");
+        assert!(error.contains("alt_root_unsafe"), "{error}");
+        let mode = std::fs::metadata(&target)
+            .expect("stat")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_world_accessible_fallback_root_is_refused_and_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().expect("base");
+        let root = base.path().join("r");
+        std::fs::create_dir(&root).expect("root");
+        let agent_dir = root.join("deep-".repeat(40)).to_string_lossy().into_owned();
+        let shared = fallback_root_for(&root, &agent_dir);
+        std::fs::create_dir(&shared).expect("shared");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        std::env::set_var("TMPDIR", &root);
+        let error =
+            resolve_tui_socket(&agent_dir, "instance").expect_err("shared root must refuse");
+        std::env::remove_var("TMPDIR");
+        assert!(error.contains("alt_root_unsafe"), "{error}");
+        let mode = std::fs::metadata(&shared)
+            .expect("stat")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o777);
     }
 }
