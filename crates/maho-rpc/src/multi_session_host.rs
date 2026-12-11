@@ -8261,14 +8261,86 @@ async fn run_socket_host(
     } else {
         HostListener::bind(&path, secret.as_deref().map(Vec::as_slice))?
     };
-    let bound = crate::socket_ownership::stat_socket_identity(std::path::Path::new(&path))?;
+    let bound_identity = std::sync::Arc::new(std::sync::Mutex::new(bound));
+    // Listeners the hop guard bound after the hop entry vanished (senpi#7452); each still holds its own inode, and
+    // each is closed with the others at shutdown.
+    let rebound_listeners: std::sync::Arc<
+        std::sync::Mutex<std::collections::VecDeque<HostListener>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let drain_tx_captured = drain_tx.clone();
+    #[cfg(unix)]
+    let hop_guard = transport
+        .watchdog_config
+        .as_ref()
+        .filter(|config| config.scratch_dir.as_deref() == std::path::Path::new(&path).parent())
+        .map(|config| {
+            let guard = crate::host_internal_hop_guard::InternalHopGuard::new(
+                path.clone(),
+                Some(
+                    bound_identity
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()?,
+                ),
+                crate::host_internal_hop_guard::InternalHopGuard::owner_from_watchdog(config),
+            );
+            let socket = path.clone();
+            let listeners = rebound_listeners.clone();
+            let bind = std::sync::Arc::new(move || {
+                let socket = socket.clone();
+                let listeners = listeners.clone();
+                Box::pin(async move {
+                    let listener =
+                        HostListener::bind(&socket, secret.as_deref().map(Vec::as_slice))?;
+                    let identity = crate::socket_ownership::stat_socket_identity(
+                        std::path::Path::new(&socket),
+                    )?;
+                    listeners
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push_back(listener);
+                    Ok(identity)
+                })
+                    as futures::future::BoxFuture<
+                        'static,
+                        std::io::Result<Option<crate::socket_ownership::SocketFileIdentity>>,
+                    >
+            });
+            let log = |message: String| eprintln!("senpi rpc host: {message}");
+            let bound_rebound = bound_identity.clone();
+            guard.start(
+                bind,
+                std::sync::Arc::new(move |identity| {
+                    *bound_rebound
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = identity;
+                    log(format!(
+                        "internal hop {} was gone; re-bound it",
+                        path.clone()
+                    ));
+                }),
+                std::sync::Arc::new(move |reason| {
+                    log(format!(
+                        "{reason}; draining so the supervisor can be replaced"
+                    ));
+                    let _ = drain_tx_captured.send(true);
+                }),
+            )
+        });
     // A key record that cannot be published safely ends this host: held connections are refused, never served
     // keyless (senpi `transport.publish(() => shutdown(1))`).
     if transport.publish().is_err() {
+        // The guard must not re-create the directory cleanup is about to remove (senpi#7452).
+        #[cfg(unix)]
+        if let Some((stop, _task)) = &hop_guard {
+            stop();
+        }
         watchdog_task.abort();
         crate::socket_ownership::unlink_owned_socket(
             &path,
-            bound,
+            *bound_identity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             if cfg!(windows) {
                 "win32"
             } else {
@@ -8322,6 +8394,15 @@ async fn run_socket_host(
     {
         eprintln!("senpi rpc host: readiness observer dropped");
     }
+    // The guard must not re-create the hop directory the shutdown below removes (senpi#7452); it stays armed
+    // through the loop so a loss while serving drains the host, and stops at the same places the watchdog does.
+    #[cfg(unix)]
+    let stop_hop_guard = hop_guard.as_ref().map(|(stop, _)| stop.clone());
+    let listeners = rebound_listeners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut rebound: std::collections::VecDeque<HostListener> = std::mem::take(&mut *listeners);
+    drop(listeners);
     loop {
         tokio::select! {
             biased;
@@ -8331,7 +8412,7 @@ async fn run_socket_host(
                     draining=true;
                     tick=std::time::Duration::from_millis(crate::session_command_router::DRAIN_SWEEP_MS);
                     eprintln!("senpi rpc host: draining for a generation handoff");
-                    let superseded=endpoint_superseded(&path,&bound,handoff_public_socket.as_deref(),&public_owner);
+                    let superseded=endpoint_superseded(&path,&bound_identity.lock().unwrap_or_else(std::sync::PoisonError::into_inner),handoff_public_socket.as_deref(),&public_owner);
                     let announced_socket=handoff_public_socket.clone().unwrap_or_else(||path.clone());
                     let generation=crate::protocol_identity::host_generation(&std::env::vars().collect::<std::collections::HashMap<String,String>>());
                     // The announcement is registered before the drain is visible to admitting connections.
@@ -8343,6 +8424,28 @@ async fn run_socket_host(
                 }
             },
             code=shutdown_signal.recv()=>{if let Some(cleanup)=SIGNAL_CLEANUP.get(){cleanup();}signal_code=Some(code);break;},
+            accepted=listener.accept(), if !listeners.is_empty() => {
+                let listener = listeners.front_mut().expect("a listener");
+                let socket=accepted.inspect_err(|error|crate::host_listener_log::log_listener_loss(&path,Some(error),false))?;
+                if draining{drop(socket);continue;}
+                // The sealed hop authenticates before the host registers a connection: one that reached the listener
+                // before the drain began still gets the announcement, then a clean close (senpi `deliverLate`).
+                let arrived_before_drain=true;
+                next+=1;let connection=format!("socket-{next}");
+                connections.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+                empty_since=None;
+                let core=core.clone();let counter=connections.clone();let transport=transport.clone();let handoff=handoff.clone();let draining_flag=draining_flag.clone();
+                tokio::spawn(async move{
+                    if let Some(stream)=transport.admit(socket).await{
+                        if draining_flag.load(std::sync::atomic::Ordering::SeqCst){
+                            let _=handoff.deliver_late(stream,arrived_before_drain);
+                        }else{
+                            serve_socket_connection(core,connection,stream).await;
+                        }
+                    }
+                    counter.fetch_sub(1,std::sync::atomic::Ordering::SeqCst);
+                });
+            }
             accepted=listener.accept()=>{
                 // The listener ends with this loop: a failed accept is a listener lost outside shutdown (senpi#7354).
                 let socket=accepted.inspect_err(|error|crate::host_listener_log::log_listener_loss(&path,Some(error),false))?;
@@ -8375,6 +8478,11 @@ async fn run_socket_host(
             }
         }
     }
+    // The guard must not re-create the directory cleanup is about to remove (senpi#7452).
+    #[cfg(unix)]
+    if let Some(stop) = &stop_hop_guard {
+        stop();
+    }
     watchdog_task.abort();
     let _ = observers_stop.send(true);
     observers.abort();
@@ -8392,7 +8500,9 @@ async fn run_socket_host(
     // Ownership-checked: only the entry THIS process bound is removed (senpi `unlinkOwnedSocket`).
     crate::socket_ownership::unlink_owned_socket(
         &path,
-        bound,
+        *bound_identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         if cfg!(windows) {
             "win32"
         } else {

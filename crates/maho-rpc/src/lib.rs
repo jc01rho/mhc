@@ -102,6 +102,7 @@ pub mod host_handover_wire;
 pub mod host_holder;
 pub mod host_idle_handover;
 pub mod host_internal_dir_reaper;
+pub mod host_internal_hop_guard;
 pub mod host_internal_transport;
 pub mod host_launch;
 pub mod host_launch_spec;
