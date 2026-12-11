@@ -368,11 +368,9 @@ fn report_unrestored(dir: &Path, why: &str) {
     );
 }
 async fn restore_shims(runtime: &KillGuardRuntime) {
-    let present = |path: &Path| async move {
-        tokio::fs::try_exists(path.to_path_buf())
-            .await
-            .unwrap_or(false)
-    };
+    async fn present(path: &Path) -> bool {
+        tokio::fs::try_exists(path).await.unwrap_or(false)
+    }
     if present(&runtime.dir.join(KILL_GUARD_SHIM_MARKER)).await && present(&runtime.bash_env).await
     {
         return;
