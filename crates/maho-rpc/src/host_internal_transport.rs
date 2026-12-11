@@ -12,15 +12,19 @@ static BINDING: OnceLock<Option<HostWatchdogConfig>> = OnceLock::new();
 /// senpi `hostWatchdogBinding`: the supervisor binding, read once per process and removed from the snapshot as it
 /// is read (senpi#3815 review L4). The process environment itself is scrubbed by the CLI entry.
 pub fn host_watchdog_binding() -> Option<HostWatchdogConfig> {
+    // Outside the OnceLock: reading the supervisor's stdin must not happen while another caller waits on this
+    // initializer, and `init_internal_host_bootstrap` keeps its own OnceLock and never re-enters this getter.
+    let snapshot: HashMap<String, String> = std::env::vars().collect();
+    let candidate = !cfg!(windows)
+        && crate::host_watchdog::read_host_watchdog_config_from_brand_env(&snapshot).is_some();
+    if candidate {
+        let _ = crate::internal_bootstrap::init_internal_host_bootstrap(&snapshot);
+    }
     BINDING
         .get_or_init(|| {
-            let snapshot: HashMap<String, String> = std::env::vars().collect();
             resolve_binding(
-                snapshot,
-                |env| {
-                    let _ = crate::internal_bootstrap::init_internal_host_bootstrap(env);
-                },
-                || crate::internal_bootstrap::get_internal_host_bootstrap().is_some(),
+                snapshot.clone(),
+                candidate && crate::internal_bootstrap::get_internal_host_bootstrap().is_some(),
             )
         })
         .clone()
@@ -32,18 +36,14 @@ pub fn host_watchdog_binding() -> Option<HostWatchdogConfig> {
 /// stdin. The proof flag is a closure so the whole path is exercised without touching the process environment.
 fn resolve_binding(
     snapshot: HashMap<String, String>,
-    bootstrap: impl FnOnce(&HashMap<String, String>),
-    bootstrapped: impl FnOnce() -> bool,
+    bootstrapped: bool,
 ) -> Option<HostWatchdogConfig> {
-    let mut consumed = snapshot.clone();
+    let mut consumed = snapshot;
     let inherited = crate::host_watchdog::consume_host_watchdog_env(&mut consumed);
-    if inherited.is_none() {
-        return None;
+    {
+        let inherited = inherited?;
+        supervisor_binding(inherited, bootstrapped)
     }
-    if !cfg!(windows) {
-        bootstrap(&snapshot);
-    }
-    supervisor_binding(inherited, !cfg!(windows) && bootstrapped())
 }
 
 /// senpi `supervisorBinding` (senpi#4176): on POSIX the binding belongs only to a host its supervisor bootstrapped
@@ -245,32 +245,23 @@ mod tests {
     /// senpi#4176 review: the getter consumes the watchdog variables from a copy, so the stdin bootstrap still reads
     /// them in its snapshot; and a process without them is not a host, so no bootstrap runs for it.
     #[test]
-    fn the_watchdog_binding_bootstraps_off_the_unconsumed_snapshot_only_for_a_host() {
+    fn the_watchdog_binding_needs_a_bootstrapped_host_and_its_own_variables() {
         let mut snapshot = HashMap::new();
         snapshot.insert(
             crate::host_watchdog::HOST_WATCH_PPID_ENV.to_owned(),
             "7".to_owned(),
         );
-        let seen = std::cell::RefCell::new(Vec::new());
-        let bound = resolve_binding(
-            snapshot,
-            |env| {
-                seen.borrow_mut()
-                    .push(env.get(crate::host_watchdog::HOST_WATCH_PPID_ENV).cloned());
-            },
-            || true,
+        assert_eq!(
+            resolve_binding(snapshot.clone(), true).and_then(|config| config.ppid),
+            Some(7)
         );
-        assert_eq!(bound.and_then(|config| config.ppid), Some(7));
-        assert_eq!(seen.borrow().as_slice(), [Some("7".to_owned())]);
-
-        let mut ran = false;
-        let none = resolve_binding(
-            HashMap::new(),
-            |_| ran = true,
-            || panic!("a process with no watchdog variable is not a host"),
-        );
-        assert_eq!(none, None);
-        assert!(!ran, "no bootstrap for a process that is not a host");
+        let unproven = resolve_binding(snapshot, false);
+        if cfg!(windows) {
+            assert_eq!(unproven.and_then(|config| config.ppid), Some(7));
+        } else {
+            assert_eq!(unproven, None);
+        }
+        assert_eq!(resolve_binding(HashMap::new(), true), None);
     }
 
     /// senpi#4176: on POSIX only a host its supervisor bootstrapped with the internal key takes the

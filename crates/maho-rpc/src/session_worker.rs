@@ -97,8 +97,9 @@ impl WorkerPort {
     fn request_bounded(
         &self,
         build: impl FnOnce(u64) -> crate::session_worker_protocol::SessionWorkerWire,
-        bound_ms: u64,
+        site: crate::session_worker_credit::CreditWaitSite,
     ) -> (i32, crate::session_worker_signals::WorkerSignal) {
+        let bound_ms = site.bound_ms();
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let signal = crate::session_worker_signals::WorkerSignal::default();
         lock(&self.pending).insert(id, signal.clone());
@@ -114,7 +115,7 @@ impl WorkerPort {
     ) -> crate::session_worker_signals::WorkerSignal {
         let (code, signal) = self.request_bounded(
             build,
-            crate::session_worker_credit::CreditWaitSite::WorkerExchange.bound_ms(),
+            crate::session_worker_credit::CreditWaitSite::WorkerExchange,
         );
         if code == crate::session_worker_protocol::WORKER_CREDIT_CODES.conflict {
             self.fail(denied);
