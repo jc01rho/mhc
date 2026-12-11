@@ -400,10 +400,10 @@ mod tests {
             drain.detached_steps.get("session").map(Vec::as_slice),
             Some(
                 [
-                    "journal-flush",
-                    "facts-enqueue",
-                    "skills-usage-flush",
-                    "facts-launch"
+                    "journal-flush".to_string(),
+                    "facts-enqueue".to_string(),
+                    "skills-usage-flush".to_string(),
+                    "facts-launch".to_string()
                 ]
                 .as_slice()
             )
