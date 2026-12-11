@@ -21,9 +21,8 @@ pub struct EngineOutdated {
 }
 
 fn older(running: &[i64], newest: &[i64]) -> bool {
-    for index in 0..newest.len() {
+    for (index, &bound) in newest.iter().enumerate() {
         let field = running.get(index).copied().unwrap_or(0);
-        let bound = newest[index];
         if field != bound {
             return field < bound;
         }

@@ -383,10 +383,7 @@ pub async fn read_thread(
     let (thread_id, device) = control_identity(control.as_ref());
     // FAP (#15931): a read reports the preset a live thread on this device runs in, read from the engine's own
     // `get_state`; a read never fails for it — a leg that cannot say, or a state read that fails, leaves it out.
-    let permission_preset = match control.get_permission_preset().await {
-        Ok(preset) => preset,
-        Err(_) => None,
-    };
+    let permission_preset = control.get_permission_preset().await.unwrap_or_default();
     let result = ok_json(&ThreadReadOk {
         link: thread_link(&thread_id, control.title()),
         thread: thread_id,

@@ -157,7 +157,7 @@ mod tests {
             })
             .expect("enqueue");
         match outcome {
-            EnqueueOutcome::Inserted { row } => *row,
+            EnqueueOutcome::Inserted { row, .. } => *row,
             other => panic!("expected inserted, got {other:?}"),
         }
     }
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn a_steer_turn_is_not_retractable() {
         let (_dir, store) = store();
-        let row = enqueue_follow_up(store.as_ref(), "d-1", "session:sender");
+        enqueue_follow_up(store.as_ref(), "d-1", "session:sender");
         // Turn the row into a steer that joined turn 9: claim it, then record the steered admission.
         let claimed = store
             .claim(&crate::thread::types::ClaimRequest {
@@ -256,7 +256,6 @@ mod tests {
                 },
             })
             .expect("record steered");
-        let _ = row;
         let answer = retract_queued_turn(store.as_ref(), "receiver", "9", "session:sender")
             .expect("retract");
         assert_eq!(answer["kind"], "error");

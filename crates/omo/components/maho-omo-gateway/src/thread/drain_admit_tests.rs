@@ -78,6 +78,14 @@ fn admit_into(world: &mut World, input: &AdmitExternalMessageInput) -> Result<Ad
         world.calls.push(("start", id));
         world.starting = true;
         world.phase = RuntimePhase::MidTurn;
+        // A promised follow-up opens its turn at the seat the drain names (`start_turn_epoch`).
+        if let Some(seat) = input.start_turn_epoch {
+            world.epoch = seat + 1;
+            return Ok(AdmitResult {
+                kind: ExternalAdmissionKind::Started,
+                turn_epoch: seat,
+            });
+        }
         world.epoch += 1;
         return answer(ExternalAdmissionKind::Started);
     }
@@ -644,7 +652,10 @@ fn a_reserved_follow_up_rereserved_after_a_conflict_starting_busy_waits_held() {
         DeliveryState::Queued,
         "retry-Busy must hold, never admit"
     );
-    assert!(held.reserved_turn_epoch.expect("re-promised") > queued.reserved_turn_epoch.unwrap());
+    assert!(
+        held.reserved_turn_epoch.expect("re-promised")
+            > queued.reserved_turn_epoch.expect("promised")
+    );
     assert!(
         out.outcomes.is_empty(),
         "nothing admitted: {:?}",
@@ -739,9 +750,13 @@ fn a_reserved_follow_up_conflicted_then_rereserved_starts_at_the_new_seat() {
     assert_eq!(
         stored.reserved_turn_epoch,
         Some(reseated),
-        "receipt and store agree"
+        "the store keeps the re-reserved id"
     );
-    assert_eq!(stored.turn_epoch, Some(world.epoch));
+    assert_eq!(
+        stored.turn_epoch,
+        Some(reseated),
+        "the receipt's turn id is the re-reserved seat"
+    );
 }
 
 #[test]

@@ -988,9 +988,6 @@ mod tests {
     #[test]
     fn a_real_grant_refusal_stays_scope_denied() {
         for detail in [None, Some("not_carried"), Some("remote_commands_off")] {
-            let refused = capability_missing(detail);
-            let failure = relay_outcome_failure(&refused, "b");
-            // engine_capability_missing stays unsupported-adjacent; the grant refusal itself is scope_denied.
             let grant = RemoteCommandOutcome::Refused {
                 reason: "capability_missing".to_owned(),
                 detail: detail.map(str::to_owned),
@@ -999,7 +996,6 @@ mod tests {
                 relay_outcome_failure(&grant, "b").code.as_str(),
                 "scope_denied"
             );
-            let _ = failure;
         }
     }
 

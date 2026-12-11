@@ -152,8 +152,7 @@ mod tests {
         store
             .delivery_view(id)
             .expect("view")
-            .map(|view| view.row.reserved_turn_epoch)
-            .flatten()
+            .and_then(|view| view.row.reserved_turn_epoch)
     }
 
     #[test]
@@ -192,38 +191,50 @@ mod tests {
 
     #[test]
     fn hold_queued_writes_only_when_the_wait_changes_or_half_lifetime_passes() {
+        use crate::thread::constants::QUEUED_TTL_MS;
         let (_dir, store) = fixture();
         enqueue(store.as_ref(), "d-1", GatewayDeliveryMode::FollowUp);
-        let initial_expiry = store
-            .delivery_view("d-1")
-            .expect("view")
-            .expect("row")
-            .row
-            .expires_at;
-
-        // A held pass well inside the first half writes nothing.
-        let written = store.hold_queued(1_001, "d-1", None).expect("hold");
-        assert!(!written);
-        assert_eq!(
+        let expires_at = |store: &dyn GatewayStoreApi| {
             store
                 .delivery_view("d-1")
                 .expect("view")
                 .expect("row")
                 .row
-                .expires_at,
-            initial_expiry
-        );
+                .expires_at
+        };
 
-        // Once past half the queued lifetime the hold renews the row's expiry.
-        let later = initial_expiry / 2 + 1;
-        let written = store.hold_queued(later, "d-1", None).expect("hold");
-        assert!(written);
+        // The first hold sets the follow_up lane (a fresh row has none) and renews the expiry from `now`.
+        assert!(store.hold_queued(1_001, "d-1", None).expect("hold"));
         let held = store.delivery_view("d-1").expect("view").expect("row").row;
-        assert_eq!(held.state, DeliveryState::Queued);
-        assert!(held.expires_at > initial_expiry);
         assert_eq!(
             held.mode_effective,
             Some(crate::thread::types::EffectiveLane::FollowUp)
         );
+        assert_eq!(held.expires_at, 1_001 + QUEUED_TTL_MS);
+
+        // An identical pass inside the first half of the lifetime writes nothing.
+        assert!(!store.hold_queued(1_002, "d-1", None).expect("hold"));
+        assert_eq!(expires_at(store.as_ref()), 1_001 + QUEUED_TTL_MS);
+
+        // A changed wait writes at once.
+        assert!(
+            store
+                .hold_queued(1_003, "d-1", Some("approval"))
+                .expect("hold")
+        );
+        let approval = store.delivery_view("d-1").expect("view").expect("row").row;
+        assert_eq!(approval.wait_kind.as_deref(), Some("approval"));
+        assert_eq!(approval.expires_at, 1_003 + QUEUED_TTL_MS);
+
+        // Once half the lifetime has passed, the same wait renews the expiry; the row stays queued.
+        let later = 1_003 + QUEUED_TTL_MS / 2;
+        assert!(
+            store
+                .hold_queued(later, "d-1", Some("approval"))
+                .expect("hold")
+        );
+        let renewed = store.delivery_view("d-1").expect("view").expect("row").row;
+        assert_eq!(renewed.state, DeliveryState::Queued);
+        assert_eq!(renewed.expires_at, later + QUEUED_TTL_MS);
     }
 }

@@ -170,7 +170,7 @@ mod body_tests {
     use crate::thread::adapter::BoxFuture;
     use crate::thread::remote::ports::{
         ClientDeviceRow, RemoteClient, RemoteDevice, RemoteFailure, RemoteListing,
-        RemoteSessionsPort, RemoteThreadSurface, ServiceStatus,
+        RemoteLocateOutcome, RemoteSessionsPort, RemoteThreadSurface, ServiceStatus,
     };
     use std::sync::Arc;
 
@@ -184,12 +184,11 @@ mod body_tests {
             Box::pin(async { Ok(Vec::new()) })
         }
         fn service_status(&self) -> BoxFuture<Result<ServiceStatus, RemoteFailure>> {
-            Box::pin(async {
-                Ok(ServiceStatus {
-                    state: self.state.clone(),
-                    device_id: self.device_id.clone(),
-                })
-            })
+            let status = ServiceStatus {
+                state: self.state.clone(),
+                device_id: self.device_id.clone(),
+            };
+            Box::pin(async move { Ok(status) })
         }
     }
 
@@ -216,6 +215,13 @@ mod body_tests {
         }
         fn listing(&self, _device: Option<String>) -> BoxFuture<Result<RemoteListing, String>> {
             Box::pin(async { Ok(RemoteListing::default()) })
+        }
+        fn locate(&self, _device: String, _engine_id: String) -> BoxFuture<RemoteLocateOutcome> {
+            Box::pin(async {
+                RemoteLocateOutcome::Refused {
+                    reason: "unsupported".to_owned(),
+                }
+            })
         }
     }
 

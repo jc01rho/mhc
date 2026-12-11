@@ -198,9 +198,8 @@ pub(crate) async fn restore_model_state_value(
     control: &dyn SessionControl,
     selected: &ThreadModel,
     previous: &SessionModelState,
-    level: &str,
+    _level: &str,
 ) -> Option<String> {
-    let _ = level;
     let mut current = match control.get_model_state().await {
         Ok(Some(state)) => state,
         Ok(None) => return Some("model_state_unavailable".to_owned()),

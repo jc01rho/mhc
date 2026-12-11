@@ -225,7 +225,7 @@ pub(crate) fn js_number_text(value: f64) -> String {
 
 /// The first effort candidate that survives renderer-text normalization, in order: a blank or whitespace-only
 /// `reasoning` falls through to `reasoning_effort`, then `variant`, instead of swallowing the effort.
-fn effort_of<'a>(candidates: [Option<&'a str>; 3]) -> Option<String> {
+fn effort_of(candidates: [Option<&str>; 3]) -> Option<String> {
     candidates
         .into_iter()
         .find_map(|candidate| candidate.and_then(|text| optional_renderer_text(Some(text))))

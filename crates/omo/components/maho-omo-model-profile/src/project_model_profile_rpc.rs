@@ -74,8 +74,7 @@ fn load_senpi_view(cwd: &Path, env: Option<&OmoConfigEnv>) -> Value {
         env: env.cloned(),
         ..Default::default()
     };
-    let loaded = maho_omo_config_resolution::load_senpi_omo_config(options).config;
-    loaded
+    maho_omo_config_resolution::load_senpi_omo_config(options).config
 }
 
 fn read_state(
