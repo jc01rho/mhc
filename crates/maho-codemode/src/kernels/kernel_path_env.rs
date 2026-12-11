@@ -39,7 +39,9 @@ pub struct KernelShellEnvOptions<'a> {
 }
 
 /// The `shellPath` this session's bash tool reads, from `ctx` (upstream `sessionShellPath`:
-/// agent dir, plus project settings only when the project is trusted).
+/// agent dir, plus project settings only when the project is trusted). Called from the
+/// SessionStart handler in `lib.rs`, where the context is live and its trust answer is the
+/// session's own; `is_project_trusted` asserts activity and would panic on a stale context.
 pub fn session_shell_path_from_context(ctx: &maho_ext_api::ExtensionContext) -> Option<String> {
     session_shell_path(
         &ctx.cwd,
@@ -73,11 +75,19 @@ pub fn session_shell_path(
 fn read_shell_path_in_dir(dir: &Path) -> Option<String> {
     for name in ["settings.jsonc", "settings.json"] {
         let path = dir.join(name);
-        if path.is_file() {
-            let raw = std::fs::read_to_string(&path).ok()?;
-            let settings = parse_settings_object(&raw)?;
-            let value = settings.get("shellPath")?.as_str()?;
-            return Some(normalize_shell_path_value(value));
+        if !path.is_file() {
+            continue;
+        }
+        let value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| parse_settings_object(&raw))
+            .and_then(|settings| {
+                settings
+                    .get("shellPath")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+            });
+        if let Some(value) = value {
+            return Some(normalize_shell_path_value(&value));
         }
     }
     None
@@ -354,33 +364,32 @@ fn resolve_kernel_bash(
     env: &HashMap<String, String>,
     is_file: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> Option<KernelBash> {
-    let system_root = env.get("SystemRoot").or_else(|| env.get("windir"));
+    let system_root = env_value_ci(env, "SystemRoot").or_else(|| env_value_ci(env, "windir"));
     if let Some(path) = configured {
-        return (is_absolute_windows_path(path)
-            && is_bash_like(path)
-            && usable(path, system_root.map(String::as_str), is_file))
+        let normalized = normalize_configured_bash_path(path);
+        return (is_local_drive_path(&normalized)
+            && is_bash_like(&normalized)
+            && usable(&normalized, system_root.as_deref(), is_file))
         .then(|| KernelBash {
-            path: path.to_owned(),
+            path: normalized,
             promotable: true,
         });
     }
     let install_dirs: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)"]
         .into_iter()
-        .filter_map(|key| env.get(key))
+        .filter_map(|key| env_value_ci(env, key))
         .filter(|dir| is_local_drive_path(dir))
         .map(|dir| join_windows(&join_windows(dir, "Git"), "bin"))
         .collect();
-    if let Some(path) = first_usable(&install_dirs, system_root.map(String::as_str), is_file) {
+    if let Some(path) = first_usable(&install_dirs, system_root.as_deref(), is_file) {
         return Some(KernelBash {
             path,
             promotable: true,
         });
     }
-    first_usable(&path_entries(env), system_root.map(String::as_str), is_file).map(|path| {
-        KernelBash {
-            path,
-            promotable: false,
-        }
+    first_usable(&path_entries(env), system_root.as_deref(), is_file).map(|path| KernelBash {
+        path,
+        promotable: false,
     })
 }
 
@@ -468,8 +477,18 @@ fn is_local_drive_path(path: &str) -> bool {
         && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
-fn is_absolute_windows_path(path: &str) -> bool {
-    is_local_drive_path(path) || path.starts_with('\\') || path.starts_with('/')
+/// A configured shell path counts only as a local-drive absolute path. `file:///C:/...`
+/// (and `file://C:/...`) is normalized to `C:\...` first; root-relative, UNC, and device
+/// paths are rejected so a promoted directory or a startup probe never waits on the network.
+fn normalize_configured_bash_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("file:///") {
+        let drive_path = format!("/{rest}");
+        return normalize_windows_shell_path(&drive_path);
+    }
+    if let Some(rest) = path.strip_prefix("file://") {
+        return normalize_windows_shell_path(&format!("/{rest}"));
+    }
+    path.to_owned()
 }
 
 fn path_entries(env: &HashMap<String, String>) -> Vec<String> {
@@ -483,6 +502,12 @@ fn path_entries(env: &HashMap<String, String>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn env_value_ci<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a String> {
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
 }
 
 fn path_key_of(env: &HashMap<String, String>) -> String {

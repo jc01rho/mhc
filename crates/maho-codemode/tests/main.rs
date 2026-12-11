@@ -93,6 +93,8 @@ mod kernel_path_env;
 mod kernel_registry;
 #[path = "kernel_registry_ownership.rs"]
 mod kernel_registry_ownership;
+#[path = "kernel_shell_env_integration.rs"]
+mod kernel_shell_env_integration;
 #[path = "kernel_tools_errors.rs"]
 mod kernel_tools_errors;
 #[path = "kernel_tools_host.rs"]

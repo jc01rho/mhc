@@ -442,6 +442,88 @@ fn composes_with_the_bundled_bun_path_entry() {
 }
 
 #[test]
+fn never_names_or_promotes_a_root_relative_configured_shell_path() {
+    for configured in [r"\tools\bash.exe", "/tools/bash.exe"] {
+        let is_file = windows_disk(&[r"\tools\bash.exe", r"\tools\sh.exe"]);
+        let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+        let read = move || Some(configured.to_owned());
+        let entry = entry_for(&windows_env(&[]), Some(&read), probe);
+        assert_eq!(entry, no_bash(), "{configured}");
+    }
+}
+
+#[test]
+fn never_names_or_promotes_a_unc_or_device_configured_shell_path() {
+    for configured in [
+        r"\\server\share\bash.exe",
+        r"\\?\C:\tools\bash.exe",
+        r"\\.\C:\tools\bash.exe",
+    ] {
+        let is_file = windows_disk(&[configured, r"\\server\share\sh.exe"]);
+        let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+        let read = move || Some(configured.to_owned());
+        let entry = entry_for(&windows_env(&[]), Some(&read), probe);
+        assert_eq!(entry, no_bash(), "{configured}");
+    }
+}
+
+#[test]
+fn normalizes_a_file_url_configured_shell_path_before_gating() {
+    let portable_bin = r"D:\PortableGit\bin";
+    let is_file = windows_disk(&[r"D:\PortableGit\bin\bash.exe", r"D:\PortableGit\bin\sh.exe"]);
+    let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+    let read = || Some("file:///D:/PortableGit/bin/bash.exe".to_owned());
+    let entry = entry_for(&windows_env(&[]), Some(&read), probe);
+    assert_eq!(
+        entry.get("Path").map(String::as_str),
+        Some(format!("{portable_bin};{SYSTEM32};{GIT_CMD}").as_str())
+    );
+    assert_eq!(
+        entry.get(KERNEL_BASH_ENV).map(String::as_str),
+        Some(r"D:\PortableGit\bin\bash.exe")
+    );
+}
+
+#[test]
+fn reads_environment_keys_case_insensitively() {
+    let is_file = windows_disk(&[GIT_BASH, SH_EXE, WSL_LAUNCHER]);
+    let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+    let lower = env(&[
+        ("path", &format!("{SYSTEM32};{GIT_CMD}")),
+        ("systemroot", r"C:\Windows"),
+        ("programfiles", r"C:\Program Files"),
+    ]);
+    let entry = entry_for(&lower, None, probe);
+    assert_eq!(
+        entry.get("path").map(String::as_str),
+        Some(format!("{GIT_BIN};{SYSTEM32};{GIT_CMD}").as_str())
+    );
+    assert_eq!(
+        entry.get(KERNEL_BASH_ENV).map(String::as_str),
+        Some(GIT_BASH)
+    );
+}
+
+#[test]
+fn session_shell_path_falls_through_to_settings_json_when_jsonc_has_no_shell_path() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let agent = root.path().join("agent");
+    std::fs::create_dir_all(&agent).expect("agent dir");
+    std::fs::write(agent.join("settings.jsonc"), r#"{"other":true}"#).expect("jsonc");
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"shellPath":"C:\\global\\bash.exe"}"#,
+    )
+    .expect("json");
+    let project = root.path().join("project");
+    let home = root.path().join("home");
+    assert_eq!(
+        session_shell_path(&project, &agent, &home, false).as_deref(),
+        Some(r"C:\global\bash.exe")
+    );
+}
+
+#[test]
 fn session_shell_path_reads_the_agent_dir_and_for_a_trusted_project_its_project_setting() {
     let root = tempfile::tempdir().expect("tempdir");
     let agent = root.path().join("agent");

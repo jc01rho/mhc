@@ -243,7 +243,6 @@ pub fn register(
                 };
                 let runtime_host = extension::runtime_factory::runtime_host_from_api_with_env(
                     runtime_api,
-                    &context,
                     bridge_complete,
                     kernels::session_env::session_environment_from_extension_context(&context),
                 )?;
