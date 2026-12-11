@@ -612,6 +612,7 @@ mod tests {
                 turn_epoch: 1,
             }),
             admit_external_message: Arc::new(|_| Err("not in this test".to_owned())),
+            reserve_turns_through: None,
             list_admitted_deliveries: Arc::new(super::super::types::AdmissionLedger::default),
         };
         create_gateway_thread_component(Arc::new(GatewayThreadComponentOptions {

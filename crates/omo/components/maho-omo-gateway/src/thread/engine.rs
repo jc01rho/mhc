@@ -768,6 +768,7 @@ mod tests {
                         turn_epoch: 0,
                     })
                 }),
+                reserve_turns_through: None,
                 list_admitted_deliveries: Arc::new(AdmissionLedger::default),
             },
             durable_id: "held-target".into(),

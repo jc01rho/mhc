@@ -336,6 +336,7 @@ impl SeatHarness {
                         turn_epoch: 0,
                     }),
                     admit_external_message: Arc::new(|_| Err("unused".into())),
+                    reserve_turns_through: None,
                     list_admitted_deliveries: Arc::new(AdmissionLedger::default),
                 },
                 durable_id: SEAT.into(),

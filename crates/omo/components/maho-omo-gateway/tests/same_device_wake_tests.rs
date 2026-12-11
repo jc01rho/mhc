@@ -389,6 +389,7 @@ fn runtime_for_drain(admitted: Arc<Mutex<Vec<String>>>) -> SessionRuntimePort {
                 turn_epoch: 1,
             })
         }),
+        reserve_turns_through: None,
         list_admitted_deliveries: Arc::new(AdmissionLedger::default),
     }
 }
@@ -652,6 +653,7 @@ fn setup_parked_resume(parked_id: &str, hand_back_snapshot: Value) -> ParkedResu
                     turn_epoch: 1,
                 })
             }),
+            reserve_turns_through: None,
             list_admitted_deliveries: {
                 let emitted = emitted_ids.clone();
                 Arc::new(move || AdmissionLedger {

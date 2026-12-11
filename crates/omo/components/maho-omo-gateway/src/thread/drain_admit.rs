@@ -74,7 +74,14 @@ impl InboxDrain {
         claimed: &DeliveryRow,
         joins_start: bool,
     ) -> Result<AdmitStep, StoreError> {
-        self.admit_claimed_at(out, row, claimed, joins_start, claimed.reserved_turn_epoch)
+        // upstream `reservedTurns`: a promised follow-up opens its own seat only on an engine that takes one.
+        let reserved = self
+            .options
+            .runtime
+            .reserve_turns_through
+            .as_ref()
+            .and(claimed.reserved_turn_epoch);
+        self.admit_claimed_at(out, row, claimed, joins_start, reserved)
     }
 
     fn admit_claimed_at(
@@ -169,14 +176,11 @@ impl InboxDrain {
             }
         };
         loop {
-            // senpi#7890: the engine took nothing (`busy`/`held` enqueued nothing); the delivery stays with its
-            // sender, so it waits for the next drain. A reserved follow-up the session cannot open alone now waits
-            // in the store for the next idle pass (#15871): the row is held instead of refused, under its promised id.
-            if matches!(
-                result.kind,
-                ExternalAdmissionKind::Busy | ExternalAdmissionKind::Held
-            ) && reserved.is_none()
-            {
+            // senpi#7890: `busy` enqueued nothing; the delivery stays with its sender, so it waits for the next
+            // drain. A reserved follow-up the session cannot open alone now waits in the store for the next idle
+            // pass (#15871): the row is held instead of refused, under its promised id. `held` is not this: the
+            // engine took the delivery under a hold, so it is recorded admitted below like upstream.
+            if result.kind == ExternalAdmissionKind::Busy && reserved.is_none() {
                 self.record(row, OutcomeRecord::Requeue)?;
                 self.log(&format!(
                     "admission closed for {}: engine is busy",
@@ -184,11 +188,7 @@ impl InboxDrain {
                 ));
                 return Ok(AdmitStep::Stop);
             }
-            if matches!(
-                result.kind,
-                ExternalAdmissionKind::Busy | ExternalAdmissionKind::Held
-            ) && reserved.is_some()
-            {
+            if result.kind == ExternalAdmissionKind::Busy && reserved.is_some() {
                 self.record(row, OutcomeRecord::Requeue)?;
                 let wait_kind =
                     ((runtime.phase)() == RuntimePhase::WaitingQuestion).then_some("approval");
@@ -254,6 +254,10 @@ impl InboxDrain {
                 Err(_) => break,
             };
             reserved = Some(next);
+            // upstream: the engine learns the new promise before the retry opens it.
+            if let Some(reserve) = &runtime.reserve_turns_through {
+                reserve(next);
+            }
             result = match admit_once(reserved) {
                 Ok(retried) => retried,
                 Err(error) => {

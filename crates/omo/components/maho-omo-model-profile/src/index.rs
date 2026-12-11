@@ -443,11 +443,13 @@ impl Extension for ModelProfileComponent {
             Arc::new(move |cwd: &Path| default_load_config(cwd, load_env.as_ref()))
         });
         // The folder `model_profile` RPC (#13188): both verbs act on the bound session's folder and trust,
-        // bound at session_start and removed at session_shutdown. The extension_request dispatch carries no
-        // authenticated session (the handler receives only the payload), so the binding is the runner's one
-        // live session: before any session starts, or after it ends, the verbs answer `no_session`. A payload
-        // `session_id` is deliberately NOT consulted: an unauthenticated caller naming another live session's
-        // id must not read or write that session's folder.
+        // bound at session_start (upstream `rpcSession`; the component subscribes to session_start only). The
+        // extension_request dispatch carries no authenticated session (the handler receives only the payload),
+        // so the binding is this runner's one session; before it starts the verbs answer `no_session`. The
+        // binding cannot outlive its session: each session owns its extension runner, and every replacement,
+        // reload or dispose invalidates the old runner, whose `handle_rpc_request` then refuses before any
+        // handler runs. A payload `session_id` is deliberately NOT consulted: an unauthenticated caller naming
+        // another live session's id must not read or write that session's folder.
         let rpc_session: Arc<
             Mutex<Option<crate::project_model_profile_rpc::ProjectModelProfileSession>>,
         > = Arc::new(Mutex::new(None));
@@ -494,7 +496,6 @@ impl Extension for ModelProfileComponent {
         // instance, which is the conservative reading of "never clobber twice".
         let applied_sessions: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
         let logged_retired_profiles = Arc::new(Mutex::new(BTreeSet::new()));
-        let rpc_session_start = Arc::clone(&rpc_session);
 
         api.on(
             EventKind::SessionStart,
@@ -503,7 +504,7 @@ impl Extension for ModelProfileComponent {
                 let load_config = Arc::clone(&load_config);
                 let applied_sessions = Arc::clone(&applied_sessions);
                 let logged_retired_profiles = Arc::clone(&logged_retired_profiles);
-                let rpc_session = Arc::clone(&rpc_session_start);
+                let rpc_session = Arc::clone(&rpc_session);
                 Box::pin(async move {
                     let ExtensionEvent::SessionStart(start) = event else {
                         return Ok(EventResult::None);
@@ -699,18 +700,6 @@ impl Extension for ModelProfileComponent {
                     if let Some(logger) = logger.as_ref() {
                         logger.warn(&content, None);
                     }
-                    Ok(EventResult::None)
-                })
-            }),
-        );
-        // The folder RPC binding ends with its session: after shutdown no verb answers for that folder.
-        let rpc_session_shutdown = Arc::clone(&rpc_session);
-        api.on(
-            EventKind::SessionShutdown,
-            Arc::new(move |_event, _ctx| {
-                let rpc_session = Arc::clone(&rpc_session_shutdown);
-                Box::pin(async move {
-                    *rpc_session.lock().unwrap_or_else(PoisonError::into_inner) = None;
                     Ok(EventResult::None)
                 })
             }),

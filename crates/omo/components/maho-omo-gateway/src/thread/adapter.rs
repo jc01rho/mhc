@@ -321,6 +321,10 @@ pub struct SessionRuntimePort {
     pub admission_gate: Arc<dyn Fn() -> SessionAdmissionGate + Send + Sync>,
     pub admit_external_message:
         Arc<dyn Fn(AdmitExternalMessageInput) -> Result<AdmitResult, String> + Send + Sync>,
+    /// upstream `reserveTurnsThrough` (#15871): the engine keeps every turn id through this one free for the
+    /// follow-ups promised them, and opens a promised follow-up at its own id (`start_turn_epoch`). `None`: the
+    /// engine takes no seat, so follow-ups are admitted as before and their promised ids are only receipts.
+    pub reserve_turns_through: Option<Arc<dyn Fn(i64) + Send + Sync>>,
     pub list_admitted_deliveries: Arc<dyn Fn() -> AdmissionLedger + Send + Sync>,
 }
 

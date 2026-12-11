@@ -99,6 +99,7 @@ fn component(dir: &tempfile::TempDir, host: Arc<PeerHost>, cwd: &str) -> Gateway
                 turn_epoch: 1,
             }),
             admit_external_message: Arc::new(|_| Err("not in this test".to_owned())),
+            reserve_turns_through: None,
             list_admitted_deliveries: Arc::new(AdmissionLedger::default),
         },
         durable_id: CALLER.into(),

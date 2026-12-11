@@ -667,7 +667,7 @@ pub fn result_of(
             "thread": address.session,
             "device": device,
             "delivery": {
-                "kind": "queued",
+                "kind": "follow_up",
                 "queue_position": 1,
                 "waiting_on": { "kind": "hold", "device": device },
             },
@@ -678,7 +678,7 @@ pub fn result_of(
             "kind": "ok",
             "thread": address.session,
             "device": device,
-            "delivery": { "kind": "started", "turn_id": turn_id },
+            "delivery": { "kind": "new_turn", "turn_id": turn_id },
             "effective_mode": "start",
             "command_id": outcome.command_id,
         }),
@@ -686,7 +686,7 @@ pub fn result_of(
             "kind": "ok",
             "thread": address.session,
             "device": device,
-            "delivery": { "kind": "steered", "turn_id": turn_id },
+            "delivery": { "kind": "steer", "turn_id": turn_id },
             "effective_mode": "steer",
             "command_id": outcome.command_id,
         }),
@@ -694,7 +694,7 @@ pub fn result_of(
             "kind": "ok",
             "thread": address.session,
             "device": device,
-            "delivery": { "kind": "queued", "queue_position": 1 },
+            "delivery": { "kind": "follow_up", "queue_position": 1 },
             "effective_mode": "follow_up",
             "command_id": outcome.command_id,
         }),
@@ -702,7 +702,7 @@ pub fn result_of(
             "kind": "ok",
             "thread": address.session,
             "device": device,
-            "delivery": { "kind": "queued", "queue_position": 1 },
+            "delivery": { "kind": "follow_up", "queue_position": 1 },
             "deduplicated": true,
             "effective_mode": "follow_up",
             "command_id": outcome.command_id,
@@ -711,7 +711,7 @@ pub fn result_of(
             "kind": "ok",
             "thread": address.session,
             "device": device,
-            "delivery": { "kind": "steered", "turn_id": turn_id },
+            "delivery": { "kind": "steer", "turn_id": turn_id },
             "effective_mode": "steer",
             "command_id": outcome.command_id,
         }),
@@ -824,7 +824,7 @@ mod tests {
         );
         assert_eq!(held["kind"], "ok");
         assert_eq!(held["effective_mode"], "follow_up");
-        assert_eq!(held["delivery"]["kind"], "queued");
+        assert_eq!(held["delivery"]["kind"], "follow_up");
         assert_eq!(held["delivery"]["waiting_on"]["kind"], "hold");
         assert_eq!(held["delivery"]["waiting_on"]["device"], "b");
 
@@ -837,7 +837,7 @@ mod tests {
             None,
         );
         assert_eq!(started["effective_mode"], "start");
-        assert_eq!(started["delivery"]["kind"], "started");
+        assert_eq!(started["delivery"]["kind"], "new_turn");
 
         let already = result_of(
             &addr(),
