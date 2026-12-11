@@ -172,6 +172,10 @@ fn component(
         remote: None,
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
+
+        installed_engine_version: Some(Arc::new(|| {
+            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+        })),
     }))
 }
 
@@ -622,9 +626,8 @@ fn graceful_close_and_thinking_suffix_rollback_run_through_live_surface() {
     use maho_omo_gateway::thread::control::locate::{
         LocatedControl, ThreadCall, book_of, locate_control,
     };
-    use maho_omo_gateway::thread::control::operations::{
-        close_options, close_thread_with_options, set_model_on,
-    };
+    use maho_omo_gateway::thread::control::operations::{close_options, close_thread_with_options};
+    use maho_omo_gateway::thread::control::set_model::set_model_on;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let cwd = dir.path().to_string_lossy().into_owned();
@@ -927,6 +930,10 @@ fn thread_list_reports_engine_version_waiting_on_unnamed_archived_incomplete_and
         remote: None,
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
+
+        installed_engine_version: Some(Arc::new(|| {
+            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+        })),
     }));
 
     let listed = run(&comp, "thread_list", json!({}));

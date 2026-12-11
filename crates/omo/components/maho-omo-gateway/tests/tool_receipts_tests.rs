@@ -125,6 +125,10 @@ fn component(dir: &tempfile::TempDir, host: Arc<PeerHost>, cwd: &str) -> Gateway
         remote: None,
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
+
+        installed_engine_version: Some(Arc::new(|| {
+            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+        })),
     }))
 }
 

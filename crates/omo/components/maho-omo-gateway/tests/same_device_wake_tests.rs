@@ -242,6 +242,7 @@ fn an_sdk_send_to_a_parked_interactive_session_requests_its_wake() {
             GatewayDeliveryDelivery::QueuedOffline {
                 queue_position: 1,
                 reason: Some("wake_unavailable".into()),
+                turn_id: None,
             }
         ),
         other => panic!("unexpected result: {other:?}"),

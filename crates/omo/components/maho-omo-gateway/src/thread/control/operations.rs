@@ -308,6 +308,7 @@ mod tests {
     use super::super::port::{CloseAnswer, CloseGraceful, CloseOutcome, ModelCatalog};
     use super::super::set_model::set_model_on;
     use super::*;
+    use crate::thread::control::port::refuse;
     use crate::thread::model_match::ModelChoice;
 
     type StateReply = ControlResult<Option<SessionModelState>>;
