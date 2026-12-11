@@ -654,6 +654,29 @@ impl HostCore {
             .map(|_| ())
             .map_err(|refusal| refused(refusal.message, refusal.code))
     }
+    /// A client's `open_session` of a parked path with the park record's launch choices wherever the request names
+    /// none (senpi#7380 `withParkedChoices`); the open then clears the record as before.
+    async fn with_parked_choices(
+        &self,
+        body: &crate::rpc_types::RpcCommandBody,
+    ) -> crate::rpc_types::RpcCommandBody {
+        let names_path = matches!(
+            body,
+            crate::rpc_types::RpcCommandBody::OpenSession {
+                session_path: Some(_),
+                ..
+            }
+        );
+        let Some(dir) = self.handover_parked_dir.get().filter(|_| names_path) else {
+            return body.clone();
+        };
+        let parks = crate::host_handover_parked::read_handover_parked_sessions(dir).await;
+        let Ok(mut wire) = serde_json::to_value(body) else {
+            return body.clone();
+        };
+        crate::host_handover_parked_open::with_parked_choices(&mut wire, &parks);
+        serde_json::from_value(wire).unwrap_or_else(|_| body.clone())
+    }
     /// The park record of a retained session, `None` for anything a successor must not reopen.
     fn park_record(
         &self,
@@ -662,6 +685,7 @@ impl HostCore {
         durable_session_id: Option<&str>,
         profile: &crate::session_registry::RpcSessionLaunchProfile,
         overlay: Option<&crate::session_context_patch::SessionContextOverlay>,
+        live: Option<&crate::host_handover_parked_open::LiveLaunchChoices>,
     ) -> Option<crate::host_handover_parked::HandoverParkedEntry> {
         self.handover_parked_dir.get()?;
         let session_path = session_path.filter(|_| retain)?;
@@ -676,6 +700,9 @@ impl HostCore {
             &crate::host_handover_parked_open::ParkedLaunchExtras::default(),
             &[],
         );
+        // senpi#7380: the record carries the model, thinking level and preset the session runs under, not only the
+        // choices its open named.
+        entry = crate::host_handover_parked_open::complete_parked_entry(entry, live);
         entry.parked_by = Some(crate::protocol_identity::host_instance_id().to_owned());
         Some(entry)
     }
@@ -1444,12 +1471,14 @@ impl HostCore {
         if let Some(workers) = &self.workers {
             let record = workers
                 .with_entry(session_id, |entry| {
+                    let live = worker_live_choices(entry);
                     self.park_record(
                         entry.close.retain_on_disconnect,
                         entry.session_path.as_deref(),
                         entry.durable_session_id.as_deref(),
                         &entry.profile,
                         entry.context_overlay.as_ref(),
+                        live.as_ref(),
                     )
                 })
                 .flatten()
@@ -1485,6 +1514,10 @@ impl HostCore {
             } else {
                 None
             };
+            let live = entry
+                .runtime
+                .as_deref()
+                .map(crate::host_handover_parked_open::LiveLaunchChoices::from_runtime);
             let record = self
                 .park_record(
                     entry.close.retain_on_disconnect,
@@ -1492,6 +1525,7 @@ impl HostCore {
                     entry.durable_session_id.as_deref(),
                     &entry.profile,
                     entry.context_overlay.as_ref(),
+                    live.as_ref(),
                 )
                 .filter(|_| parking);
             entry.close.attachments = 0;
@@ -2408,10 +2442,8 @@ impl HostCore {
                 }
                 // Settles once the open answered (dropped at the end of this arm).
                 let _barrier = self.open_barrier(connection, command.id.as_deref());
-                match self
-                    .open_session_inner(connection, &command.body, None)
-                    .await
-                {
+                let body = self.with_parked_choices(&command.body).await;
+                match self.open_session_inner(connection, &body, None).await {
                     Ok(data) => {
                         self.success(
                             connection,
@@ -4578,17 +4610,26 @@ impl HostCore {
     /// reopens by - and anything else ends as `session_closed { reason: "idle_evicted" }`.
     async fn evict_idle_session(&self, session_id: &str) {
         if let Some(workers) = &self.workers {
-            let record = workers
+            let (record, incomplete) = workers
                 .with_entry(session_id, |entry| {
-                    self.park_record(
+                    let live = worker_live_choices(entry);
+                    let record = self.park_record(
                         entry.close.retain_on_disconnect,
                         entry.session_path.as_deref(),
                         entry.durable_session_id.as_deref(),
                         &entry.profile,
                         entry.context_overlay.as_ref(),
-                    )
+                        live.as_ref(),
+                    );
+                    let incomplete = incomplete_park_record(record.as_ref(), live.as_ref());
+                    (record, incomplete)
                 })
-                .flatten();
+                .unwrap_or((None, false));
+            // senpi#7380: a park whose record could not be completed would reopen under this host's defaults; the
+            // session stays resident and the next sweep tries again.
+            if incomplete {
+                return;
+            }
             let Some(parked) = workers.force_close(session_id) else {
                 return;
             };
@@ -4613,13 +4654,22 @@ impl HostCore {
             } else {
                 None
             };
+            let live = entry
+                .runtime
+                .as_deref()
+                .map(crate::host_handover_parked_open::LiveLaunchChoices::from_runtime);
             let record = self.park_record(
                 entry.close.retain_on_disconnect,
                 entry.session_path.as_deref(),
                 entry.durable_session_id.as_deref(),
                 &entry.profile,
                 entry.context_overlay.as_ref(),
+                live.as_ref(),
             );
+            // senpi#7380: an idle park whose record could not be completed stays resident; the next sweep retries.
+            if incomplete_park_record(record.as_ref(), live.as_ref()) {
+                return;
+            }
             entry.close.attachments = 0;
             entry.close.state = crate::session_registry::RpcSessionState::Closing;
             (parked, record)
@@ -5694,6 +5744,26 @@ fn replaces_session(command: &serde_json::Value) -> bool {
         command["type"].as_str(),
         Some("new_session" | "switch_session" | "fork" | "clone" | "import_jsonl")
     )
+}
+/// A worker session's live launch choices, from its last snapshot (senpi#7380 `liveChoices`).
+fn worker_live_choices(
+    entry: &crate::worker_session_registry::WorkerSessionEntry,
+) -> Option<crate::host_handover_parked_open::LiveLaunchChoices> {
+    entry.worker.snapshot().map(|snapshot| {
+        crate::host_handover_parked_open::LiveLaunchChoices::from_state(
+            &snapshot.state,
+            entry.profile.runtime.permission_preset.clone(),
+        )
+    })
+}
+/// Whether a park would write a record lacking a launch choice the live session could not supply (senpi#7380).
+fn incomplete_park_record(
+    record: Option<&crate::host_handover_parked::HandoverParkedEntry>,
+    live: Option<&crate::host_handover_parked_open::LiveLaunchChoices>,
+) -> bool {
+    record.is_some_and(|record| {
+        !crate::host_handover_parked_open::missing_launch_choices(record, live).is_empty()
+    })
 }
 /// The routing ids of the listed sessions other than `durable_session_id` itself whose context names it as parent
 /// or root (senpi#7480 `openChildSessions`).
