@@ -880,6 +880,14 @@ impl FactsExtractorRunner {
                 outcome: None,
             })
             .map_err(|error| error.to_string())?;
+            // A cancelled run's batch stays claimable for the next session instead of waiting
+            // out the fifteen-minute claim reclaim (#10817).
+            if session_result.cancelled
+                && let crate::worker::spawn_payload::FactsLaunchPayload::Facts(payload) =
+                    &input.payload
+            {
+                let _ = self.queue.release_claim(&payload.entries, batch);
+            }
             return Ok(FactsLaunchResult::Failed { run_id: run.into() });
         }
 
@@ -1349,6 +1357,43 @@ mod tests {
             !memory_core::locks::memory_writer_lock_path(&runner.identity.paths.locks).exists()
         );
         assert!(!dir.join("facts-payload.json").exists());
+    }
+    #[test]
+    fn cancelled_batch_claim_is_released_for_the_next_session() {
+        // Given: a batch claimed by a run that session cancellation abandons.
+        let root = tempfile::tempdir().unwrap();
+        let mut runner = runner(root.path());
+        runner.now = Arc::new(|| 1_700_000_000_000);
+        runner
+            .queue
+            .enqueue(memory_core::facts::queue::FactsEnqueueRequest {
+                identity: "agent".into(),
+                session_id: "session".into(),
+                conversation_id: "conversation".into(),
+                signal: None,
+                entries: vec![memory_core::journal::entries::TranscriptEntry::Text(
+                    memory_core::journal::entries::TextTranscriptEntry::new(
+                        "user",
+                        "question",
+                        "2026-08-16T00:00:00.000Z",
+                        "m:user",
+                        "m",
+                    ),
+                )],
+            })
+            .unwrap();
+        let pending = runner.queue.list_pending().unwrap();
+        assert_eq!(
+            runner.queue.claim(&pending, "cancelled-run").unwrap().len(),
+            1
+        );
+        // When: the cancelled run releases its claim (the execute_child cancelled path).
+        runner
+            .queue
+            .release_claim(&pending, "cancelled-run")
+            .unwrap();
+        // Then: the next owner claims immediately, inside the fifteen-minute window.
+        assert_eq!(runner.queue.claim(&pending, "next-run").unwrap().len(), 1);
     }
     fn runner(root: &Path) -> FactsExtractorRunner {
         FactsExtractorRunner::new(
