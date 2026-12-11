@@ -110,6 +110,18 @@ pub fn attach_to_open_session(
             })),
         ));
     };
+    // An open entry always carries its durable id (set before `state = "open"`). Refused before any attachment
+    // is counted, and never bare, so the caller always knows to retry (senpi#3491).
+    let Some(durable_session_id) = entry.durable_session_id.clone() else {
+        return Err(RpcSessionRegistryError::new(
+            "session_path_in_use",
+            Some("the session is still opening"),
+            Some(serde_json::json!({
+                "reason": "open_in_progress",
+                "retry_after_ms": OPEN_IN_PROGRESS_WAIT_RETRY_MS,
+            })),
+        ));
+    };
     let was_parked = entry.close.retain_on_disconnect && entry.close.attachments == 0;
     entry.close.attachments += 1;
     // The claim carries the attachment state another generation decides on: a path this host is actively serving a
@@ -122,13 +134,6 @@ pub fn attach_to_open_session(
     if retain_on_disconnect {
         entry.close.retain_on_disconnect = true;
     }
-    let Some(durable_session_id) = entry.durable_session_id.clone() else {
-        return Err(RpcSessionRegistryError::new(
-            "session_path_in_use",
-            None,
-            None,
-        ));
-    };
     apply_attached_profile(entry, profile);
     entry.last_command_at = now;
     Ok(AttachDecision::Attached {
@@ -346,6 +351,35 @@ mod tests {
         .unwrap_err();
         assert_eq!(refused.code, "session_path_in_use");
         assert_eq!(refused.detail.unwrap()["reason"], "path_still_held");
+    }
+
+    /// senpi#3491: an open entry with no durable id yet is refused before any attachment is counted, and the
+    /// refusal is never bare: it says the session is still opening and when to retry.
+    #[test]
+    fn an_open_entry_without_a_durable_id_refuses_before_counting_the_attachment() {
+        let mut entry = open_entry("/p");
+        entry.durable_session_id = None;
+        entry.close.attachments = 1;
+        let refused = attach_to_open_session(
+            vec![AttachCandidate {
+                handle: "rpc-1",
+                entry: &mut entry,
+                open_completion: None,
+            }],
+            "/p",
+            &RpcSessionLaunchProfile::default(),
+            true,
+            None,
+            9.,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "session_path_in_use");
+        let detail = refused.detail.expect("a typed refusal, never bare");
+        assert_eq!(detail["reason"], "open_in_progress");
+        assert_eq!(detail["retry_after_ms"], OPEN_IN_PROGRESS_WAIT_RETRY_MS);
+        assert_eq!(entry.close.attachments, 1);
+        assert!(!entry.close.retain_on_disconnect);
+        assert_eq!(entry.last_command_at, 0.);
     }
 
     #[tokio::test]

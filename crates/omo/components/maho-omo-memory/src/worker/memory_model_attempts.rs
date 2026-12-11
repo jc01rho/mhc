@@ -96,6 +96,15 @@ impl std::fmt::Display for MemoryModelAttemptError {
     }
 }
 impl std::error::Error for MemoryModelAttemptError {}
+impl MemoryModelAttemptError {
+    /// Whether a candidate of the exhausted chain was refused by its provider for now (rate limit,
+    /// overload, no account available): waiting, not a configuration change, can make it answer.
+    pub fn provider_unavailable(&self) -> bool {
+        matches!(self, Self::Exhausted(error) if error.attempts.iter().any(|attempt| {
+            matches!(attempt.miss, RetryableModelMiss::ProviderUnavailable { .. })
+        }))
+    }
+}
 pub async fn run_memory_model_attempts<F, Fut>(
     first: ReflectionModelCandidate,
     rest: &[ReflectionModelCandidate],
@@ -244,6 +253,29 @@ mod tests {
             panic!("expected exhaustion")
         };
         assert_eq!(error.attempts.len(), 2);
+    }
+    #[tokio::test]
+    async fn a_provider_outage_in_the_exhausted_chain_reads_as_unavailable() {
+        let (first, rest) = candidates();
+        let outage = run_memory_model_attempts(first, &rest, |_, number, _| {
+            std::future::ready(Ok(if number == 1 {
+                child(1, "No API key found for extension-only", false)
+            } else {
+                child(1, "Error: 429: too many requests", false)
+            }))
+        })
+        .await
+        .unwrap_err();
+        assert!(outage.provider_unavailable(), "{outage}");
+
+        let (first, rest) = candidates();
+        let configuration = run_memory_model_attempts(first, &rest, |_, _, _| {
+            std::future::ready(Ok(child(1, "No API key found for anthropic", false)))
+        })
+        .await
+        .unwrap_err();
+        assert!(!configuration.provider_unavailable(), "{configuration}");
+        assert!(!MemoryModelAttemptError::Launch("spawn failed".into()).provider_unavailable());
     }
     #[tokio::test]
     async fn generic_failure_not_retried() {
