@@ -5674,12 +5674,12 @@ impl crate::session_unload::SessionUnloadPort for HostUnloadPort<'_> {
     fn other_attachments(&self, session_id: &str) -> u64 {
         crate::session_release::SessionReleasePort::other_attachments(&self.release, session_id)
     }
-    async fn open_child_sessions(&self, durable_session_id: &str) -> usize {
+    async fn open_child_sessions(&self, durable_session_id: &str) -> Vec<String> {
         let rows = match &self.release.core.workers {
             Some(workers) => workers.list_sessions(true),
             None => self.release.core.registry.lock().await.list_sessions(true),
         };
-        open_child_session_count(&rows, durable_session_id)
+        open_child_session_ids(&rows, durable_session_id)
     }
     async fn tear_down(&self, session_id: &str, session_path: &str) -> bool {
         self.release
@@ -5695,15 +5695,17 @@ fn replaces_session(command: &serde_json::Value) -> bool {
         Some("new_session" | "switch_session" | "fork" | "clone" | "import_jsonl")
     )
 }
-/// Listed sessions other than `durable_session_id` itself whose context names it as parent or root.
-fn open_child_session_count(rows: &[serde_json::Value], durable_session_id: &str) -> usize {
+/// The routing ids of the listed sessions other than `durable_session_id` itself whose context names it as parent
+/// or root (senpi#7480 `openChildSessions`).
+fn open_child_session_ids(rows: &[serde_json::Value], durable_session_id: &str) -> Vec<String> {
     rows.iter()
         .filter(|row| {
             row["durableSessionId"] != durable_session_id
                 && (row["context"]["parent_session_id"] == durable_session_id
                     || row["context"]["root_session_id"] == durable_session_id)
         })
-        .count()
+        .filter_map(|row| row["sessionId"].as_str().map(str::to_owned))
+        .collect()
 }
 tokio::task_local! {pub(crate) static CURRENT_CONNECTION:Option<String>;}
 /// The presenter control endpoint's view of this host's writer (senpi `SessionEventWriter` presenter getters).
@@ -7064,14 +7066,14 @@ mod handoff_tests {
         );
     }
     #[test]
-    fn open_child_sessions_count_rows_naming_the_session_as_parent_or_root() {
+    fn open_child_sessions_name_rows_naming_the_session_as_parent_or_root() {
         let rows = [
-            serde_json::json!({"durableSessionId":"p","context":{}}),
-            serde_json::json!({"durableSessionId":"c1","context":{"parent_session_id":"p"}}),
-            serde_json::json!({"durableSessionId":"c2","context":{"root_session_id":"p"}}),
-            serde_json::json!({"durableSessionId":"x","context":{"parent_session_id":"q"}}),
+            serde_json::json!({"sessionId":"rpc-1","durableSessionId":"p","context":{}}),
+            serde_json::json!({"sessionId":"rpc-2","durableSessionId":"c1","context":{"parent_session_id":"p"}}),
+            serde_json::json!({"sessionId":"rpc-3","durableSessionId":"c2","context":{"root_session_id":"p"}}),
+            serde_json::json!({"sessionId":"rpc-4","durableSessionId":"x","context":{"parent_session_id":"q"}}),
         ];
-        assert_eq!(open_child_session_count(&rows, "p"), 2);
+        assert_eq!(open_child_session_ids(&rows, "p"), vec!["rpc-2", "rpc-3"]);
     }
     // senpi-rpc-session-13 (`connectionLeft`): a connection that stops attaching ends the relocation request that
     // was asked of it, through the session binding.
