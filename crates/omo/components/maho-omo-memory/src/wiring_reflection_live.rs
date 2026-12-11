@@ -169,7 +169,9 @@ impl MemoryReflectionLiveWiring {
         let mut ui = ui;
         let mut drained = false;
         let mut live = live;
-        self.live_session = true;
+        // Upstream `bind` sets `liveSession.current` only when a completion API exists, and to
+        // `undefined` otherwise: a bind without a live host leaves shutdown free to dispose.
+        self.live_session = live.is_some();
         let denied = context.memory_write_denied;
         if let Some(live) = live.as_mut() {
             live.refresh_initial_status(&context);
@@ -455,13 +457,25 @@ mod tests {
         wiring.shutdown(None);
         assert!(!wiring.footer.is_disposed());
     }
-    /// Contract: shutdown disposes the footer and a re-attach re-animates it, even for a plain
-    /// attach+bind run with no retire in between (upstream `shutdown`/`attach`).
+    /// Contract: shutdown disposes the footer whenever no bind-delivered live session holds it
+    /// (a bind without a live host, or after the last retire), and a re-attach re-animates it
+    /// (upstream `shutdown` returns only while `liveSession.current` is set).
     #[test]
     fn shutdown_disposes_footer_without_retire() {
+        // A bind without a live host: shutdown disposes with no retire in between.
+        let mut wiring = MemoryReflectionLiveWiring::default();
+        wiring.attach("one");
+        wiring.shutdown(Some("agent"));
+        assert!(wiring.footer.is_disposed());
+        wiring.attach("two");
+        assert!(!wiring.footer.is_disposed());
+        // A bind with a live host holds the footer until its last bind retires.
         let mut wiring = MemoryReflectionLiveWiring::default();
         wiring.attach("one");
         wiring.live_session = true; // bind delivered a live session
+        wiring.shutdown(Some("agent"));
+        assert!(!wiring.footer.is_disposed(), "live session still bound");
+        assert!(wiring.retire("one"));
         wiring.shutdown(Some("agent"));
         assert!(wiring.footer.is_disposed());
         wiring.attach("two");
