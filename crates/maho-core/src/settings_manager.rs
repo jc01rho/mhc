@@ -1958,10 +1958,15 @@ impl SettingsManager {
             .and_then(|provider| provider.get("transportSilenceTimeoutMs"));
         match raw.and_then(settings_ms) {
             Some(explicit) => Ok((explicit > 0).then_some(explicit)),
-            None if raw.is_some() => Err(format!(
-                "Invalid transportSilenceTimeoutMs setting: {}",
-                raw.expect("present").to_string()
-            )),
+            None if raw.is_some() => {
+                let value = raw.expect("present");
+                let shown = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                Err(format!(
+                    "Invalid transportSilenceTimeoutMs setting: {shown}"
+                ))
+            }
             None => Ok(Some(DEFAULT_TRANSPORT_SILENCE_TIMEOUT_MS)),
         }
     }

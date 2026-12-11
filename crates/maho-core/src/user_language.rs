@@ -228,9 +228,9 @@ fn strip_urls(text: &str) -> String {
     while let Some(start) = rest.find("http") {
         let at_url = rest[start..].starts_with("http://") || rest[start..].starts_with("https://");
         let at_word_start = rest[..start]
-            .as_bytes()
-            .last()
-            .is_none_or(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'));
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
         if !(at_url && at_word_start) {
             out.push_str(&rest[..start + 4]);
             rest = &rest[start + 4..];
