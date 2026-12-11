@@ -494,6 +494,7 @@ impl Extension for ModelProfileComponent {
         // instance, which is the conservative reading of "never clobber twice".
         let applied_sessions: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
         let logged_retired_profiles = Arc::new(Mutex::new(BTreeSet::new()));
+        let rpc_session_start = Arc::clone(&rpc_session);
 
         api.on(
             EventKind::SessionStart,
@@ -502,7 +503,7 @@ impl Extension for ModelProfileComponent {
                 let load_config = Arc::clone(&load_config);
                 let applied_sessions = Arc::clone(&applied_sessions);
                 let logged_retired_profiles = Arc::clone(&logged_retired_profiles);
-                let rpc_session = Arc::clone(&rpc_session);
+                let rpc_session = Arc::clone(&rpc_session_start);
                 Box::pin(async move {
                     let ExtensionEvent::SessionStart(start) = event else {
                         return Ok(EventResult::None);
