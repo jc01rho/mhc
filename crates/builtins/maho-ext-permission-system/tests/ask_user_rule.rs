@@ -5,7 +5,7 @@ use crate::context_support::{TestSession, context};
 use maho_ext_api::SessionManager;
 use maho_ext_permission_system::{
     config::rules_for_preset,
-    dispatch_policy::{DispatchPermissionState, decide_dispatch_policy},
+    dispatch_policy::decide_dispatch_policy,
     events::PermissionEventEmitter,
     parsers::PermissionRequest,
     service::{AskOptions, DecisionOptions, PermissionService},

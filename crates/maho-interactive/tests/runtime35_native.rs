@@ -1299,7 +1299,7 @@ async fn editor_with_aborted_signal_settles_with_none() {
     let (mode, _directory) = native_mode();
     let ui = mode.extension_ui.clone();
     let signal = maho_ext_api::AbortSignal::default();
-    signal.abort(None);
+    signal.abort();
     let result = ui
         .editor_with_opts(
             "Edit",
