@@ -160,7 +160,8 @@ fn an_unsigned_helper_is_named_as_the_cause_without_a_reinstall_notice() {
     use account_core::keychain_helper::owner_marker::MarkerVerdict;
     use account_core::keychain_helper::store_binding::{BindInput, bind_keychain_helper};
 
-    let owned = Arc::new(|_: &str, _: &str| MarkerVerdict::HelperOwned);
+    let owned: account_core::keychain_helper::darwin_backend::MarkerProbe =
+        Arc::new(|_: &str, _: &str| MarkerVerdict::HelperOwned);
     let missing = guard_helperless_read_with_found("svc", "acct", ROW_9B_DEFAULT, &owned, false)
         .expect_err("helper-owned item without a helper refuses");
     let unsigned = guard_helperless_read_with_found("svc", "acct", ROW_9B_DEFAULT, &owned, true)
