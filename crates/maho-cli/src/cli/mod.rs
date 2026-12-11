@@ -125,6 +125,7 @@ pub mod user_extensions;
 #[cfg(not(feature = "omo"))]
 pub mod user_home;
 // ledger sync-5152 (cli-tui): modules ported at senpi pin 903b8336.
+pub mod command_words;
 pub mod continue_moved;
 pub mod cross_project_session;
 pub mod print_then_exit;
