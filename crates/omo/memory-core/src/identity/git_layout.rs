@@ -83,7 +83,10 @@ fn from_pointer_file(
         return None;
     }
     let (root, slug) = main_working_tree(&resolve_from(&admin, Path::new(&common)), probe)?;
-    let hash_source = root.join(subpath);
+    // `resolve_from` and not `join`: joining an empty subpath appends a separator, and the identity
+    // hashes this path as a string, so the main checkout's root reached through a linked worktree would
+    // get another identity than the same directory reached directly.
+    let hash_source = resolve_from(&root, subpath);
     let slug_source = if subpath.as_os_str().is_empty() {
         slug
     } else {
@@ -184,5 +187,37 @@ mod tests {
         assert_eq!(source.hash_source, main.join("src"));
         std::fs::write(admin.join("gitdir"), "/forged").unwrap();
         assert!(resolve_linked_worktree_source(&linked, &DefaultGitLayoutProbe).is_none());
+    }
+    #[test]
+    fn a_linked_worktree_root_shares_its_main_checkout_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let main = t.path().join("main");
+        let linked = t.path().join("linked");
+        let admin = main.join(".git/worktrees/linked");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\r\n", admin.display()),
+        )
+        .unwrap();
+        std::fs::write(admin.join("commondir"), "../..\r\n").unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            linked.join(".git").to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let env = std::collections::BTreeMap::new();
+        let identity = |cwd: &Path| {
+            crate::identity::resolve_auto_identity_with_probe(
+                cwd,
+                &env,
+                crate::identity::AutoIdentityMode::Git,
+                &DefaultGitLayoutProbe,
+            )
+            .unwrap()
+            .id
+        };
+        assert_eq!(identity(&linked), identity(&main));
     }
 }
