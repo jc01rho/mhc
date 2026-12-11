@@ -714,39 +714,76 @@ fn native_adapter_refuses_missing_engines_and_forwards_exact_turn_receipt() {
     ));
 }
 
-// d3076fc909: after a restart the released credential comes from the barrier, so a lost
-// participant retries against the live credential; a queued admission with no credential is
-// dropped instead of failing every later session start; only a terminal record prunes.
+// d3076fc909 + 5bd45e7024: a released Resume whose barrier is restored after a restart
+// retries a lost child against the barrier's live credential (never a stale in-memory one),
+// and a queued admission with no credential is dropped instead of failing every later start.
 #[tokio::test]
 async fn retry_lost_after_restart_uses_the_barrier_released_credential() {
     let dir = tempfile::tempdir().expect("dir");
-    let barrier = AdmissionBarrier::new();
-    let registry = PauseRegistry::new(dir.path(), barrier.clone());
-    registry
-        .begin("root", 1, vec![participant("a", 1, AdmissionPhase::Parked)])
-        .expect("begin");
-    registry
-        .phase("root", 1, PausePhase::Resumed)
-        .expect("resumed");
-    registry
-        .update("root", 1, "a", |p| {
-            p.state = ParticipantState::Lost;
-            p.lost_reason = Some("propagation failed".into());
-            p.ack_seq = Some(1);
-            p.observed_child_seq = Some(8);
-        })
-        .expect("lost");
-    // A restored open barrier naming the resume carries the credential.
-    barrier.restore("root", AdmissionState::Open, 1, false);
-    let credential = barrier.resume("root", 1, "resume-1");
-    assert!(credential.is_err(), "open barrier issues no new credential");
-    // Seed the released credential the way release() leaves it: resume then release.
-    barrier.close("root", 1);
-    let issued = barrier.resume("root", 1, "resume-1").expect("issued");
-    assert!(barrier.release("root", &issued));
-    assert!(barrier.released_credential("root", 1, "resume-1").is_some());
-    assert!(barrier.released_credential("root", 1, "other").is_none());
-    assert!(barrier.released_credential("root", 2, "resume-1").is_none());
+    let (controller, effects) = harness(dir.path(), false);
+    controller.pause("root", 1).await.expect("stop");
+    // First resume attempt fails for the child ("child host not ready"); the parent still
+    // releases and the child is recorded lost.
+    effects
+        .fail_resume
+        .store(true, std::sync::atomic::Ordering::Release);
+    let result = controller
+        .resume("root", 1, "resume-1")
+        .await
+        .expect("resume");
+    assert!(matches!(result, RunResumeResult::Installed { .. }));
+    assert!(controller.released("root", 1, "resume-1").expect("release"));
+    assert_eq!(
+        controller
+            .registry
+            .require("root")
+            .expect("ledger")
+            .participants["a"]
+            .state,
+        ParticipantState::Lost
+    );
+    // Restart: the barrier is restored from the persisted ledger (open, with the released
+    // credential still live on it), so the retry reuses it instead of issuing a stale one.
+    controller
+        .registry
+        .restore(
+            "root",
+            RestoreLedger {
+                pause_seq: 1,
+                superseded: false,
+                requested_resume_id: Some("resume-1".into()),
+            },
+            Vec::new,
+        )
+        .expect("restore");
+    assert!(
+        controller
+            .registry
+            .barrier
+            .released_credential("root", 1, "resume-1")
+            .is_some(),
+        "the released credential survives on the restored barrier"
+    );
+    assert!(
+        controller
+            .registry
+            .barrier
+            .released_credential("root", 1, "other")
+            .is_none()
+    );
+    effects
+        .fail_resume
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        controller.retry_lost("root", 1).await.expect("retry"),
+        vec![]
+    );
+    let record = controller.registry.require("root").expect("ledger");
+    assert_eq!(record.participants["a"].state, ParticipantState::Resumed);
+    assert_eq!(
+        record.participants["a"].resume_turn_id.as_deref(),
+        Some("turn-2")
+    );
 }
 
 #[tokio::test]

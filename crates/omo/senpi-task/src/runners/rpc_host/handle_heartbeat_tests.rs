@@ -178,13 +178,37 @@ fn three_failed_close_confirms_escalate_once_and_retries_continue() {
 
 #[test]
 fn close_failure_count_resets_on_recovery() {
+    // omo #11347 (0dfd5cd532): a good probe answer before terminal-pending resets the
+    // failure ladder and returns to Running, so a later terminal-pending needs 3 fresh
+    // failed confirms before it escalates. (Once terminal-pending, answers are ignored:
+    // stop intent stands - see three_failed_close_confirms_escalate_once above.)
     let mut machine = HostHeartbeatMachine::new(INTERVAL, 0);
-    advance_silent(&mut machine, 0, 200_000);
+    advance_silent(&mut machine, 0, 45_000);
+    assert!(matches!(
+        machine.status(),
+        HostLivenessStatus::Unresponsive { .. }
+    ));
     let mut changes = Vec::new();
+    machine.answered(46_000, &mut changes);
+    assert!(
+        matches!(machine.status(), HostLivenessStatus::Running),
+        "{changes:?}"
+    );
+    // Two failed confirms primed before recovery do not carry: after a fresh silent
+    // stretch into terminal-pending, two failures still do not escalate, the third does.
     machine.close_failed(&mut changes);
     machine.close_failed(&mut changes);
-    machine.answered(210_000, &mut changes);
-    assert!(matches!(machine.status(), HostLivenessStatus::Running));
-    let (_, later) = advance_silent(&mut machine, 210_000, 600_000);
+    let (_, later) = advance_silent(&mut machine, 46_000, 400_000);
     assert!(later.iter().all(|s| !s.is_escalated()), "{later:?}");
+    assert!(matches!(
+        machine.status(),
+        HostLivenessStatus::TerminalPending {
+            escalated: false,
+            ..
+        }
+    ));
+    let mut esc = Vec::new();
+    machine.close_failed(&mut esc);
+    assert_eq!(esc.len(), 1, "{esc:?}");
+    assert!(esc[0].is_escalated());
 }

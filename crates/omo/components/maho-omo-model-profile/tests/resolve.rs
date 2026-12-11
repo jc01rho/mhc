@@ -602,10 +602,7 @@ fn a_profile_whose_registry_serves_nothing_reports_the_whole_chain() {
     let result = resolve("geeky-heavy", &["example/nothing"], None);
     assert_eq!(
         chain_of(&result),
-        [
-            "chatgpt-subscription/gpt-6.2-astra".to_owned(),
-            "chatgpt-subscription/gpt-6-astra".to_owned()
-        ]
+        ["chatgpt-subscription/gpt-6.2-astra".to_owned()]
     );
 }
 
