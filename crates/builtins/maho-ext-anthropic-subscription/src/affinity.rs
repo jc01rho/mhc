@@ -45,7 +45,7 @@ pub struct AllAccountsBlockedError {
     /// limit. A billing deadline is a re-probe time, never the pool's reset.
     pub rate_limited_until: Option<f64>,
     /// Every candidate's state, so the diagnostic names each account and its block (senpi#8286).
-    pub accounts: Vec<BlockedAccountState>,
+    pub accounts: Box<[BlockedAccountState]>,
 }
 
 /// One pool member when the pool refused: why it is out, and until when (absent: until a new login).

@@ -9,14 +9,6 @@ use maho_ai::types::{
     ProviderDiagnosticEvidence as Evidence, sanitize_provider_diagnostic,
 };
 
-fn structured(
-    category: Category,
-    code: &str,
-    resets_at: Option<i64>,
-) -> Option<ProviderDiagnostic> {
-    structured_with_pool(category, code, resets_at, None, None)
-}
-
 fn structured_with_pool(
     category: Category,
     code: &str,
@@ -101,12 +93,13 @@ pub fn pool_refusal_diagnostic(error: &anyhow::Error) -> Option<ProviderDiagnost
             None,
         );
     }
+    let resets_at = pool.rate_limited_until.map(|until| until as i64);
     structured_with_pool(
         Category::RateLimit,
         "account_pool_blocked",
-        Some(pool.rate_limited_until.unwrap() as i64),
+        resets_at,
         Some(&pool.accounts),
-        pool.rate_limited_until.map(|until| until as i64),
+        resets_at,
     )
 }
 
@@ -127,7 +120,7 @@ mod tests {
             unavailable_account: None,
             limited_model: None,
             rate_limited_until,
-            accounts: Vec::new(),
+            accounts: Box::default(),
         }
     }
 

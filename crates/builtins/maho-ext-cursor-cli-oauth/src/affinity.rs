@@ -16,7 +16,7 @@ pub struct CursorAffinityOptions<'a> {
 pub struct AllCursorAccountsBlockedError {
     pub soonest_unblock_at: Option<f64>,
     /// Every candidate's state, so the diagnostic names each account and its block (senpi#8286).
-    pub accounts: Vec<CursorBlockedAccountState>,
+    pub accounts: Box<[CursorBlockedAccountState]>,
 }
 
 /// One pool member when the pool refused: why it is out, and until when (absent: until a new login).
@@ -176,7 +176,7 @@ mod tests {
     fn blocked_error_formats_numeric_timestamp() {
         let error = AllCursorAccountsBlockedError {
             soonest_unblock_at: Some(4000.0),
-            accounts: Vec::new(),
+            accounts: Box::default(),
         };
         let mut output = String::new();
         assert!(std::fmt::write(&mut output, format_args!("{error}")).is_ok());
