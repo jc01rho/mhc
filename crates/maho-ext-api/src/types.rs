@@ -2370,7 +2370,7 @@ pub trait ExtensionUi: Send + Sync {
         handler: IdleEscapeHandler,
     ) -> Result<Option<UiUnsubscribe>, ExtensionFailure> {
         match self.actions() {
-            Some(actions) => Ok(actions.on_idle_escape(handler)),
+            Some(actions) => Ok(Some(actions.on_idle_escape(handler))),
             None => Ok(None),
         }
     }
