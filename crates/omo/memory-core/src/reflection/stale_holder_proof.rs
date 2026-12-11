@@ -38,8 +38,35 @@ pub type ReflectionLockReadText<'a> = dyn Fn(&Path) -> Result<String, String> + 
 pub struct ReflectionLockProbe<'a> {
     pub read_text: Option<&'a ReflectionLockReadText<'a>>,
     pub hostname: Option<&'a dyn Fn() -> String>,
+    /// This machine's launcher machine hash (`launcher-host.ts`); `None` seam = platform lookup.
+    pub machine_id: Option<&'a dyn Fn() -> Option<String>>,
     pub pid_liveness: Option<&'a dyn Fn(u32) -> ProcessLiveness>,
     pub process_start: Option<&'a dyn Fn(u32) -> Option<String>>,
+}
+
+impl<'a> ReflectionLockProbe<'a> {
+    fn hostname_value(&self) -> String {
+        self.hostname.map_or_else(read_hostname, |host| host())
+    }
+    fn machine_id_value(&self) -> Option<String> {
+        match self.machine_id {
+            Some(read) => read(),
+            None => super::launcher_host::current_launcher_machine_id(),
+        }
+    }
+}
+
+pub(crate) struct ProbeAdapter<'a> {
+    pub(crate) inner: &'a ReflectionLockProbe<'a>,
+}
+
+impl super::launcher_host::LauncherHostProbe for ProbeAdapter<'_> {
+    fn hostname(&self) -> String {
+        self.inner.hostname_value()
+    }
+    fn machine_id(&self) -> Option<String> {
+        self.inner.machine_id_value()
+    }
 }
 
 enum JsonRead {
@@ -185,15 +212,34 @@ pub fn classify_reflection_lock_holder(
     let Ok(launcher_pid) = u32::try_from(launcher_pid as u64) else {
         return stuck(&run_id, "its launcher identity is missing");
     };
-    let local_hostname = probe
-        .hostname
-        .map_or_else(read_hostname, |hostname| hostname());
-    if launcher_hostname != local_hostname {
-        // rule:other-host
-        return stuck(
-            &run_id,
-            format!("it is owned by host {launcher_hostname}, which cannot be checked from here"),
-        );
+    let recorded_machine = fields
+        .get("launcherMachineId")
+        .and_then(serde_json::Value::as_str);
+    let adapter = ProbeAdapter { inner: probe };
+    match super::launcher_host::launcher_host_ownership(
+        launcher_hostname,
+        recorded_machine,
+        &adapter,
+    ) {
+        super::launcher_host::LauncherHostOwnership::MachineUnknown => {
+            // rule:machine-unknown
+            return stuck(
+                &run_id,
+                format!(
+                    "it is owned by host {launcher_hostname}, whose machine cannot be identified here"
+                ),
+            );
+        }
+        super::launcher_host::LauncherHostOwnership::OtherHost => {
+            // rule:other-host
+            return stuck(
+                &run_id,
+                format!(
+                    "it is owned by host {launcher_hostname}, which cannot be checked from here"
+                ),
+            );
+        }
+        super::launcher_host::LauncherHostOwnership::Local => {}
     }
     match reflection_launcher_liveness(launcher_pid, fields.get("launcherProcessStart"), probe) {
         // rule:launcher-alive
