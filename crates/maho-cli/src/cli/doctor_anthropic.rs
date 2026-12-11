@@ -4,7 +4,7 @@
 //! counts and states only, never a token, an account name or a profile field.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -66,8 +66,7 @@ fn is_foreign_auth_block(slot: &serde_json::Map<String, Value>) -> bool {
         || slot.get("blockReason").and_then(Value::as_str) != Some("auth_error")
         || slot
             .get("signInRequired")
-            .map(|value| !value.is_null())
-            .unwrap_or(false)
+            .is_some_and(|value| !value.is_null())
     {
         return false;
     }
