@@ -7361,6 +7361,59 @@ mod handoff_tests {
             })
         );
     }
+    /// A worker host runs each session in a child that takes that session's holder lease itself, so
+    /// the host must not refuse the open from its own holder read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_host_leaves_the_held_check_to_the_worker() {
+        use crate::connection_handler::test_support::{held_session_file, plant_foreign_holder};
+        let temp = tempfile::tempdir().unwrap();
+        let path = held_session_file(temp.path())
+            .to_string_lossy()
+            .into_owned();
+        let mut holder = plant_foreign_holder(&path, "held").await;
+        let script = format!(
+            r#"while IFS= read -r line; do
+  r=$(printf '%s' "$line" | sed -n 's/.*"request":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"type":"prepare"'*) printf '{{"type":"prepared","request":%s,"sessionPath":"{path}"}}\n' "$r" ;;
+    *'"type":"commit"'*) printf '{{"type":"ready","request":%s,"snapshot":{{"state":{{"sessionId":"d"}},"sessionPath":"{path}","liveSessionPaths":["{path}"],"busy":false,"streaming":false}}}}\n' "$r" ;;
+    *'"request":'*) printf '{{"type":"result","request":%s}}\n' "$r" ;;
+  esac
+done"#
+        );
+        let spawn: crate::session_worker_client::SpawnSessionWorker =
+            std::sync::Arc::new(move || {
+                tokio::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&script)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+            });
+        let core = std::sync::Arc::try_unwrap(idle_core())
+            .ok()
+            .expect("the idle core is uniquely owned")
+            .with_worker_registry(crate::worker_session_registry::WorkerSessionRegistry::new(
+                serde_json::json!({}),
+                spawn,
+                0,
+            ));
+        let core = std::sync::Arc::new(core);
+        let mut client = peer(&core, "c");
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path})
+            .to_string();
+        core.handle(Some("c"), &open).await.unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert_ne!(
+            opened["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{opened}"
+        );
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn a_worker_reattach_to_a_sealed_session_is_refused_at_open() {
