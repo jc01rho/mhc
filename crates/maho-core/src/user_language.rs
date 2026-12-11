@@ -36,7 +36,7 @@ fn noted_language(text: &str) -> Option<String> {
     Some(captured)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ScriptName {
     Hangul,
     Kana,

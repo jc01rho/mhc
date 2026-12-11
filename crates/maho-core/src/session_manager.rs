@@ -659,7 +659,7 @@ fn build_session_context_from_path<'a>(
                 .filter_map(|entry| entry.get("id").and_then(Value::as_str))
                 .collect()
         });
-    let selected = context_entry_refs(path);
+    let selected = context_entry_refs(path.clone());
     let mut projected: Vec<(&Value, Vec<Value>)> = selected
         .iter()
         .copied()

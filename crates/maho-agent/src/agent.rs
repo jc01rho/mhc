@@ -1441,12 +1441,15 @@ impl Agent {
             state.provider_diagnostic = None;
         }
 
+        // Snapshot the listener-failure slot before awaiting: a MutexGuard held across the await
+        // would make this future non-Send and poison every caller that spawns it.
+        let listener_failure_slot = lock(&self.inner.active_run)
+            .as_ref()
+            .map(|run| Arc::clone(&run.listener_failure));
+
         crate::heap_future::heap_future(|| executor(Some(abort_controller.signal()))).await;
 
-        if let Some(failure) = lock(&self.inner.active_run)
-            .as_ref()
-            .and_then(|run| lock(&run.listener_failure).clone())
-        {
+        if let Some(failure) = listener_failure_slot.and_then(|slot| lock(&slot).clone()) {
             let config = self.create_loop_config(PromptRunOptions::default());
             crate::agent_loop::emit_run_failure(
                 &config,
