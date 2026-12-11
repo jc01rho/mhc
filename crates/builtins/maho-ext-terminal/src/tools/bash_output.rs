@@ -88,7 +88,8 @@ pub fn execute_bash_output_view<R: BashOutputRuntime>(
         )));
     }
     let delta = runtime.read_delta()?;
-    let filtered = apply_filter(&delta.text, filter);
+    let delta_empty = delta.text.is_empty();
+    let filtered = apply_filter(delta.text, filter);
     let formatted = format_terminal_tool_output(&filtered);
     let dropped_notice = if delta.dropped_chars > 0 {
         Some(format!("[{} earlier chars dropped]", delta.dropped_chars))
@@ -101,7 +102,7 @@ pub fn execute_bash_output_view<R: BashOutputRuntime>(
         .unwrap_or_default();
     let empty = match filter {
         None => "(no new output)",
-        Some(_) if delta.text.is_empty() => {
+        Some(_) if delta_empty => {
             "(no unread output to filter; output shown at background start or on an earlier read is already consumed)"
         }
         Some(_) => "(no new output lines matched the filter)",
