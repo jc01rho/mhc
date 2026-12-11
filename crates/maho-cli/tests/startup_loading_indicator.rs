@@ -166,6 +166,10 @@ fn shared_profile_is_90ms_epoch_aligned() {
     assert_eq!(shared_spinner_frame(100), "⠙");
     assert_eq!(delay_to_next_shared_frame(0), 90);
     assert_eq!(delay_to_next_shared_frame(100), 80);
+    // omo f4f14bb344: a toast starting at 20ms repaints at 90/180ms boundaries.
+    assert_eq!(delay_to_next_shared_frame(20), 70);
+    assert_eq!(shared_spinner_frame(90), "⠙");
+    assert_eq!(shared_spinner_frame(180), "⠹");
 }
 
 /// omo f892a2ae05: the animation window rides the monotonic clock, so a
