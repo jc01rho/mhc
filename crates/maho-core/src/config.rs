@@ -152,7 +152,7 @@ pub fn assert_agent_dir_allowed_in_tests_with_home(
     {
         return Ok(());
     }
-    let home = match home_override {
+    let home = match home_override.filter(|home| !home.trim().is_empty()) {
         Some(home) => PathBuf::from(home),
         None => match real_home_dir() {
             Some(home) => home,
@@ -440,6 +440,21 @@ mod tests {
                 assert_agent_dir_allowed_in_tests(&forbidden.to_string_lossy(), ".senpi", &env);
             assert!(result.is_ok());
         }
+    }
+
+    #[test]
+    fn an_empty_injected_home_falls_back_to_the_real_home() {
+        let mut env = HashMap::new();
+        env.insert("SENPI_TEST_AGENT_DIR_GUARD".to_owned(), "1".to_owned());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join("agent");
+        let result = assert_agent_dir_allowed_in_tests_with_home(
+            &agent.to_string_lossy(),
+            ".senpi",
+            &env,
+            Some("   "),
+        );
+        assert!(result.is_ok());
     }
 
     #[test]

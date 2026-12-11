@@ -318,9 +318,11 @@ mod tests {
     fn a_failed_stop_is_retained_and_retried_without_double_stopping() {
         let jobs = RunBackgroundJobs::default();
         let gate = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(tokio::sync::Notify::new());
         let attempts = Arc::new(Mutex::new(0u32));
         let make = |id: &str, fail_first: bool| {
             let gate = Arc::clone(&gate);
+            let entered = Arc::clone(&entered);
             let attempts = Arc::clone(&attempts);
             let job_id = id.to_owned();
             RunBackgroundJob {
@@ -329,6 +331,7 @@ mod tests {
                 description: Some(format!("{id} description")),
                 stop: Arc::new(move |turn_id: String| {
                     let gate = Arc::clone(&gate);
+                    let entered = Arc::clone(&entered);
                     let attempts = Arc::clone(&attempts);
                     let job_id = job_id.clone();
                     boxed(async move {
@@ -340,6 +343,7 @@ mod tests {
                         if fail_first && first_try {
                             let (tx, rx) = tokio::sync::oneshot::channel();
                             gate.lock().unwrap().push(tx);
+                            entered.notify_one();
                             let _ = turn_id;
                             let _ = job_id;
                             rx.await
@@ -358,10 +362,10 @@ mod tests {
             .build()
             .expect("runtime");
         let leader = jobs.clone();
+        let entered_signal = Arc::clone(&entered);
         runtime.block_on(async move {
             let pending = tokio::spawn(async move { leader.stop("7").await });
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
+            entered_signal.notified().await;
             let concurrent = jobs.stop("7").await;
             assert_eq!(concurrent, RunBackgroundStopOutcome::default());
             let sender = gate.lock().unwrap().pop().expect("pending stop");

@@ -161,10 +161,14 @@ pub fn build_wake_message(
     } else {
         (full_wake_text.as_str(), "")
     };
-    let available = max_chars
-        .saturating_sub(fixed)
-        .saturating_sub(utf16_len(marker))
-        .saturating_sub(utf16_len(suffix));
+    let overhead = fixed + utf16_len(marker) + utf16_len(suffix);
+    if overhead > max_chars {
+        return BuiltWakeMessage {
+            content: format!("{SYSTEM_REMINDER_OPEN}{pause}{SYSTEM_REMINDER_CLOSE}"),
+            full_wake_text: Some(full_wake_text),
+        };
+    }
+    let available = max_chars - overhead;
     let prefix = take_units(body, available);
     BuiltWakeMessage {
         content: format!(
@@ -240,6 +244,25 @@ mod tests {
         );
         assert!(built.content.ends_with("paced</system-reminder>"));
         assert!(built.content.contains("[3 more]"));
+    }
+
+    #[test]
+    fn a_budget_below_the_fixed_parts_never_overflows_and_keeps_the_full_text() {
+        let events = vec![line("b1", "one", &"x".repeat(500))];
+        let built = build_wake_message(&events, &["[3 more]".to_owned()], "paced", 20);
+        assert!(
+            built
+                .full_wake_text
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[3 more]")
+        );
+        assert!(
+            utf16_len(&built.content)
+                <= utf16_len(SYSTEM_REMINDER_OPEN)
+                    + utf16_len(SYSTEM_REMINDER_CLOSE)
+                    + utf16_len("\npaced")
+        );
         assert!(
             built
                 .full_wake_text
