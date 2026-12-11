@@ -1,0 +1,68 @@
+source	sha	date	verdict	crate	subject	reason
+senpi	19a1454c1c	2026-10-22	port	maho-codemode	fix(senpi-codemode): run Git Bash for a bare bash in eval kernels on Windows	Windows에서 eval 커널의 bare bash를 Git Bash로 실행하도록 동작이 바뀌어 codemode 이식이 필요하다.
+senpi	aa26c0c57d	2026-10-22	port	maho-codemode	fix(senpi-codemode): use the bash tool's shellPath and only prepend a Git bin dir	bash 도구의 shellPath를 사용하고 Git bin 디렉터리만 앞에 붙이도록 Windows 셸 해석 동작이 수정되었다.
+senpi	8536e720fa	2026-10-23	port	maho-interactive	fix(goal): preserve Escape priority for parked waits (#4050)	parked wait의 Escape 우선순위와 모드/타입 동작을 바꾸는 수정이라 상호작용 계층 이식이 필요하다.
+senpi	a41a9d5bba	2026-10-26	port	maho-tui	fix(clipboard): deliver OSC 52 through tty and tmux	OSC 52 클립보드를 tty와 tmux로 전달하는 동작 수정이라 maho-tui(및 clipboard 유틸) 이식이 필요하다.
+senpi	66d87dab02	2026-11-02	port	maho-pty	fix(pty): give terminal children exactly the caller's environment, never the OS environ	pty 자식 프로세스에 OS environ 대신 호출자 환경만 넘기도록 하는 실행 동작 변경으로 Rust 포트에 반영이 필요하다.
+senpi	7643d02641	2026-11-02	port	maho-pty	fix(pty): keep portable-pty's registry environment, drop only deleted inherited variables	portable-pty의 레지스트리 환경을 유지하고 삭제된 상속 변수만 제거하도록 환경 처리 동작을 수정해 Rust 포트 반영이 필요하다.
+senpi	29a5dc1d29	2026-11-07	port	maho-cli	fix(cli): preserve prompt after boolean extension flags and fail empty print runs (#3521)	parseArgs의 불리언 확장 플래그 처리와 main의 빈 프롬프트 실패 동작이 바뀌어 maho-cli 이식이 필요하다.
+senpi	6e42ecfcda	2026-11-22	port	maho-interactive	fix(rpc): advertise MCP presenter frames only when the terminal endpoint serves them	terminal endpoint가 MCP presenter 프레임을 실제로 제공할 때만 광고하도록 session-control-commands 동작이 바뀌어 maho-interactive에 이식이 필요하다.
+senpi	56932303d0	2026-11-22	port	maho-codemode	fix(codemode): report Python environment errors to their run	codemode Python 커널의 환경 오류를 해당 run에 보고하도록 prelude 동작을 수정했으므로 maho-codemode에 반영이 필요하다.
+senpi	4275fbd0ef	2026-11-22	port	maho-codemode	fix(codemode): honor host EcoQoS opt-out in child workers	codemode 자식 워커의 EcoQoS(전원 스로틀) 옵트아웃을 호스트 설정에 맞추는 동작 수정이므로 maho-codemode 워커 스폰 경로에 이식이 필요하다.
+senpi	46c2369e16	2026-11-22	port	maho-interactive	fix(tui): show the zero lower bound for unpriced turns	TUI 푸터와 세션 정보 포맷에서 미가격 턴의 0 하한을 표시하는 동작 변경이다.
+senpi	aca5098b9d	2026-11-22	check	maho-interactive	fix(tui): record deliberate method-class exclusions for TUI-only commands (fixes #6160)	TUI 전용 명령의 method-class 제외 목록과 커버리지 테스트를 추가한 수정으로, 포크에 동등한 제외/분류 처리가 있는지 코드 확인이 필요하다.
+senpi	9b1eecee7c	2026-11-22	check	maho-codemode	fix(codemode): keep Bun cells on the owned worker_threads exports	codemode JS 커널의 Bun worker_threads exports 처리 수정으로, 포크의 maho-codemode에 해당 JS 커널 런타임이 존재하는지 확인이 필요하다.
+senpi	edcfb19e26	2026-11-22	port	maho-tui	fix(tui): drop terminal string sequence tails split by the stdin flush timer	stdin flush 타이머로 분리된 터미널 문자열 시퀀스 꼬리를 버리는 StdinBuffer 동작 수정이라 maho-tui로 이식이 필요하다.
+senpi	69fbe46b14	2026-11-22	port	maho-interactive	fix(interactive): keep queued input delivering after an extension abort	extension abort 후에도 대기열 입력 전달이 유지되도록 interactive 모드 동작을 수정하는 버그픽스다.
+senpi	1bb9680d9f	2026-11-22	port	maho-tui	fix(tui): a held repaint keeps rows that moved up across the viewport top (fixes #3669)	held repaint가 뷰포트 상단으로 이동한 행을 유지하도록 TUI 리페인트 로직이 수정되어 maho-tui 이식 대상이다.
+senpi	0871dc15ac	2026-11-22	port	maho-tui	fix(tui): skip the ESC[3J scrollback clear in the catch-up replay on Windows (#3926)	Windows에서 catch-up replay의 ESC[3J 스크롤백 클리어를 건너뛰도록 TUI 동작이 바뀌어 maho-tui 이식 대상이다.
+senpi	15814e13a1	2026-11-22	check	maho-cli	fix(coding-agent): finish the failed opt-out's debug-log entry before a fast exit; run the Bun entry fixtures under vitest (review of #7331)	Windows 파워 스로틀링 opt-out 종료 시 디버그 로그 마감 동작 수정으로, 포크 CLI에 해당 흐름이 있는지 코드 확인이 필요하다.
+senpi	b32a056dd8	2026-11-22	check	maho-codemode	fix(codemode): eval reads the bash tool's session settings and runs its exact bash on Windows (review of #3989)	codemode eval이 bash 세션 설정을 읽고 Windows에서 정확한 bash를 쓰도록 하는 동작 수정이나, 포크 커널 구현에 반영됐는지 확인이 필요하다.
+senpi	c44a8ab66b	2026-11-22	port	maho-interactive	fix(tui): flush settings before interactive exit	인터랙티브 종료 전 설정 flush로 상태 잠금 경합 시 모델별 thinking 레벨 보존 동작이 바뀐다.
+senpi	ffefe42a5c	2026-11-24	port	maho-interactive	fix(interactive): keep the fallback TUI socket in the owned temp root on long TMPDIR (#3758)	interactive 폴백 TUI 소켓 경로 해석(resolveTuiSocket)을 소유 temp 루트 아래로 고치는 동작 수정이다.
+senpi	5ac1f086c8	2026-12-05	port	maho-codemode	fix(senpi-codemode): resolve the kernel bash without where or off-Windows settings reads (fixes #3990)	Windows에서 커널 bash 경로 해석 로직(kernel-path-env/runtime-factory/prelude)을 바꾼 동작 수정이다.
+senpi	3febf19c2d	2026-12-05	port	maho-interactive	fix(interactive): refuse input into a sealed session on the control endpoint	sealed 세션에 대한 control endpoint 입력을 session_moved_away 거부로 응답하도록 admission 로직을 바꾼 동작 수정이다.
+senpi	a768146403	2026-12-05	port	maho-codemode	fix(codemode): pass an explicit env from scope().spawn (senpi#5519)	scope().spawn이 자식에게 넘기는 env를 명시적으로 지정하도록 동작이 바뀌어 maho-codemode 이식이 필요하다.
+senpi	ac03311711	2026-12-05	port	maho-interactive	fix(interactive): answer a control command whose handler throws	핸들러가 예외를 던진 제어 명령에 internal_error 응답을 돌려주도록 바뀌어 maho-interactive 이식이 필요하다.
+senpi	0b66b673e9	2026-12-05	check	maho-tui	fix(job-widgets): bound key redaction after a gap, read torn lines from their break, drop restated meter totals anywhere	job-widgets의 키 마스킹·라인 리더·미터 표시 동작 수정이므로 포크에 해당 위젯 코드가 존재하는지와 버그 재현 여부를 먼저 확인해야 한다.
+senpi	ef21d9c228	2026-12-05	port	maho-interactive	fix(coding-agent): fetch model catalogs over the network on an explicit /model refresh and name each provider's error	/model 갱신 시 네트워크로 카탈로그를 가져오고 프로바이더별 에러를 표기하는 동작 변경으로 interactive 모델 선택 로직 이식이 필요하다.
+senpi	7f1682a923	2026-12-05	port	maho-cli	fix(coding-agent): --continue opens the session it admitted; a held deferral always restores its claim (fixes #6183)	--continue가 admit한 세션 파일을 열고 deferral이 claim을 복원하도록 하는 CLI/세션 동작 수정이다.
+senpi	75c8eb0565	2026-12-05	port	maho-codemode	fix(codemode): charge an unquoted heredoc body once against the group-signal scan budget	codemode 의 group-signal-notice 스캔 예산 계산이 바뀌는 동작 수정이므로 maho-codemode 확인·이식이 필요하다.
+senpi	f7dc3ec098	2026-12-05	port	maho-interactive	fix(coding-agent): terminal prompt outlives a disposed presenter control; six-store labelled worker canary (fixes #5990)	disposed presenter control 이후에도 터미널 프롬프트가 살아남는 문제를 고치는 대화형 터미널 시크릿 처리 수정이다.
+senpi	0d7528f955	2026-12-05	port	maho-codemode	fix(senpi-codemode): name and promote only absolute, local kernel bash paths (security read of #3989)	kernel PATH 엔트리를 절대·로컬 경로로만 승격하고 SENPI_KERNEL_BASH 설정 방식을 바꾸는 보안 동작 수정이라 maho-codemode에 이식이 필요하다.
+senpi	427587aa80	2026-12-05	port	maho-interactive	fix(interactive): route the extension abort through abort({ keepQueued: true }) (#5239)	interactive-mode에서 extension abort를 keepQueued로 라우팅하는 동작 수정이라 maho-interactive 이식 대상이다.
+senpi	c5a5aafc9d	2026-12-06	check	senpi-pty	Revert "Merge pull request #5521 from code-yeongyu/fix/engine-trust-closure-child-env"	자식 환경 신뢰 클로저 처리를 되돌리는 pty Rust 코드 변경이라 포크에 원 변경이 들어갔는지 확인해야 한다.
+senpi	7e5b4a90c6	2026-12-07	port	maho-interactive	fix(coding-agent): attach image on Windows Terminal WSL empty bracketed paste	Windows Terminal WSL의 빈 bracketed paste 처리로 이미지 첨부가 되게 하는 동작 수정이며 tui의 terminal 감지 로직도 함께 바뀐다.
+senpi	41a515e000	2026-12-08	port	maho-interactive	fix(tui): queued input stays shown as queued after a session repaint; pin Esc per context (#6425)	interactive 모드에서 세션 리페인트 후 큐 입력 표시와 컨텍스트별 Esc 바인딩 동작을 수정한다.
+senpi	43ba499ae7	2026-12-08	port	maho-codemode	fix(codemode): close the Python permission core's check-then-run classes (#6592)	코드모드 Python 권한 코어의 check-then-run 경합 클래스를 닫는 보안 동작 수정이다.
+senpi	d0c4f66cad	2026-12-08	port	maho-cli	fix(cli): keep a settings warning non-fatal when the debug log cannot be written (#4990)	디버그 로그를 쓸 수 없을 때 설정 경고를 비치명적으로 처리하도록 CLI 진단 렌더링 동작을 수정했다.
+senpi	4d51cdf274	2026-12-08	port	maho-codemode	fix(codemode): check every spawn reached from cell code inside an authorized spawn, pin PATH lookups (#6592)	codemode 파이썬 커널의 spawn 권한 검사와 PATH 조회 고정이라는 샌드박스 동작 변경이므로 maho-codemode 이식 대상이다.
+senpi	c8c9f55690	2026-12-08	port	maho-interactive	fix(interactive): mark credential notices seen after paint, show a failed record (#3499)	자격증명 알림을 페인트 이후 seen 처리하고 실패 기록을 표시하는 인터랙티브 모드 동작 수정이다.
+senpi	611d5a79ac	2026-12-08	port	maho-codemode	fix(codemode): check the whole Python module registry, not only install-time names (#4507)	Python 모듈 레지스트리 권한 검사 로직이 바뀐 codemode 동작 수정이다.
+senpi	49994a47d4	2026-12-08	port	maho-codemode	fix(codemode): pin the registry ledger's own loader and refuse changed import sources (#4507)	codemode 파이썬 커널 registry ledger의 로더 고정 및 import 소스 검증 동작이 바뀌어 maho-codemode 이식 대상이다.
+senpi	418ed1ebe4	2026-12-08	port	maho-interactive	feat(attach): say which device answered a dialog settled elsewhere (#5638)	attach 대화상자에서 응답한 기기를 표시하는 대화형 동작 변경이라 maho-interactive에 이식이 필요하다.
+senpi	f963c53dd8	2026-12-08	port	maho-codemode	fix(codemode): load importlib.resources._adapters before the registry ledger on Python 3.13+ (#4507)	codemode Python 커널의 importlib.resources 로드 순서 보안 수정이라 maho-codemode 이식 대상이다.
+senpi	5084b606f6	2026-12-08	port	maho-codemode	fix(codemode): pass C builtins through the py permission layer's capture (Windows ntpath.isfile)	py 권한 계층이 C builtin을 통과시키도록 interpose 로직이 수정되어 codemode 커널 동작 이식이 필요하다.
+senpi	10317b6b64	2026-12-08	port	maho-tui	fix(tui): close an empty-prefix listing nobody asked for and let Enter submit past the token (#5249)	editor 컴포넌트에서 빈 prefix 리스팅을 닫고 Enter 제출을 처리하는 동작 수정이다.
+senpi	6bb1d579da	2026-12-08	port	maho-tui	fix(tui): a held repaint moves rows up only onto changed rows; bound the shift scan (#3669)	held repaint의 행 이동과 스캔 범위를 수정하는 TUI 렌더링 동작 변경이라 maho-tui에 이식이 필요하다.
+senpi	83ccf6d234	2026-12-08	port	maho-tui	fix(tui): bound a released string head and its tail so later typing is never swallowed (#4352)	해제된 문자열 head와 tail을 제한해 이후 입력 유실을 막는 stdin 처리 동작 변경이라 maho-tui에 이식이 필요하다.
+senpi	bfd5850f11	2026-12-08	port	maho-interactive	fix(interactive): keep a holder's sealed answer when the presenter control is disposed after it settled (#5990)	settle 이후 dispose 경쟁에서 봉인 응답이 유실되지 않도록 하는 interactive 경쟁 조건 동작 수정이다.
+senpi	5b07fcd237	2026-12-08	port	maho-interactive	fix(interactive): indent every line of a refresh status and name the picker to reopen (#839)	리프레시 상태 들여쓰기와 재오픈 안내 문구를 바꾸는 interactive UI 동작 수정이다.
+senpi	de6acf0b0d	2026-12-08	port	maho-cli	fix(headless): a returned hand serves device files before any batch; a failed link at reopen relinks later (#6026)	헤드리스 hand가 배치 이전에도 디바이스 파일을 현재 링크로 읽고 재개방 실패 시 재링크하도록 고치는 동작 수정이다.
+senpi	438c1ac6f2	2026-12-08	port	maho-interactive	fix(tui): make the method-class exclusion record match the delegated presenter gate (senpi#6160)	interactive 세션 제어 메서드 제외 기록을 위임 presenter 게이트와 일치시키는 동작 수정이라 maho-interactive 이식 대상이다.
+senpi	1b1a9abccd	2026-12-08	port	maho-tui	fix(tui): normalise C1 controls with the buffered paste-opener context so a split opener keeps the paste body verbatim (#4352)	stdin 버퍼에서 C1 제어문자와 분할 paste-opener 정규화 동작을 고치는 수정이라 maho-tui 이식 대상이다.
+senpi	be4e24af17	2026-12-08	check	maho-interactive	Revert "Merge pull request #8161 from code-yeongyu/fix/5990-sealed-canary-followups"	#8161 변경을 되돌리는 revert라 포크에 원본 시크릿 입력 로직이 이미 이식돼 있는지 확인이 필요하다.
+senpi	57d289c2f3	2026-12-08	port	maho-interactive	fix(coding-agent): reland #8161 D11 S5-5 follow-ups with the TUI secret-input stub fixed	terminal-sealed-secrets.ts에서 TUI 시크릿 입력 스텁을 고쳐 #8161 후속을 reland하는 런타임 동작 변경이라 maho-interactive 이식이 필요하다.
+senpi	253477a7c4	2026-12-09	port	maho-cli	fix(coding-agent): ensure the agent dir 0700 before --help's resource loading (#6560)	--help 리소스 로딩 전에 에이전트 디렉터리 0700 보장을 수행하도록 CLI 시작 순서를 바꾸는 동작 변경이다.
+senpi	98247f3772	2026-12-09	port	maho-codemode	fix(codemode): record the trusted region's bindings after the kill guard installs (#8460)	Python 권한 코어가 kill guard 설치 후 바인딩을 기록하도록 하는 보안 동작 수정이라 코데모드 커널에 이식이 필요하다.
+senpi	edca995d07	2026-12-09	port	maho-interactive	fix(interactive): judge the fallback TUI socket root without following symlinks	TUI 소켓 루트를 심볼릭 링크 미추적·O_NOFOLLOW로 검증하는 보안 동작 수정이라 대화형 크레이트에 이식이 필요하다.
+senpi	685690a20b	2026-11-05	unmeasured	-	fix(agent): a loop-hook call can carry a durable key, so a fresh loop reaches the answer instead of re-running hooks (#5867)	판정 호출 실패(재시도 3회)
+senpi	82c5091fd8	2026-11-05	unmeasured	-	test(agent): after a move the new owner re-dispatching a turn call reaches the hand record (#5867)	판정 호출 실패(재시도 3회)
+senpi	5d1b45a2b9	2026-11-05	unmeasured	-	fix(agent): a closed loop-hook link rejects with LoopHookClosedError, and a fresh loop joins a started hook call (#5867)	판정 호출 실패(재시도 3회)
+senpi	f638ae2f29	2026-11-05	unmeasured	-	docs(changes): fragment for #6032	판정 호출 실패(재시도 3회)
+senpi	144404dd84	2026-11-05	unmeasured	-	fix(agent): the loop-hook lane is fenced by the tool scope floor; known call ids are answered before the fence (#5916)	판정 호출 실패(재시도 3회)
+senpi	6849e22b30	2026-11-05	unmeasured	-	fix(agent): a stale owner cannot reuse a known loop-hook call id to get its answer (#5916)	판정 호출 실패(재시도 3회)
+senpi	cb5451e55e	2026-11-05	unmeasured	-	fix(agent): the hook lane answers hook.refused and hook.restarted, the loop host re-issues a stale refusal once per epoch, and replay is keyed on the sender (#5916)	판정 호출 실패(재시도 3회)
+senpi	43b1508e94	2026-11-05	unmeasured	-	docs(changes): fragment for #6033	판정 호출 실패(재시도 3회)
+senpi	3f698a011f	2026-11-05	unmeasured	-	fix(agent): read the owner record outside the admission line and open a first floor at the recorded epoch (#5860)	판정 호출 실패(재시도 3회)
+senpi	35b8fc51f4	2026-11-05	unmeasured	-	fix(agent): a raise that joined a stale in-flight record read reads once more (#5860)	판정 호출 실패(재시도 3회)
