@@ -65,6 +65,9 @@ pub struct McpClient {
     modern: Arc<std::sync::OnceLock<ModernRoute>>,
     probe: Arc<Mutex<ProbeSlot>>,
     local_initialize: Mutex<Option<Value>>,
+    /// The `initialize` outcome a silently probed child gave while dispatch watched for it (`initialize_within`);
+    /// `initialize_protocol` takes it instead of asking again.
+    early_initialize: Mutex<Option<Result<Value, McpError>>>,
     this: std::sync::Weak<Self>,
 }
 /// The negotiated modern route: every later request carries per-request `_meta` at `version`.
@@ -658,6 +661,7 @@ impl McpClient {
                 modern,
                 probe,
                 local_initialize: Mutex::new(None),
+                early_initialize: Mutex::new(None),
                 this: this.clone(),
             }
         }))
@@ -741,6 +745,7 @@ impl McpClient {
             modern: Arc::default(),
             probe: Arc::default(),
             local_initialize: Mutex::new(None),
+            early_initialize: Mutex::new(None),
             this: this.clone(),
         })
     }
@@ -1689,6 +1694,40 @@ impl McpClient {
         }
         self.initialize_protocol(timeout).await
     }
+    fn legacy_initialize_params(&self) -> Value {
+        let capabilities = crate::elicitation::mcp_client_capabilities(
+            self.protocol.legacy_form_eligible().unwrap_or(true),
+        );
+        json!({"protocolVersion":crate::modern::era::LATEST_PROTOCOL_VERSION,"capabilities":capabilities,"clientInfo":mcp_client_info()})
+    }
+    /// Upstream stdio-probe `unanswered` watch (D-35): asks a silently probed child to `initialize` and waits at
+    /// most `wait`. `false` when it stayed silent and no late discovery arrived: the caller restarts it once,
+    /// unprobed. Any answer (or a late discovery) is kept for `initialize`.
+    pub async fn initialize_within(&self, wait: Duration) -> bool {
+        let sent = self
+            .request_inner(
+                "initialize",
+                self.legacy_initialize_params(),
+                wait,
+                None,
+                None,
+            )
+            .await;
+        let late = self
+            .probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .late
+            .is_some();
+        if matches!(&sent, Err(error) if error.kind == McpErrorKind::Timeout) && !late {
+            return false;
+        }
+        *self
+            .early_initialize
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sent);
+        true
+    }
     async fn initialize_protocol(self: &Arc<Self>, timeout: Duration) -> Result<(), McpError> {
         let local = self
             .local_initialize
@@ -1698,27 +1737,78 @@ impl McpClient {
         let response = match local {
             Some(local) => local,
             None => {
-                let capabilities = crate::elicitation::mcp_client_capabilities(
-                    self.protocol.legacy_form_eligible().unwrap_or(true),
-                );
-                match self.request_inner("initialize",json!({"protocolVersion":crate::modern::era::LATEST_PROTOCOL_VERSION,"capabilities":capabilities,"clientInfo":mcp_client_info()}),timeout,None,None).await {
-                    Ok(response)=>{
+                let early = self
+                    .early_initialize
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let sent = match early {
+                    Some(sent) => sent,
+                    None => {
+                        self.request_inner(
+                            "initialize",
+                            self.legacy_initialize_params(),
+                            timeout,
+                            None,
+                            None,
+                        )
+                        .await
+                    }
+                };
+                match sent {
+                    Ok(response) => {
                         // stdio-probe.ts `onLegacy`: a silent child that answered initialize is legacy.
-                        let silent=std::mem::take(&mut self.probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).silent);
-                        if silent {self.protocol.legacy.store(true,Ordering::Release);self.protocol.resolve_stdio_diagnostics(false);}
+                        let silent = std::mem::take(
+                            &mut self
+                                .probe
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .silent,
+                        );
+                        if silent {
+                            self.protocol.legacy.store(true, Ordering::Release);
+                            self.protocol.resolve_stdio_diagnostics(false);
+                        }
                         response
                     }
-                    Err(error)=>{
+                    Err(error) => {
                         // A complete discovery that arrived after the probe window upgrades a stream whose server
                         // rejects initialize: a legacy server cannot produce a complete discovery.
-                        let (was_silent,late)={let mut slot=self.probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner);let silent=std::mem::take(&mut slot.silent);(silent,if silent{slot.late.take()}else{None})};
-                        let Some(late)=late.filter(|late|late.get("supportedVersions").and_then(Value::as_array).is_some_and(|versions|versions.iter().any(|version|version.as_str()==Some(crate::modern::wire::MODERN_PROTOCOL_VERSION)))) else{
-                            if was_silent {self.protocol.legacy.store(true,Ordering::Release);self.protocol.resolve_stdio_diagnostics(false);}
+                        let (was_silent, late) = {
+                            let mut slot = self
+                                .probe
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let silent = std::mem::take(&mut slot.silent);
+                            (silent, if silent { slot.late.take() } else { None })
+                        };
+                        let Some(late) = late.filter(|late| {
+                            late.get("supportedVersions")
+                                .and_then(Value::as_array)
+                                .is_some_and(|versions| {
+                                    versions.iter().any(|version| {
+                                        version.as_str()
+                                            == Some(crate::modern::wire::MODERN_PROTOCOL_VERSION)
+                                    })
+                                })
+                        }) else {
+                            if was_silent {
+                                self.protocol.legacy.store(true, Ordering::Release);
+                                self.protocol.resolve_stdio_diagnostics(false);
+                            }
                             return Err(error);
                         };
-                        self.speak_modern(&late,crate::modern::wire::MODERN_PROTOCOL_VERSION,None)?;
+                        self.speak_modern(
+                            &late,
+                            crate::modern::wire::MODERN_PROTOCOL_VERSION,
+                            None,
+                        )?;
                         self.protocol.resolve_stdio_diagnostics(true);
-                        self.local_initialize.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or(Value::Null)
+                        self.local_initialize
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                            .unwrap_or(Value::Null)
                     }
                 }
             }
