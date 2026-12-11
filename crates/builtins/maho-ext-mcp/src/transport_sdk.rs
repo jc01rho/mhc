@@ -84,11 +84,13 @@ struct ProbeSlot {
     late: Option<crate::modern::era::DiscoveryResult>,
     silent: bool,
 }
-pub const MCP_CLIENT_NAME: &str = "senpi-mcp-client";
+/// The running application as servers see it: `initialize` and every modern request carry it (upstream
+/// `mcpClientInfo`, D-37).
 pub fn mcp_client_info() -> crate::modern::wire::ModernClientInfo {
     crate::modern::wire::ModernClientInfo {
-        name: MCP_CLIENT_NAME.into(),
-        version: "0.0.0".into(),
+        name: maho_core::config::app_name(),
+        title: Some(maho_core::config::app_title()),
+        version: maho_core::engine_build_identity::ENGINE_VERSION.into(),
     }
 }
 /// Upstream dispatch `probeOptions`: empty client capabilities, only the modern version.
@@ -1699,7 +1701,7 @@ impl McpClient {
                 let capabilities = crate::elicitation::mcp_client_capabilities(
                     self.protocol.legacy_form_eligible().unwrap_or(true),
                 );
-                match self.request_inner("initialize",json!({"protocolVersion":crate::modern::era::LATEST_PROTOCOL_VERSION,"capabilities":capabilities,"clientInfo":{"name":MCP_CLIENT_NAME,"version":"0.0.0"}}),timeout,None,None).await {
+                match self.request_inner("initialize",json!({"protocolVersion":crate::modern::era::LATEST_PROTOCOL_VERSION,"capabilities":capabilities,"clientInfo":mcp_client_info()}),timeout,None,None).await {
                     Ok(response)=>{
                         // stdio-probe.ts `onLegacy`: a silent child that answered initialize is legacy.
                         let silent=std::mem::take(&mut self.probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).silent);

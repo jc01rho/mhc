@@ -724,3 +724,53 @@ async fn leaves_legacy_http_catalogs_and_parameter_header_behavior_unchanged() {
     assert_eq!(header(&fixture.last(), "mcp-param-text"), None);
     fixture.close().await;
 }
+
+// client-identity.test.ts (D-37): initialize and every modern request carry the application's name, title and
+// version, never `senpi-mcp-client` `0.0.0`.
+fn assert_application_identity(client_info: &Value) {
+    assert_eq!(
+        client_info["version"],
+        maho_core::engine_build_identity::ENGINE_VERSION
+    );
+    assert_eq!(client_info["name"], maho_core::config::app_name());
+    assert_eq!(client_info["title"], maho_core::config::app_title());
+    assert_ne!(client_info["name"], "senpi-mcp-client");
+}
+
+#[tokio::test]
+async fn legacy_initialize_and_modern_requests_report_the_application_identity() {
+    let legacy = open_header_fixture(
+        vec![json!({"name": "echo", "inputSchema": {"type": "object"}})],
+        Options {
+            legacy: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let initialize = legacy
+        .requests()
+        .into_iter()
+        .find(|wire| wire.message["method"] == "initialize")
+        .expect("initialize on the wire");
+    assert_application_identity(&initialize.message["params"]["clientInfo"]);
+    legacy.close().await;
+
+    let modern = open_header_fixture(
+        vec![json!({"name": "echo", "inputSchema": {"type": "object"}})],
+        Options::default(),
+    )
+    .await;
+    modern.list_tools().await;
+    modern.call_tool("echo", None).await.expect("callTool");
+    for method in ["server/discover", "tools/call"] {
+        let wire = modern
+            .requests()
+            .into_iter()
+            .find(|wire| wire.message["method"] == method)
+            .expect("request on the wire");
+        assert_application_identity(
+            &wire.message["params"]["_meta"]["io.modelcontextprotocol/clientInfo"],
+        );
+    }
+    modern.close().await;
+}
