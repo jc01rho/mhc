@@ -46,7 +46,15 @@ pub struct UnresponsiveClose {
     disconnected: AtomicBool,
     reopened: AtomicBool,
     reconnecting: Mutex<()>,
+    closing: Mutex<Option<Arc<CloseAttempt>>>,
     stop_requested: AtomicBool,
+}
+
+/// One outstanding close attempt (#11347): concurrent callers join it instead of piling new
+/// close probes onto a stalled host; `done` carries the attempt's result to every joiner.
+struct CloseAttempt {
+    done: Mutex<Option<Result<(), HostError>>>,
+    changed: std::sync::Condvar,
 }
 
 pub fn create_unresponsive_close(input: UnresponsiveCloseInput) -> UnresponsiveClose {
@@ -55,6 +63,7 @@ pub fn create_unresponsive_close(input: UnresponsiveCloseInput) -> UnresponsiveC
         disconnected: AtomicBool::new(false),
         reopened: AtomicBool::new(false),
         reconnecting: Mutex::new(()),
+        closing: Mutex::new(None),
         stop_requested: AtomicBool::new(false),
     }
 }
@@ -118,8 +127,58 @@ impl UnresponsiveClose {
         port.get_state().map(UnresponsiveProbe::State)
     }
 
-    /// The terminal-pending close: a bounded abort, then the confirmed close.
+    /// The terminal-pending close: a bounded abort, then the confirmed close. One attempt at a
+    /// time per handle (#11347): a caller that arrives while an attempt is in flight joins it
+    /// and shares its result; a settled failure clears the slot for the next tick.
     pub fn close(&self) -> Result<(), HostError> {
+        let attempt = {
+            let mut slot = self.closing.lock().unwrap_or_else(PoisonError::into_inner);
+            match slot.as_ref() {
+                Some(existing) => Arc::clone(existing),
+                None => {
+                    let created = Arc::new(CloseAttempt {
+                        done: Mutex::new(None),
+                        changed: std::sync::Condvar::new(),
+                    });
+                    *slot = Some(Arc::clone(&created));
+                    drop(slot);
+                    let worker = Arc::clone(&created);
+                    let this = self;
+                    std::thread::spawn(move || {
+                        let result = this.run_close();
+                        {
+                            let mut done =
+                                worker.done.lock().unwrap_or_else(PoisonError::into_inner);
+                            *done = Some(result);
+                        }
+                        worker.changed.notify_all();
+                    });
+                    created
+                }
+            }
+        };
+        let mut done = attempt.done.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(result) = done.as_ref() {
+                let result = result.clone();
+                drop(done);
+                let mut slot = self.closing.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &attempt))
+                {
+                    *slot = None;
+                }
+                return result;
+            }
+            done = attempt
+                .changed
+                .wait(done)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn run_close(&self) -> Result<(), HostError> {
         self.connect()?;
         if self.stopped() {
             return Ok(());

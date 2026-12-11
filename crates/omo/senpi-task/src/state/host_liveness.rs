@@ -10,12 +10,34 @@ pub enum HostLivenessStatus {
     #[serde(rename = "unresponsive")]
     Unresponsive { since: i64 },
     #[serde(rename = "terminal-pending")]
-    TerminalPending { since: i64 },
+    TerminalPending {
+        since: i64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        escalated: bool,
+    },
 }
 
 impl HostLivenessStatus {
     pub fn is_running(self) -> bool {
         matches!(self, Self::Running)
+    }
+
+    pub fn is_escalated(self) -> bool {
+        matches!(
+            self,
+            Self::TerminalPending {
+                escalated: true,
+                ..
+            }
+        )
+    }
+
+    pub fn state_key(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Unresponsive { .. } => "unresponsive",
+            Self::TerminalPending { .. } => "terminal-pending",
+        }
     }
 }
 
@@ -34,10 +56,19 @@ pub fn host_liveness_text(status: HostLivenessStatus) -> String {
             "unresponsive since {}, retrying; the session may still be running",
             iso(since)
         ),
-        HostLivenessStatus::TerminalPending { since } => format!(
-            "unresponsive since {}, close pending; retrying until the host confirms the session ended",
-            iso(since)
-        ),
+        HostLivenessStatus::TerminalPending { since, escalated } => {
+            if escalated {
+                format!(
+                    "unresponsive since {}, close pending; the host repeatedly failed to confirm the close (it may lack close or listing support), so this session can only be ended by restarting the host",
+                    iso(since)
+                )
+            } else {
+                format!(
+                    "unresponsive since {}, close pending; retrying until the host confirms the session ended",
+                    iso(since)
+                )
+            }
+        }
     }
 }
 
@@ -52,12 +83,35 @@ mod tests {
             "unresponsive since 1970-01-01T00:00:00.000Z, retrying; the session may still be running"
         );
         assert!(
-            host_liveness_text(HostLivenessStatus::TerminalPending { since: 0 })
-                .contains("close pending")
+            host_liveness_text(HostLivenessStatus::TerminalPending {
+                since: 0,
+                escalated: false
+            })
+            .contains("close pending")
         );
         assert_eq!(
-            serde_json::to_value(HostLivenessStatus::TerminalPending { since: 5 }).expect("json"),
+            serde_json::to_value(HostLivenessStatus::TerminalPending {
+                since: 5,
+                escalated: false
+            })
+            .expect("json"),
             serde_json::json!({"state": "terminal-pending", "since": 5})
+        );
+        let escalated = HostLivenessStatus::TerminalPending {
+            since: 5,
+            escalated: true,
+        };
+        assert!(host_liveness_text(escalated).contains("repeatedly failed to confirm"));
+        assert_ne!(
+            host_liveness_text(escalated),
+            host_liveness_text(HostLivenessStatus::TerminalPending {
+                since: 5,
+                escalated: false
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(escalated).expect("json"),
+            serde_json::json!({"state": "terminal-pending", "since": 5, "escalated": true})
         );
     }
 }

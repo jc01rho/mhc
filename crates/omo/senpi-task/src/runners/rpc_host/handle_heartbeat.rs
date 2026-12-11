@@ -19,6 +19,7 @@ pub use crate::state::host_liveness::HostLivenessStatus;
 pub const HOST_UNRESPONSIVE_DEADLINE_MS: i64 = 120_000;
 pub const MAX_BACKOFF_MS: i64 = 30_000;
 const UNRESPONSIVE_AFTER: u32 = 3;
+const CLOSE_ESCALATION_FAILURES: u32 = 3;
 
 /// What the driver must do after a machine step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,8 @@ pub struct HostHeartbeatMachine {
     next_probe_at: i64,
     unresponsive_deadline: Option<i64>,
     next_close_at: Option<i64>,
+    close_failures: u32,
+    close_escalated: bool,
 }
 
 impl HostHeartbeatMachine {
@@ -59,6 +62,8 @@ impl HostHeartbeatMachine {
             next_probe_at: now + interval_ms,
             unresponsive_deadline: None,
             next_close_at: None,
+            close_failures: 0,
+            close_escalated: false,
         }
     }
 
@@ -108,11 +113,17 @@ impl HostHeartbeatMachine {
         if self.stopped {
             return HeartbeatStep::Idle;
         }
-        if let (HostLivenessStatus::Unresponsive { since }, Some(deadline)) =
+        if let (HostLivenessStatus::Unresponsive { since, .. }, Some(deadline)) =
             (self.status, self.unresponsive_deadline)
             && now >= deadline
         {
-            self.publish(HostLivenessStatus::TerminalPending { since }, changes);
+            self.publish(
+                HostLivenessStatus::TerminalPending {
+                    since,
+                    escalated: false,
+                },
+                changes,
+            );
             self.unresponsive_deadline = None;
             self.next_close_at = Some(now);
         }
@@ -151,6 +162,8 @@ impl HostHeartbeatMachine {
             return;
         }
         self.failures = 0;
+        self.close_failures = 0;
+        self.close_escalated = false;
         self.unresponsive_deadline = None;
         if !self.status.is_running() {
             self.publish(HostLivenessStatus::Running, changes);
@@ -186,6 +199,8 @@ impl HostHeartbeatMachine {
             return;
         }
         self.failures = 0;
+        self.close_failures = 0;
+        self.close_escalated = false;
         self.unresponsive_deadline = None;
         if !self.status.is_running() {
             self.publish(HostLivenessStatus::Running, changes);
@@ -195,6 +210,28 @@ impl HostHeartbeatMachine {
                 } else {
                     self.interval_ms
                 };
+        }
+    }
+
+    /// One confirmed-close attempt failed (#11347, #6f7276ff3f): count it once per attempt;
+    /// after 3 consecutive failures publish the one-time escalated terminal-pending status.
+    pub fn close_failed(&mut self, changes: &mut Vec<HostLivenessStatus>) {
+        if self.stopped {
+            return;
+        }
+        self.close_failures += 1;
+        if self.close_escalated || self.close_failures < CLOSE_ESCALATION_FAILURES {
+            return;
+        }
+        if let HostLivenessStatus::TerminalPending { since, .. } = self.status {
+            self.close_escalated = true;
+            self.publish(
+                HostLivenessStatus::TerminalPending {
+                    since,
+                    escalated: true,
+                },
+                changes,
+            );
         }
     }
 

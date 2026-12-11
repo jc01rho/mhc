@@ -140,3 +140,51 @@ fn subscribers_see_changes_and_a_late_subscriber_gets_the_current_state() {
     }));
     assert_eq!(late.lock().expect("late").len(), 1);
 }
+
+#[test]
+fn three_failed_close_confirms_escalate_once_and_retries_continue() {
+    // omo #11347 (0dfd5cd532): after 3 consecutive failed confirms, exactly one escalated
+    // terminal-pending status is published; further failures publish nothing.
+    let mut machine = HostHeartbeatMachine::new(INTERVAL, 0);
+    advance_silent(&mut machine, 0, 400_000);
+    assert!(matches!(
+        machine.status(),
+        HostLivenessStatus::TerminalPending {
+            escalated: false,
+            ..
+        }
+    ));
+    let mut changes = Vec::new();
+    machine.close_failed(&mut changes);
+    machine.close_failed(&mut changes);
+    assert!(changes.is_empty(), "{changes:?}");
+    machine.close_failed(&mut changes);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert!(changes[0].is_escalated());
+    let mut more = Vec::new();
+    machine.close_failed(&mut more);
+    machine.close_failed(&mut more);
+    assert!(more.is_empty(), "escalation is one-time: {more:?}");
+    assert!(machine.status().is_escalated());
+    // A good answer resets the ladder: a fresh terminal-pending needs 3 new failures.
+    let mut reset = Vec::new();
+    machine.activity(500_000, &mut reset);
+    // activity is ignored while terminal-pending (stop intent stands); answered likewise.
+    assert!(matches!(
+        machine.status(),
+        HostLivenessStatus::TerminalPending { .. }
+    ));
+}
+
+#[test]
+fn close_failure_count_resets_on_recovery() {
+    let mut machine = HostHeartbeatMachine::new(INTERVAL, 0);
+    advance_silent(&mut machine, 0, 200_000);
+    let mut changes = Vec::new();
+    machine.close_failed(&mut changes);
+    machine.close_failed(&mut changes);
+    machine.answered(210_000, &mut changes);
+    assert!(matches!(machine.status(), HostLivenessStatus::Running));
+    let (_, later) = advance_silent(&mut machine, 210_000, 600_000);
+    assert!(later.iter().all(|s| !s.is_escalated()), "{later:?}");
+}

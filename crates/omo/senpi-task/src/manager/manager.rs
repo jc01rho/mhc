@@ -4894,8 +4894,18 @@ impl Inner {
         const LIVENESS_NOTICE_DEBOUNCE: Duration = Duration::from_secs(30);
         let manager = self.this.clone();
         let id = task_id.to_string();
-        // (generation, noticed state): a newer status cancels a pending debounced notice.
-        let notice = Arc::new((Mutex::new((0_u64, "running")), std::sync::Condvar::new()));
+        // (generation, noticed text): a newer status cancels a pending debounced notice. Deduped
+        // by rendered text, not state: the one-time terminal-pending escalation (#11347) keeps the
+        // same state but must reach the parent exactly once.
+        let notice = Arc::new((
+            Mutex::new((
+                0_u64,
+                crate::state::host_liveness::host_liveness_text(
+                    crate::state::host_liveness::HostLivenessStatus::Running,
+                ),
+            )),
+            std::sync::Condvar::new(),
+        ));
         let cancel = Arc::clone(&notice);
         let unsubscribe = handle.on_liveness(Arc::new(move |status| {
             let Some(inner) = manager.upgrade() else {
@@ -4919,15 +4929,7 @@ impl Inner {
             {
                 log("senpi-task liveness steering drain failed", &id, &error);
             }
-            let state = match status {
-                crate::state::host_liveness::HostLivenessStatus::Running => "running",
-                crate::state::host_liveness::HostLivenessStatus::Unresponsive { .. } => {
-                    "unresponsive"
-                }
-                crate::state::host_liveness::HostLivenessStatus::TerminalPending { .. } => {
-                    "terminal-pending"
-                }
-            };
+            let state = crate::state::host_liveness::host_liveness_text(status);
             let generation = {
                 let mut slot = lock(&notice.0);
                 slot.0 += 1;

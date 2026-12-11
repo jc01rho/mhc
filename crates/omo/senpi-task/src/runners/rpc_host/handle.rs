@@ -427,11 +427,17 @@ impl HostSessionHandle {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => *pending = None,
             Ok(Err(error)) => {
                 *pending = None;
+                drop(pending);
+                // One failure per close attempt (#11347): this attempt settled failed; a retry
+                // tick that merely joined it must not inflate the escalation count.
+                self.liveness
+                    .step(|machine, changes| machine.close_failed(changes));
                 log_failure(
                     "senpi-task unresponsive session close pending",
                     &self.task_id,
                     &error.message,
                 );
+                return;
             }
             Ok(Ok(())) => {
                 *pending = None;
@@ -501,12 +507,17 @@ impl HostSessionHandle {
     /// only the host's post-close listing ends the session. Otherwise a `session_closed` frame
     /// ends this child's session (`endSession`).
     fn session_frame(&self, event: &crate::manager::child_handle::ManagedChildEvent) {
-        if self.stopped()
-            || matches!(
-                self.liveness.status(),
-                crate::state::host_liveness::HostLivenessStatus::TerminalPending { .. }
-            )
-        {
+        if self.stopped() {
+            return;
+        }
+        if matches!(
+            self.liveness.status(),
+            crate::state::host_liveness::HostLivenessStatus::TerminalPending { .. }
+        ) {
+            // During an unresponsive close a lifecycle frame proves nothing, but the connection
+            // releases its client on it: the close path reattaches before its next confirm
+            // instead of retrying a detached client forever (#11347, 6f7276ff3f).
+            self.unresponsive_close.transport_lost();
             return;
         }
         // SAFETY-DIVERGENCE(omo rpc-host/handle.ts park): a parked session is not an exit, but the
