@@ -1561,6 +1561,19 @@ impl InteractiveMode {
             u16::try_from(rows).unwrap_or(u16::MAX),
         ));
     }
+    fn with_mounted_renderer(
+        &mut self,
+        apply: impl FnOnce(&mut crate::tui_renderer::InteractiveTui),
+    ) {
+        if let Some(renderer) = self
+            .mounted_renderer
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+        {
+            apply(&mut renderer.borrow_mut());
+        }
+    }
+
     pub(crate) fn set_mounted_renderer(
         &mut self,
         renderer: Rc<RefCell<crate::tui_renderer::InteractiveTui>>,
@@ -14771,6 +14784,14 @@ impl InteractiveMode {
             AgentEvent::AgentStart => {
                 self.provisional_working = false;
                 self.agent_idle = false;
+                // Catch up any rows a previous turn left stale, then keep a scrolled-up reader in
+                // place for this one (#2836).
+                self.with_mounted_renderer(|renderer| {
+                    renderer.base_mut().catch_up_scrollback();
+                    renderer
+                        .base_mut()
+                        .set_scrollback_replay_hold(maho_tui::tui::ScrollbackReplayHold::On);
+                });
                 self.active_tool_executions.clear();
                 self.refresh_active_tool_execution_terminal_title();
                 self.pending_tools.clear();
@@ -14782,6 +14803,12 @@ impl InteractiveMode {
                 if self.theme_rebuild_pending {
                     self.rebuild_history_keeping_status();
                 }
+                // Keep holding until the next key press (#2836).
+                self.with_mounted_renderer(|renderer| {
+                    renderer.base_mut().set_scrollback_replay_hold(
+                        maho_tui::tui::ScrollbackReplayHold::UntilInput,
+                    );
+                });
                 self.agent_idle = true;
                 self.keyword_turn_glow = false;
                 // Clearing the glow changes the prompt's rendered border, so ask for the repaint
