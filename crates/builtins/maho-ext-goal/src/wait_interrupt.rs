@@ -22,8 +22,7 @@ pub fn register_goal_wait_interrupt(
     }
     let handler_ctx = ctx.clone();
     let handler_monitor = monitor.clone();
-    let unsubscribe = ctx
-        .ui
+    ctx.ui
         .on_idle_escape(Arc::new(move || {
             let parked_monitor = match handler_monitor.lock() {
                 Ok(monitor) => monitor.scheduled_continuation() == Some(GoalWaitKind::Monitor),
@@ -66,8 +65,7 @@ pub fn register_goal_wait_interrupt(
             });
             true
         }))
-        .ok()?;
-    unsubscribe
+        .ok()
 }
 
 #[cfg(test)]

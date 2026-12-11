@@ -242,6 +242,40 @@ mod tests {
         root.join(format!("senpi-rpc-{}", digest.get(..8).unwrap_or(&digest)))
     }
 
+    /// Test-only TMPDIR override. `std::env::set_var` is `unsafe` in edition 2024 and this crate forbids
+    /// unsafe code, so the write rides this crate's single test-only allow.
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    fn set_tmpdir(root: &Path) -> (TmpdirGuard, std::sync::MutexGuard<'static, ()>) {
+        static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let lock = ENV_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .expect("env lock");
+        let previous = std::env::var_os("TMPDIR");
+        // SAFETY: serialized by ENV_LOCK; restored by TmpdirGuard's drop.
+        unsafe { std::env::set_var("TMPDIR", root) };
+        (TmpdirGuard { previous }, lock)
+    }
+
+    #[cfg(unix)]
+    struct TmpdirGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+    #[cfg(unix)]
+    impl Drop for TmpdirGuard {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: serialized by the ENV_LOCK held alongside this guard; restored on drop.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("TMPDIR", value),
+                    None => std::env::remove_var("TMPDIR"),
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_symlinked_fallback_root_is_refused_and_its_target_mode_is_kept() {
@@ -254,16 +288,11 @@ mod tests {
         std::fs::create_dir(&target).expect("target");
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         std::os::unix::fs::symlink(&target, fallback_root_for(&root, &agent_dir)).expect("symlink");
-        // SAFETY: test-only TMPDIR override, restored immediately below.
-        unsafe {
-            std::env::set_var("TMPDIR", &root);
-        }
+        // Test-only TMPDIR override, restored immediately below.
+        let (_guard, _env_lock) = set_tmpdir(&root);
         let error =
             resolve_tui_socket(&agent_dir, "instance").expect_err("planted symlink must refuse");
-        // SAFETY: test-only TMPDIR override cleanup.
-        unsafe {
-            std::env::remove_var("TMPDIR");
-        }
+        drop(_guard);
         assert!(error.contains("alt_root_unsafe"), "{error}");
         let mode = std::fs::metadata(&target)
             .expect("stat")
@@ -283,16 +312,11 @@ mod tests {
         let shared = fallback_root_for(&root, &agent_dir);
         std::fs::create_dir(&shared).expect("shared");
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-        // SAFETY: test-only TMPDIR override, restored immediately below.
-        unsafe {
-            std::env::set_var("TMPDIR", &root);
-        }
+        // Test-only TMPDIR override, restored immediately below.
+        let (_guard, _env_lock) = set_tmpdir(&root);
         let error =
             resolve_tui_socket(&agent_dir, "instance").expect_err("shared root must refuse");
-        // SAFETY: test-only TMPDIR override cleanup.
-        unsafe {
-            std::env::remove_var("TMPDIR");
-        }
+        drop(_guard);
         assert!(error.contains("alt_root_unsafe"), "{error}");
         let mode = std::fs::metadata(&shared)
             .expect("stat")

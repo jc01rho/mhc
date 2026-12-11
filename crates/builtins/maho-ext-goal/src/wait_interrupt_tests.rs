@@ -1,6 +1,5 @@
 //! senpi#4050: idle-Escape priority for parked goal waits.
 
-use super::*;
 use std::sync::{Arc, Mutex};
 
 #[tokio::test]
