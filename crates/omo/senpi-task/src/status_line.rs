@@ -257,11 +257,12 @@ fn format_effective_model(effective: Option<&EffectiveModelRecord>) -> Option<St
     )
 }
 
-fn format_model_fields(model: Option<(&str, &str)>, effort: Option<&str>) -> Option<String> {
+fn format_model_fields(model: Option<(&str, &str)>, effort: Option<String>) -> Option<String> {
     let (provider, model_id) = model?;
     let provider = optional_renderer_text(Some(provider))?;
     let model_id = optional_renderer_text(Some(model_id))?;
-    let effort = effort.and_then(|effort| optional_renderer_text(Some(effort)));
+    // The effort arrives already normalized by `effort_of` (the first candidate that survives renderer
+    // normalization), so it is used as-is; provider/model_id still normalize here.
     Some(match effort {
         Some(effort) => format!("{provider}/{model_id}:{effort}"),
         None => format!("{provider}/{model_id}"),
