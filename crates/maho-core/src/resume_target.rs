@@ -24,14 +24,20 @@ pub async fn resolve_resume_target<C, CFut>(
     cwd: &str,
     session_dir: Option<&str>,
     confirm: C,
+    probes: &dyn crate::session_holder_records::SessionHolderProbes,
 ) -> std::io::Result<ResumeTarget>
 where
     C: FnOnce(String) -> CFut,
     CFut: Future<Output = bool>,
 {
-    resolve_resume_target_with(session_path, cwd, session_dir, confirm, |dir| async move {
-        crate::repository_identity::read_repository_identity(&dir).await
-    })
+    resolve_resume_target_with(
+        session_path,
+        cwd,
+        session_dir,
+        confirm,
+        |dir| async move { crate::repository_identity::read_repository_identity(&dir).await },
+        probes,
+    )
     .await
 }
 
@@ -45,6 +51,7 @@ pub async fn resolve_resume_target_with<C, CFut, R, RFut>(
     session_dir: Option<&str>,
     confirm: C,
     read_identity: R,
+    probes: &dyn crate::session_holder_records::SessionHolderProbes,
 ) -> std::io::Result<ResumeTarget>
 where
     C: FnOnce(String) -> CFut,
@@ -59,6 +66,7 @@ where
         confirm,
         read_identity,
         crate::session_manager::resolve_moved_session_path,
+        probes,
     )
     .await
 }
@@ -71,6 +79,7 @@ async fn resolve_resume_target_in<C, CFut, R, RFut>(
     confirm: C,
     read_identity: R,
     resolve_moved: impl Fn(&str) -> String,
+    probes: &dyn crate::session_holder_records::SessionHolderProbes,
 ) -> std::io::Result<ResumeTarget>
 where
     C: FnOnce(String) -> CFut,
@@ -99,6 +108,7 @@ where
         Path::new(cwd),
         session_dir.map(Path::new),
         None,
+        probes,
     )
     .await?;
     Ok(ResumeTarget {
@@ -161,6 +171,16 @@ mod tests {
         std::future::ready(Some(recorded()))
     }
 
+    // Backed by `NativeProbes` so the fixture reports this machine's real boot id and process start
+    // time, matching what the real `hold_session_file` lease records below in
+    // `reports_the_process_that_still_holds_the_session_instead_of_moving_it`.
+    fn probes() -> crate::schedule::native_probes::NativeProbes {
+        crate::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+            chrono::Utc::now().timestamp_millis().max(0) as u64
+        }))
+        .expect("native probes")
+    }
+
     #[tokio::test]
     async fn rebinds_a_same_repository_session_recorded_elsewhere_when_the_user_confirms() {
         let fixture = same_repo_elsewhere();
@@ -175,6 +195,7 @@ mod tests {
                 std::future::ready(true)
             },
             same,
+            &probes(),
         )
         .await
         .expect("resume target");
@@ -196,6 +217,7 @@ mod tests {
             None,
             |_| std::future::ready(false),
             same,
+            &probes(),
         )
         .await
         .expect("resume target");
@@ -231,14 +253,16 @@ mod tests {
             None,
             must_not_ask,
             other,
+            &probes(),
         )
         .await
         .expect("different repository");
         assert_eq!(target.path, fixture.session_file);
         assert!(!target.rebound);
-        let target = resolve_resume_target_with(&local, &fixture.cwd, None, must_not_ask, same)
-            .await
-            .expect("own session");
+        let target =
+            resolve_resume_target_with(&local, &fixture.cwd, None, must_not_ask, same, &probes())
+                .await
+                .expect("own session");
         assert_eq!(
             target,
             ResumeTarget {
@@ -265,6 +289,7 @@ mod tests {
             Some(&target_dir),
             |_| std::future::ready(true),
             same,
+            &probes(),
         )
         .await
         .expect_err("held");
@@ -343,6 +368,7 @@ mod tests {
                     .to_string_lossy()
                     .into_owned()
             },
+            &probes(),
         )
         .await
         .expect("resume target");
