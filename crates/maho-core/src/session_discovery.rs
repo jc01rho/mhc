@@ -355,7 +355,7 @@ pub fn find_session_by_id_in_scopes(
             if !seen_paths.insert(file.clone()) {
                 continue;
             }
-            let Some(header) = crate::session_manager::read_session_header_streaming(&file) else {
+            let Some(header) = crate::session_manager::read_session_header(&file) else {
                 continue;
             };
             let cwd = header
