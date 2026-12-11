@@ -41,6 +41,19 @@ fn failure_details(failure: RecoveryStreamFailure) -> FailureDetails {
     }
 }
 
+pub fn is_tool_call_recovery_stream_failure(message: &AssistantMessage) -> bool {
+    const DIAGNOSTIC_TYPES: [&str; 3] = [
+        "text_tool_call_recovery_collision",
+        "text_tool_call_recovery_invalid_content_event",
+        "text_tool_call_recovery_invalid_native_event",
+    ];
+    message.diagnostics.as_ref().is_some_and(|diagnostics| {
+        diagnostics
+            .iter()
+            .any(|d| DIAGNOSTIC_TYPES.contains(&d.kind.as_str()))
+    })
+}
+
 pub struct TerminateRecoveryStreamOptions<'a> {
     pub source: &'a AssistantMessage,
     pub failure: RecoveryStreamFailure,
@@ -167,5 +180,38 @@ mod tests {
             .and_then(|d| d.last())
             .expect("diagnostic present");
         assert_eq!(diagnostic.kind, "text_tool_call_recovery_collision");
+    }
+
+    #[test]
+    fn recovery_stream_failure_diagnostics_are_recognized() {
+        for (kind, message) in [
+            (
+                "text_tool_call_recovery_invalid_content_event",
+                "Invalid assistant content event order",
+            ),
+            (
+                "text_tool_call_recovery_invalid_native_event",
+                "Invalid native tool call event order",
+            ),
+            (
+                "text_tool_call_recovery_collision",
+                "Tool call ID collision in provider stream",
+            ),
+        ] {
+            let mut failed = message();
+            failed.stop_reason = StopReason::Error;
+            failed.error_message = Some(message.into());
+            failed.diagnostics = Some(vec![crate::types::AssistantMessageDiagnostic {
+                kind: kind.into(),
+                timestamp: 0,
+                error: None,
+                details: None,
+            }]);
+            assert!(is_tool_call_recovery_stream_failure(&failed));
+        }
+        let mut plain = message();
+        plain.stop_reason = StopReason::Error;
+        plain.error_message = Some("billing error: insufficient_quota".into());
+        assert!(!is_tool_call_recovery_stream_failure(&plain));
     }
 }
