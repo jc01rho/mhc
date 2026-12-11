@@ -296,6 +296,35 @@ impl Extension for ConfigWatchComponent {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend([ready, duplicate, reloaded, rejected]);
 
+        // Config apply guidance by surface (omo fa01619240): preview-safe
+        // before_agent_start appends one section chosen by ctx.mode/surface.
+        api.on_with_options(
+            EventKind::BeforeAgentStart,
+            Arc::new(move |event, ctx| {
+                let guided = match &event {
+                    ExtensionEvent::BeforeAgentStart(started) => {
+                        crate::apply_guidance::append_config_apply_guidance(
+                            &started.system_prompt,
+                            ctx.mode,
+                            started.system_prompt_options.surface,
+                        )
+                    }
+                    _ => None,
+                };
+                let result = guided.map_or(EventResult::None, |system_prompt| {
+                    EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
+                        system_prompt_parts: None,
+                        message: None,
+                        system_prompt: Some(system_prompt),
+                    })
+                });
+                Box::pin(async move { Ok(result) })
+            }),
+            maho_ext_api::ExtensionHandlerOptions {
+                preview_safe: true,
+                mutates_messages: None,
+            },
+        );
         let shutdown_subscriptions = Arc::clone(&self.subscriptions);
         let shutdown_epoch = Arc::clone(&self.retry_epoch);
         let shutdown_state = Arc::clone(&state);
