@@ -10,11 +10,11 @@
 use crate::session_control_attach::ControlAttachments;
 use crate::session_control_feed::ControlFeed;
 use crate::session_control_rpc_commands::{
-    RpcCommandContext, TUI_RPC_COMMANDS, TuiRpcAnswer, run_tui_rpc_command,
+    RpcCommandContext, TuiRpcAnswer, run_tui_rpc_command,
 };
 use crate::session_control_server::{ControlCommand, ControlConnection, failure, success};
 use crate::session_control_session_commands::{
-    SESSION_CONTROL_COMMANDS, TuiSessionControls, run_session_control_command,
+    TuiSessionControls, run_session_control_command,
 };
 use futures::future::BoxFuture;
 use maho_core::agent_session::AgentSession;
@@ -442,6 +442,20 @@ fn question_response(command: &ControlCommand, questions: &[Value]) -> QuestionP
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_control_rpc_commands::TUI_RPC_COMMANDS;
+    use crate::session_control_session_commands::SESSION_CONTROL_COMMANDS;
+
+    const TUI_CONTROL_BASE_COMMANDS: [&str; 9] = [
+        "get_protocol_info",
+        "list_sessions",
+        "get_state",
+        "get_messages",
+        "get_entries",
+        "set_session_name",
+        "subscribe",
+        "wake",
+        "extension_ui_response",
+    ];
 
     const QUESTION: &str =
         r#"{"id":"q1","header":"Ship","question":"Ship it?","options":[],"multiSelect":false}"#;
