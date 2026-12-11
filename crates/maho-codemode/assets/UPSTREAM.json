@@ -263,8 +263,8 @@
       "path": "kernels/js/process-entry.js",
       "status": "patched",
       "upstreamCommit": "903b83367545bea516f35fc7f7c7cb692847988d",
-      "change": "Bun-only direct process entry; marks process mode for the WebView bridge (native views on the child main thread); imports power-throttling-startup.js first (senpi#6131, b666f291d)",
-      "sha256": "1087d74359f9ec3cf7f872b0c96725c03b907837618281bd93a2fc9408b5c341"
+      "change": "Bun-only direct process entry; marks process mode for the WebView bridge (native views on the child main thread); imports power-throttling-startup.js first (senpi#6131, b666f291d); Worker comes from the CJS object (process.getBuiltinModule) so Bun does not fix the worker_threads ESM namespace before cell ownership patches it (senpi#4527, 9b1eecee7c)",
+      "sha256": "1cc41414b3982bd40dca64414f6dd8e5eb4328cbb115b909a322414d36565dd9"
     },
     {
       "path": "kernels/js/power-throttling.js",
