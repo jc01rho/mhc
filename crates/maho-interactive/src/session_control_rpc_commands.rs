@@ -414,6 +414,32 @@ pub fn refusal(id: Option<&str>, command: &str, code: &str, reason: &str, action
     answer
 }
 
+/// The `session_moved_away` input refusal (senpi `movedAwayRefusal`, senpi#6074): the same fields
+/// the RPC host's failed input answer carries, so a client branches on one code and
+/// `errorData.state` whichever surface it talks to.
+pub fn moved_away_refusal(
+    id: Option<&str>,
+    command: &str,
+    error: &maho_core::session_move::ownership::SessionMovedAwayError,
+) -> Value {
+    let state = match error.ownership.state {
+        maho_core::session_move::ownership::RefusedState::Moved => "moved",
+        maho_core::session_move::ownership::RefusedState::Moving => "moving",
+    };
+    let mut answer = json!({
+        "type": "response",
+        "command": command,
+        "success": false,
+        "error": error.to_string(),
+        "errorCode": error.code(),
+        "errorData": {"state": state},
+    });
+    if let Some(id) = id {
+        answer["id"] = id.into();
+    }
+    answer
+}
+
 /// senpi `answerSubscribeSessions` over this terminal's one-session stream. A control connection
 /// always has an identity, so the stdio refusal never applies here.
 fn subscribe(
@@ -638,6 +664,19 @@ fn admit_input(
             }),
         );
     }
+    // A session this process no longer owns refuses new input before it enters admission
+    // (senpi#6074); a receipt above was admitted while the file was writable, so its replay stays.
+    {
+        let ownership = session.with_session_manager(|manager| {
+            maho_core::session_move::ownership::session_ownership(&manager.entries())
+        });
+        if let Some(moved_away) = maho_core::session_move::ownership::moved_away_error(
+            ownership,
+            session.session_file().as_deref(),
+        ) {
+            return moved_away_refusal(id, kind, &moved_away);
+        }
+    }
     let expected = command["expected_turn_id"]
         .as_u64()
         .unwrap_or_else(|| admission.turn_epoch());
@@ -735,6 +774,25 @@ mod tests {
             answered(Some("1"), "prompt", json!({"disposition": "started"})),
             json!({"id":"1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}})
         );
+    }
+
+    #[test]
+    fn moved_away_refusal_carries_code_state_and_message() {
+        let error = maho_core::session_move::ownership::SessionMovedAwayError::new(
+            "/s.jsonl",
+            maho_core::session_move::ownership::RefusedOwnership {
+                state: maho_core::session_move::ownership::RefusedState::Moved,
+                move_id: "m".into(),
+                target: "device-b".into(),
+            },
+        );
+        let answer = moved_away_refusal(Some("req-1"), "steer", &error);
+        assert_eq!(answer["id"], "req-1");
+        assert_eq!(answer["command"], "steer");
+        assert_eq!(answer["success"], false);
+        assert_eq!(answer["errorCode"], "session_moved_away");
+        assert_eq!(answer["errorData"], json!({"state": "moved"}));
+        assert_eq!(answer["error"], error.to_string());
     }
 
     #[test]

@@ -2253,3 +2253,103 @@ async fn live_prompt_and_steer_admission_under_turn_and_idle() {
 
     fixture.endpoint.dispose().await;
 }
+
+fn seal_moved(fixture: &Fixture) {
+    fixture.session.with_session_manager_mut(|manager| {
+        manager.append_custom(
+            maho_core::session_move::ownership::SESSION_MOVED,
+            Some(json!({
+                "move_id": "move-6074",
+                "target": "",
+                "reason": "revoked",
+                "moved_at": "2026-11-06T00:00:00.000Z",
+            })),
+        )
+    });
+}
+
+fn release_for_move(fixture: &Fixture) {
+    fixture.session.with_session_manager_mut(|manager| {
+        manager.append_custom(
+            maho_core::session_move::ownership::SESSION_RELEASED,
+            Some(json!({
+                "reason": "move",
+                "move_id": "move-6074",
+                "target": "",
+            })),
+        )
+    });
+}
+
+#[tokio::test]
+async fn input_into_a_sealed_session_is_refused_moved_away_and_a_receipt_still_replays() {
+    // senpi#6074: prompt/steer/follow_up into a session this process no longer owns are refused
+    // before admission; shape refusals still win, and a receipt admitted before the seal replays.
+    let fixture = start_endpoint(None).await;
+
+    seal_moved(&fixture);
+    for kind in ["prompt", "steer", "follow_up"] {
+        let reply = control_request(
+            &fixture.socket,
+            json!({"id": format!("sealed-{kind}"), "type": kind, "message": "typed after the seal"}),
+        )
+        .await;
+        assert_eq!(reply["success"], false, "{reply}");
+        assert_eq!(reply["errorCode"], "session_moved_away", "{reply}");
+        assert_eq!(reply["errorData"], json!({"state": "moved"}), "{reply}");
+    }
+
+    // The shape refusal still wins over the seal.
+    let empty = control_request(
+        &fixture.socket,
+        json!({"id": "empty", "type": "prompt", "message": " "}),
+    )
+    .await;
+    assert_eq!(empty["errorCode"], "invalid_message", "{empty}");
+
+    fixture.endpoint.dispose().await;
+
+    // A prompt admitted before the seal still replays from its receipt after the seal.
+    let fixture = start_endpoint(None).await;
+    let frame = json!({
+        "id": "first", "type": "prompt", "message": "before any seal",
+        "clientMessageId": "kept",
+    });
+    let admitted = control_request(&fixture.socket, frame.clone()).await;
+    assert_eq!(admitted["success"], true, "{admitted}");
+
+    seal_moved(&fixture);
+    let replayed = control_request(&fixture.socket, frame).await;
+    assert_eq!(replayed["success"], true, "{replayed}");
+    assert_eq!(replayed["data"]["replayed"], true, "{replayed}");
+    assert_eq!(replayed["data"]["clientMessageId"], "kept", "{replayed}");
+
+    fixture.endpoint.dispose().await;
+
+    // A prompt refused mid-move is admitted fresh after the reclaim, not replayed.
+    let fixture = start_endpoint(None).await;
+    release_for_move(&fixture);
+    let frame = json!({
+        "id": "retry", "type": "prompt", "message": "typed mid-move",
+        "clientMessageId": "x",
+    });
+    let refused = control_request(&fixture.socket, frame.clone()).await;
+    assert_eq!(refused["errorCode"], "session_moved_away", "{refused}");
+    assert_eq!(
+        refused["errorData"],
+        json!({"state": "moving"}),
+        "{refused}"
+    );
+
+    fixture.session.with_session_manager_mut(|manager| {
+        manager.append_custom(
+            maho_core::session_move::ownership::SESSION_RECLAIMED,
+            Some(json!({"move_id": "move-6074"})),
+        )
+    });
+    let admitted = control_request(&fixture.socket, frame).await;
+    assert_eq!(admitted["success"], true, "{admitted}");
+    assert_ne!(admitted["data"]["replayed"], true, "{admitted}");
+
+    fixture.endpoint.dispose().await;
+}
