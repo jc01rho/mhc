@@ -564,9 +564,9 @@ pub(crate) async fn reset_credential_account_guarded(
     } else {
         "stored"
     };
-    repository
-        .mutate_slot_state(provider, lane, name, |_| None)
-        .await?;
+    // auth.json first: when that write fails nothing has changed, so the reset fails without a change notice and
+    // without a rollback another reset could race (senpi#4884). The sidecar clear follows; while it is pending the
+    // account still lists as blocked, as before the reset.
     if storage.get(provider).is_some() {
         storage
             .modify_credential(provider, |current| async move {
@@ -595,6 +595,9 @@ pub(crate) async fn reset_credential_account_guarded(
             })
             .await?;
     }
+    repository
+        .mutate_slot_state(provider, lane, name, |_| None)
+        .await?;
     Ok(provider.to_owned())
 }
 
@@ -1401,6 +1404,72 @@ mod tests {
             .is_err()
         );
         assert_eq!(store.get("fixture"), Some(value));
+    }
+
+    // senpi 3285-credential-account-reset.test.ts (#4884): a failed reset must leave no cleared-but-unannounced state.
+    // auth.json is written first, so a failure there changes nothing: the sidecar block stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_auth_json_write_leaves_the_sidecar_block() {
+        use std::os::unix::fs::PermissionsExt;
+        let auth_dir = tempfile::tempdir().expect("auth dir");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = storage(&auth_dir);
+        let repo = repository(&tmp);
+        store
+            .set(
+                "fixture",
+                Some(json!({"type":"api_key","key":"base","accounts":[
+                    {"name":"work","key":"work-key","blockReason":"rate_limit","blockedUntil":99}
+                ]})),
+            )
+            .expect("seed");
+        repo.mutate_slot_state("fixture", "stored", "work", |_| {
+            Some(CredentialSlotState {
+                state_version: 0,
+                blocked_until: Some(NOW_FAR_FUTURE),
+                block_reason: Some(BlockReason::RateLimit),
+                failure_count: Some(1),
+                last_success_at: None,
+                credential_revision: None,
+                lease: None,
+            })
+        })
+        .await
+        .expect("sidecar");
+        std::fs::set_permissions(auth_dir.path(), std::fs::Permissions::from_mode(0o500))
+            .expect("read-only auth dir");
+        // A process that can still write there (root) cannot construct the failed write.
+        let writable = std::fs::write(auth_dir.path().join("probe"), "").is_ok();
+        let result = if writable {
+            None
+        } else {
+            Some(
+                reset_credential_account_guarded(
+                    &store,
+                    "fixture",
+                    "work",
+                    &env_none(),
+                    &repo,
+                    0,
+                    &|| Ok(()),
+                )
+                .await,
+            )
+        };
+        std::fs::set_permissions(auth_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("writable auth dir");
+        let Some(result) = result else {
+            return;
+        };
+        assert!(result.is_err(), "the auth.json write must fail");
+        assert!(
+            repo.list_slots("fixture", "stored")
+                .await
+                .expect("sidecar")
+                .contains_key("work"),
+            "the sidecar block stays when auth.json could not be written"
+        );
     }
 
     #[tokio::test]
