@@ -255,10 +255,16 @@ mod tests {
         std::fs::create_dir(&target).expect("target");
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         std::os::unix::fs::symlink(&target, fallback_root_for(&root, &agent_dir)).expect("symlink");
-        std::env::set_var("TMPDIR", &root);
+        // SAFETY: test-only TMPDIR override, restored immediately below.
+        unsafe {
+            std::env::set_var("TMPDIR", &root);
+        }
         let error =
             resolve_tui_socket(&agent_dir, "instance").expect_err("planted symlink must refuse");
-        std::env::remove_var("TMPDIR");
+        // SAFETY: test-only TMPDIR override cleanup.
+        unsafe {
+            std::env::remove_var("TMPDIR");
+        }
         assert!(error.contains("alt_root_unsafe"), "{error}");
         let mode = std::fs::metadata(&target)
             .expect("stat")
@@ -278,10 +284,16 @@ mod tests {
         let shared = fallback_root_for(&root, &agent_dir);
         std::fs::create_dir(&shared).expect("shared");
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-        std::env::set_var("TMPDIR", &root);
+        // SAFETY: test-only TMPDIR override, restored immediately below.
+        unsafe {
+            std::env::set_var("TMPDIR", &root);
+        }
         let error =
             resolve_tui_socket(&agent_dir, "instance").expect_err("shared root must refuse");
-        std::env::remove_var("TMPDIR");
+        // SAFETY: test-only TMPDIR override cleanup.
+        unsafe {
+            std::env::remove_var("TMPDIR");
+        }
         assert!(error.contains("alt_root_unsafe"), "{error}");
         let mode = std::fs::metadata(&shared)
             .expect("stat")
