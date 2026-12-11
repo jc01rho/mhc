@@ -266,8 +266,12 @@ impl Extension for ClaimReceiptComponent {
                     // Evaluation is synchronous here, so no user message can arrive mid-flight; the
                     // epoch guard below keeps a stale result from contaminating a newer epoch anyway.
                     let epoch = with_state(&sessions, &key, |state| state.epoch);
-                    let Some(evaluated) = evaluate_answer(&branch, answer_index as f64, &content)
-                    else {
+                    let Some(evaluated) = crate::runtime::evaluate_answer_with(
+                        &branch,
+                        answer_index as f64,
+                        &content,
+                        crate::runtime::project_scripts(&ctx.cwd),
+                    ) else {
                         return Ok(EventResult::None);
                     };
                     let flagged = evaluated.flagged;

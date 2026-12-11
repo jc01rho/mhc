@@ -88,6 +88,75 @@ fn bun_check_is_a_typecheck_and_bun_run_check_stays_a_script_lookup() {
     );
 }
 
+/// omo aad1face3c (#11782): plain `bun check` is a typecheck only without a
+/// `check` script; `--no-script` always is; with a script it reads as `bun run check`.
+#[test]
+fn plain_bun_check_is_typecheck_only_without_a_check_script() {
+    use maho_omo_claim_receipt::invocations::{ProjectScripts, invoked_kinds_with};
+    let with_script = ProjectScripts {
+        has_check_script: true,
+    };
+    let without_script = ProjectScripts {
+        has_check_script: false,
+    };
+    assert_eq!(
+        invoked_kinds_with("bun check", without_script, 0),
+        vec![InvokedKind::Typecheck]
+    );
+    assert_eq!(
+        invoked_kinds_with("bun check -p a", without_script, 0),
+        vec![InvokedKind::Typecheck]
+    );
+    for project in [with_script, without_script] {
+        assert_eq!(
+            invoked_kinds_with("bun check --no-script --all -p tsconfig.json", project, 0),
+            vec![InvokedKind::Typecheck]
+        );
+        assert!(
+            invoked_kinds_with("cd w && bun check --no-script -p a", project, 0)
+                .contains(&InvokedKind::Typecheck)
+        );
+    }
+    // Bun runs the project's `check` script for a plain `bun check`.
+    assert_eq!(
+        invoked_kinds_with("bun check", with_script, 0),
+        invoked_kinds_with("bun run check", with_script, 0)
+    );
+    assert!(!invoked_kinds_with("bun check", with_script, 0).contains(&InvokedKind::Typecheck));
+}
+
+/// omo aad1face3c: the session project's manifest decides the receipt.
+#[test]
+fn project_scripts_reads_the_nearest_manifest() {
+    use maho_omo_claim_receipt::runtime::project_scripts;
+    let base = std::env::temp_dir().join(format!(
+        "claim-receipt-project-scripts-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("mkdir");
+    assert!(!project_scripts(&base).has_check_script);
+    std::fs::write(
+        base.join("package.json"),
+        r#"{"scripts":{"check":"bun run lint && bun test"}}"#,
+    )
+    .expect("manifest");
+    assert!(project_scripts(&base).has_check_script);
+    let nested = base.join("a/b");
+    std::fs::create_dir_all(&nested).expect("mkdir nested");
+    assert!(
+        project_scripts(&nested).has_check_script,
+        "nearest manifest at or above cwd wins"
+    );
+    std::fs::write(
+        base.join("package.json"),
+        r#"{"scripts":{"test":"bun test"}}"#,
+    )
+    .expect("manifest without check");
+    assert!(!project_scripts(&base).has_check_script);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn the_remote_command_of_ssh_is_parsed() {
     assert_eq!(

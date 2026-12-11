@@ -11,7 +11,7 @@ use maho_omo_post_mutation::PostMutationEvent;
 use maho_omo_post_mutation::post_mutation::{MUTATION_TOOL_NAMES, extract_mutated_file_paths};
 
 use crate::cell_commands::{CellCheckKind, cell_invoked_kinds};
-use crate::invocations::{InvokedKind, invoked_kinds};
+use crate::invocations::{InvokedKind, NO_CHECK_SCRIPT, ProjectScripts, invoked_kinds_with};
 use crate::signatures::{is_relevant_path, judge_output, judge_structured};
 
 /// The kinds of evidence a session can produce.
@@ -156,8 +156,8 @@ struct PendingCheck {
     command: String,
 }
 
-fn split_kinds(line: &str) -> (Vec<CheckKind>, bool) {
-    let all = invoked_kinds(line, 0);
+fn split_kinds(line: &str, project: ProjectScripts) -> (Vec<CheckKind>, bool) {
+    let all = invoked_kinds_with(line, project, 0);
     let lookup = all.contains(&InvokedKind::Lookup);
     let kinds = all
         .into_iter()
@@ -181,6 +181,7 @@ fn check_kind_of(kind: CellCheckKind) -> CheckKind {
 }
 
 struct TimelineBuilder {
+    project: ProjectScripts,
     checks: Vec<CheckEvidence>,
     edits: Vec<EditEvidence>,
     calls: HashMap<String, (String, Value)>,
@@ -189,8 +190,9 @@ struct TimelineBuilder {
 }
 
 impl TimelineBuilder {
-    fn new() -> Self {
+    fn new(project: ProjectScripts) -> Self {
         Self {
+            project,
             checks: Vec::new(),
             edits: Vec::new(),
             calls: HashMap::new(),
@@ -309,7 +311,7 @@ impl TimelineBuilder {
         }
         if tool_name == "bash" || tool_name == "powershell" {
             let command = as_string(&args["command"]);
-            let (kinds, lookup) = split_kinds(&command);
+            let (kinds, lookup) = split_kinds(&command, self.project);
             if !kinds.is_empty() {
                 self.add_check(
                     index as f64,
@@ -433,7 +435,7 @@ impl TimelineBuilder {
             return;
         }
         let command = as_string(&args["command"]);
-        let (kinds, lookup) = split_kinds(&command);
+        let (kinds, lookup) = split_kinds(&command, self.project);
         if kinds.is_empty() {
             if lookup && name == "bash" {
                 self.lookup(failed, &preview, at, entry_id);
@@ -474,7 +476,7 @@ impl TimelineBuilder {
         index: usize,
         entry_id: &str,
     ) {
-        let invoked = cell_invoked_kinds(code);
+        let invoked = crate::cell_commands::cell_invoked_kinds_with(code, self.project);
         if invoked.kinds.is_empty() {
             return;
         }
@@ -618,7 +620,14 @@ impl TimelineBuilder {
 
 #[must_use]
 pub fn build_timeline(entries: &[Value]) -> Timeline {
-    let mut builder = TimelineBuilder::new();
+    build_timeline_with(entries, NO_CHECK_SCRIPT)
+}
+
+/// [`build_timeline`] with project script knowledge (omo aad1face3c): plain
+/// `bun check` counts as typecheck only without a `check` script.
+#[must_use]
+pub fn build_timeline_with(entries: &[Value], project: ProjectScripts) -> Timeline {
+    let mut builder = TimelineBuilder::new(project);
     for (index, entry) in entries.iter().enumerate() {
         builder.entry(entry, index);
     }
