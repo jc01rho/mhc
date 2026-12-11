@@ -55,7 +55,9 @@ async fn workspace_folders_request_returns_the_folder_sent_at_initialize() {
     let (reply, workspace) = reply_to("workspace/workspaceFolders", Value::Null).await;
 
     assert_eq!(reply["error"], Value::Null);
-    let expected_uri = canonical_uri(&workspace);
+    // Contract (upstream `workspaceFoldersFor`): the handler derives the URI from the configured
+    // root exactly as initialize did, without a filesystem canonicalization round-trip.
+    let expected_uri = lsp_core::file_uri(&workspace);
     assert_eq!(
         reply["result"],
         json!([{ "uri": expected_uri, "name": "workspace" }])

@@ -451,6 +451,10 @@ impl LspClient {
             outcome = &mut confirm => outcome,
         };
         race.abort();
+        // Dropping `confirm` cancels its in-flight executeCommand: await that future here so the
+        // transport's `$/cancelRequest` is actually written before returning (upstream races the
+        // wait against the confirm, then aborts the loser the same way).
+        let _ = confirm.await;
         if let Some(source) = signal {
             throw_if_aborted(Some(source))?;
         }
