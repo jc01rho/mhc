@@ -193,6 +193,8 @@ pub fn multi_session_host_capabilities(
         BROWSER_ENGINE_CAPABILITY,
         SESSION_ENV_CAPABILITY,
         RETRY_FALLBACK_PROFILE_CAPABILITY,
+        // Each session's instructions and tool policy narrow its own runtime, held on its launch profile (senpi#7570).
+        crate::session_persona::SESSION_PERSONA_CAPABILITY,
         "permission_preset_accept_edits",
         "permission_preset_auto",
     ] {

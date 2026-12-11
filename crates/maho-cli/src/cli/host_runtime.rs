@@ -1436,6 +1436,20 @@ pub fn host_runtime_factory_with_mcp_registry(
                     maho_core::output_guard::maho_write_stderr(&format!("Warning: {warning}\n"));
                 }
                 let settings = resolved.settings_manager(&profile.runtime.cwd, &config.agent_dir);
+                // senpi#7570 `personaToolsUnsupported`: settings `defaultTools` restrict the built-ins at registration,
+                // which the persona's narrowing does not see, so an allowlist there is refused instead of widened.
+                if maho_rpc::session_persona::persona_tools_unsupported(
+                    profile.persona.as_ref(),
+                    None,
+                    settings.get_value("defaultTools").is_some(),
+                ) {
+                    return Err("persona_tools_unsupported: this host restricts its built-in tools by default (settings defaultTools), so open_session.persona.tools cannot be applied without risking a wider tool set".to_owned());
+                }
+                // The session's own tool policy narrows the host's (senpi `withSessionPersona`).
+                let persona_tools = maho_rpc::session_persona::with_session_persona(
+                    maho_rpc::session_persona::PersonaToolFlags::default(),
+                    profile.persona.as_ref(),
+                );
                 let initial = resolve_cli_initial_model(
                     creation_model,
                     thinking,
@@ -1481,6 +1495,11 @@ pub fn host_runtime_factory_with_mcp_registry(
                         session_context: profile.session_context.clone().unwrap_or_default(),
                     },
                     mcp_registry: Some(mcp_registry),
+                    tools: persona_tools.tools,
+                    exclude_tools: persona_tools.exclude_tools,
+                    no_tools: persona_tools
+                        .no_tools
+                        .then_some(maho_core::sdk::NoToolsMode::All),
                     // senpi main.ts `sessionExtensionFlagValues(parsed.unknownFlags, launchProfile)`: the
                     // open's preset is the session's, so the trust resolved from it is enforced by it.
                     extension_flag_values: profile
@@ -1549,6 +1568,14 @@ fn apply_launch_profile(
     }
     if let Some(env) = &profile.session_env {
         runtime.set_session_env(env.clone());
+    }
+    // senpi#7570 `appendSystemPromptText`: the persona's instructions are literal text, never read as a file path.
+    if let Some(text) = profile
+        .persona
+        .as_ref()
+        .and_then(|persona| persona.append_system_prompt.clone())
+    {
+        runtime.session().set_append_system_prompt_text(Some(text));
     }
     runtime.set_holder_endpoint(profile.holder_endpoint.clone())
 }

@@ -27,6 +27,8 @@ pub struct RpcSessionLaunchProfile {
     /// The `session_start` reason the open's runtime starts with (senpi `buildOpeningEntry` `sessionStartEvent`):
     /// `Resume` when the open names an existing file, `Startup` for an unattended create, `None` otherwise.
     pub session_start_reason: Option<maho_ext_api::SessionReason>,
+    /// This session's own instructions and tool policy (senpi `persona`, senpi#7570); it narrows the host's flags.
+    pub persona: Option<crate::session_persona::SessionPersona>,
     /// Router-owned park construction; never accepted directly from the wire.
     pub speculative: bool,
 }

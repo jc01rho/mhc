@@ -619,6 +619,15 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         env: Option<Value>,
+        /// This session's own instructions and tool policy `{ appendSystemPrompt?, tools?, excludeTools? }` (senpi
+        /// `persona`, host capability `session_persona`). Kept raw so a malformed value is refused with
+        /// `invalid_launch_profile` rather than a parse error.
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        persona: Option<Value>,
     },
     ParkSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -714,6 +723,13 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         env: Option<Value>,
+        /// A parked session was built without any persona, so a claim naming one never takes it (senpi#7570).
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        persona: Option<Value>,
     },
     /// Hands a session over to a runtime outside this host (senpi `release_session`). The session id travels in
     /// the routing envelope. `reason` and `moveId` stay raw so a malformed value is refused with
@@ -1400,6 +1416,20 @@ mod tests {
             command.body,
             RpcCommandBody::OpenSession {
                 attended: Some(Value::Bool(false)),
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(command).unwrap(), value);
+    }
+    // senpi#7570: `persona` stays raw on the wire so the router refuses a malformed one with invalid_launch_profile.
+    #[test]
+    fn open_session_carries_the_persona_raw() {
+        let value = json!({"type":"open_session","persona":{"tools":"read"}});
+        let command: RpcCommand = serde_json::from_value(value.clone()).unwrap();
+        assert!(matches!(
+            &command.body,
+            RpcCommandBody::OpenSession {
+                persona: Some(Value::Object(_)),
                 ..
             }
         ));

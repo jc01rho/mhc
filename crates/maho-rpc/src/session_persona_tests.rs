@@ -1,0 +1,147 @@
+use super::*;
+use serde_json::json;
+
+fn names(list: &[&str]) -> Option<Vec<String>> {
+    Some(list.iter().map(|name| (*name).to_owned()).collect())
+}
+
+// senpi#7570 `sessionPersonaError`: a malformed persona is refused, a well-formed one passes.
+#[test]
+fn a_malformed_persona_is_refused_and_a_well_formed_one_passes() {
+    assert_eq!(session_persona_error(None), None);
+    assert_eq!(
+        session_persona_error(Some(
+            &json!({"appendSystemPrompt":"be brief","tools":["read"],"excludeTools":[]})
+        )),
+        None
+    );
+    assert_eq!(session_persona_error(Some(&json!({}))), None);
+    for malformed in [
+        json!("read"),
+        json!(["read"]),
+        json!({"tools":"read"}),
+        json!({"tools":[" write"]}),
+        json!({"excludeTools":[""]}),
+        json!({"appendSystemPrompt":""}),
+        json!({"appendSystemPrompt":7}),
+        json!({"other":true}),
+    ] {
+        assert!(
+            session_persona_error(Some(&malformed)).is_some(),
+            "{malformed} is refused"
+        );
+    }
+    let long = "x".repeat(MAX_SESSION_PERSONA_PROMPT_BYTES + 1);
+    assert!(session_persona_error(Some(&json!({ "appendSystemPrompt": long }))).is_some());
+    let many: Vec<String> = (0..=MAX_SESSION_PERSONA_TOOLS)
+        .map(|n| format!("t{n}"))
+        .collect();
+    assert!(session_persona_error(Some(&json!({ "tools": many }))).is_some());
+}
+
+// senpi#7570: an attach naming another persona is refused; the same one (in any order) or none attaches.
+#[test]
+fn an_attach_naming_another_persona_is_refused() {
+    let held = SessionPersona {
+        exclude_tools: Some(vec![]),
+        ..Default::default()
+    };
+    let unrestricted = SessionPersona::default();
+    assert!(attach_persona_mismatch(Some(&unrestricted), Some(&held)));
+    assert!(!attach_persona_mismatch(Some(&held), Some(&held)));
+    assert!(!attach_persona_mismatch(None, Some(&held)));
+    assert!(attach_persona_mismatch(Some(&held), None));
+    let ordered = SessionPersona {
+        tools: names(&["read", "grep"]),
+        ..Default::default()
+    };
+    let reordered = SessionPersona {
+        tools: names(&["grep", "read", "read"]),
+        ..Default::default()
+    };
+    assert!(!attach_persona_mismatch(Some(&reordered), Some(&ordered)));
+    assert_eq!(persona_mismatch_detail()["reason"], "persona_mismatch");
+}
+
+// senpi#7570 `withSessionPersona`: an allowlist intersects the host's, a denylist unions, an empty allowlist means none.
+#[test]
+fn a_persona_narrows_the_host_tool_flags_and_never_widens_them() {
+    let host = PersonaToolFlags::default();
+    let allowed = SessionPersona {
+        tools: names(&["read", "grep"]),
+        ..Default::default()
+    };
+    assert_eq!(
+        with_session_persona(host.clone(), Some(&allowed)).tools,
+        names(&["read", "grep"])
+    );
+    let restricted = PersonaToolFlags {
+        tools: names(&["read"]),
+        ..Default::default()
+    };
+    let asking = SessionPersona {
+        tools: names(&["read", "write"]),
+        ..Default::default()
+    };
+    assert_eq!(
+        with_session_persona(restricted, Some(&asking)).tools,
+        names(&["read"])
+    );
+    let none = SessionPersona {
+        tools: Some(vec![]),
+        ..Default::default()
+    };
+    let narrowed = with_session_persona(host.clone(), Some(&none));
+    assert!(narrowed.no_tools);
+    assert_eq!(narrowed.tools, None);
+    let denying = SessionPersona {
+        exclude_tools: names(&["write"]),
+        ..Default::default()
+    };
+    let host_denying = PersonaToolFlags {
+        exclude_tools: names(&["bash"]),
+        ..Default::default()
+    };
+    assert_eq!(
+        with_session_persona(host_denying, Some(&denying)).exclude_tools,
+        names(&["bash", "write"])
+    );
+    assert_eq!(with_session_persona(host.clone(), None), host);
+}
+
+// senpi#7580: only the session's own empty allowlist disables its tools.
+#[test]
+fn only_an_empty_persona_allowlist_disables_the_sessions_tools() {
+    assert!(session_tools_disabled(Some(&SessionPersona {
+        tools: Some(vec![]),
+        ..Default::default()
+    })));
+    assert!(!session_tools_disabled(Some(&SessionPersona {
+        tools: names(&["read"]),
+        ..Default::default()
+    })));
+    assert!(!session_tools_disabled(Some(&SessionPersona::default())));
+    assert!(!session_tools_disabled(None));
+}
+
+// senpi#7570 review L2: an allowlist on a host whose built-in defaults are restricted without its own list is refused.
+#[test]
+fn a_persona_allowlist_on_a_host_with_restricted_defaults_is_unsupported() {
+    let allow = SessionPersona {
+        tools: names(&["read", "write"]),
+        ..Default::default()
+    };
+    let deny_only = SessionPersona {
+        exclude_tools: names(&["write"]),
+        ..Default::default()
+    };
+    assert!(persona_tools_unsupported(Some(&allow), None, true));
+    assert!(!persona_tools_unsupported(Some(&deny_only), None, true));
+    assert!(!persona_tools_unsupported(Some(&allow), None, false));
+    let host_tools = vec!["read".to_owned()];
+    assert!(!persona_tools_unsupported(
+        Some(&allow),
+        Some(&host_tools),
+        true
+    ));
+}

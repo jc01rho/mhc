@@ -128,9 +128,20 @@ impl RegistryState {
         &mut self,
         owner: &str,
         path: &str,
+        persona: Option<&crate::session_persona::SessionPersona>,
         retain: bool,
         now: f64,
     ) -> Result<WorkerOpen, RpcSessionRegistryError> {
+        // A different persona is refused with its reason first, whatever state the worker is in (senpi#7570).
+        if self.entries.get(owner).is_some_and(|entry| {
+            crate::session_persona::attach_persona_mismatch(persona, entry.profile.persona.as_ref())
+        }) {
+            return Err(RpcSessionRegistryError::new(
+                "session_path_in_use",
+                Some("the session runs under another persona"),
+                Some(crate::session_persona::persona_mismatch_detail()),
+            ));
+        }
         let entry = self
             .entries
             .get_mut(owner)
@@ -359,7 +370,7 @@ impl WorkerSessionRegistry {
             if let Some(key) = known_key
                 && let Some(owner) = state.ownership.reservations.owner(&key).map(str::to_owned)
             {
-                return state.attach(&owner, &key, retain, now);
+                return state.attach(&owner, &key, profile.persona.as_ref(), retain, now);
             }
             if attach_only {
                 return Err(RpcSessionRegistryError::new(
@@ -476,7 +487,7 @@ impl WorkerSessionRegistry {
         {
             let mut state = lock(&self.state);
             if let Some(owner) = state.ownership.reservations.owner(&path).map(str::to_owned) {
-                let attached = state.attach(&owner, &path, retain, now);
+                let attached = state.attach(&owner, &path, profile.persona.as_ref(), retain, now);
                 set_state(&mut state, handle, RpcSessionState::Quarantined);
                 drop(state);
                 worker.quarantine();
@@ -903,7 +914,7 @@ mod tests {
         let registry = registry_with_entry(RpcSessionState::Open, 1);
         assert_eq!(
             lock(&registry.state)
-                .attach("rpc-1", "/p", false, 1.)
+                .attach("rpc-1", "/p", None, false, 1.)
                 .err()
                 .map(|error| error.code),
             Some("session_path_in_use".to_owned())

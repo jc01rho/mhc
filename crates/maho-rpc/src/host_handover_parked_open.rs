@@ -87,6 +87,7 @@ pub fn parked_entry_from_profile(
             .clone()
             .or_else(|| profile.and_then(|profile| profile.retry_fallback.clone())),
         session_env: profile.and_then(|profile| profile.session_env.clone()),
+        persona: profile.and_then(|profile| profile.persona.clone()),
         parked_by: None,
     }
 }
@@ -144,6 +145,10 @@ pub fn parked_open_command(entry: &HandoverParkedEntry) -> Value {
     put("auto_title", entry.auto_title.map(|title| json!(title)));
     put("retryFallback", entry.retry_fallback.clone());
     put("env", entry.session_env.as_ref().map(|env| json!(env)));
+    put(
+        "persona",
+        entry.persona.as_ref().map(|persona| json!(persona)),
+    );
     command.insert(
         "retain_on_disconnect".into(),
         json!(entry.retain_on_disconnect),
@@ -182,6 +187,7 @@ mod tests {
             holder_endpoint: None,
             spawned_by: None,
             session_start_reason: None,
+            persona: None,
             speculative: false,
         }
     }
@@ -290,5 +296,34 @@ mod tests {
         );
         assert_eq!(entry.context_overlay, Some(overlay));
         assert_eq!(entry.cwd, None);
+    }
+
+    // senpi#7570: the park records the persona and the reopen replays it; a malformed persona makes no reopenable entry.
+    #[test]
+    fn the_park_records_the_persona_and_the_reopen_replays_it() {
+        let persona = crate::session_persona::SessionPersona {
+            append_system_prompt: Some("SYNTHETIC-PERSONA".into()),
+            tools: Some(vec!["read".into()]),
+            exclude_tools: Some(vec!["write".into()]),
+        };
+        let mut with_persona = profile();
+        with_persona.persona = Some(persona.clone());
+        let entry = parked_entry_from_profile(
+            &ParkedSession {
+                session_path: "/s.jsonl",
+                ..Default::default()
+            },
+            Some(&with_persona),
+            &ParkedLaunchExtras::default(),
+            &[],
+        );
+        let stored = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            crate::host_handover_parked::parse_entry(&stored).and_then(|entry| entry.persona),
+            Some(persona.clone())
+        );
+        assert_eq!(parked_open_command(&entry)["persona"], json!(persona));
+        let malformed = json!({"sessionPath":"/tmp/s.jsonl","retainOnDisconnect":true,"persona":{"tools":"read"}});
+        assert!(crate::host_handover_parked::parse_entry(&malformed).is_none());
     }
 }

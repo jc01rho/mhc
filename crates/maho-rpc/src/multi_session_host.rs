@@ -2960,6 +2960,7 @@ impl HostCore {
             retry_fallback,
             spawned_by,
             env,
+            persona,
         } = body
         else {
             return Err(OpenRefusal::plain(
@@ -3060,6 +3061,10 @@ impl HostCore {
         if let Some(reason) =
             crate::rpc_input_validation::retry_fallback_error(retry_fallback.as_ref())
         {
+            return Err(invalid(reason));
+        }
+        // senpi#7570: a malformed persona is refused, never ignored.
+        if let Some(reason) = crate::session_persona::session_persona_error(persona.as_ref()) {
             return Err(invalid(reason));
         }
         if let Some(reason) =
@@ -3170,6 +3175,7 @@ impl HostCore {
             // senpi `open`: `{ ...profile, spawnedBy: ancestry }` once validated.
             spawned_by: serde_json::from_value(spawned_by.clone()).ok(),
             session_start_reason: None,
+            persona: crate::session_persona::parse_session_persona(persona.as_ref()),
             speculative: false,
         };
         // senpi `dispatchSessionBinding`: a reopen of a path or durable id another process still
@@ -3485,6 +3491,7 @@ impl HostCore {
             retry_fallback,
             spawned_by,
             env,
+            persona,
         } = &command.body
         else {
             return Err(OpenRefusal::plain(
@@ -3502,6 +3509,8 @@ impl HostCore {
             || env.is_some()
             || auto_title.is_some()
             || retry_fallback.is_some()
+            // A parked session was built without the caller's persona; it is never handed out as one (senpi#7570).
+            || persona.is_some()
         {
             return miss();
         }
@@ -8533,6 +8542,24 @@ mod tests {
         (core, client_read, directory)
     }
 
+    // senpi#7570: a malformed `open_session.persona` is refused as an invalid launch profile, never ignored.
+    #[tokio::test]
+    async fn a_malformed_persona_is_refused_as_an_invalid_launch_profile() {
+        let (core, _client, _directory) = test_core();
+        let command: crate::rpc_types::RpcCommand = serde_json::from_value(
+            serde_json::json!({"type":"open_session","persona":{"tools":"read"}}),
+        )
+        .unwrap();
+        let refusal = core
+            .open_session_inner(None, &command.body, None)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal
+                .message
+                .starts_with(crate::rpc_types::RPC_ERROR_INVALID_LAUNCH_PROFILE)
+        );
+    }
     #[tokio::test]
     async fn session_listing_identifies_the_serving_host_generation() {
         use tokio::io::AsyncBufReadExt;

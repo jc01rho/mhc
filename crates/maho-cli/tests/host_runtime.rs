@@ -2071,3 +2071,126 @@ mod supervisor_policy {
         denied.runtime.dispose().await;
     }
 }
+
+/// senpi#7570 (omo#13057): `open_session.persona` narrows the session's tools and appends its instructions as literal
+/// text, even when they name a file that exists.
+#[tokio::test]
+async fn host_factory_applies_the_open_session_persona() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let file = dir.path().join("persona.txt");
+    std::fs::write(&file, "FILE-CONTENT-MUST-NOT-APPEAR").expect("persona file");
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let open =
+        |persona: Option<SessionPersona>| maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: cwd.clone(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                ..Default::default()
+            },
+            persona,
+            ..Default::default()
+        };
+    let control = factory(open(None)).await.expect("control runtime");
+    let control_tools = control.session().get_active_tool_names();
+    assert!(control_tools.contains(&"write".to_owned()));
+    control.dispose().await;
+
+    let allowed = factory(open(Some(SessionPersona {
+        tools: Some(vec!["read".into(), "grep".into()]),
+        ..Default::default()
+    })))
+    .await
+    .expect("allowlisted runtime");
+    let mut names = allowed.session().get_active_tool_names();
+    names.sort();
+    assert_eq!(names, vec!["grep".to_owned(), "read".to_owned()]);
+    allowed.dispose().await;
+
+    let none = factory(open(Some(SessionPersona {
+        tools: Some(Vec::new()),
+        ..Default::default()
+    })))
+    .await
+    .expect("no-tools runtime");
+    assert!(none.session().get_active_tool_names().is_empty());
+    none.dispose().await;
+
+    let denied = factory(open(Some(SessionPersona {
+        exclude_tools: Some(vec!["write".into()]),
+        ..Default::default()
+    })))
+    .await
+    .expect("denying runtime");
+    let denied_tools = denied.session().get_active_tool_names();
+    assert!(!denied_tools.contains(&"write".to_owned()));
+    assert!(denied_tools.contains(&"read".to_owned()));
+    denied.dispose().await;
+
+    let path = file.to_string_lossy().into_owned();
+    let literal = factory(open(Some(SessionPersona {
+        append_system_prompt: Some(path.clone()),
+        ..Default::default()
+    })))
+    .await
+    .expect("persona prompt runtime");
+    let prompt = literal.session().system_prompt();
+    assert!(prompt.contains(&path));
+    assert!(!prompt.contains("FILE-CONTENT-MUST-NOT-APPEAR"));
+    literal.dispose().await;
+}
+
+/// senpi#7570 review L2: a persona allowlist on a host whose settings restrict the built-in defaults is refused.
+#[tokio::test]
+async fn host_factory_refuses_a_persona_allowlist_under_default_tools() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    std::fs::write(
+        dir.path().join("agent").join("settings.json"),
+        "{\"defaultProvider\":\"faux\",\"defaultModel\":\"qa-beta\",\"defaultTools\":[\"read\"]}\n",
+    )
+    .expect("settings fixture");
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let open = |persona: SessionPersona| maho_rpc::session_registry::RpcSessionLaunchProfile {
+        runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+            cwd: cwd.clone(),
+            creation_model: Some(("faux".into(), "qa-beta".into())),
+            ..Default::default()
+        },
+        persona: Some(persona),
+        ..Default::default()
+    };
+    let refused = match factory(open(SessionPersona {
+        tools: Some(vec!["read".into(), "write".into()]),
+        ..Default::default()
+    }))
+    .await
+    {
+        Ok(_) => panic!("a persona allowlist under settings defaultTools is refused"),
+        Err(refused) => refused,
+    };
+    assert!(refused.contains("persona_tools_unsupported"));
+    let deny_only = factory(open(SessionPersona {
+        exclude_tools: Some(vec!["write".into()]),
+        ..Default::default()
+    }))
+    .await
+    .expect("a deny-only persona opens");
+    deny_only.dispose().await;
+}
