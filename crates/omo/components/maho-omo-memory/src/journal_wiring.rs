@@ -152,6 +152,10 @@ impl MemoryJournalWiring {
     pub fn release(&mut self, session_id: &str) {
         self.residency.release(session_id);
     }
+    #[cfg(test)]
+    pub(crate) fn is_resident(&self, session_id: &str) -> bool {
+        self.residency.resident.contains_key(session_id)
+    }
     /// `reconcileSession(eventCtx, signal)`: an aborted observer never starts or publishes a reconcile.
     /// Cross-lane dependency: memory-core's `TranscriptJournal::reconcile` taking the signal into its
     /// locked section (upstream `reconcile(messages, signal)`); until it lands the abort is honoured at

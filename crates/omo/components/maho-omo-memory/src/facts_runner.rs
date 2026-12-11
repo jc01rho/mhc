@@ -1380,11 +1380,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn cancelled_batch_claim_is_released_for_the_next_session() {
-        // Given: a batch claimed by a run the session then cancels mid-extraction.
-        let root = tempfile::tempdir().unwrap();
-        let mut runner = runner(root.path());
+    /// Claims one queued batch for `batch-cancelled-test`, then drives a cancelled in-process
+    /// child through `execute_child`. `break_claims` swaps `claims.json` for a directory after the
+    /// claim, so the cancelled branch's `release_claim` fails deterministically (EISDIR).
+    async fn run_cancelled_claimed_batch(
+        root: &Path,
+        break_claims: bool,
+    ) -> (FactsExtractorRunner, FactsLaunchResult, Vec<String>) {
+        let mut runner = runner(root);
         runner.now = Arc::new(|| 1_700_000_000_000);
         runner.spawner = Some(Arc::new(CancelledFactsChildSpawner));
         crate::engine_session::prepare_memory_engine_session(
@@ -1421,6 +1424,11 @@ mod tests {
                 .len(),
             1
         );
+        if break_claims {
+            let claims = runner.identity.paths.facts_queue.join("claims.json");
+            std::fs::remove_file(&claims).unwrap();
+            std::fs::create_dir(&claims).unwrap();
+        }
         let entry = pending.into_iter().next().unwrap();
         let dir = crate::facts_run_storage::reserve_facts_run_dir(
             &crate::facts_run_storage::ReserveFactsRunDirOptions {
@@ -1494,19 +1502,54 @@ mod tests {
             },
             signal: None,
         };
-        let mut warn = |_: &str| {};
-        // When: the cancelled child drives execute_child_in_process's cancelled branch.
+        let mut warnings = Vec::new();
+        let mut warn = |message: &str| warnings.push(message.to_owned());
+        // The cancelled child drives execute_child_in_process's cancelled branch.
         let result = runner
             .execute_child(&mut cache, input, &people, &mut warn)
             .await
             .unwrap();
+        (runner, result, warnings)
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_claim_is_released_for_the_next_session() {
+        // Given/When: a claimed batch whose run the session cancels mid-extraction.
+        let root = tempfile::tempdir().unwrap();
+        let (runner, result, warnings) = run_cancelled_claimed_batch(root.path(), false).await;
         assert!(
             matches!(result, FactsLaunchResult::Failed { .. }),
             "{result:?}"
         );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.starts_with("facts cancelled batch claim release failed:")),
+            "{warnings:?}"
+        );
         // Then: the next owner claims immediately, inside the fifteen-minute window.
         let pending = runner.queue.list_pending().unwrap();
         assert_eq!(runner.queue.claim(&pending, "next-run").unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_cancelled_claim_release_is_warned_and_the_run_stays_failed() {
+        // Given/When: the same cancelled run, but claims.json can no longer be read.
+        let root = tempfile::tempdir().unwrap();
+        let (_runner, result, warnings) = run_cancelled_claimed_batch(root.path(), true).await;
+        // Then: the release failure is reported and the run's Failed result is kept.
+        assert!(
+            matches!(result, FactsLaunchResult::Failed { .. }),
+            "{result:?}"
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|warning| warning.starts_with("facts cancelled batch claim release failed:"))
+                .count(),
+            1,
+            "{warnings:?}"
+        );
     }
     fn runner(root: &Path) -> FactsExtractorRunner {
         FactsExtractorRunner::new(

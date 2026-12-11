@@ -214,7 +214,7 @@ fn cleanup_failure_is_reported_and_original_error_surfaces() {
     let target = notices_dir.join(AGREEMENTS_NOTICE_WATERMARK_FILENAME);
     std::fs::create_dir_all(target.join("occupied")).expect("occupy target");
     let warnings = std::cell::RefCell::new(Vec::<(String, Option<String>)>::new());
-    crate::support::test_hooks::arm_watermark_remove_failure();
+    let armed = crate::support::test_hooks::arm_watermark_remove_failure();
     let result = super::write_watermark(
         &notices_dir,
         &["cccccccccc".to_string()],
@@ -224,7 +224,7 @@ fn cleanup_failure_is_reported_and_original_error_surfaces() {
                 .push((message.to_string(), detail.map(str::to_string)));
         },
     );
-    crate::support::test_hooks::disarm_watermark_remove_failure();
+    drop(armed);
     // Then: the original rename error surfaces and the cleanup failure reaches on_warn exactly.
     let error = result.expect_err("rename must fail");
     assert!(matches!(error, super::AgreementsNoticeError::Io(_)));

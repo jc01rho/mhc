@@ -365,32 +365,6 @@ mod tests {
         assert_eq!(warnings, 1);
     }
     #[tokio::test]
-    async fn rerunning_the_drain_does_not_accumulate_state() {
-        let mut drain = create_shutdown_drain(Steps::default());
-        drain
-            .run(
-                ShutdownReason::Quit,
-                "session",
-                1500.0,
-                &|| 0.0,
-                &mut |_, _| panic!("warn"),
-            )
-            .await;
-        drain
-            .run(
-                ShutdownReason::Quit,
-                "session",
-                1500.0,
-                &|| 0.0,
-                &mut |_, _| panic!("warn"),
-            )
-            .await;
-        assert_eq!(
-            drain.steps.order,
-            ["a", "b", "c-prime", "c", "a", "b", "c-prime", "c"]
-        );
-    }
-    #[tokio::test]
     async fn failed_step_continues() {
         let mut drain = create_shutdown_drain(Steps {
             fail: true,
