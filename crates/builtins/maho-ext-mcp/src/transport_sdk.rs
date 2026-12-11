@@ -74,6 +74,9 @@ pub struct ModernRoute {
     pub client_capabilities: Value,
     pub http: Option<crate::modern::transport::ModernHttpTransport>,
     pub subscriptions: Arc<crate::modern::subscriptions::ModernSubscriptions>,
+    /// stdio: ids of in-flight requests whose operation already sent a private answer; their error replies keep no
+    /// server text (the HTTP transport reads the mark per request).
+    private_requests: Mutex<std::collections::BTreeSet<u64>>,
 }
 #[derive(Default)]
 struct ProbeSlot {
@@ -101,7 +104,15 @@ fn modern_incoming(route: &ModernRoute, value: Value) -> Option<Value> {
     if !route.subscriptions.incoming(&value) {
         return None;
     }
-    crate::modern::diagnostics::sanitize_modern_message(&value)
+    let private = value.get("method").is_none()
+        && value.get("id").and_then(Value::as_u64).is_some_and(|id| {
+            route
+                .private_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id)
+        });
+    crate::modern::diagnostics::sanitize_modern_message(&value, private)
         .ok()
         .flatten()
         .map(crate::modern::sdk_bridge::normalize_modern_result)
@@ -965,6 +976,20 @@ impl McpClient {
         if let Some(guard) = guard {
             guard(None)?;
         }
+        let mut message = message.clone();
+        let private = crate::modern::diagnostics::take_modern_privacy(&mut message);
+        if let Some(id) = message
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|_| private)
+        {
+            route
+                .private_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id);
+        }
+        let message = &message;
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             self.write_line(message).await?;
             return Ok(None);
@@ -1637,6 +1662,7 @@ impl McpClient {
                 capabilities,
                 completes,
             ),
+            private_requests: Mutex::new(std::collections::BTreeSet::new()),
         };
         if self.modern.set(route).is_err() {
             return Err(failure(

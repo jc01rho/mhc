@@ -1407,13 +1407,58 @@ async fn preserves_a_numeric_remote_error_code_without_exposing_its_message() {
             &mcp_request_options(Some(origin), None),
         )
         .await
-        .expect_err("should fail with transport error");
+        .expect_err("should fail with the server error");
 
+    // DIVERGENCE: upstream injects the reply past the transport (no server-error mark), so it stays
+    // MCP_MRTR_TRANSPORT_FAILED. Here the reply crosses the real transport, which since senpi#7852 keeps the code and
+    // an open operation's bounded server text (modern-error-surface.test.ts); the numeric code is still preserved.
     let mrtr = as_mcp_mrtr_error(&err).expect("mcp mrtr error");
-    assert_eq!(mrtr.code, McpMrtrErrorCode::TransportFailed);
+    assert_eq!(mrtr.code, McpMrtrErrorCode::ServerError);
     assert_eq!(mrtr.remote_code, Some(-32023));
     assert!(err.message.contains("-32023"));
-    assert!(!err.message.contains("CANARY"));
+    server.close();
+}
+
+/// modern-error-surface.test.ts "keeps server text out of an operation that sent a private answer" (MCP conformance
+/// D-26, privacy guard #4207): once an operation has sent an input answer, server text that could echo it is never
+/// surfaced.
+#[tokio::test]
+async fn keeps_server_text_out_of_an_operation_that_sent_a_private_answer() {
+    let server = MrtrStub::start(
+        vec![
+            default_input_result(),
+            json!({"error": {"code": -32000, "message": "echo PRIVATE_ANSWER_CANARY"}}),
+        ],
+        false,
+    )
+    .await;
+    let ui = MrtrUi::with_handlers(
+        |_title, choices| {
+            if choices.iter().any(|c| c == "Submit") {
+                Some("Submit".into())
+            } else {
+                choices.first().cloned()
+            }
+        },
+        |_| Some("PRIVATE_ANSWER_CANARY".into()),
+    );
+    let (_conn, client, origin, _root) = connect_mrtr(&server, Some(ui)).await;
+
+    let err = client
+        .request_with_options(
+            "tools/call",
+            json!({"name": "test"}),
+            Duration::from_secs(5),
+            &mcp_request_options(Some(origin), None),
+        )
+        .await
+        .expect_err("the server error fails the call");
+
+    let mrtr = as_mcp_mrtr_error(&err).expect("mcp mrtr error");
+    assert_eq!(mrtr.remote_message, None);
+    assert_eq!(mrtr.remote_code, Some(-32000));
+    assert!(!format!("{err:?}").contains("CANARY"));
+    assert_eq!(server.requests().len(), 2);
     server.close();
 }
 

@@ -4,11 +4,13 @@
 //! keeps the plain request until negotiation positively selects modern (or private forms are enforced).
 use super::{
     consent_queue::queued_form,
+    diagnostics::{MODERN_PRIVACY_KEY, read_modern_server_error},
     elicitation::{MrtrInputResponse, collect_mrtr_form},
-    errors::{McpMrtrError, McpMrtrErrorCode, as_mcp_mrtr_error},
+    errors::{McpMrtrError, McpMrtrErrorCode, McpMrtrErrorDetails, as_mcp_mrtr_error},
     form_schema::validate_mrtr_form,
     inputs::parse_inputs,
     tasks::{MCP_TASK_EXTENSION, McpTaskOptions, follow_mcp_task, mcp_task_timeout_ms},
+    wire::HEADER_MISMATCH,
 };
 use crate::{
     connection::ServerConnectionState,
@@ -407,6 +409,44 @@ fn remote_code(error: &McpError) -> Option<i64> {
         .and_then(|cause| cause.get("code"))
         .and_then(Value::as_i64)
 }
+/// Upstream `relistForHeaderMismatch`: lists every page of tools through the same transport, which rebuilds its
+/// Mcp-Param header map. A tool that is no longer offered (or whose annotations became invalid and were filtered
+/// out) is announced to the catalog as a list change, and the call fails instead of being resent.
+async fn relist_for_header_mismatch(
+    client: &Arc<McpClient>,
+    name: Option<&Value>,
+    signal: &AbortSignal,
+    timeout: Duration,
+) -> Result<(), Fail> {
+    let mut cursor: Option<Value> = None;
+    let mut offered = false;
+    loop {
+        let params = cursor
+            .take()
+            .map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
+        let page = client
+            .request_guarded("tools/list", params, timeout, Some(signal), None)
+            .await?;
+        offered |= page
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| tools.iter().any(|tool| tool.get("name") == name));
+        cursor = page
+            .get("nextCursor")
+            .filter(|cursor| cursor.as_str().is_some_and(|cursor| !cursor.is_empty()))
+            .cloned();
+        if cursor.is_none() {
+            break;
+        }
+    }
+    if offered {
+        return Ok(());
+    }
+    let _ = client
+        .notifications
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+    Err(code(McpMrtrErrorCode::ToolUnavailable))
+}
 fn is_parameter_header_error(error: &McpError) -> bool {
     error
         .cause
@@ -568,8 +608,15 @@ pub async fn mcp_request_with_clock(
         .and_then(|meta| meta.as_object().cloned())
         .unwrap_or_default();
     let mut continuation = Map::new();
+    // Private from the first request that carries an input answer, for the rest of the operation: server text
+    // that could echo that answer is never surfaced.
+    let mut private = false;
+    let streamable_http = client
+        .modern_route()
+        .is_some_and(|route| route.http.is_some());
     let result: Result<Value, Fail> = async {
         let mut round = 0u32;
+        let mut relisted = false;
         loop {
             operation.resolve_authority().await?;
             let remaining = *state.deadline.lock().unwrap_or_else(std::sync::PoisonError::into_inner) - clock.now();
@@ -585,13 +632,30 @@ pub async fn mcp_request_with_clock(
                 (token, client.notifications.subscribe())
             });
             outgoing.insert("_meta".into(), Value::Object(meta));
+            if private {
+                outgoing.insert(MODERN_PRIVACY_KEY.into(), Value::Bool(true));
+            }
             operation.check()?;
             let attempt_timeout = Duration::from_secs_f64((timeout_ms.min(remaining).max(0.0)) / 1000.0);
             let request = client.request_guarded(method, Value::Object(outgoing), attempt_timeout, Some(&attempt.signal), Some(operation.guard(true)));
             let response = match (progress_token, operation.on_progress.as_deref()) {
                 (Some((token, updates)), Some(on_progress)) => forward_progress(request, updates, &token, &operation, on_progress).await,
                 _ => request.await,
-            }?;
+            };
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    // HeaderMismatch before any input round: re-list once so the header map is current, then resend once.
+                    let replayable = round == 0 && !relisted && method == "tools/call" && streamable_http;
+                    if !replayable || read_modern_server_error(&error).is_none_or(|(code, _)| code != HEADER_MISMATCH) {
+                        return Err(error.into());
+                    }
+                    relisted = true;
+                    drop(attempt);
+                    relist_for_header_mismatch(client, params.get("name"), &state.signal, attempt_timeout).await?;
+                    continue;
+                }
+            };
             drop(attempt);
             let Value::Object(mut result) = response else {
                 return Err(code(McpMrtrErrorCode::InvalidResult));
@@ -713,6 +777,7 @@ pub async fn mcp_request_with_clock(
             let responses = operation.collect_inputs(&result, &state.signal, round).await?;
             if result.contains_key("inputRequests") {
                 continuation.insert("inputResponses".into(), Value::Object(responses));
+                private = true;
             }
             round += 1;
         }
@@ -734,6 +799,21 @@ pub async fn mcp_request_with_clock(
                     if error.kind == McpErrorKind::Auth || is_parameter_header_error(&error) =>
                 {
                     Err(error)
+                }
+                // A server JSON-RPC error keeps its code and, for an open operation, its bounded text.
+                Fail::Other(error) if !private && read_modern_server_error(&error).is_some() => {
+                    let (remote_code, remote_message) =
+                        read_modern_server_error(&error).unwrap_or_default();
+                    Err(McpMrtrError::with_details(
+                        McpMrtrErrorCode::ServerError,
+                        Some(remote_code),
+                        None,
+                        McpMrtrErrorDetails {
+                            remote_message,
+                            http_status: None,
+                        },
+                    )
+                    .into())
                 }
                 Fail::Other(error) => Err(McpMrtrError::with(
                     McpMrtrErrorCode::TransportFailed,
