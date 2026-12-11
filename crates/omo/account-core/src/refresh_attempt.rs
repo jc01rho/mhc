@@ -119,7 +119,10 @@ pub fn eligible_attempt(
     }
     let wall_elapsed = (current.wall_time_ms - attempt.first_send.wall_time_ms) as f64;
     let continuous_elapsed = current.continuous_time_ms - attempt.first_send.continuous_time_ms;
-    if continuous_elapsed < 0.0 {
+    // The continuous clock is the authority (desktop#8613) and a wall step forward never ends
+    // recovery by itself, but a wall clock that went backwards cannot be proof of elapsed time:
+    // within one boot wall time is monotonic, so a rollback fails closed.
+    if continuous_elapsed < 0.0 || wall_elapsed < 0.0 {
         return None;
     }
     if wall_elapsed.max(continuous_elapsed) >= REFRESH_SEND_BUDGET_MS as f64 {

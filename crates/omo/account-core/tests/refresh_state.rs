@@ -154,7 +154,8 @@ fn an_exhausted_skewed_or_expired_attempt_is_not_eligible() {
             "refresh-token",
             Some(&stepped_back)
         )
-        .is_some()
+        .is_none(),
+        "a wall rollback within one boot fails closed (proofs rollback case)"
     );
     let stepped_forward = reading(1_000_000 + REFRESH_SEND_BUDGET_MS + 1, 50_500.0);
     assert!(

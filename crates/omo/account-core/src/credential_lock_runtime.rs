@@ -287,7 +287,12 @@ async fn acquire(
         match guard::reap(path)? {
             Reclaim::Removed | Reclaim::Absent => continue,
             Reclaim::Changed | Reclaim::Busy => {
-                clock.sleep(u64::try_from(IN_PROCESS_POLL_MS).unwrap_or(50));
+                // Async-sleep through tokio so a current-thread runtime keeps polling other tasks;
+                // a blocking sleep here starved contenders sharing this runtime.
+                tokio::time::sleep(Duration::from_millis(
+                    u64::try_from(IN_PROCESS_POLL_MS).map_err(std::io::Error::other)?,
+                ))
+                .await;
             }
         }
     }

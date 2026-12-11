@@ -497,15 +497,17 @@ mod lock_clock_tests {
     fn a_fresh_record_waits_out_the_whole_bound_on_the_injected_clock() {
         let root = tempfile::tempdir().expect("tempdir");
         let path = root.path().join("lock");
+        let start_ms = now_ms();
         let holder = format!(
             "holder {}\n{}\n{}\n{}\n",
             uuid::Uuid::new_v4(),
             std::process::id(),
-            now_ms(),
+            start_ms,
             lock_owner_instance_id.as_str()
         );
+        mark_lock_record_held(&holder);
         fs::write(&path, &holder).expect("fresh lock");
-        let clock = std::sync::Arc::new(RetryClock::new(now_ms()));
+        let clock = std::sync::Arc::new(RetryClock::new(start_ms));
         let sleeps = clock.clone();
         let result = with_lock(
             &path,
@@ -520,5 +522,6 @@ mod lock_clock_tests {
         // 15_000 ms bound at 50 ms retries: the injected sleeps alone carry the wait past it.
         assert_eq!(sleeps.sleeps.load(Ordering::SeqCst), 301);
         assert_eq!(fs::read_to_string(&path).expect("holder survives"), holder);
+        mark_lock_record_released(&holder);
     }
 }
