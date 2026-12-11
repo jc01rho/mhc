@@ -5991,38 +5991,59 @@ impl InteractiveMode {
         }
     }
 
-    /// senpi `maybeSaveImplicitProjectTrustAfterReload`: persist the implicit trust of a launch cwd
-    /// that had no trust-requiring resources at startup but gained them before `/reload`.
-    fn maybe_save_implicit_project_trust_after_reload(&mut self) -> bool {
+    /// senpi `withdrawLapsedTrust` (`e4a8434643`): a trust nobody decided (the launch cwd held nothing that asks for a
+    /// decision) lapses once the folder holds content that does, so that content waits for a decision instead of
+    /// loading under the open's trust; it is never saved on the person's behalf. True when it lapsed here.
+    fn withdraw_lapsed_project_trust(&mut self) -> bool {
         let cwd = self
             .session
             .with_session_manager(|manager| manager.cwd().to_owned());
-        if self.auto_trust_on_reload_cwd.as_deref() != Some(cwd.as_str()) {
-            return false;
-        }
-        if !self
-            .session
-            .with_settings_manager(|settings| settings.is_project_trusted())
-            || !maho_core::trust_manager::has_trust_requiring_project_resources(&cwd, None)
+        if self.auto_trust_on_reload_cwd.as_deref() != Some(cwd.as_str())
+            || !self
+                .session
+                .with_settings_manager(|settings| settings.is_project_trusted())
+            || !maho_core::trust_manager::has_trust_requiring_project_resources_for_agent_dir(
+                &cwd,
+                None,
+                Some(self.session.agent_dir().as_str()),
+            )
         {
             return false;
         }
+        self.auto_trust_on_reload_cwd = None;
+        // Trust someone decided does not lapse: a saved "Trust" for the folder, or a Full access session's trust.
         let store = maho_core::trust_manager::ProjectTrustStore::new(&self.session.agent_dir());
-        let saved = store.get(&cwd).and_then(|existing| match existing {
-            Some(_) => Ok(false),
-            None => store.set(&cwd, Some(true)).map(|()| true),
-        });
-        match saved {
-            Ok(saved) => {
-                self.auto_trust_on_reload_cwd = None;
-                saved
-            }
-            Err(error) => {
-                self.show_warning(&format!(
-                    "Could not save project trust after reload: {error}"
-                ));
-                false
-            }
+        if matches!(store.get(&cwd), Ok(Some(true)))
+            || self
+                .session
+                .with_settings_manager(|settings| settings.is_trust_from_full_access())
+        {
+            return false;
+        }
+        self.session
+            .with_settings_manager_mut(|settings| settings.set_project_trusted(false));
+        true
+    }
+
+    /// senpi `askForProjectTrustAfterReload`: a reload that found trust-requiring project content in a folder this
+    /// session trusted only implicitly left it untrusted; ask with the /trust selector, unless a decision is saved.
+    fn ask_for_project_trust_after_reload(&mut self, trust_needed_decision: bool) {
+        if !trust_needed_decision
+            || self
+                .session
+                .with_settings_manager(|settings| settings.is_project_trusted())
+        {
+            return;
+        }
+        let cwd = self
+            .session
+            .with_session_manager(|manager| manager.cwd().to_owned());
+        let store = maho_core::trust_manager::ProjectTrustStore::new(&self.session.agent_dir());
+        if !matches!(store.get(&cwd), Ok(None)) {
+            return;
+        }
+        if let Err(error) = self.dispatch_command("/trust") {
+            self.show_error(&error);
         }
     }
 
@@ -7908,6 +7929,7 @@ impl InteractiveMode {
     }
 
     fn park_reload_run(&mut self) {
+        let trust_needed_decision = self.withdraw_lapsed_project_trust();
         let host = self.session_host.clone();
         let session = self.session.clone();
         self.park_action(
@@ -7928,7 +7950,9 @@ impl InteractiveMode {
                 };
                 (reload, followup)
             },
-            |mode, (reload, followup)| mode.finish_reload_run(reload, followup),
+            move |mode, (reload, followup)| {
+                mode.finish_reload_run(reload, followup, trust_needed_decision)
+            },
         );
     }
 
@@ -7936,6 +7960,7 @@ impl InteractiveMode {
         &mut self,
         reload: Result<maho_ext_api::ReloadVetoDecision, String>,
         followup: ReloadFollowup,
+        trust_needed_decision: bool,
     ) {
         self.drain_events();
         self.reload_box = None;
@@ -7990,12 +8015,11 @@ impl InteractiveMode {
                 self.register_discovered_themes();
                 self.show_loaded_resources(false, true);
                 self.show_model_runtime_diagnostics(false);
-                let message = if self.maybe_save_implicit_project_trust_after_reload() {
-                    "Reloaded keybindings, extensions, skills, prompts, themes, and context files; saved project trust"
-                } else {
+                self.show_status(
                     "Reloaded keybindings, extensions, skills, prompts, themes, and context files"
-                };
-                self.show_status(message.into());
+                        .into(),
+                );
+                self.ask_for_project_trust_after_reload(trust_needed_decision);
             }
             Err(error) => self.show_error(&format!("Reload failed: {error}")),
         }
