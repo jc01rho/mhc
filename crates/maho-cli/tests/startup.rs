@@ -109,10 +109,82 @@ fn empty_print_or_json_run_is_a_usage_error() {
     for mode in [AppMode::Print, AppMode::Json] {
         let error = print_mode_empty_prompt_error(mode, false).expect("empty prompt is an error");
         assert!(error.contains("Print mode requires a prompt"), "{error}");
+        // 따옴표 위치까지 포함해 전체 표기를 고정한다: `Use "mhc --help" for usage.`
+        assert!(error.ends_with("for usage."), "{error}");
+        let command = maho_core::config::app_command();
+        assert!(
+            error.contains(&format!("Use \"{command} --help\" for usage.")),
+            "{error}"
+        );
         assert!(print_mode_empty_prompt_error(mode, true).is_none());
     }
     assert!(print_mode_empty_prompt_error(AppMode::Interactive, false).is_none());
     assert!(print_mode_empty_prompt_error(AppMode::Rpc, false).is_none());
+}
+#[test]
+fn empty_strings_do_not_count_as_a_prompt() {
+    // #3521 리뷰: Some("")·[""]는 프롬프트가 아니다.
+    assert!(!has_nonempty_prompt(Some(""), &[]));
+    assert!(!has_nonempty_prompt(None, &[String::new(), String::new()]));
+    assert!(!has_nonempty_prompt(None, &[]));
+    assert!(has_nonempty_prompt(Some("hi"), &[]));
+    assert!(has_nonempty_prompt(None, &["hi".to_owned()]));
+    assert!(has_nonempty_prompt(Some(""), &["hi".to_owned()]));
+}
+#[test]
+fn help_creates_the_agent_dir_0700_before_answering() {
+    // #6560 리뷰: 임시 HOME에서 실제 바이너리로 --help를 답하면 agent dir가 0700으로 먼저 생긴다.
+    // 캐시가 없는 첫 실행이라 확장 로딩 경로(ensure 후)를 탄다.
+    let home = tempfile::tempdir().expect("isolated home");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["--help"])
+        .output()
+        .expect("run --help");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Usage"),
+        "help text must print"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let agent = maho_core::config::get_agent_dir_with(
+            &home.path().to_string_lossy(),
+            &home.path().to_string_lossy(),
+            &std::collections::HashMap::new(),
+        );
+        let mode = std::fs::metadata(&agent)
+            .expect("agent dir created before --help answers")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "agent dir {agent}");
+    }
+}
+#[test]
+fn empty_print_run_fails_at_the_binary_level() {
+    // #3521: 프롬프트 없는 print 실행은 바이너리 수준에서도 usage 오류로 실패한다.
+    // (모델이 없어도 빈 프롬프트 가드는 세션 실행 전에 걸려야 한다.)
+    let home = tempfile::tempdir().expect("isolated home");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["-p", "--no-extensions", "--offline"])
+        .output()
+        .expect("run empty print");
+    assert!(!output.status.success(), "empty print must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Print mode requires a prompt"), "{stderr}");
 }
 #[test]
 fn auto_title_preserves_context_and_session_override_precedence() {

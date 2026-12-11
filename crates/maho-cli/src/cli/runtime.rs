@@ -1112,7 +1112,10 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                 // 초기 메시지를 만들면 프롬프트가 있는 것으로 본다.
                 if let Some(error) = startup::print_mode_empty_prompt_error(
                     mode,
-                    initial.initial_message.is_some() || !parsed.messages.is_empty(),
+                    startup::has_nonempty_prompt(
+                        initial.initial_message.as_deref(),
+                        &parsed.messages,
+                    ),
                 ) {
                     return Err(error);
                 }

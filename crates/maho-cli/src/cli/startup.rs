@@ -28,6 +28,11 @@ pub fn print_mode_empty_prompt_error(mode: AppMode, has_prompt: bool) -> Option<
         None
     }
 }
+/// 프롬프트 존재 판정 (#3521 리뷰): 빈 문자열 initial/stdin과 빈 positional은 프롬프트가 아니다.
+pub fn has_nonempty_prompt(initial_message: Option<&str>, messages: &[String]) -> bool {
+    initial_message.is_some_and(|text| !text.is_empty())
+        || messages.iter().any(|message| !message.is_empty())
+}
 pub fn resolve_auto_title_sessions(
     mode: AppMode,
     parsed: &Args,

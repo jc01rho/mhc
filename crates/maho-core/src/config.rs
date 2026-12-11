@@ -241,8 +241,20 @@ pub fn ensure_agent_dir(agent_dir: &str) -> std::io::Result<()> {
     let mut missing: Vec<PathBuf> = Vec::new();
     let mut current: Option<&Path> = Some(path);
     while let Some(dir) = current {
+        // 상대 경로의 조상은 결국 빈 Path("")에서 멈춘다. 빈 경로는 missing에 넣지 않는다.
+        if dir.as_os_str().is_empty() {
+            break;
+        }
         match std::fs::symlink_metadata(dir) {
-            Ok(_) => break,
+            Ok(metadata) => {
+                if !metadata.is_dir() && dir == path {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("agent dir is not a directory: {}", dir.display()),
+                    ));
+                }
+                break;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 missing.push(dir.to_path_buf());
                 current = dir.parent();
@@ -251,18 +263,45 @@ pub fn ensure_agent_dir(agent_dir: &str) -> std::io::Result<()> {
         }
     }
     for dir in missing.iter().rev() {
-        match std::fs::create_dir(dir) {
+        let created = create_dir_0700(dir);
+        match created {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if dir == path && !path_is_dir(path) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("agent dir is not a directory: {}", dir.display()),
+                    ));
+                }
+                continue;
+            }
             Err(error) => return Err(error),
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+    }
+    if !path_is_dir(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("agent dir is not a directory: {}", path.display()),
+        ));
     }
     Ok(())
+}
+
+fn path_is_dir(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Unix에서는 DirBuilderExt::mode(0o700)으로 원자적으로 만들고, 그 외 플랫폼은 일반 create_dir다.
+fn create_dir_0700(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir)
+    }
 }
 
 pub fn get_debug_log_path() -> String {
@@ -470,6 +509,35 @@ mod tests {
                 & 0o777,
             0o755
         );
+    }
+
+    #[test]
+    fn ensure_agent_dir_accepts_relative_paths_without_creating_the_empty_ancestor() {
+        // 상대 경로 `agent`·`a/b`에서 빈 Path("")를 만들려 하지 않아야 한다.
+        struct RestoreCwd(std::path::PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonicalize");
+        let original = std::env::current_dir().expect("cwd");
+        let _guard = RestoreCwd(original);
+        std::env::set_current_dir(&root).expect("chdir");
+        ensure_agent_dir("agent").expect("relative single component");
+        assert!(root.join("agent").is_dir());
+        ensure_agent_dir("a/b").expect("relative nested");
+        assert!(root.join("a/b").is_dir());
+    }
+
+    #[test]
+    fn ensure_agent_dir_rejects_a_non_directory_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("agent-file");
+        std::fs::write(&file, "not a dir").expect("write");
+        let error = ensure_agent_dir(file.to_str().expect("utf8")).expect_err("file is not a dir");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
     }
 
     #[test]
