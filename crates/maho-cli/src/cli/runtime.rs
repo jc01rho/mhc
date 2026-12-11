@@ -966,6 +966,42 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     if mode == AppMode::Interactive {
         crate::migrations::show_deprecation_warnings(&migrations.deprecation_warnings)
             .map_err(|error| error.to_string())?;
+        // senpi `prepareSessionOpening`: the session this launch opened may already be held by
+        // another process that published its lease after the session was created. Advisory only --
+        // it warns with the shared `held_session_refusal` remedy and never aborts startup. The
+        // lookup reuses this process's own lease exclusion (`foreign_session_holders` drops the
+        // own pid), so the holder this launch just published does not warn against itself.
+        if let Some(session_file) = session.session_file() {
+            let mut warn = |line: &str| {
+                maho_core::output_guard::maho_write_stderr(&format!("{line}\n"));
+            };
+            super::session_opening::prepare_session_opening(
+                mode,
+                || async move {
+                    let native = maho_core::schedule::native_probes::NativeProbes::new(
+                        std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+                    )
+                    .ok()?;
+                    let probes =
+                        maho_rpc::session_held::HostGenerationProbes::from_process_env(&native);
+                    let holders = maho_core::foreign_session_holders::foreign_session_holders(
+                        Some(&session_file),
+                        None,
+                        &probes,
+                    )
+                    .await
+                    .ok()?;
+                    (!holders.is_empty()).then(|| {
+                        maho_core::foreign_session_holders::held_session_refusal(
+                            &session_file,
+                            &holders,
+                        )
+                    })
+                },
+                &mut warn,
+            )
+            .await;
+        }
     }
     let process_lifetime = crate::process_crash_record::record_process_lifetime(
         std::path::Path::new(&agent_dir),
