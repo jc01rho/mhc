@@ -556,6 +556,7 @@ pub enum GatewayDeliveryDelivery {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<String>,
     },
+    #[serde(rename = "queued_offline")]
     QueuedOffline {
         queue_position: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -732,4 +733,61 @@ pub struct GatewayStoreStats {
     pub writes: i64,
     pub marker_unlinks: i64,
     pub transactions: i64,
+}
+
+#[cfg(test)]
+mod delivery_kind_serde_tests {
+    use super::GatewayDeliveryDelivery;
+    use serde_json::json;
+
+    #[test]
+    fn delivery_kinds_serialize_in_fap_names() {
+        let cases = [
+            (
+                GatewayDeliveryDelivery::NewTurn {
+                    turn_id: "3".into(),
+                },
+                "new_turn",
+            ),
+            (
+                GatewayDeliveryDelivery::Steer {
+                    turn_id: "3".into(),
+                },
+                "steer",
+            ),
+            (
+                GatewayDeliveryDelivery::FollowUp {
+                    queue_position: 2,
+                    waiting_on: None,
+                    turn_id: Some("4".into()),
+                },
+                "follow_up",
+            ),
+            (
+                GatewayDeliveryDelivery::QueuedOffline {
+                    queue_position: 1,
+                    reason: None,
+                    turn_id: None,
+                },
+                "queued_offline",
+            ),
+        ];
+        for (delivery, kind) in cases {
+            let value = serde_json::to_value(&delivery).expect("serialize");
+            assert_eq!(value["kind"], json!(kind), "kind for {delivery:?}");
+            assert_ne!(value["kind"], json!("QueuedOffline"));
+            let back: GatewayDeliveryDelivery =
+                serde_json::from_value(value.clone()).expect("deserialize");
+            assert_eq!(back, delivery);
+        }
+        // A peer's queued_offline receipt still parses.
+        let peer: GatewayDeliveryDelivery = serde_json::from_value(json!({
+            "kind": "queued_offline", "queue_position": 1
+        }))
+        .expect("peer queued_offline parses");
+        assert!(matches!(
+            peer,
+            GatewayDeliveryDelivery::QueuedOffline { .. }
+        ));
+    }
 }

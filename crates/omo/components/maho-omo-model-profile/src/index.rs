@@ -442,29 +442,25 @@ impl Extension for ModelProfileComponent {
         let load_config: LoadConfig = self.options.load_config.clone().unwrap_or_else(move || {
             Arc::new(move |cwd: &Path| default_load_config(cwd, load_env.as_ref()))
         });
-        // The folder `model_profile` RPC (#13188): both verbs act on the calling session's folder and trust,
-        // bound at session_start and keyed by session id, so a later session never overwrites another live
-        // session's folder; the binding is removed at session_shutdown. A request names its caller in
-        // `session_id` (the extension_request dispatch carries no session, so the verb takes it from the
-        // payload); an unbound id answers `no_session`.
-        let rpc_sessions: Arc<
-            Mutex<
-                std::collections::BTreeMap<
-                    String,
-                    crate::project_model_profile_rpc::ProjectModelProfileSession,
-                >,
-            >,
-        > = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        // The folder `model_profile` RPC (#13188): both verbs act on the bound session's folder and trust,
+        // bound at session_start and removed at session_shutdown. The extension_request dispatch carries no
+        // authenticated session (the handler receives only the payload), so the binding is the runner's one
+        // live session: before any session starts, or after it ends, the verbs answer `no_session`. A payload
+        // `session_id` is deliberately NOT consulted: an unauthenticated caller naming another live session's
+        // id must not read or write that session's folder.
+        let rpc_session: Arc<
+            Mutex<Option<crate::project_model_profile_rpc::ProjectModelProfileSession>>,
+        > = Arc::new(Mutex::new(None));
         {
-            let get_sessions = Arc::clone(&rpc_sessions);
+            let get_session = Arc::clone(&rpc_session);
             let get_env = env.clone();
             let _ = api.rpc_handle(
                 crate::project_model_profile_rpc::PROJECT_MODEL_PROFILE_GET,
-                Arc::new(move |request| {
-                    let session = crate::project_model_profile_rpc::session_for_request(
-                        &get_sessions,
-                        &request,
-                    );
+                Arc::new(move |_request| {
+                    let session = get_session
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
                     let env = get_env.clone();
                     Box::pin(async move {
                         Ok(crate::project_model_profile_rpc::get_project_model_profile(
@@ -474,15 +470,15 @@ impl Extension for ModelProfileComponent {
                     })
                 }),
             );
-            let set_sessions = Arc::clone(&rpc_sessions);
+            let set_session = Arc::clone(&rpc_session);
             let set_env = env.clone();
             let _ = api.rpc_handle(
                 crate::project_model_profile_rpc::PROJECT_MODEL_PROFILE_SET,
                 Arc::new(move |request| {
-                    let session = crate::project_model_profile_rpc::session_for_request(
-                        &set_sessions,
-                        &request,
-                    );
+                    let session = set_session
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
                     let env = set_env.clone();
                     Box::pin(async move {
                         Ok(crate::project_model_profile_rpc::set_project_model_profile(
@@ -506,23 +502,19 @@ impl Extension for ModelProfileComponent {
                 let load_config = Arc::clone(&load_config);
                 let applied_sessions = Arc::clone(&applied_sessions);
                 let logged_retired_profiles = Arc::clone(&logged_retired_profiles);
-                let rpc_sessions = Arc::clone(&rpc_sessions);
+                let rpc_session = Arc::clone(&rpc_session);
                 Box::pin(async move {
                     let ExtensionEvent::SessionStart(start) = event else {
                         return Ok(EventResult::None);
                     };
                     {
-                        let session_id = ctx.session_manager.session_id().to_owned();
-                        rpc_sessions
+                        let mut bound = rpc_session
                             .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(
-                                session_id,
-                                crate::project_model_profile_rpc::ProjectModelProfileSession {
-                                    cwd: ctx.cwd.clone(),
-                                    is_project_trusted: (ctx.is_project_trusted_fn)(),
-                                },
-                            );
+                            .unwrap_or_else(PoisonError::into_inner);
+                        *bound = Some(crate::project_model_profile_rpc::ProjectModelProfileSession {
+                            cwd: ctx.cwd.clone(),
+                            is_project_trusted: (ctx.is_project_trusted_fn)(),
+                        });
                     }
                     if is_tui_session(ctx.mode)
                         || !is_fresh_session_without_explicit_model(
@@ -711,17 +703,13 @@ impl Extension for ModelProfileComponent {
             }),
         );
         // The folder RPC binding ends with its session: after shutdown no verb answers for that folder.
-        let rpc_sessions_shutdown = Arc::clone(&rpc_sessions);
+        let rpc_session_shutdown = Arc::clone(&rpc_session);
         api.on(
             EventKind::SessionShutdown,
-            Arc::new(move |_event, ctx| {
-                let rpc_sessions = Arc::clone(&rpc_sessions_shutdown);
+            Arc::new(move |_event, _ctx| {
+                let rpc_session = Arc::clone(&rpc_session_shutdown);
                 Box::pin(async move {
-                    let session_id = ctx.session_manager.session_id().to_owned();
-                    rpc_sessions
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&session_id);
+                    *rpc_session.lock().unwrap_or_else(PoisonError::into_inner) = None;
                     Ok(EventResult::None)
                 })
             }),

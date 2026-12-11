@@ -44,20 +44,6 @@ fn env_or_process(env: Option<&OmoConfigEnv>) -> OmoConfigEnv {
     env.cloned().unwrap_or_else(process_env)
 }
 
-/// The bound session a request names: its `session_id` payload field selects the folder binding. An absent or
-/// unknown id binds nothing, so the verbs answer `no_session` rather than another live session's folder.
-pub fn session_for_request(
-    sessions: &std::sync::Mutex<std::collections::BTreeMap<String, ProjectModelProfileSession>>,
-    request: &Value,
-) -> Option<ProjectModelProfileSession> {
-    let id = request.get("session_id").and_then(Value::as_str)?;
-    sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(id)
-        .cloned()
-}
-
 fn refused(code: &str, message: impl Into<String>) -> Value {
     json!({ "kind": "refused", "code": code, "message": message.into() })
 }
@@ -473,75 +459,50 @@ mod tests {
 #[cfg(test)]
 mod session_binding_tests {
     use super::*;
-    use std::collections::BTreeMap;
-    use std::sync::Mutex;
 
     #[test]
-    fn two_simultaneous_sessions_never_cross_write_and_shutdown_unbinds() {
-        let (_dir_a, cwd_a) = folder_like("a");
-        let (_dir_b, cwd_b) = folder_like("b");
-        let sessions: Mutex<BTreeMap<String, ProjectModelProfileSession>> = Mutex::new(
-            [
-                (
-                    "session-a".to_owned(),
-                    ProjectModelProfileSession {
-                        cwd: cwd_a.clone(),
-                        is_project_trusted: true,
-                    },
-                ),
-                (
-                    "session-b".to_owned(),
-                    ProjectModelProfileSession {
-                        cwd: cwd_b.clone(),
-                        is_project_trusted: false,
-                    },
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        );
-
-        // B (untrusted) started after A: its set refuses on B's own folder, never writes A's.
-        let b_session =
-            session_for_request(&sessions, &json!({ "session_id": "session-b" })).expect("b bound");
+    fn a_payload_session_id_is_not_trusted_as_authentication() {
+        // The dispatch authenticates no caller session, so a payload `session_id` naming another live session
+        // must never select that session's folder: only the bound session (set at session_start, cleared at
+        // shutdown) is answered for, whatever the payload claims.
+        let (_dir, cwd) = folder_like("bound");
+        let bound = ProjectModelProfileSession {
+            cwd: cwd.clone(),
+            is_project_trusted: true,
+        };
         let reply = set_project_model_profile(
-            Some(&b_session),
-            &json!({ "modelProfile": "daily-heavy" }),
+            Some(&bound),
+            &json!({ "modelProfile": "daily-heavy", "session_id": "someone-else" }),
             None,
         );
-        assert_eq!(reply["kind"], "refused");
-        assert_eq!(reply["code"], "project_not_trusted");
+        assert_eq!(
+            reply["kind"], "ok",
+            "the bound session answers, payload id ignored: {reply}"
+        );
         assert!(
-            !cwd_a.join(".omo").join("omo.jsonc").exists(),
-            "A's folder untouched"
+            cwd.join(".omo").join("omo.jsonc").exists(),
+            "written to the bound folder only"
         );
 
-        // A (trusted) writes its own folder only.
-        let a_session =
-            session_for_request(&sessions, &json!({ "session_id": "session-a" })).expect("a bound");
-        let reply = set_project_model_profile(
-            Some(&a_session),
-            &json!({ "modelProfile": "daily-heavy" }),
+        // With nothing bound (before start / after shutdown), a payload id binds nothing.
+        let unbound = set_project_model_profile(
+            None,
+            &json!({ "modelProfile": "daily-normal", "session_id": "bound-session" }),
             None,
         );
-        assert_eq!(reply["kind"], "ok", "{reply}");
-        assert!(cwd_a.join(".omo").join("omo.jsonc").exists());
-        assert!(
-            !cwd_b.join(".omo").join("omo.jsonc").exists(),
-            "B's folder untouched"
-        );
+        assert_eq!(unbound["code"], "no_session");
 
-        // After A ends, its id binds nothing: a stale request answers no_session, never B's folder.
-        sessions.lock().expect("sessions").remove("session-a");
-        let gone = session_for_request(&sessions, &json!({ "session_id": "session-a" }));
-        assert!(gone.is_none());
-        let reply = set_project_model_profile(
-            gone.as_ref(),
-            &json!({ "modelProfile": "daily-normal" }),
+        // An untrusted bound folder refuses even when the payload names a trusted-looking other session.
+        let untrusted = ProjectModelProfileSession {
+            cwd: cwd.clone(),
+            is_project_trusted: false,
+        };
+        let refused = set_project_model_profile(
+            Some(&untrusted),
+            &json!({ "modelProfile": "daily-normal", "session_id": "trusted-other" }),
             None,
         );
-        assert_eq!(reply["code"], "no_session");
-        assert!(session_for_request(&sessions, &json!({})).is_none());
+        assert_eq!(refused["code"], "project_not_trusted");
     }
 
     fn folder_like(name: &str) -> (tempfile::TempDir, PathBuf) {

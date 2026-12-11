@@ -288,13 +288,27 @@ impl GatewayEngine {
             Err(error) => return fail("internal_error", error.message(), None),
         };
         let settle = |result: GatewayDeliveryResult| {
-            let serialized = serde_json::to_value(&result).unwrap_or(Value::Null);
-            let _ = self.options.store.complete_receipt(
-                self.now(),
-                &facts.principal,
-                &idempotency_key,
-                &serialized,
-            );
+            // An undispatched refusal (the other device took nothing: its service is updating, its host routed no
+            // key, or it did not answer in bound) is never completed under the send's key, so the advised retry
+            // under the same key is a fresh send that delivers once instead of replaying the refusal (#15004).
+            let undispatched = matches!(&result, GatewayDeliveryResult::Error { error }
+                if crate::thread::remote::outcome::undispatched(error));
+            if undispatched {
+                let _ = self.options.store.abandon_receipt(
+                    self.now(),
+                    &facts.principal,
+                    &idempotency_key,
+                    "undispatched",
+                );
+            } else {
+                let serialized = serde_json::to_value(&result).unwrap_or(Value::Null);
+                let _ = self.options.store.complete_receipt(
+                    self.now(),
+                    &facts.principal,
+                    &idempotency_key,
+                    &serialized,
+                );
+            }
             result
         };
         match outcome {

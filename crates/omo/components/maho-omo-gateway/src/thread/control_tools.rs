@@ -440,7 +440,23 @@ fn retract_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Valu
         let all_scope = flag(&args, "all_scope").unwrap_or(false);
         let resolved = match locate_control(&call, thread, all_scope).await {
             LocatedControl::Error(failure) => return error_json(failure),
-            LocatedControl::NotLive { thread_id, .. } => Some(thread_id),
+            LocatedControl::NotLive {
+                thread_id, device, ..
+            } => {
+                // Another device's not-live thread waits in that device's queue; this device's store must not be
+                // consulted under the same durable id (a local leftover row would be the wrong target).
+                if let Some(device) = device {
+                    return error_json(thread_tool_failure(
+                        "unsupported",
+                        format!(
+                            "Withdrawing a follow-up from a thread on device {device} is not offered yet: its queue lives on that device."
+                        ),
+                        "Interrupt the turn once it starts (tool.thread_interrupt({ thread, turn_id }) in an eval cell), or retract it from that device.",
+                        Some(json!({ "reason": "retract_remote_unsupported", "thread": thread })),
+                    ));
+                }
+                Some(thread_id)
+            }
             LocatedControl::Control(control) => {
                 if let Some(device) = control.device() {
                     return error_json(thread_tool_failure(

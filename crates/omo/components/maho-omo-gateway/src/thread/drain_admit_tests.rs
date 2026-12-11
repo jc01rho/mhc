@@ -699,3 +699,88 @@ fn two_follow_ups_are_promised_distinct_turns_in_enqueue_order() {
         .expect("second promised");
     assert_eq!(second, first + 1, "two senders never promise one id");
 }
+
+#[test]
+fn a_reserved_follow_up_conflicted_then_rereserved_starts_at_the_new_seat() {
+    let fixture = fixture();
+    // First admit conflicts (a run took the promised id); the rereserved retry then starts normally.
+    fixture.world.lock().expect("world").scripted =
+        std::collections::VecDeque::from([ExternalAdmissionKind::TurnConflict]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let promised = queued.reserved_turn_epoch.expect("promised");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.seats.len(),
+        2,
+        "first attempt plus the rereserved retry"
+    );
+    assert_eq!(world.seats[0], Some(promised));
+    let reseated = world.seats[1].expect("retry seat");
+    assert!(
+        reseated > promised,
+        "rereserve promises a fresh id past the taken one"
+    );
+    assert_eq!(world.calls, vec![("start", "d-1".to_owned())]);
+    assert_eq!(
+        out.outcomes,
+        vec![("d-1".to_owned(), GatewayAdmissionKind::Started)]
+    );
+    let stored = row(&fixture.store, "d-1");
+    assert_eq!(
+        stored.reserved_turn_epoch,
+        Some(reseated),
+        "receipt and store agree"
+    );
+    assert_eq!(stored.turn_epoch, Some(world.epoch));
+}
+
+#[test]
+fn a_reserved_follow_up_conflicting_past_the_cap_waits_held() {
+    let fixture = fixture();
+    // The engine keeps answering turn_conflict: the drain must stop re-promising after the cap.
+    fixture.world.lock().expect("world").scripted = std::collections::VecDeque::from([
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+    ]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.seats.len(),
+        4,
+        "first attempt plus three capped rereserves"
+    );
+    let held = row(&fixture.store, "d-1");
+    assert_eq!(
+        held.state,
+        DeliveryState::Queued,
+        "past the cap the row waits held"
+    );
+    assert!(
+        out.outcomes.is_empty(),
+        "nothing admitted: {:?}",
+        out.outcomes
+    );
+}

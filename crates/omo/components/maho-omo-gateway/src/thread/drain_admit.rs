@@ -153,6 +153,10 @@ impl InboxDrain {
         // Every attempt runs the same outcome handling: a reserved row whose promised id a run already took is
         // re-promised and retried in this same step, and a retry that comes back busy/held is held like the first
         // attempt, never recorded admitted though the engine took nothing.
+        // A reserved row the engine keeps answering turn_conflict is re-promised at most this many times in one
+        // drain step; past it the row waits held for the next pass instead of looping forever.
+        const MAX_RERESERVE_ATTEMPTS: usize = 3;
+        let mut rereserve_attempts = 0usize;
         let mut result = match admit_once(reserved) {
             Ok(result) => result,
             Err(error) => {
@@ -225,6 +229,21 @@ impl InboxDrain {
             if reserved.is_none() {
                 break;
             }
+            if rereserve_attempts >= MAX_RERESERVE_ATTEMPTS {
+                self.record(row, OutcomeRecord::Requeue)?;
+                let wait_kind =
+                    ((runtime.phase)() == RuntimePhase::WaitingQuestion).then_some("approval");
+                self.options
+                    .store
+                    .hold_queued(self.now(), &row.delivery_id, wait_kind)?;
+                self.notice_queued(row);
+                out.admitted.push(Admission {
+                    delivery_id: row.delivery_id.clone(),
+                    kind: ExternalAdmissionKind::Queued,
+                });
+                return Ok(AdmitStep::Next);
+            }
+            rereserve_attempts += 1;
             let issued = result.turn_epoch.max((runtime.admission_gate)().turn_epoch);
             let next = match self.options.store.rereserve_turn(
                 &row.delivery_id,

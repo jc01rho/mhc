@@ -227,6 +227,47 @@ mod tests {
     }
 
     #[test]
+    fn a_steer_turn_is_not_retractable() {
+        let (_dir, store) = store();
+        let row = enqueue_follow_up(store.as_ref(), "d-1", "session:sender");
+        // Turn the row into a steer that joined turn 9: claim it, then record the steered admission.
+        let claimed = store
+            .claim(&crate::thread::types::ClaimRequest {
+                now: 1_001,
+                delivery_id: "d-1".into(),
+                self_identity: store.identity().expect("identity"),
+                lane: crate::thread::types::EffectiveLane::Steer,
+            })
+            .expect("claim");
+        assert!(matches!(
+            claimed,
+            crate::thread::types::ClaimOutcome::Claimed { .. }
+        ));
+        store
+            .record_outcome(&crate::thread::types::RecordOutcomeRequest {
+                now: 1_002,
+                delivery_id: "d-1".into(),
+                self_identity: store.identity().expect("identity"),
+                outcome: crate::thread::types::OutcomeRecord::Admitted {
+                    admission_kind: "steered".into(),
+                    wait_kind: None,
+                    turn_epoch: 9,
+                    mode_effective: Some(crate::thread::types::EffectiveLane::Steer),
+                },
+            })
+            .expect("record steered");
+        let _ = row;
+        let answer = retract_queued_turn(store.as_ref(), "receiver", "9", "session:sender")
+            .expect("retract");
+        assert_eq!(answer["kind"], "error");
+        assert_eq!(answer["error"]["code"], "invalid_arguments");
+        assert_eq!(
+            answer["error"]["details"]["reason"],
+            "steer_not_retractable"
+        );
+    }
+
+    #[test]
     fn an_unknown_turn_id_is_not_found() {
         let (_dir, store) = store();
         enqueue_follow_up(store.as_ref(), "d-1", "session:sender");

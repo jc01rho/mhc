@@ -500,6 +500,32 @@ pub fn outcome_failure(
         return json!({ "kind": "error", "error": not_ready_failure(device, cause) });
     }
     let reason = outcome.reason.clone().unwrap_or_default();
+    // A device service updating itself refuses with the grant reason naming `draining` beside it: nothing was
+    // dispatched, so the retry is a wait, never scope_denied (#15004).
+    if outcome.state == "engine_refused"
+        && reason == "capability_missing"
+        && outcome
+            .receipt
+            .as_ref()
+            .and_then(|receipt| receipt.get("reason"))
+            .and_then(Value::as_str)
+            == Some(DEVICE_UPDATING)
+    {
+        return remote_failure(
+            "overloaded",
+            format!(
+                "Device {device} is updating its device service and takes no new command until the update settles ({DEVICE_UPDATING}). This call changed nothing there."
+            ),
+            BUSY_DEVICE_NEXT_ACTION,
+            Some(json!({
+                "device": device,
+                "reason": DEVICE_UPDATING,
+                "state": "updating",
+                "effect": "none",
+                "retry_after_ms": 30_000,
+            })),
+        );
+    }
     match outcome.state.as_str() {
         "engine_refused" => match reason.as_str() {
             "route_unlisted" => remote_failure(

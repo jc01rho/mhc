@@ -223,15 +223,23 @@ pub(crate) fn js_number_text(value: f64) -> String {
     }
 }
 
+/// The first effort candidate that survives renderer-text normalization, in order: a blank or whitespace-only
+/// `reasoning` falls through to `reasoning_effort`, then `variant`, instead of swallowing the effort.
+fn effort_of<'a>(candidates: [Option<&'a str>; 3]) -> Option<String> {
+    candidates
+        .into_iter()
+        .find_map(|candidate| candidate.and_then(|text| optional_renderer_text(Some(text))))
+}
+
 fn format_status_model(resolved: Option<&ResolvedModelRecord>) -> Option<String> {
     format_model_fields(
         resolved.map(|model| (model.provider.as_str(), model.model_id.as_str())),
         resolved.and_then(|model| {
-            model
-                .reasoning
-                .as_deref()
-                .or(model.reasoning_effort.as_deref())
-                .or(model.variant.as_deref())
+            effort_of([
+                model.reasoning.as_deref(),
+                model.reasoning_effort.as_deref(),
+                model.variant.as_deref(),
+            ])
         }),
     )
 }
@@ -240,11 +248,11 @@ fn format_effective_model(effective: Option<&EffectiveModelRecord>) -> Option<St
     format_model_fields(
         effective.map(|model| (model.provider.as_str(), model.model_id.as_str())),
         effective.and_then(|model| {
-            model
-                .reasoning
-                .as_deref()
-                .or(model.reasoning_effort.as_deref())
-                .or(model.variant.as_deref())
+            effort_of([
+                model.reasoning.as_deref(),
+                model.reasoning_effort.as_deref(),
+                model.variant.as_deref(),
+            ])
         }),
     )
 }
