@@ -1377,8 +1377,18 @@ pub fn resolve_session_path(
         .unwrap_or_else(|| maho_core::session_manager::get_default_session_dir(cwd));
     let filter_cwd = session_dir.is_some()
         && local_dir != maho_core::session_manager::get_default_session_dir(cwd);
-    // An exact id beats a local prefix (fork contract, tests/fork_session.rs): the local search
-    // above runs exact-first, so only a prefix hit falls through to the global exact search.
+    // Order (fork contract, tests/fork_session.rs): local exact, global exact, local prefix,
+    // global prefix. One find call returns exact-or-prefix, so the local and global searches
+    // must stay exact-only here; prefix hits are collected afterwards.
+    let local_exact = maho_core::session_discovery::find_session_by_id_in_dirs(
+        &[std::path::PathBuf::from(&local_dir)],
+        session_arg,
+        true,
+        filter_cwd.then_some(cwd),
+    );
+    if let Some((path, _)) = local_exact {
+        return ResolvedSession::Local(path);
+    }
     let local_prefix = maho_core::session_discovery::find_session_by_id_in_dirs(
         &[std::path::PathBuf::from(&local_dir)],
         session_arg,
@@ -1399,6 +1409,21 @@ pub fn resolve_session_path(
             })
             .unwrap_or_default(),
     };
+    let global_exact = maho_core::session_discovery::find_session_by_id_in_dirs(
+        &global_dirs,
+        session_arg,
+        true,
+        None,
+    );
+    if let Some((path, session_cwd)) = global_exact {
+        return ResolvedSession::Global {
+            path,
+            cwd: session_cwd,
+        };
+    }
+    if let Some((path, _)) = local_prefix {
+        return ResolvedSession::Local(path);
+    }
     if let Some((path, session_cwd)) = maho_core::session_discovery::find_session_by_id_in_dirs(
         &global_dirs,
         session_arg,
@@ -1409,9 +1434,6 @@ pub fn resolve_session_path(
             path,
             cwd: session_cwd,
         };
-    }
-    if let Some((path, _)) = local_prefix {
-        return ResolvedSession::Local(path);
     }
     ResolvedSession::NotFound(session_arg.to_owned())
 }
