@@ -19092,3 +19092,109 @@ async fn prompt_size_prefix_request_does_not_hold_extension_runner_lock_across_a
         .expect("prefix task completes");
     session.dispose().await;
 }
+
+#[tokio::test]
+async fn abort_keep_queued_delivers_queued_follow_up_after_the_aborted_run() {
+    // senpi#5239: an extension abort stops the turn, not input already submitted.
+    let session = keep_queued_session();
+    session
+        .follow_up("queued while running", None, QueuedInputOptions::default())
+        .await
+        .expect("follow up");
+    assert_eq!(session.get_follow_up_messages(), ["queued while running"]);
+    session.abort_keep_queued().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.get_follow_up_messages().is_empty(),
+        "queue delivered"
+    );
+    let texts: Vec<String> = session
+        .messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            AgentMessage::Llm(maho_ai::types::Message::User(user)) => Some(match user.content {
+                maho_ai::types::UserContent::Text(text) => text,
+                maho_ai::types::UserContent::Blocks(blocks) => blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        maho_ai::types::ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(""),
+            }),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("queued while running"))
+    );
+}
+
+#[tokio::test]
+async fn abort_keep_queued_keeps_the_queue_waiting_under_a_stop_hold() {
+    let session = keep_queued_session();
+    session
+        .follow_up("held by stop", None, QueuedInputOptions::default())
+        .await
+        .expect("follow up");
+    session.stop_for_run();
+    assert!(session.automatic_input_hold_live());
+    session.abort_keep_queued().await;
+    assert_eq!(session.get_follow_up_messages(), ["held by stop"]);
+    assert!(
+        session
+            .messages()
+            .iter()
+            .filter(|message| message.role() == "user")
+            .count()
+            <= 1,
+        "no queued turn started under the hold"
+    );
+}
+
+#[tokio::test]
+async fn abort_keep_queued_without_a_queue_is_a_noop_abort() {
+    let session = keep_queued_session();
+    session.abort_keep_queued().await;
+    assert!(session.get_follow_up_messages().is_empty());
+    assert_eq!(session.pending_message_count(), 0);
+}
+
+fn keep_queued_session() -> AgentSession {
+    let responses = vec![
+        maho_ai::providers::faux::faux_assistant_message(
+            "first answer",
+            maho_ai::providers::faux::FauxAssistantMessageOptions::default(),
+        ),
+        maho_ai::providers::faux::faux_assistant_message(
+            "answered the queued message",
+            maho_ai::providers::faux::FauxAssistantMessageOptions::default(),
+        ),
+    ];
+    let provider = maho_ai::providers::faux::faux_provider(
+        maho_ai::providers::faux::RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            ..Default::default()
+        },
+    )
+    .expect("faux provider");
+    provider.set_responses(responses.into_iter().map(Into::into).collect());
+    let streams = maho_ai::providers::faux::faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    session
+}
