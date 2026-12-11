@@ -193,6 +193,7 @@ impl WorkerSessionRegistry {
     /// at admit, is the profile the entry carries, so the attach check and the host-side `bash` refusal see the
     /// persona the worker session actually runs under even when the open named none of it.
     /// Test-only entry insertion (review MEDIUM 2): a worker entry whose profile was built without a persona.
+    #[cfg(test)]
     pub fn insert_worker_entry_for_test(
         &self,
         handle: &str,
@@ -228,6 +229,13 @@ impl WorkerSessionRegistry {
             },
         );
     }
+    #[cfg(test)]
+    pub fn set_durable_for_test(&self, handle: &str, durable: &str) {
+        if let Some(entry) = lock(&self.state).entries.get_mut(handle) {
+            entry.durable_session_id = Some(durable.to_owned());
+        }
+    }
+
     pub fn adopt_recorded_persona(&self, handle: &str, profile: &RpcSessionLaunchProfile) {
         let Some(session_path) = profile.session_path.as_deref() else {
             return;
