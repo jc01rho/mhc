@@ -17,12 +17,13 @@ use super::control::local_session_host::LocalSessionHost;
 use super::control::locate::{LocatedControl, ThreadCall, book_of, locate_control};
 use super::control::operations::{
     archive_not_live, archive_on, close_not_live, close_options, close_thread_with_options,
-    error_json, interrupt_thread, not_live, ok_json, set_model_on, set_thinking_level_on,
+    error_json, interrupt_thread, not_live, ok_json, set_thinking_level_on,
 };
 use super::control::port::SessionHost as _;
 use super::control::port::{ControlError, ControlResult};
 use super::control::rename::rename_thread;
 use super::control::retract::retract_queued_turn;
+use super::control::set_model::set_model_on;
 use super::devices_tool::omo_devices;
 use super::errors::thread_tool_failure;
 use super::harnesses::harnesses_result;

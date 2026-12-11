@@ -416,12 +416,47 @@ pub struct ThreadRenameOk {
     pub alias_unavailable: Option<String>,
 }
 
+/// A thread's model and thinking level as its holder's state reports them (#14939).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThreadSetModelOk {
-    pub thread: String,
+pub struct ThreadModelInEffect {
+    pub model: ThreadModel,
+    pub thinking_level: String,
+}
+
+/// A model switch the holder keeps until its next compaction (#14939). The holder keeps only the model: a requested
+/// thinking level is not sent while the old model runs, so `thinking_level` is what the call asked for and the
+/// caller sends once the switch lands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadPendingModelSwitch {
     pub model: ThreadModel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device: Option<String>,
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level_sent: Option<bool>,
+}
+
+/// `model` is the model the call asked for. `model_switch` says whether it is in effect (`applied`) or held until
+/// the holder's next compaction (`after_compaction`); `in_effect` is the holder's state read after the switch settled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "model_switch")]
+pub enum ThreadSetModelOk {
+    #[serde(rename = "applied")]
+    Applied {
+        thread: String,
+        model: ThreadModel,
+        in_effect: ThreadModelInEffect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+    },
+    #[serde(rename = "after_compaction")]
+    AfterCompaction {
+        thread: String,
+        model: ThreadModel,
+        in_effect: ThreadModelInEffect,
+        pending: ThreadPendingModelSwitch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

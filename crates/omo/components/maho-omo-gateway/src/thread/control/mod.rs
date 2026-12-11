@@ -22,3 +22,4 @@ pub mod relay_session_host;
 pub mod rename;
 pub mod retract;
 pub mod session_host;
+pub mod set_model;

@@ -474,6 +474,7 @@ mod tests {
                     id: "claude-opus".into(),
                 },
                 thinking_level: "medium".into(),
+                pending_model: None,
             }))
         );
     }

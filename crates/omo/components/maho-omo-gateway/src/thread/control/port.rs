@@ -27,6 +27,8 @@ use super::interrupt::InterruptOutcome;
 pub struct SessionModelState {
     pub model: ThreadModel,
     pub thinking_level: String,
+    /// The model the holder keeps until its next compaction (#14939); `None` when nothing is held.
+    pub pending_model: Option<ThreadModel>,
 }
 
 pub fn session_model_state(state: &Value) -> Option<SessionModelState> {
@@ -35,6 +37,7 @@ pub fn session_model_state(state: &Value) -> Option<SessionModelState> {
     Some(SessionModelState {
         model,
         thinking_level,
+        pending_model: state.get("pendingModel").and_then(thread_model),
     })
 }
 
@@ -257,6 +260,7 @@ mod tests {
                     id: "gpt-6".into(),
                 },
                 thinking_level: "high".into(),
+                pending_model: None,
             })
         );
         assert_eq!(
