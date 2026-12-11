@@ -101,7 +101,7 @@ fn prune_dir(dir: &Path, cutoff: SystemTime, budget: &mut PruneBudget) {
         if file_type.is_dir() {
             prune_dir(&path, cutoff, budget);
             if budget.left > 0 {
-                let _ = std::fs::remove_dir(&path);
+                std::fs::remove_dir(&path).ok();
             }
             continue;
         }

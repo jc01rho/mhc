@@ -446,15 +446,17 @@ impl LspClient {
             .wait_for_diagnostics_activity(snapshot, wait_ms);
         tokio::pin!(confirm);
         tokio::pin!(wait);
-        let result = tokio::select! {
-            () = &mut wait => Ok(false),
-            outcome = &mut confirm => outcome,
+        let (result, confirm_finished) = tokio::select! {
+            () = &mut wait => (Ok(false), false),
+            outcome = &mut confirm => (outcome, true),
         };
         race.abort();
-        // Dropping `confirm` cancels its in-flight executeCommand: await that future here so the
-        // transport's `$/cancelRequest` is actually written before returning (upstream races the
-        // wait against the confirm, then aborts the loser the same way).
-        let _ = confirm.await;
+        // When the wait won, the confirm's executeCommand is still in flight: drive it to its
+        // abort so the transport writes `$/cancelRequest` before returning (upstream aborts the
+        // loser the same way). A confirm that already finished must not be polled again.
+        if !confirm_finished {
+            confirm.await.ok();
+        }
         if let Some(source) = signal {
             throw_if_aborted(Some(source))?;
         }
