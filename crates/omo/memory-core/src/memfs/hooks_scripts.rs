@@ -58,7 +58,8 @@ fn split_key() -> String {
     .join("|")
 }
 
-fn shell_word(expression: &str) -> String {
+#[cfg(test)]
+pub(super) fn shell_word(expression: &str) -> String {
     format!("'{}'", expression.replace('\'', "'\\''"))
 }
 
@@ -156,7 +157,8 @@ pub fn hook_secret_patterns() -> Vec<HookSecretPattern> {
     build_hook_secret_patterns()
 }
 
-fn secret_scan_lines(patterns: &[HookSecretPattern]) -> String {
+#[cfg(test)]
+pub(super) fn secret_scan_lines(patterns: &[HookSecretPattern]) -> String {
     let mut lines = Vec::new();
     for pattern in patterns {
         let check = match &pattern.exclude {

@@ -793,12 +793,57 @@ mod hook_behaviour {
             assert_eq!(run(&["sh", "-n", hook], tmp.path(), &[]).code, 0, "{hook}");
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_ere_table_flags_positives_and_passes_prose() {
+        for pattern in crate::memfs::hook_secret_patterns() {
+            let (positive, prose) = match pattern.class {
+                "aws_access_key" => ("AKIA1234567890ABCDEF", "the key id format"),
+                "credential_assignment" => ("password: hunter2Abrx9", "password policy"),
+                "authorization_header" => {
+                    ("Authorization: Bearer abcdef123456", "authorization policy")
+                }
+                "openai_key" => ("sk-proj-AAAABBBBCCCC", "sk- alone is not a key"),
+                "vendor_token" => ("xoxb-1234567890abcdefghij", "ghp without separator"),
+                "split_credential_assignment" => {
+                    ("client_secret=abcDEF123456", "secrets are rotated")
+                }
+                _ => continue,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("positive.txt"), positive).unwrap();
+            std::fs::write(dir.path().join("prose.txt"), prose).unwrap();
+            assert_eq!(
+                run(
+                    &["grep", "-E", "-q", "-e", &pattern.ere, "positive.txt"],
+                    dir.path(),
+                    &[]
+                )
+                .code,
+                0,
+                "positive for {}",
+                pattern.class
+            );
+            assert_ne!(
+                run(
+                    &["grep", "-E", "-q", "-e", &pattern.ere, "prose.txt"],
+                    dir.path(),
+                    &[]
+                )
+                .code,
+                0,
+                "prose for {}",
+                pattern.class
+            );
+        }
+    }
 }
 
 #[test]
 fn script_secret_lines_match_the_hook_table() {
     let patterns = super::super::hook_secret_patterns();
-    let lines = super::super::secret_scan_lines(&patterns);
+    let lines = super::super::hooks_scripts::secret_scan_lines(&patterns);
     for line in lines.lines() {
         assert!(
             super::super::PRE_COMMIT_HOOK_SCRIPT.contains(line),
@@ -831,64 +876,18 @@ fn hook_table_classes_match_scanner_order_plus_split() {
     assert_eq!(classes, expected);
     for pattern in super::super::hook_secret_patterns() {
         assert!(
-            super::super::PRE_COMMIT_HOOK_SCRIPT.contains(&pattern.ere),
+            super::super::PRE_COMMIT_HOOK_SCRIPT
+                .contains(&super::super::hooks_scripts::shell_word(&pattern.ere)),
             "script should embed the {} ERE verbatim",
             pattern.class
         );
         if let Some(exclude) = &pattern.exclude {
             assert!(
-                super::super::PRE_COMMIT_HOOK_SCRIPT.contains(exclude),
+                super::super::PRE_COMMIT_HOOK_SCRIPT
+                    .contains(&super::super::hooks_scripts::shell_word(exclude)),
                 "script should embed the {} exclusion verbatim",
                 pattern.class
             );
         }
-    }
-}
-
-#[test]
-fn hook_ere_table_flags_positives_and_passes_prose() {
-    for pattern in super::super::hook_secret_patterns() {
-        let (positive, prose) = match pattern.class {
-            "aws_access_key" => ("AKIA1234567890ABCDEF", "the key id format"),
-            "credential_assignment" => ("password: hunter2Abrx9", "password policy"),
-            "authorization_header" => {
-                ("Authorization: Bearer abcdef123456", "authorization policy")
-            }
-            "openai_key" => ("sk-proj-AAAABBBBCCCC", "sk- alone is not a key"),
-            "vendor_token" => ("xoxb-1234567890abcdefghij", "ghp without separator"),
-            "split_credential_assignment" => ("client_secret=abcDEF123456", "secrets are rotated"),
-            _ => continue,
-        };
-        let pos = run(
-            &["grep", "-E", "-q", "-e", &pattern.ere, "positive.txt"],
-            &std::env::temp_dir(),
-            &[],
-        );
-        let _ = pos;
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("positive.txt"), positive).unwrap();
-        std::fs::write(dir.path().join("prose.txt"), prose).unwrap();
-        assert_eq!(
-            run(
-                &["grep", "-E", "-q", "-e", &pattern.ere, "positive.txt"],
-                dir.path(),
-                &[]
-            )
-            .code,
-            0,
-            "positive for {}",
-            pattern.class
-        );
-        assert_ne!(
-            run(
-                &["grep", "-E", "-q", "-e", &pattern.ere, "prose.txt"],
-                dir.path(),
-                &[]
-            )
-            .code,
-            0,
-            "prose for {}",
-            pattern.class
-        );
     }
 }
