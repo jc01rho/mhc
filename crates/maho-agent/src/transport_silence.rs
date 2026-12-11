@@ -325,11 +325,9 @@ impl TransportSilenceWatch {
             }
             (guard.wait_shown, guard.on_status.clone())
         };
-        match (was_shown, listener) {
-            (true, Some(listener)) => {
-                listener(TransportSilenceStatus { silent_since: None });
-            }
-            _ => {}
+        let to_notify = if was_shown { listener } else { None };
+        if let Some(listener) = to_notify {
+            listener(TransportSilenceStatus { silent_since: None });
         }
     }
 }
