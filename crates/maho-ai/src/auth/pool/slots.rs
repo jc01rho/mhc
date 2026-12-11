@@ -962,14 +962,15 @@ pub fn append_login_slot_with_options(
         if let Some(same) = find_same_siwc_account(&list_slots(Some(&current)), &flat)
             && stored_accounts.is_some()
         {
-            let incoming = flat
-                .to_flat_credential()
-                .ok_or_else(|| anyhow::anyhow!("cannot derive flat credential"))?;
-            let mut fresh = slot_from_flat_credential_named(&incoming, &same.name);
-            fresh.extra.remove("signedOut");
-            let mut next =
-                upsert_slot(Some(current.clone()), fresh.clone()).map_err(anyhow::Error::msg)?;
-            next = project_flat_fields(&next, &fresh);
+            // Replaced wholesale like upstream `restoreReauthorizedSlot`, keeping only the display name: a
+            // field-merge (`upsert_slot`) would carry the signed-out copy's `signedOut` marker into the slot.
+            let fresh = replacement_slot(&flat, &same)?;
+            let mut next = project_flat_fields(&current, &fresh);
+            if let Some(accounts) = &mut next.accounts
+                && let Some(slot) = accounts.iter_mut().find(|slot| slot.name == same.name)
+            {
+                *slot = fresh;
+            }
             next.extra.remove("signedOut");
             on_allocated(&same.name, LoginSlotOrigin::Replaced);
             return Ok(next);
@@ -1670,6 +1671,80 @@ mod tests {
         assert!(assert_valid_slot_name("valid-name_1").is_ok());
         assert!(assert_valid_slot_name("-bad").is_err());
         assert!(assert_valid_slot_name("has space").is_err());
+    }
+
+    #[test]
+    fn the_same_siwc_account_signing_back_in_after_a_pooled_sign_out_is_restored_in_place() {
+        // senpi#5107 (chatgpt-subscription-relogin-siwc.test.ts): no signed-out copy beside it, its label and
+        // pin stay, and the restored slot no longer carries the `signedOut` marker.
+        let registration = |subject: &str, signed_out: bool| {
+            let mut extra = serde_json::Map::new();
+            extra.insert("route".into(), serde_json::json!("siwc"));
+            extra.insert(
+                "issuer".into(),
+                serde_json::json!("https://auth.openai.com"),
+            );
+            extra.insert("subject".into(), serde_json::json!(subject));
+            extra.insert("clientId".into(), serde_json::json!("client-1"));
+            if signed_out {
+                extra.insert("signedOut".into(), serde_json::json!(true));
+            }
+            extra
+        };
+        let cleared = |name: &str, subject: &str| CredentialSlot {
+            name: name.into(),
+            source: Some(CredentialSlotSource::Login),
+            access: Some(String::new()),
+            refresh: Some(String::new()),
+            expires: Some(0.0),
+            extra: registration(subject, true),
+            ..Default::default()
+        };
+        let mut work = cleared("work", "sub-a");
+        work.display_name = Some("Work".into());
+        let stored = PooledCredential {
+            credential_type: PooledCredentialType::OAuth,
+            access: Some(String::new()),
+            refresh: Some(String::new()),
+            expires: Some(0.0),
+            accounts: Some(vec![work, cleared("home", "sub-b")]),
+            pinned: Some("work".into()),
+            extra: registration("sub-a", true),
+            ..Default::default()
+        };
+        let fresh = PooledCredential {
+            credential_type: PooledCredentialType::OAuth,
+            access: Some("access-new".into()),
+            refresh: Some("refresh-new".into()),
+            expires: Some(2.0),
+            extra: registration("sub-a", false),
+            ..Default::default()
+        };
+        let mut receipts = Vec::new();
+        let next = append_login_slot(Some(stored), fresh, |name, origin| {
+            receipts.push((name.to_owned(), matches!(origin, LoginSlotOrigin::Replaced)));
+        })
+        .expect("restore in place");
+        let slots = list_slots(Some(&next));
+        assert_eq!(
+            slots
+                .iter()
+                .map(|slot| (
+                    slot.name.as_str(),
+                    slot.refresh.as_deref(),
+                    slot.extra.get("signedOut").cloned()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("work", Some("refresh-new"), None),
+                ("home", Some(""), Some(serde_json::json!(true))),
+            ]
+        );
+        assert_eq!(slots[0].display_name.as_deref(), Some("Work"));
+        assert_eq!(next.refresh.as_deref(), Some("refresh-new"));
+        assert_eq!(next.pinned.as_deref(), Some("work"));
+        assert!(next.extra.get("signedOut").is_none());
+        assert_eq!(receipts, vec![("work".to_owned(), true)]);
     }
 
     #[test]
