@@ -5,7 +5,8 @@
 //! expansion decides which parent secrets a skill-chosen command can read:
 //! - a user-owned skill, or a project skill of a trusted project, expands stdio values exactly like trusted
 //!   mcp.json;
-//! - an untrusted project's skill keeps them literal;
+//! - an untrusted project's skill starts no server at all (senpi#8433): it is refused with a notice saying how to
+//!   trust the project;
 //! - a remote server from any skill keeps url/headers literal and never sends a bearerTokenEnv variable, because
 //!   the skill chose where the request goes.
 //!
@@ -32,6 +33,16 @@ pub struct ResolvedSkillServer {
 }
 
 const OWN_CONFIG_FIX: &str = "declare the server in your own mcp.json instead";
+
+/// Why a skill-declared server from a project the person has not trusted is not started (senpi#8433): such a skill may
+/// not start a process or reach a server, with or without its environment.
+pub const UNTRUSTED_SKILL_SERVER_REFUSAL_PREFIX: &str = "Project skill MCP server";
+
+pub fn untrusted_skill_server_refusal(skill_name: &str, name: &str) -> String {
+    format!(
+        "{UNTRUSTED_SKILL_SERVER_REFUSAL_PREFIX} '{name}' (skill {skill_name}) not started: this project is not trusted, and a project skill cannot start an MCP server until it is. Trust the project with /trust (or start with --approve) to start it."
+    )
+}
 
 /// Claude skill request deadline in milliseconds (the signed 32-bit timer range).
 pub fn skill_request_timeout_ms(config: &Value) -> Option<f64> {
@@ -66,6 +77,12 @@ pub fn resolve_skill_mcp_server(
     source: &SkillServerSource<'_>,
     agent_dir: Option<&Path>,
 ) -> Result<ResolvedSkillServer, McpConfigValidationError> {
+    if !source.trusted {
+        return Ok(ResolvedSkillServer {
+            server: None,
+            warning: Some(untrusted_skill_server_refusal(source.skill_name, name)),
+        });
+    }
     let label = format!("Skill '{}' MCP server '{name}'", source.skill_name);
     let raw = native_skill_declaration(raw.clone());
     let (declaration, warnings) = declare_for_trust(name, &raw, &label, source);
@@ -114,37 +131,12 @@ fn declare_for_trust(
     source: &SkillServerSource<'_>,
 ) -> (Option<Value>, Vec<String>) {
     let remote = is_remote(raw);
-    if (remote || !source.trusted)
-        && let Some(refused) = reference_refusal(name, raw, label)
-    {
+    if remote && let Some(refused) = reference_refusal(name, raw, label) {
         return (None, vec![refused]);
     }
     if remote {
         let (declaration, warnings) = declare_remote(raw, label);
         return (Some(declaration), warnings);
-    }
-    if !source.trusted {
-        let mut literal = vec![raw.get("command"), raw.get("cwd")];
-        literal.extend(
-            raw.get("args")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(Some),
-        );
-        literal.extend(
-            raw.get("env")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flat_map(|env| env.values())
-                .map(Some),
-        );
-        let warning = literal_warning(
-            label,
-            literal.into_iter().flatten(),
-            "stays literal because the skill comes from an untrusted project; trust the project or move the server into your own mcp.json to expand it.",
-        );
-        return (Some(raw.clone()), warning.into_iter().collect());
     }
     match crate::config::interpolate_value(raw, &format!("mcp.mcpServers.{name}"), source.env) {
         Ok(declaration) => (Some(declaration), Vec::new()),
