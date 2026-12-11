@@ -155,7 +155,7 @@ fn an_unsigned_helper_is_named_as_the_cause_without_a_reinstall_notice() {
     use account_core::keychain_helper::access::HelperAccess;
     use account_core::keychain_helper::darwin_backend::{EmptySecrets, KeychainHelperOptions};
     use account_core::keychain_helper::darwin_backend::{
-        ROW_9B_DEFAULT, guard_helperless_read_with_found, owner_marker_probe,
+        ROW_9B_DEFAULT, guard_helperless_read_with_found,
     };
     use account_core::keychain_helper::owner_marker::MarkerVerdict;
     use account_core::keychain_helper::store_binding::{BindInput, bind_keychain_helper};
@@ -206,5 +206,4 @@ fn an_unsigned_helper_is_named_as_the_cause_without_a_reinstall_notice() {
             assert!(error.to_string().contains("Reinstall omo"), "{error}");
         }
     }
-    let _ = owner_marker_probe;
 }

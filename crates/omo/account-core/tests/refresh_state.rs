@@ -130,7 +130,20 @@ fn an_exhausted_skewed_or_expired_attempt_is_not_eligible() {
             "refresh-token",
             Some(&skewed)
         )
-        .is_none()
+        .is_some(),
+        "2 s of continuous-ahead skew is inside the budget; only the larger elapsed decides"
+    );
+    let skewed_expired = reading(1_000_500, 50_000.0 + REFRESH_SEND_BUDGET_MS as f64 + 500.0);
+    assert!(
+        eligible_attempt(
+            &journaled(),
+            origin,
+            &owner(3),
+            "refresh-token",
+            Some(&skewed_expired)
+        )
+        .is_none(),
+        "continuous elapsed past the budget ends recovery even when wall is inside it"
     );
     let stepped_back = reading(900_000, 50_500.0);
     assert!(

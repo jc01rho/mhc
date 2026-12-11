@@ -75,6 +75,7 @@ fn launch() -> SessionHostLaunch {
         mhc_bin: "/opt/mhc/bin/mhc".into(),
         agent_dir: "/home/me/.omo/agent".into(),
         path: Some("/usr/local/bin:/usr/bin".into()),
+        ..UnitLaunchOptions::default()
     })
     .expect("checked launch")
 }
@@ -215,6 +216,7 @@ fn units_quote_specifiers_and_read_back() {
         mhc_bin: "/opt/my %h $HOME \"mhc\"/mhc".into(),
         agent_dir: "/home/me/agent 100%".into(),
         path: None,
+        ..UnitLaunchOptions::default()
     })
     .expect("checked");
     let unit = systemd_session_host_unit(&launch);
@@ -259,6 +261,7 @@ fn a_launch_refuses_control_characters_and_relative_paths() {
                 mhc_bin: mhc_bin.into(),
                 agent_dir: agent_dir.into(),
                 path: None,
+                ..UnitLaunchOptions::default()
             })
             .is_err(),
             "{mhc_bin:?} {agent_dir:?}"

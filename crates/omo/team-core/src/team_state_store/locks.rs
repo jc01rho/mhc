@@ -67,6 +67,7 @@ impl LockOptions {
         Self {
             stale_after_ms: None,
             owner_tag: Some(tag.into()),
+            clock: None,
         }
     }
 }
@@ -496,7 +497,13 @@ mod lock_clock_tests {
     fn a_fresh_record_waits_out_the_whole_bound_on_the_injected_clock() {
         let root = tempfile::tempdir().expect("tempdir");
         let path = root.path().join("lock");
-        let holder = build_lock_record("holder");
+        let holder = format!(
+            "holder {}\n{}\n{}\n{}\n",
+            uuid::Uuid::new_v4(),
+            std::process::id(),
+            now_ms(),
+            lock_owner_instance_id.as_str()
+        );
         fs::write(&path, &holder).expect("fresh lock");
         let clock = std::sync::Arc::new(RetryClock::new(now_ms()));
         let sleeps = clock.clone();

@@ -360,7 +360,9 @@ pub async fn run(
             handover: Some(stale.terms),
             client_runtime_build_id: stale.client_build,
         };
-        let _ = run_host_request_with(handover_request, request_options(parsed)).await;
+        if let Err(error) = run_host_request_with(handover_request, request_options(parsed)).await {
+            eprintln!("host handover for the stale host could not be asked: {error}");
+        }
     }
     Ok(outcome)
 }
@@ -412,7 +414,11 @@ fn stale_handover_terms(payload: &serde_json::Value) -> Option<StaleHandover> {
         return None;
     }
     let instance_id = payload["instanceId"].as_str()?;
-    let generation = payload["generation"].as_u64()?;
+    let generation_f64 = payload["generation"].as_f64()?;
+    if generation_f64.fract() != 0.0 || generation_f64 < 0.0 {
+        return None;
+    }
+    let generation = generation_f64 as u64;
     Some(StaleHandover {
         terms: maho_rpc::host_handover_request::IdleHandoverTerms {
             operation_id: uuid::Uuid::new_v4().to_string(),

@@ -305,6 +305,8 @@ async fn a_fresh_torn_record_waits_out_the_bound_on_the_injected_clock() {
     let paths = credential_lock_paths_in(API, home).unwrap();
     std::fs::create_dir_all(&paths.directory).unwrap();
     std::fs::write(&paths.lock, "").unwrap();
+    let fresh = filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() - 1, 0);
+    filetime::set_file_mtime(&paths.lock, fresh).unwrap();
     let now_ms = chrono::Utc::now().timestamp_millis();
     let clock = Arc::new(RetryClock {
         now: Mutex::new(now_ms),

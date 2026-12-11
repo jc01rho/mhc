@@ -43,6 +43,19 @@ pub struct UnitLaunchOptions {
     pub find_runtime: Option<std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
 }
 
+impl PartialEq for UnitLaunchOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.mhc_bin == other.mhc_bin
+            && self.agent_dir == other.agent_dir
+            && self.path == other.path
+            && self.exec_path == other.exec_path
+            && self.preferred_runtime == other.preferred_runtime
+            && self.find_runtime.is_some() == other.find_runtime.is_some()
+    }
+}
+
+impl Eq for UnitLaunchOptions {}
+
 impl std::fmt::Debug for UnitLaunchOptions {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

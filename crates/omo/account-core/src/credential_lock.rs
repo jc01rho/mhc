@@ -23,11 +23,11 @@ mod record;
 mod runtime;
 
 pub use lease::CredentialLockLease;
-pub use maho_team_core::team_state_store::locks::LockClock;
 pub use runtime::{
     credential_lock_scope, held_credential_lease, held_credential_lease_in, with_credential_lock,
     with_credential_lock_in, with_credential_lock_in_with_clock,
 };
+pub use team_core::team_state_store::locks::LockClock;
 
 #[derive(Debug)]
 pub enum LockError {
