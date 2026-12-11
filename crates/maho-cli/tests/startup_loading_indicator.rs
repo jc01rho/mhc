@@ -167,3 +167,25 @@ fn shared_profile_is_90ms_epoch_aligned() {
     assert_eq!(delay_to_next_shared_frame(0), 90);
     assert_eq!(delay_to_next_shared_frame(100), 80);
 }
+
+/// omo f892a2ae05: the animation window rides the monotonic clock, so a
+/// wall-clock step neither shortens nor extends it — frames fire purely on
+/// the `Instant` schedule (grace 120ms, then every 90ms).
+#[tokio::test(start_paused = true)]
+async fn monotonic_schedule_ignores_wall_clock_steps() {
+    let (mut indicator, writes) = fixture(true);
+    let now = tokio::time::Instant::now();
+    indicator.start();
+    // Before grace elapses: no new frame, whatever the wall clock does.
+    indicator.advance(now + Duration::from_millis(119));
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    indicator.advance(now + Duration::from_millis(120));
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    // Frame boundaries on the monotonic grid: +210, +300 (120 + 90k).
+    indicator.advance(now + Duration::from_millis(209));
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    indicator.advance(now + Duration::from_millis(210));
+    assert_eq!(writes.lock().unwrap().len(), 3);
+    indicator.advance(now + Duration::from_millis(300));
+    assert_eq!(writes.lock().unwrap().len(), 4);
+}
