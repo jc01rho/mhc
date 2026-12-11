@@ -74,7 +74,9 @@ impl ScopedModelsSelectorComponent {
             search_input: Input::new(InputOptions::default()),
             callbacks,
             dirty: false,
-            refresh_status: config.refresh_status.map(|text| (text, ThemeColor::Muted)),
+            refresh_status: config
+                .refresh_status
+                .map(|text| (format!("  {text}"), ThemeColor::Muted)),
         }
     }
     fn model(&self, id: &str) -> Option<&Model> {
@@ -124,7 +126,14 @@ impl ScopedModelsSelectorComponent {
     }
     pub fn set_refresh_status(&mut self, message: &str, color: ThemeColor) {
         if let Some(status) = &mut self.refresh_status {
-            *status = (message.into(), color);
+            // Every line of a multi-line status (one row per failed provider) keeps the
+            // status indent (senpi#839 follow-up).
+            let indented = message
+                .split('\n')
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            *status = (indented, color);
         }
     }
     pub fn search_input_mut(&mut self) -> &mut Input {
@@ -301,9 +310,7 @@ impl Component for ScopedModelsSelectorComponent {
         }
         lines.push(String::new());
         if let Some((text, color)) = &self.refresh_status {
-            lines.extend(
-                Text::with_padding(self.theme.fg(*color, &format!("  {text}")), 0, 0).render(width),
-            );
+            lines.extend(Text::with_padding(self.theme.fg(*color, text), 0, 0).render(width));
         }
         lines.extend(Text::with_padding(self.footer(), 0, 0).render(width));
         lines.push(dynamic_border(&self.theme, ThemeColor::Border, width));
@@ -434,5 +441,70 @@ impl Focusable for ScopedModelsSelectorComponent {
     }
     fn set_focused(&mut self, value: bool) {
         self.search_input.set_focused(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maho_tui::utils::strip_terminal_sequences;
+
+    fn test_theme() -> Theme {
+        Theme::builtin("dark", crate::theme::ColorMode::Truecolor).expect("builtin dark")
+    }
+
+    fn selector_with_status() -> ScopedModelsSelectorComponent {
+        let model: Model = serde_json::from_value(serde_json::json!({
+            "id": "model-a", "name": "Model A", "provider": "test",
+            "api": "anthropic-messages", "baseUrl": "https://example.test",
+            "reasoning": false, "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 200000, "maxTokens": 8192
+        }))
+        .expect("model");
+        ScopedModelsSelectorComponent::new(
+            &test_theme(),
+            Arc::new(maho_tui::keybindings::KeybindingsManager::new(
+                maho_core::keybindings::keybindings().clone(),
+                Default::default(),
+            )),
+            ModelsConfig {
+                all_models: vec![model],
+                enabled_model_ids: None,
+                refresh_status: Some("Refreshing model catalogs…".to_owned()),
+            },
+            ModelsCallbacks {
+                on_change: Box::new(|_| {}),
+                on_persist: Box::new(|_| {}),
+                on_cancel: Box::new(|| {}),
+            },
+        )
+    }
+
+    #[test]
+    fn every_line_of_a_multiline_refresh_status_keeps_the_indent() {
+        let mut selector = selector_with_status();
+        selector.set_refresh_status(
+            "Could not refresh 2 model catalogs:\n  openai: timeout\n  ollama: 401\nShowing cached models; reopen /scoped-models to retry.",
+            ThemeColor::Warning,
+        );
+        let rendered = selector
+            .render(120)
+            .iter()
+            .map(|line| strip_terminal_sequences(line).trim_end().to_owned())
+            .collect::<Vec<_>>();
+        let start = rendered
+            .iter()
+            .position(|line| line == "  Could not refresh 2 model catalogs:")
+            .expect("status head line");
+        assert_eq!(
+            rendered[start..start + 4],
+            [
+                "  Could not refresh 2 model catalogs:",
+                "    openai: timeout",
+                "    ollama: 401",
+                "  Showing cached models; reopen /scoped-models to retry.",
+            ]
+        );
     }
 }
