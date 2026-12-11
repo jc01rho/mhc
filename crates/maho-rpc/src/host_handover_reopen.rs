@@ -5,7 +5,12 @@
 //! The loop is written against [`HandoverParkedStore`]; the file-backed store over
 //! `<daemonDir>/handover-parked/*.json` is `host_handover_parked::FileHandoverParkedStore`.
 use serde_json::Value;
-use std::{collections::HashMap, future::Future, pin::Pin, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+    time::Duration,
+};
 /// The watch budget must outlast a heavily loaded drain.
 pub const HANDOVER_PARKED_REOPEN_BUDGET_MS: u64 = 120_000;
 pub const HANDOVER_PARKED_REOPEN_POLL_MS: u64 = 250;
@@ -136,6 +141,7 @@ pub async fn reopen_handover_parked_sessions(
         tokio::time::Instant::now() + Duration::from_millis(HANDOVER_PARKED_REOPEN_BUDGET_MS);
     let mut attempts = HashMap::new();
     let mut held_polls = HashMap::new();
+    let mut unreadable = HashSet::new();
     let mut empty_streak = 0u32;
     let mut saw_any_park = false;
     let mut waited_on_predecessor = false;
@@ -173,7 +179,16 @@ pub async fn reopen_handover_parked_sessions(
         report(parked.len());
         for entry in parked {
             saw_any_park = true;
-            reopen_one(store, open, entry, &mut attempts, &mut held_polls, holder).await;
+            reopen_one(
+                store,
+                open,
+                entry,
+                &mut attempts,
+                &mut held_polls,
+                &mut unreadable,
+                holder,
+            )
+            .await;
         }
         let remaining = inherited_parks(store, holder).await.len();
         report(remaining);
@@ -212,6 +227,7 @@ async fn reopen_one(
     entry: HandoverParkedEntry,
     attempts: &mut HashMap<String, u32>,
     held_polls: &mut HashMap<String, u32>,
+    unreadable: &mut HashSet<String>,
     holder: Option<&ReopenHolder<'_>>,
 ) {
     if let Some(status) = terminal_task_status(&entry) {
@@ -228,6 +244,17 @@ async fn reopen_one(
             "senpi rpc successor dropped a parked session whose file is gone: {}",
             entry.session_path
         );
+        return;
+    }
+    // senpi#7622: an identity that is not a session id is refused for that park alone: it is kept, never reopened
+    // unproven, logged once per watch, and the other parks are still reopened.
+    if let Some(id) = unreadable_parked_identity(&entry) {
+        if unreadable.insert(entry.session_path.clone()) {
+            eprintln!(
+                "senpi rpc successor kept parked session {} closed: its session id {id:?} is not a valid session id",
+                entry.session_path
+            );
+        }
         return;
     }
     let path = entry.session_path.clone();
@@ -264,6 +291,28 @@ async fn reopen_one(
             eprintln!("senpi rpc successor reopen parked session {path} failed: {cause}");
         }
     }
+}
+/// The park's identity (its recorded durable id, then its transcript's header id) when it is not a valid session id.
+fn unreadable_parked_identity(entry: &HandoverParkedEntry) -> Option<String> {
+    [
+        entry.durable_session_id.clone(),
+        parked_header_id(&entry.session_path),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|id| !crate::session_registry::is_valid_session_id(id))
+}
+/// The id the transcript's first line, its `session` header, names; `None` without a readable header.
+fn parked_header_id(session_path: &str) -> Option<String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(session_path).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(file).read_line(&mut line).ok()?;
+    let header: Value = serde_json::from_str(line.trim_end()).ok()?;
+    if header.get("type").and_then(Value::as_str) != Some("session") {
+        return None;
+    }
+    header.get("id").and_then(Value::as_str).map(str::to_owned)
 }
 #[cfg(test)]
 mod tests {
@@ -350,6 +399,66 @@ mod tests {
                 .as_slice(),
             ["/nonexistent/terminal.jsonl"]
         );
+    }
+    // senpi#7622: a parked transcript whose header id is not a valid session id is kept parked and never opened, and
+    // the other parks are still reopened.
+    #[tokio::test]
+    async fn a_park_with_an_invalid_header_id_is_kept_and_the_others_still_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let malformed = temp.path().join("malformed.jsonl");
+        let active = temp.path().join("active.jsonl");
+        std::fs::write(
+            &malformed,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"../bad id\",\"cwd\":\"/\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &active,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"good-id\",\"cwd\":\"/\"}\n",
+        )
+        .unwrap();
+        let malformed = malformed.to_string_lossy().into_owned();
+        let active = active.to_string_lossy().into_owned();
+        let store = MemoryStore::default();
+        store
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([entry(&malformed), entry(&active)]);
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, None).await;
+        assert_eq!(
+            opened
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            [active]
+        );
+        let kept: Vec<String> = store
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|parked| parked.session_path.clone())
+            .collect();
+        assert_eq!(kept, [malformed]);
+    }
+    #[test]
+    fn a_recorded_durable_id_that_is_not_a_session_id_makes_the_park_unreadable() {
+        let mut parked = entry("/nonexistent/p.jsonl");
+        assert_eq!(unreadable_parked_identity(&parked), None);
+        parked.durable_session_id = Some("good-id".into());
+        assert_eq!(unreadable_parked_identity(&parked), None);
+        parked.durable_session_id = Some("-bad".into());
+        assert_eq!(unreadable_parked_identity(&parked).as_deref(), Some("-bad"));
     }
     #[tokio::test]
     async fn a_host_that_stopped_reopening_returns_before_the_quiet_streak_and_keeps_the_record() {
