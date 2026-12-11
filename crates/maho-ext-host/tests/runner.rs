@@ -2340,6 +2340,7 @@ async fn shutdown_runs_distinct_extensions_concurrently_without_starving_later_o
                 reason: SessionReason::Quit,
                 target_session_file: None,
                 signal: None,
+                closed: false,
             },
             true,
         )
@@ -2391,6 +2392,7 @@ async fn shutdown_keeps_same_extension_handlers_sequential() {
             reason: SessionReason::Quit,
             target_session_file: None,
             signal: None,
+            closed: false,
         }))
         .await
         .unwrap();

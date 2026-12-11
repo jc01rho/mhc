@@ -1377,14 +1377,14 @@ pub fn resolve_session_path(
         .unwrap_or_else(|| maho_core::session_manager::get_default_session_dir(cwd));
     let filter_cwd = session_dir.is_some()
         && local_dir != maho_core::session_manager::get_default_session_dir(cwd);
-    if let Some((path, _)) = maho_core::session_discovery::find_session_by_id_in_dirs(
+    // An exact id beats a local prefix (fork contract, tests/fork_session.rs): the local search
+    // above runs exact-first, so only a prefix hit falls through to the global exact search.
+    let local_prefix = maho_core::session_discovery::find_session_by_id_in_dirs(
         &[std::path::PathBuf::from(&local_dir)],
         session_arg,
         false,
         filter_cwd.then_some(cwd),
-    ) {
-        return ResolvedSession::Local(path);
-    }
+    );
     let global_dirs: Vec<std::path::PathBuf> = match session_dir {
         Some(dir) => vec![std::path::PathBuf::from(maho_core::paths::normalize_path(
             dir, &options,
@@ -1409,6 +1409,9 @@ pub fn resolve_session_path(
             path,
             cwd: session_cwd,
         };
+    }
+    if let Some((path, _)) = local_prefix {
+        return ResolvedSession::Local(path);
     }
     ResolvedSession::NotFound(session_arg.to_owned())
 }

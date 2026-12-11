@@ -7461,7 +7461,8 @@ mod handoff_tests {
         let path = held_session_file(temp.path())
             .to_string_lossy()
             .into_owned();
-        let holder = plant_foreign_holder(&path, "held").await;
+        // The plant kills itself on drop; the lease it planted is what the guard reads.
+        let _holder = plant_foreign_holder(&path, "held").await;
         let script = format!(
             r#"while IFS= read -r line; do
   r=$(printf '%s' "$line" | sed -n 's/.*"request":\([0-9]*\).*/\1/p')
