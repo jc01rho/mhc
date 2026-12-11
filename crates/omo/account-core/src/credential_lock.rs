@@ -93,14 +93,19 @@ impl<E: std::error::Error + 'static> std::error::Error for CredentialLockError<E
 /// The wait a credential-lock caller bounds its acquire by; the injected [`LockClock`] measures it.
 #[derive(Clone, Default)]
 pub struct CredentialLockWaitOptions {
-    /// The clock the acquire wait runs on; the real clock by default (omo 59a3b394a5).
+    /// The clock the acquire wait's deadline is measured on; the real clock by default (omo 59a3b394a5).
     pub clock: Option<std::sync::Arc<dyn LockClock>>,
+    /// True when `clock` is the real clock: the retry wait then sleeps asynchronously through tokio
+    /// so a current-thread runtime keeps polling. An injected clock advances its own counter via
+    /// `LockClock::sleep` instead. The default (no clock) is the real one.
+    pub is_real_time: bool,
 }
 
 impl std::fmt::Debug for CredentialLockWaitOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CredentialLockWaitOptions")
             .field("clock", &self.clock.is_some())
+            .field("is_real_time", &self.is_real_time)
             .finish()
     }
 }

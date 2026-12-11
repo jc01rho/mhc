@@ -181,9 +181,15 @@ where
         held.remove(&paths.lock);
     }
     let clock = options.clock.clone().unwrap_or_else(real_clock);
-    let active = acquire(&paths.directory, &paths.lock, owner_tag, clock.as_ref())
-        .await
-        .map_err(CredentialLockError::Lock)?;
+    let active = acquire(
+        &paths.directory,
+        &paths.lock,
+        owner_tag,
+        clock.as_ref(),
+        options.is_real_time || options.clock.is_none(),
+    )
+    .await
+    .map_err(CredentialLockError::Lock)?;
     let lease = active
         .lease
         .as_ref()
@@ -257,6 +263,7 @@ async fn acquire(
     path: &Path,
     owner_tag: &str,
     clock: &dyn LockClock,
+    is_real_time: bool,
 ) -> Result<ActiveLock, LockError> {
     let queue = queue_for(path)?;
     let turn = take_turn(&queue, path).await?;
@@ -287,12 +294,16 @@ async fn acquire(
         match guard::reap(path)? {
             Reclaim::Removed | Reclaim::Absent => continue,
             Reclaim::Changed | Reclaim::Busy => {
-                // Async-sleep through tokio so a current-thread runtime keeps polling other tasks;
-                // a blocking sleep here starved contenders sharing this runtime.
-                tokio::time::sleep(Duration::from_millis(
-                    u64::try_from(IN_PROCESS_POLL_MS).map_err(std::io::Error::other)?,
-                ))
-                .await;
+                let poll_ms = u64::try_from(IN_PROCESS_POLL_MS).map_err(std::io::Error::other)?;
+                if is_real_time {
+                    // The real clock: sleep asynchronously so a current-thread runtime keeps
+                    // polling other tasks; a blocking sleep here starved contenders.
+                    tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                } else {
+                    // An injected clock: advance its counter by the retry sleep so the deadline
+                    // is carried entirely by the waiter's own retries.
+                    clock.sleep(poll_ms);
+                }
             }
         }
     }

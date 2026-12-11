@@ -413,7 +413,12 @@ fn stale_handover_terms(payload: &serde_json::Value) -> Option<StaleHandover> {
     if host_build == client_build {
         return None;
     }
-    let instance_id = payload["instanceId"].as_str()?;
+    // Only a host that advertises handover support (an object under `handover`) is asked; the
+    // host-side `begin_handover` would refuse the rest anyway, and an empty instance cannot be named.
+    if !payload["handover"].is_object() {
+        return None;
+    }
+    let instance_id = payload["instanceId"].as_str().filter(|id| !id.is_empty())?;
     let generation_f64 = payload["generation"].as_f64()?;
     if generation_f64.fract() != 0.0 || generation_f64 < 0.0 {
         return None;
@@ -428,6 +433,91 @@ fn stale_handover_terms(payload: &serde_json::Value) -> Option<StaleHandover> {
         },
         client_build: Some(client_build.to_owned()),
     })
+}
+
+#[cfg(test)]
+mod stale_handover_tests {
+    use super::*;
+
+    fn reuse_payload(
+        host_build: &str,
+        client_build: &str,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "action": "reuse",
+            "runtimeBuildId": host_build,
+            "clientRuntimeBuildId": client_build,
+            "instanceId": "inst-1",
+            "generation": 3.0,
+            "handover": {"state": "handover_pending"},
+        });
+        for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+            payload[key] = value;
+        }
+        payload
+    }
+
+    #[test]
+    fn reuse_with_build_mismatch_yields_terms_naming_the_client_build() {
+        let payload = reuse_payload("sha256:aaa", "sha256:bbb", serde_json::json!({}));
+        let stale = stale_handover_terms(&payload).expect("terms");
+        assert_eq!(stale.terms.if_instance_id, "inst-1");
+        assert_eq!(stale.terms.if_generation, 3);
+        assert_eq!(stale.terms.target_runtime_build_id, "sha256:bbb");
+        assert_eq!(stale.client_build.as_deref(), Some("sha256:bbb"));
+        assert!(!stale.terms.operation_id.is_empty());
+    }
+
+    #[test]
+    fn same_build_yields_no_terms() {
+        let payload = reuse_payload("sha256:same", "sha256:same", serde_json::json!({}));
+        assert!(stale_handover_terms(&payload).is_none());
+    }
+
+    #[test]
+    fn missing_handover_object_yields_no_terms() {
+        let payload = reuse_payload(
+            "sha256:aaa",
+            "sha256:bbb",
+            serde_json::json!({"handover": null}),
+        );
+        assert!(stale_handover_terms(&payload).is_none());
+    }
+
+    #[test]
+    fn empty_instance_yields_no_terms() {
+        let payload = reuse_payload(
+            "sha256:aaa",
+            "sha256:bbb",
+            serde_json::json!({"instanceId": ""}),
+        );
+        assert!(stale_handover_terms(&payload).is_none());
+    }
+
+    #[test]
+    fn non_integer_or_negative_generation_yields_no_terms() {
+        for generation in [serde_json::json!(2.5), serde_json::json!(-1.0)] {
+            let payload = reuse_payload(
+                "sha256:aaa",
+                "sha256:bbb",
+                serde_json::json!({"warning": generation}),
+            );
+            let mut payload = payload;
+            payload["generation"] = generation;
+            assert!(stale_handover_terms(&payload).is_none(), "{generation}");
+        }
+    }
+
+    #[test]
+    fn non_reuse_action_yields_no_terms() {
+        let payload = reuse_payload(
+            "sha256:aaa",
+            "sha256:bbb",
+            serde_json::json!({"action": "start"}),
+        );
+        assert!(stale_handover_terms(&payload).is_none());
+    }
 }
 
 #[cfg(test)]

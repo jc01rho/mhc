@@ -175,6 +175,9 @@ pub struct HelperBinding {
     owner_marker: Option<super::darwin_backend::MarkerProbe>,
     dedicated_active: Arc<dyn Fn() -> bool + Send + Sync>,
     access: Arc<dyn Fn() -> HelperAccess + Send + Sync>,
+    /// The resolver's verdict cached at first use, shared by `backend()` and `guard_helperless()`
+    /// so both read the same answer without re-running locate/codesign.
+    access_verdict: Mutex<Option<HelperAccess>>,
     home: Option<String>,
     row8b: Option<Row8bChoice>,
     cache: Option<super::approval_cache::ApprovalCache>,
@@ -215,7 +218,7 @@ impl HelperBinding {
         if let Some(known) = known {
             return Ok(Some(known));
         }
-        let access = (self.access)();
+        let access = self.cached_access();
         if !matches!(access, HelperAccess::Ready { .. }) {
             if dedicated {
                 return Err(dedicated_helper_missing());
@@ -241,6 +244,23 @@ impl HelperBinding {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(dedicated, backend.clone());
         Ok(Some(backend))
+    }
+
+    fn cached_access(&self) -> HelperAccess {
+        if let Some(known) = self
+            .access_verdict
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return known;
+        }
+        let resolved = (self.access)();
+        *self
+            .access_verdict
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved.clone());
+        resolved
     }
 
     /// The helper's read as a store adapter; the two mutations are refused (only a locked section may
@@ -284,7 +304,7 @@ impl HelperBinding {
             )));
         }
         let probe = self.owner_marker.clone().unwrap_or_else(owner_marker_probe);
-        let found_invalid = matches!((self.access)(), HelperAccess::Invalid { .. });
+        let found_invalid = matches!(self.cached_access(), HelperAccess::Invalid { .. });
         guard_helperless_read_with_found(
             &self.key_service,
             &self.key_name,
@@ -429,6 +449,7 @@ pub fn bind_keychain_helper(input: BindInput) -> HelperBinding {
             .and_then(|given| given.owner_marker.clone()),
         dedicated_active,
         access,
+        access_verdict: Mutex::new(None),
         home: options.as_ref().and_then(|given| given.home.clone()),
         row8b: options.as_ref().and_then(|given| given.row8b),
         cache: options.as_ref().and_then(|given| given.cache.clone()),

@@ -187,6 +187,11 @@ pub fn anthropic_subscription_lines(
         }
     }
     let settings = lane_settings(agent_dir, env);
+    // An explicitly disabled lane (enabled=false via env or settings) stays silent: the user opted
+    // out, so there is nothing to nag about. A pinned injection lane still reports (handled below).
+    if settings.enabled == Some(false) && settings.token_injection.is_none() {
+        return Vec::new();
+    }
     if credential.is_none()
         && env_slots.is_empty()
         && settings.enabled.is_none()
@@ -362,6 +367,46 @@ mod tests {
         let lines = anthropic_subscription_lines(&dir, &env(&[]), NOW);
         assert_eq!(states(&lines), ["FAIL"]);
         assert!(lines[0].contains("have no name"), "{lines:?}");
+    }
+
+    #[test]
+    fn an_explicitly_disabled_lane_stays_silent() {
+        // Settings-disabled.
+        let (_host, dir) = dir_with(
+            None,
+            Some(r#"{"anthropicSubscriptionProvider":{"enabled":false}}"#),
+        );
+        assert!(anthropic_subscription_lines(&dir, &env(&[]), NOW).is_empty());
+        // Env-disabled wins over an enabled setting.
+        let (_host, dir) = dir_with(
+            None,
+            Some(r#"{"anthropicSubscriptionProvider":{"enabled":true}}"#),
+        );
+        assert!(
+            anthropic_subscription_lines(
+                &dir,
+                &env(&[("SENPI_CLAUDE_SDK_OAUTH_ENABLED", "false")]),
+                NOW,
+            )
+            .is_empty()
+        );
+        // Enabled=true still reports the ambient PASS (distinguishing case).
+        let (_host, dir) = dir_with(
+            None,
+            Some(r#"{"anthropicSubscriptionProvider":{"enabled":true}}"#),
+        );
+        let lines = anthropic_subscription_lines(&dir, &env(&[]), NOW);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("PASS"), "{lines:?}");
+        // Unset with no account still fails as no usable account.
+        let (_host, dir) = dir_with(None, None);
+        let lines = anthropic_subscription_lines(
+            &dir,
+            &env(&[("SENPI_CLAUDE_SDK_OAUTH_TOKEN_INJECTION", "ambient")]),
+            NOW,
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("PASS"), "{lines:?}");
     }
 
     #[test]

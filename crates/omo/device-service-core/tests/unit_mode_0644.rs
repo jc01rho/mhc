@@ -351,6 +351,56 @@ fn an_npm_launcher_runs_under_a_js_runtime_from_a_compiled_caller() {
 }
 
 #[test]
+fn a_relative_finder_result_falls_through_to_the_next_candidate() {
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        find_runtime: Some(Arc::new(|name: &str| {
+            if name == "bun" {
+                Some("relative/bun".to_owned())
+            } else {
+                Some("/usr/bin/node".to_owned())
+            }
+        })),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&options).expect("launch via node fallback");
+    assert_eq!(launch.argv()[0], "/usr/bin/node");
+}
+
+#[test]
+fn an_empty_exec_path_skips_the_current_candidate_and_uses_path() {
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: String::new(),
+        find_runtime: Some(Arc::new(|name: &str| Some(format!("/runtime/{name}")))),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&options).expect("launch");
+    assert_eq!(launch.argv()[0], "/runtime/bun");
+}
+
+#[test]
+fn a_directory_named_like_a_runtime_on_path_is_not_returned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("bun")).expect("bun directory");
+    let node = dir.path().join("node");
+    std::fs::write(&node, "").expect("node stub");
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        path: Some(dir.path().to_string_lossy().into_owned()),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&options).expect("launch via node file");
+    assert_eq!(launch.argv()[0], node.to_string_lossy());
+}
+
+#[test]
 fn an_npm_launcher_refuses_without_any_js_runtime() {
     let options = UnitLaunchOptions {
         mhc_bin: "/npm/bin/omo.js".into(),

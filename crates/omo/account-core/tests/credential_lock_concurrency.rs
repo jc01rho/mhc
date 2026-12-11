@@ -315,14 +315,19 @@ async fn a_fresh_torn_record_waits_out_the_bound_on_the_injected_clock() {
     let options = CredentialLockWaitOptions {
         clock: Some(clock.clone()),
     };
-    let result = with_credential_lock_in_with_clock(
-        API,
-        home,
-        "owner",
-        |_| async { Ok::<_, &'static str>("unreachable") },
-        &options,
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        with_credential_lock_in_with_clock(
+            API,
+            home,
+            "owner",
+            |_| async { Ok::<_, &'static str>("unreachable") },
+            &options,
+        ),
     )
-    .await;
+    .await
+    .expect("injected-clock acquire must reach its bound, not loop forever")
+    .unwrap_or_else(|error| Err(error));
     assert!(matches!(
         result,
         Err(CredentialLockError::Lock(LockError::Busy(_)))

@@ -423,7 +423,8 @@ pub fn identity_payload(
 /// A runtime build id as a line shows it: `sha256:` and the first 12 hex digits (omo b9a4f146d5).
 pub fn short_build(id: &str) -> String {
     let trimmed = id.strip_prefix("sha256:").unwrap_or(id);
-    format!("sha256:{}", &trimmed[..trimmed.len().min(12)])
+    let hex_prefix: String = trimmed.chars().take(12).collect();
+    format!("sha256:{hex_prefix}")
 }
 
 /// The stale-install detail of a busy host holding an idle handover to the installed build
@@ -706,6 +707,27 @@ mod tests {
         assert_eq!(one.payload["endpoints"].as_array().map(Vec::len), Some(2));
     }
     #[test]
+    fn identity_payload_carries_runtime_build_ids_and_handover() {
+        let build = format!("sha256:{}", "a".repeat(64));
+        let host = crate::host_protocol_info::parse_host_protocol_info(&serde_json::json!({
+            "serverVersion":"1","capabilities":[],"instanceId":"i","generation":3,
+            "runtimeBuildId": build,
+            "handover": {"state": "handover_pending", "targetRuntimeBuildId": "sha256:bbb"},
+        }))
+        .unwrap();
+        let payload = identity_payload("s", 7, Some(&host));
+        assert_eq!(payload["runtimeBuildId"], build);
+        assert_eq!(payload["handover"]["state"], "handover_pending");
+        // clientRuntimeBuildId is this process's own id (or null when unreadable): present as a key.
+        assert!(
+            payload
+                .as_object()
+                .is_some_and(|object| object.contains_key("clientRuntimeBuildId"))
+        );
+        let without = identity_payload("s", 7, None);
+        assert!(without.get("runtimeBuildId").is_none());
+    }
+    #[test]
     fn identity_payload_names_the_host_lifecycle() {
         let host = crate::host_protocol_info::parse_host_protocol_info(
             &serde_json::json!({"serverVersion":"1","capabilities":[],"lifecycle":"stopping","instanceId":"i"}),
@@ -903,6 +925,15 @@ mod stale_install_tests {
             stale_install_detail(&handover).as_deref(),
             Some("stale install: handover blocked (idle_wait_expired)")
         );
+    }
+
+    #[test]
+    fn short_build_never_slices_mid_character() {
+        // 11 ascii bytes then a multibyte char straddling byte 12: must not panic.
+        let id = format!("sha256:{}éééééééé", "a".repeat(11));
+        let shown = short_build(&id);
+        assert!(shown.starts_with("sha256:"));
+        assert_eq!(shown.chars().count(), "sha256:".len() + 12);
     }
 
     #[test]

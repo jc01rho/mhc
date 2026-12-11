@@ -106,6 +106,7 @@ fn executable_on_path(name: &str, path: Option<&str>) -> Option<String> {
         {
             use std::os::unix::fs::PermissionsExt as _;
             if let Ok(metadata) = std::fs::metadata(&candidate)
+                && metadata.is_file()
                 && metadata.permissions().mode() & 0o111 != 0
             {
                 return Some(candidate.to_string_lossy().into_owned());
@@ -122,13 +123,21 @@ fn executable_on_path(name: &str, path: Option<&str>) -> Option<String> {
 }
 
 fn launcher_runtime(options: &UnitLaunchOptions) -> Result<String, ColdWakeUnitError> {
-    let current = checked("runtime", &options.exec_path, true)?;
-    let name = Path::new(&current)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if name == "bun" || name == "node" {
-        return Ok(current);
+    let basename = |value: &str| {
+        Path::new(value)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    // The caller's own executable is a candidate only when it is bun/node itself; an empty or
+    // relative exec_path (the default) is skipped, never an error, so PATH fallback still runs.
+    if !options.exec_path.is_empty() {
+        let name = basename(&options.exec_path);
+        if (name == "bun" || name == "node")
+            && let Ok(current) = checked("runtime", &options.exec_path, true)
+        {
+            return Ok(current);
+        }
     }
     let first = if options.preferred_runtime.as_deref() == Some("node") {
         "node"
@@ -142,13 +151,17 @@ fn launcher_runtime(options: &UnitLaunchOptions) -> Result<String, ColdWakeUnitE
             .and_then(|lookup| lookup(runtime_name))
             .or_else(|| executable_on_path(runtime_name, options.path.as_deref()))
     };
-    let runtime = find(first).or_else(|| find(if first == "bun" { "node" } else { "bun" }));
-    let Some(runtime) = runtime else {
-        return Err(ColdWakeUnitError(
-            "Cannot start the omo JavaScript launcher: no bun or node runtime on PATH".to_owned(),
-        ));
-    };
-    checked("runtime", &runtime, true)
+    // A candidate that fails the absolute-path check does not abort the search: try the next name.
+    for runtime_name in [first, if first == "bun" { "node" } else { "bun" }] {
+        if let Some(runtime) = find(runtime_name)
+            && let Ok(checked_runtime) = checked("runtime", &runtime, true)
+        {
+            return Ok(checked_runtime);
+        }
+    }
+    Err(ColdWakeUnitError(
+        "Cannot start the omo JavaScript launcher: no bun or node runtime on PATH".to_owned(),
+    ))
 }
 
 /// A checked launch: the argv and environment both unit renderers write.
