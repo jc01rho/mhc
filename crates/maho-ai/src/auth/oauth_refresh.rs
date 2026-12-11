@@ -1421,18 +1421,18 @@ mod tests {
         let captured = capture.pending.lock().unwrap().len();
         drop(capture);
         oauth.release.as_ref().unwrap().notify_one();
-        if attempt.is_ok() {
-            bounded(oauth.started.notified()).await;
-            oauth.release.as_ref().unwrap().notify_one();
-        }
         let result = bounded(second).await.unwrap();
         assert!(attempt.is_ok(), "a new exchange was admitted");
         assert_eq!(
             captured, 2,
             "logout captures both old and replacement exchanges"
         );
-        assert!(result.is_ok());
-        assert_eq!(oauth.seen.lock().unwrap().len(), 2);
+        // senpi#5107: the aborted exchange spent `r1`, so its rotation is stored even though its caller
+        // left; the new owner finds it fresh and adopts it without spending a second exchange.
+        let stored = result.unwrap().unwrap().into_oauth().unwrap();
+        assert_eq!(stored.refresh, "rotated-r");
+        assert_eq!(oauth.seen.lock().unwrap().len(), 1);
+        assert!(oauth.revoked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -548,7 +548,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn does_not_confirm_revocation_for_an_unknown_slot() {
+    async fn refuses_to_sign_out_an_account_name_the_provider_does_not_hold() {
+        // senpi#5107: a typo in the account name is not an unconfirmed revocation; nothing changes.
         let store = InMemoryCredentialStore::new();
         let oauth = RecordingRevocation::default();
         let before = seed_oauth(
@@ -562,11 +563,12 @@ mod tests {
             slot_id: Some("missing".into()),
             ..Default::default()
         };
+        let error = revoke_stored_oauth(&store, "p", &oauth, Some(options))
+            .await
+            .unwrap_err();
         assert_eq!(
-            revoke_stored_oauth(&store, "p", &oauth, Some(options))
-                .await
-                .unwrap(),
-            Some(OAuthRevocationResult::RemoteRevocationUnconfirmed)
+            error.downcast_ref::<UnknownCredentialAccountError>(),
+            Some(&UnknownCredentialAccountError::new("p", "missing"))
         );
         assert_eq!(store.read("p", None).await.unwrap(), Some(before));
         assert!(oauth.0.lock().unwrap().is_empty());

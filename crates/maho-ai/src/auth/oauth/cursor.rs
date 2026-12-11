@@ -620,9 +620,16 @@ impl OAuthAuth for CursorOAuth {
         credential: &OAuthCredential,
         signal: &AbortSignal,
     ) -> anyhow::Result<OAuthCredential> {
+        // senpi throws `OAuthReauthorizationRequiredError` / `OAuthTokenEndpointError` themselves. `anyhow`'s
+        // `downcast_ref`/`is` see only the outermost type, so the typed failure crosses the boundary unwrapped:
+        // the pool and refused-refresh clearing read it directly (senpi#2919, senpi#5033).
         refresh_cursor_credential(self, credential, signal)
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(|error| match error {
+                CursorOAuthError::ReauthorizationRequired(error) => anyhow::Error::new(error),
+                CursorOAuthError::TokenEndpoint(error) => anyhow::Error::new(error),
+                error @ CursorOAuthError::Message { .. } => anyhow::Error::new(error),
+            })
     }
 
     async fn to_auth(&self, credential: &OAuthCredential) -> anyhow::Result<ModelAuth> {
@@ -1191,22 +1198,19 @@ mod tests {
             json!({ "access_token": "", "shouldLogout": true }).to_string(),
         );
         let flow = flow(&transport);
-        let error = refresh_cursor_credential(
-            &flow,
-            &old_credential("old-refresh"),
-            &AbortController::new().signal(),
-        )
-        .await
-        .unwrap_err();
-        // The anyhow boundary (as `OAuthAuth::refresh` returns) still downcasts to the typed error;
-        // classification reads the original `CursorOAuthError`, whose source chain carries it.
-        let anyhow_error = anyhow::Error::new(error.clone());
-        let reauth = anyhow_error
+        let error = flow
+            .refresh(
+                &old_credential("old-refresh"),
+                &AbortController::new().signal(),
+            )
+            .await
+            .unwrap_err();
+        let reauth = error
             .downcast_ref::<OAuthReauthorizationRequiredError>()
             .expect("reauth required");
         assert_eq!(reauth.code, "invalid_grant");
         assert_eq!(
-            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(&error),
+            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(error.as_ref()),
             crate::utils::oauth_refresh_error::OAuthRefreshFailureClass::Permanent
         );
     }
@@ -1216,21 +1220,20 @@ mod tests {
         let transport = Arc::new(FakeTransport::new(TEST_START_MS));
         transport.push_response(500, json!({ "error": "internal" }).to_string());
         let flow = flow(&transport);
-        let error = refresh_cursor_credential(
-            &flow,
-            &old_credential("old-refresh"),
-            &AbortController::new().signal(),
-        )
-        .await
-        .unwrap_err();
-        let anyhow_error = anyhow::Error::new(error.clone());
+        let error = flow
+            .refresh(
+                &old_credential("old-refresh"),
+                &AbortController::new().signal(),
+            )
+            .await
+            .unwrap_err();
         assert!(
-            anyhow_error
+            error
                 .downcast_ref::<crate::utils::oauth_refresh_error::OAuthTokenEndpointError>()
                 .is_some()
         );
         assert_eq!(
-            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(&error),
+            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(error.as_ref()),
             crate::utils::oauth_refresh_error::OAuthRefreshFailureClass::Transient
         );
     }
@@ -1239,21 +1242,20 @@ mod tests {
     async fn never_sends_a_dpop_bound_session_rt_token_through_the_plain_grant() {
         let transport = Arc::new(FakeTransport::new(TEST_START_MS));
         let flow = flow(&transport);
-        let error = refresh_cursor_credential(
-            &flow,
-            &old_credential("session_rt_dpop_bound"),
-            &AbortController::new().signal(),
-        )
-        .await
-        .unwrap_err();
-        let anyhow_error = anyhow::Error::new(error.clone());
+        let error = flow
+            .refresh(
+                &old_credential("session_rt_dpop_bound"),
+                &AbortController::new().signal(),
+            )
+            .await
+            .unwrap_err();
         assert!(
-            anyhow_error
+            error
                 .downcast_ref::<OAuthReauthorizationRequiredError>()
                 .is_some()
         );
         assert_eq!(
-            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(&error),
+            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(error.as_ref()),
             crate::utils::oauth_refresh_error::OAuthRefreshFailureClass::Permanent
         );
         assert!(transport.requests().is_empty(), "no request may be sent");
