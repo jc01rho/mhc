@@ -33,17 +33,14 @@ pub fn host_watchdog_binding() -> Option<HostWatchdogConfig> {
 /// The body of `hostWatchdogBinding` (senpi#4176 review): the watchdog variables are consumed from a copy so the
 /// bootstrap still sees them in the snapshot it reads, and a process that inherited no watchdog variable is not a
 /// supervised host, so it runs no stdin bootstrap at all - a caller that is not a host never reads the supervisor's
-/// stdin. The proof flag is a closure so the whole path is exercised without touching the process environment.
+/// stdin. The proof arrives as a flag so the whole path is exercised without touching the process environment.
 fn resolve_binding(
     snapshot: HashMap<String, String>,
     bootstrapped: bool,
 ) -> Option<HostWatchdogConfig> {
     let mut consumed = snapshot;
     let inherited = crate::host_watchdog::consume_host_watchdog_env(&mut consumed);
-    {
-        let inherited = inherited?;
-        supervisor_binding(inherited, bootstrapped)
-    }
+    supervisor_binding(inherited, bootstrapped)
 }
 
 /// senpi `supervisorBinding` (senpi#4176): on POSIX the binding belongs only to a host its supervisor bootstrapped
