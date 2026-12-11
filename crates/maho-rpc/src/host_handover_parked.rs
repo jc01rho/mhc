@@ -246,6 +246,25 @@ pub async fn clear_handover_parked_session(daemon_dir: &Path, session_path: &str
     let _ = std::fs::remove_file(entry_file(daemon_dir, session_path));
 }
 
+/// Removes one park only while it is still the park read: the whole record must match, under the mutation lock
+/// (senpi#4791), so a park an explicit close cleared, or one written again with different launch choices since the
+/// read, is never reopened from that stale read.
+pub async fn claim_handover_parked_session(daemon_dir: &Path, read: &HandoverParkedEntry) -> bool {
+    let want = match serde_json::to_value(read) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let _guard = MUTATIONS.lock().await;
+    let file = entry_file(daemon_dir, &read.session_path);
+    let stored = std::fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes)).ok());
+    if stored != Some(want) {
+        return false;
+    }
+    std::fs::remove_file(&file).is_ok() || !file.exists()
+}
+
 /// `dropHandoverParkedSessionIfFileGone`.
 pub async fn drop_handover_parked_session_if_file_gone(daemon_dir: &Path, session_path: &str) {
     if Path::new(session_path).exists() {
@@ -278,10 +297,27 @@ impl HandoverParkedStore for FileHandoverParkedStore {
             async move { clear_handover_parked_session(&self.daemon_dir, &session_path).await },
         )
     }
+    fn claim(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, bool> {
+        let dir = self.daemon_dir.clone();
+        let read = read.clone();
+        Box::pin(async move { claim_handover_parked_session(&dir, &read).await })
+    }
     fn drop_if_file_gone(&self, session_path: &str) -> BoxFuture<'_, ()> {
         let session_path = session_path.to_owned();
         Box::pin(async move {
             drop_handover_parked_session_if_file_gone(&self.daemon_dir, &session_path).await
+        })
+    }
+    fn restore(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, ()> {
+        let dir = self.daemon_dir.clone();
+        let read = read.clone();
+        Box::pin(async move {
+            // Put the claimed park back unchanged unless another park took its place meanwhile.
+            let _guard = MUTATIONS.lock().await;
+            if entry_file(&dir, &read.session_path).exists() {
+                return;
+            }
+            let _ = write_entry_file(&dir, &read);
         })
     }
 }

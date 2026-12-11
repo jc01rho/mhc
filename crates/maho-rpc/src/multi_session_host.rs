@@ -3268,17 +3268,22 @@ impl HostCore {
         let mut opened = self
             .open_admitted(connection, profile, retain, overlay, attach_only)
             .await;
-        // senpi#7974 `replyOpen`: the reply names the session's durable id beside its routing id.
-        if let Ok(data) = opened.as_mut() {
-            let handle = data["sessionId"].as_str().map(str::to_owned);
-            if let Some(id) = self.opened_durable_session_id(handle.as_deref()).await {
-                data["durableSessionId"] = id.into();
-            }
-        }
         if opened.is_err()
             && let Some(path) = forked.as_deref()
         {
             self.discard_unopened_fork(path).await;
+        }
+        // senpi#7974 `replyOpen`, applied to the final opened value (after any fork fallback): the reply names
+        // the session's durable id beside its routing id, falling back to the id the reply's own state carries.
+        if let Ok(data) = opened.as_mut() {
+            let handle = data["sessionId"].as_str().map(str::to_owned);
+            let id = self
+                .opened_durable_session_id(handle.as_deref())
+                .await
+                .or_else(|| data["state"]["sessionId"].as_str().map(str::to_owned));
+            if let Some(id) = id {
+                data["durableSessionId"] = id.into();
+            }
         }
         // senpi `open`: a successful open of a path drops any park record for it, so a later successor does not
         // reopen a session a client already took back.
@@ -5724,6 +5729,13 @@ impl crate::session_unload::SessionUnloadPort for HostUnloadPort<'_> {
     fn other_attachments(&self, session_id: &str) -> u64 {
         crate::session_release::SessionReleasePort::other_attachments(&self.release, session_id)
     }
+    async fn open_child_session_count(&self, durable_session_id: &str) -> usize {
+        let rows = match &self.release.core.workers {
+            Some(workers) => workers.list_sessions(true),
+            None => self.release.core.registry.lock().await.list_sessions(true),
+        };
+        open_child_session_count(&rows, durable_session_id)
+    }
     async fn open_child_sessions(&self, durable_session_id: &str) -> Vec<String> {
         let rows = match &self.release.core.workers {
             Some(workers) => workers.list_sessions(true),
@@ -5767,6 +5779,17 @@ fn incomplete_park_record(
 }
 /// The routing ids of the listed sessions other than `durable_session_id` itself whose context names it as parent
 /// or root (senpi#7480 `openChildSessions`).
+/// How many listed sessions other than `durable_session_id` itself name it as parent or root, rows with no
+/// session id included (the `children_live` refusal's count, senpi#7480 review LOW 7).
+fn open_child_session_count(rows: &[serde_json::Value], durable_session_id: &str) -> usize {
+    rows.iter()
+        .filter(|row| {
+            row["durableSessionId"] != durable_session_id
+                && (row["context"]["parent_session_id"] == durable_session_id
+                    || row["context"]["root_session_id"] == durable_session_id)
+        })
+        .count()
+}
 fn open_child_session_ids(rows: &[serde_json::Value], durable_session_id: &str) -> Vec<String> {
     rows.iter()
         .filter(|row| {
@@ -7144,6 +7167,13 @@ mod handoff_tests {
             serde_json::json!({"sessionId":"rpc-4","durableSessionId":"x","context":{"parent_session_id":"q"}}),
         ];
         assert_eq!(open_child_session_ids(&rows, "p"), vec!["rpc-2", "rpc-3"]);
+        // LOW 7: a matching row with no session id still counts for the refusal.
+        let rows = [
+            serde_json::json!({"durableSessionId":"c1","context":{"parent_session_id":"p"}}),
+            serde_json::json!({"sessionId":"rpc-2","durableSessionId":"c2","context":{"root_session_id":"p"}}),
+        ];
+        assert_eq!(open_child_session_count(&rows, "p"), 2);
+        assert_eq!(open_child_session_ids(&rows, "p"), vec!["rpc-2"]);
     }
     // senpi-rpc-session-13 (`connectionLeft`): a connection that stops attaching ends the relocation request that
     // was asked of it, through the session binding.
@@ -8645,6 +8675,106 @@ mod tests {
             writer,
         ));
         (core, client_read, directory)
+    }
+
+    // Review MEDIUM 3 (senpi#7380): an idle park whose record cannot be completed keeps the session resident (not
+    // force-closed, not Closing); once its profile can supply the choices, the sweep evicts it and writes the record.
+    #[tokio::test]
+    async fn an_incomplete_park_record_keeps_the_session_resident_until_it_can_be_completed() {
+        let (core, _client, directory) = test_core();
+        let daemon_dir = directory.path().join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        core.set_handover_parked_dir(daemon_dir.clone());
+        let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+        profile.runtime.cwd = directory.path().to_string_lossy().into_owned();
+        profile.runtime.creation_model = Some(("faux".into(), "faux-1".into()));
+        profile.session_path = Some(
+            directory
+                .path()
+                .join("s.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let handle = {
+            let admission = core
+                .registry
+                .lock()
+                .await
+                .admit_open(profile, false, 0.0)
+                .unwrap();
+            let crate::session_registry::OpenAdmission::Create(handle) = admission else {
+                panic!("a new session should be admitted");
+            };
+            handle
+        };
+        core.evict_idle_session(&handle).await;
+        assert!(core.has_session(&handle).await);
+        {
+            let registry = core.registry.lock().await;
+            let entry = registry.get(&handle).expect("still resident");
+            assert_eq!(
+                entry.close.state,
+                crate::session_registry::RpcSessionState::Opening
+            );
+        }
+        {
+            let mut registry = core.registry.lock().await;
+            let entry = registry.get_mut(&handle).expect("still resident");
+            entry.profile.runtime.initial_thinking_level = Some("low".into());
+            entry.close.retain_on_disconnect = true;
+            entry.close.state = crate::session_registry::RpcSessionState::Open;
+        }
+        core.evict_idle_session(&handle).await;
+        assert!(!core.has_session(&handle).await);
+        let parks = crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir).await;
+        assert_eq!(parks.len(), 1);
+        assert_eq!(parks[0].thinking_level.as_deref(), Some("low"));
+    }
+
+    // Review MEDIUM 3 (senpi#7380): a client open of a parked path carries the recorded preset and thinking level
+    // through the RpcCommandBody serde round trip (`with_parked_choices`), and its own named choices win.
+    #[tokio::test]
+    async fn a_client_open_of_a_parked_path_carries_the_recorded_preset() {
+        let (_core, _client, directory) = test_core();
+        let daemon_dir = directory.path().join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        let path = directory.path().join("parked.jsonl");
+        std::fs::write(
+            &path,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"durable-1\"}\n",
+        )
+        .unwrap();
+        crate::host_handover_parked::record_handover_parked_session(
+            &daemon_dir,
+            &crate::host_handover_parked::HandoverParkedEntry {
+                session_path: path.to_string_lossy().into_owned(),
+                retain_on_disconnect: true,
+                permission_preset: Some("ask".into()),
+                thinking_level: Some("low".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut command: crate::rpc_types::RpcCommand = serde_json::from_value(serde_json::json!({
+            "id":"o","type":"open_session","sessionPath":path,"cwd":directory.path()
+        }))
+        .unwrap();
+        let parked = crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir).await;
+        let mut wire = serde_json::to_value(&command.body).unwrap();
+        crate::host_handover_parked_open::with_parked_choices(&mut wire, &parked);
+        command.body = serde_json::from_value(wire).unwrap();
+        match &command.body {
+            crate::rpc_types::RpcCommandBody::OpenSession {
+                permission_preset,
+                thinking_level,
+                ..
+            } => {
+                assert_eq!(permission_preset.as_deref(), Some("ask"));
+                assert_eq!(thinking_level.as_deref(), Some("low"));
+            }
+            _ => panic!("an open_session command"),
+        }
     }
 
     #[tokio::test]

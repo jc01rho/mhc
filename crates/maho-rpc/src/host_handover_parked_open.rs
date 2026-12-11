@@ -159,15 +159,13 @@ pub fn complete_parked_entry(
     entry
 }
 
-/// What a park record still lacks when the live session cannot be read (senpi#7380 `missingLaunchChoices`): a choice
-/// the live session itself lacks is no loss, so a readable session never leaves one missing.
+/// What the completed park record still lacks (senpi#7380 `missingLaunchChoices`): judged on the entry AFTER
+/// completion, because a live session that could not name its model or thinking level supplies neither, and the
+/// record then lacks them just the same.
 pub fn missing_launch_choices(
     entry: &HandoverParkedEntry,
-    live: Option<&LiveLaunchChoices>,
+    _live: Option<&LiveLaunchChoices>,
 ) -> Vec<&'static str> {
-    if live.is_some() {
-        return Vec::new();
-    }
     let mut missing = Vec::new();
     if entry.model.is_none() {
         missing.push("model");
@@ -451,6 +449,38 @@ mod tests {
             vec!["model", "thinkingLevel"]
         );
         assert_eq!(complete_parked_entry(bare, None).model, None);
+    }
+
+    // Review LOW 4: a live snapshot that cannot name its model or thinking level supplies neither, so the
+    // completed record is still incomplete.
+    #[test]
+    fn a_partial_snapshot_leaves_the_record_incomplete() {
+        let bare = HandoverParkedEntry {
+            session_path: "/s.jsonl".into(),
+            ..Default::default()
+        };
+        let empty = LiveLaunchChoices::from_state(&serde_json::json!({}), None);
+        let completed = complete_parked_entry(bare.clone(), Some(&empty));
+        assert_eq!(
+            missing_launch_choices(&completed, Some(&empty)),
+            vec!["model", "thinkingLevel"]
+        );
+        let partial =
+            LiveLaunchChoices::from_state(&serde_json::json!({"thinkingLevel":"low"}), None);
+        let completed = complete_parked_entry(bare.clone(), Some(&partial));
+        assert_eq!(
+            missing_launch_choices(&completed, Some(&partial)),
+            vec!["model"]
+        );
+        let named = HandoverParkedEntry {
+            model: Some(ParkedModel {
+                provider: "faux".into(),
+                model_id: "faux-1".into(),
+            }),
+            thinking_level: Some("low".into()),
+            ..bare
+        };
+        assert!(missing_launch_choices(&named, Some(&empty)).is_empty());
     }
 
     // senpi#7380: a client's open of a parked path takes the recorded choices it omits; a choice it names wins.
