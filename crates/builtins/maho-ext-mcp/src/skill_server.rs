@@ -145,7 +145,7 @@ fn declare_for_trust(
 }
 
 /// `(raw.type ?? (raw.url ? "http" : "stdio")) !== "stdio"`.
-fn is_remote(raw: &Value) -> bool {
+pub(crate) fn is_remote(raw: &Value) -> bool {
     let kind = match raw.get("type") {
         Some(Value::String(kind)) => kind.as_str(),
         Some(Value::Null) | None => {

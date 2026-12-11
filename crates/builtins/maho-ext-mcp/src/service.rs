@@ -943,8 +943,12 @@ impl McpService {
                 });
             // The project environment policy materializes plain strings only, so a project skill server that
             // declares a reference object is refused before any I/O; skill-server.ts refuses the remote and
-            // untrusted ones itself (senpi#3858).
-            if project_skill
+            // untrusted ones itself (senpi#3858). The remote refusal must run for every scope here, not only
+            // project ones: a trusted remote skill server resolves to a server and would materialize the
+            // reference, and an untrusted one must surface its own refusal warning instead of the trust
+            // denial. So the remote check stands outside the project_skill gate.
+            let remote_skill = crate::skill_server::is_remote(&decl.raw);
+            if (project_skill || remote_skill)
                 && let Some(warning) = crate::config_references::reference_refusal(
                     name,
                     &decl.raw,
