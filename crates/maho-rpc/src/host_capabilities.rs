@@ -160,6 +160,7 @@ pub fn multi_session_host_capabilities(
         // Both shared runtimes dispatch through the active session-writing holder guard.
         SESSION_HELD_CAPABILITY,
         RESUME_SESSION_CAPABILITY,
+        STREAM_START_TIMEOUT_STATE_CAPABILITY,
         ATTENDED_CAPABILITY,
         // `get_state`/`get_entries` marked `observe` never attach, and history reads page backward too (senpi#4267).
         OBSERVE_READS_CAPABILITY,

@@ -703,6 +703,13 @@ pub fn build_rpc_session_state_with_dialogs(
     }
     // senpi#7283 `activity`: whether the session owns work and each live wake source's count, for a client
     // that missed the extension wake events.
+    // senpi#7889: the provider stream-start timeout the next request runs with, read live from the agent (a settings
+    // change reassigns it mid-session); 0 means the guard is off.
+    state["streamStartTimeoutMs"] = session
+        .agent()
+        .stream_start_timeout_ms()
+        .unwrap_or(0)
+        .into();
     let (busy, wake_sources) = session.owned_activity();
     state["activity"] = serde_json::json!({
         "busy": busy,
@@ -759,7 +766,7 @@ pub fn build_rpc_session_state_with_dialogs(
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
-const CLASSIC_CAPABILITIES: [&str; 19] = [
+const CLASSIC_CAPABILITIES: [&str; 20] = [
     "multi_session",
     crate::custom_capability::SNAPSHOT_CURSOR_CAPABILITY,
     crate::custom_capability::UI_ANSWER_LEDGER_CAPABILITY,
@@ -778,6 +785,7 @@ const CLASSIC_CAPABILITIES: [&str; 19] = [
     crate::rpc_types::USER_ACTIVITY_CAPABILITY,
     crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
     crate::custom_capability::RESUME_SESSION_CAPABILITY,
+    crate::custom_capability::STREAM_START_TIMEOUT_STATE_CAPABILITY,
     crate::custom_capability::ENTRIES_TAIL_CAPABILITY,
 ];
 /// The leading capabilities of the classic `get_protocol_info` list that precede the negotiated ones.
@@ -4020,6 +4028,7 @@ mod new_session_tests {
                 "user_activity",
                 "session_model_scope",
                 "resume_session",
+                "stream_start_timeout_state",
                 "entries_tail"
             ]
         );
