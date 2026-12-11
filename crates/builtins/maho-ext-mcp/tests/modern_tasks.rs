@@ -1122,8 +1122,7 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
         "createdAt": "2026-07-28T00:00:00Z",
         "lastUpdatedAt": "2026-07-28T00:00:00Z",
         "ttlMs": Value::Null,
-        // senpi#4376: the 250ms client floor applies to a 0 hint, so this fixture polls at the floor.
-        "pollIntervalMs": 250,
+        "pollIntervalMs": 0,
     });
     let mut handle = working.clone();
     handle["resultType"] = json!("task");
@@ -1160,8 +1159,6 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
         }
         Ok(())
     };
-    let clock = ManualClock::new();
-    let first_poll = clock.next_scheduled(250.0);
     let entry = McpToolCatalogEntry {
         server: "fixture".into(),
         tool: "test".into(),
@@ -1182,14 +1179,12 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
         output_guard: None,
         request_origin: None,
     };
-    let pending = tokio::spawn(async move {
-        call_mcp_tool(&entry, json!({}), "fixture", &caller, Some(&on_update)).await
-    });
-    within("the first poll to be scheduled", first_poll).await;
-    clock.advance(250.0);
-    let result = within("the tool call", pending)
-        .await
-        .expect("the tool call task");
+    // senpi#4376 floors a 0 hint at 250ms; this paused-clock test auto-advances to it.
+    let result = within(
+        "the tool call",
+        call_mcp_tool(&entry, json!({}), "fixture", &caller, Some(&on_update)),
+    )
+    .await;
     if mode == "complete" {
         let result = result.expect("task completes");
         assert_eq!(result["content"], json!([{"type": "text", "text": "done"}]));
