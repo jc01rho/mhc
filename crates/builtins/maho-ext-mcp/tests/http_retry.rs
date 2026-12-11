@@ -69,7 +69,7 @@ fn tool_call() -> McpRequestClass {
 fn continuation() -> McpRequestClass {
     classify_mcp_request(
         None,
-        &post(
+        &rpc_post(
             "tools/call",
             json!({"name": "write", "inputResponses": {"a": {"action": "accept"}}}),
         ),
