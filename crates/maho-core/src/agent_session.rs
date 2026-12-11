@@ -780,6 +780,7 @@ struct AgentSessionState {
     prompt_prep_abort: Option<maho_ai::utils::abort::AbortController>,
     prompt_prep_done: Option<tokio::sync::watch::Sender<bool>>,
     had_cleared_queued_messages: bool,
+    keep_queued_abort: bool,
     /// senpi `_triggerTurnAdmissionAbortGeneration`: the user-abort generation an idle
     /// `triggerTurn` custom message is being admitted under.
     trigger_turn_admission_abort_generation: Option<u64>,
@@ -2321,7 +2322,28 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     }
     fn abort(&self, source: Option<maho_ext_api::AbortSource>) {
         if let Ok(session) = self.session() {
-            if source == Some(maho_ext_api::AbortSource::System) {
+            if source == Some(maho_ext_api::AbortSource::User) {
+                // senpi#5239/#7861: the bound host abort handler (the TUI's) owns this path and
+                // routes through abort_keep_queued; without one, keep-queued is the default so
+                // RPC/print parity holds and queued input is never drafted.
+                let handler = {
+                    let state = session.state();
+                    state.extension_abort_handler.clone()
+                };
+                if let Some(handler) = handler {
+                    handler();
+                } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        session.abort_keep_queued().await;
+                    });
+                } else {
+                    session.state().keep_queued_abort = true;
+                    if let Some(pending) = session.begin_user_abort() {
+                        let _ = pending;
+                    }
+                    session.state().keep_queued_abort = false;
+                }
+            } else if source == Some(maho_ext_api::AbortSource::System) {
                 session.state().abort_source = source;
                 let streaming = session.is_streaming();
                 let joined = session
@@ -4750,6 +4772,7 @@ impl AgentSession {
             prompt_prep_abort: None,
             prompt_prep_done: None,
             had_cleared_queued_messages: false,
+            keep_queued_abort: false,
             trigger_turn_admission_abort_generation: None,
             required_compaction_turn_error: None,
             required_compaction_admission_error: None,
@@ -8868,6 +8891,29 @@ impl AgentSession {
         }
     }
 
+    /// senpi `abort({ keepQueued: true })` (senpi#7861): stop the running turn without
+    /// suppressing the queue drain, so input queued behind it starts as the next turn from
+    /// its own entries and input handlers do not run again. A live Stop/run hold keeps the
+    /// queue waiting instead of starting it.
+    pub async fn abort_keep_queued(&self) {
+        let had_run = self.agent_run_active.load(Ordering::SeqCst);
+        self.state().keep_queued_abort = true;
+        if let Some(pending) = self.begin_user_abort() {
+            self.finish_user_abort(pending).await;
+        }
+        self.state().keep_queued_abort = false;
+        if had_run && self.agent.has_queued_messages() && !self.automatic_input_hold_live() {
+            if let Err(error) = self.continue_session().await {
+                let refusal = if error.contains("already processing") {
+                    maho_agent::AgentContinueError::AlreadyProcessing
+                } else {
+                    maho_agent::AgentContinueError::NoMessages
+                };
+                self.settle_refused_continuation(refusal);
+            }
+        }
+    }
+
     pub async fn abort(&self) {
         if let Some(pending) = self.begin_user_abort() {
             self.finish_user_abort(pending).await;
@@ -9004,7 +9050,9 @@ impl AgentSession {
                 .abort_provenance
                 .begin(maho_ext_api::AbortSource::User);
         }
-        self.agent.suppress_queued_message_drain();
+        if !self.state().keep_queued_abort {
+            self.agent.suppress_queued_message_drain();
+        }
         self.agent.abort(None);
         // senpi `_abortActiveAgentAndRetry`: the abort waits for idle through `_waitForIdleAfterAbort`, so a
         // run held by an extension handler is released after the grace.

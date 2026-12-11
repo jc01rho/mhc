@@ -187,7 +187,11 @@ impl Component for CustomEditor {
         {
             return;
         }
-        if self.keybindings.matches(data, "app.clipboard.pasteImage") {
+        // Warp and Windows Terminal on WSL send an empty bracketed paste for a clipboard bitmap.
+        let empty_wsl_paste = data == "\x1b[200~\x1b[201~"
+            && (crate::editor_paste_transfer::is_warp_wsl_paste_session()
+                || crate::editor_paste_transfer::is_windows_terminal_wsl_paste_session());
+        if self.keybindings.matches(data, "app.clipboard.pasteImage") || empty_wsl_paste {
             if let Some(callback) = &mut self.on_paste_image {
                 callback();
             }
