@@ -2180,6 +2180,17 @@ impl maho_ext_api::ExtensionUi for RpcExtensionUi {
         &'a self,
         title: &'a str,
         prefill: Option<&'a str>,
+    ) -> maho_ext_api::ExtensionFuture<'a, Option<String>> {
+        self.editor_with_opts(
+            title,
+            prefill,
+            maho_ext_api::ExtensionUiDialogOptions::default(),
+        )
+    }
+    fn editor_with_opts<'a>(
+        &'a self,
+        title: &'a str,
+        prefill: Option<&'a str>,
         opts: maho_ext_api::ExtensionUiDialogOptions,
     ) -> maho_ext_api::ExtensionFuture<'a, Option<String>> {
         Box::pin(async move {
