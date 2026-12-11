@@ -246,7 +246,7 @@ pub fn runtime_host_from_api(
 /// callers keep the plain session variables.
 pub fn runtime_host_from_api_with_env(
     api: std::sync::Arc<ExtensionApi>,
-    context: &dyn ToolContext,
+    _context: &dyn ToolContext,
     complete: crate::bridge::http_server::BridgeCompletionHandler,
     session_env: crate::kernels::session_env::SessionEnvironment,
 ) -> Result<RuntimeHostOptions, ExtensionFailure> {

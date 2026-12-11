@@ -75,7 +75,8 @@ fn read_shell_path_in_dir(dir: &Path) -> Option<String> {
         let path = dir.join(name);
         if path.is_file() {
             let raw = std::fs::read_to_string(&path).ok()?;
-            let value = parse_settings_object(&raw)?.get("shellPath")?.as_str()?;
+            let settings = parse_settings_object(&raw)?;
+            let value = settings.get("shellPath")?.as_str()?;
             return Some(normalize_shell_path_value(value));
         }
     }
