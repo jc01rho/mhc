@@ -371,15 +371,38 @@ pub fn resolve_root_object_schema(schema: &Map<String, Value>) -> Map<String, Va
     merge_root_object_union(schema).unwrap_or_else(|| schema.clone())
 }
 
-pub fn normalize_tool_parameters_for_bedrock(schema: &Map<String, Value>) -> Map<String, Value> {
+pub fn normalize_tool_parameters_for_object_root(
+    schema: &Map<String, Value>,
+) -> Map<String, Value> {
     let mut normalized = schema.clone();
+    // A root that admits an object through a type list is that object for a tool call: arguments
+    // are always a JSON object, so other listed types never match. Project before any merge,
+    // because merge_root_object_combiner only accepts an object or untyped branch. Nested schemas
+    // keep their type lists.
+    if let Some(Value::Array(types)) = normalized.get("type")
+        && types.iter().any(|value| value.as_str() == Some("object"))
+    {
+        normalized.insert("type".into(), Value::String("object".into()));
+    }
     for combiner in COMBINER_KEYS {
+        let mut drop_combiner = false;
         if let Some(Value::Array(branches)) = normalized.get_mut(combiner) {
-            for branch in branches {
-                if let Value::Object(object) = branch {
-                    *object = normalize_tool_parameters_for_bedrock(object);
-                }
+            let kept = root_combiner_branches(std::mem::take(branches), combiner);
+            if kept.is_empty() && combiner != "allOf" {
+                drop_combiner = true;
             }
+            *branches = kept
+                .into_iter()
+                .map(|branch| match branch {
+                    Value::Object(object) => {
+                        Value::Object(normalize_tool_parameters_for_object_root(&object))
+                    }
+                    other => other,
+                })
+                .collect();
+        }
+        if drop_combiner {
+            normalized.shift_remove(combiner);
         }
         if let Some(merged) = merge_root_object_combiner(&normalized, Some(combiner)) {
             normalized = merged;
@@ -388,6 +411,34 @@ pub fn normalize_tool_parameters_for_bedrock(schema: &Map<String, Value>) -> Map
     let mut result = Map::from_iter([("type".into(), Value::String("object".into()))]);
     result.extend(normalized);
     result
+}
+
+fn rejects_every_object(branch: &Value) -> bool {
+    if branch.as_bool() == Some(false) {
+        return true;
+    }
+    let Some(object) = branch.as_object() else {
+        return false;
+    };
+    match object.get("type") {
+        Some(Value::String(kind)) => kind != "object",
+        Some(Value::Array(types)) => {
+            !types.is_empty() && !types.iter().any(|value| value.as_str() == Some("object"))
+        }
+        _ => false,
+    }
+}
+
+fn root_combiner_branches(branches: Vec<Value>, combiner: &str) -> Vec<Value> {
+    let mut kept = Vec::new();
+    for branch in branches {
+        if branch == Value::Bool(true) {
+            kept.push(Value::Object(Map::new()));
+        } else if combiner == "allOf" || !rejects_every_object(&branch) {
+            kept.push(branch);
+        }
+    }
+    kept
 }
 
 fn strip_moonshot_annotations(node: Value) -> Value {
@@ -514,7 +565,7 @@ mod tests {
                 {"anyOf":[{"properties":{"b":{"type":"number"}},"required":["b"]},{"properties":{"b":{"type":"string"}},"required":["b"]}]}
             ]}),
         );
-        let normalized = normalize_tool_parameters_for_bedrock(&schema);
+        let normalized = normalize_tool_parameters_for_object_root(&schema);
         assert!(!normalized.contains_key("allOf"));
         assert_eq!(normalized["required"], json!(["root", "a", "b"]));
         assert_eq!(
@@ -531,9 +582,102 @@ mod tests {
             {"properties":{"value":{"type":"integer","maximum":10}}}
         ]}));
         assert_eq!(
-            normalize_tool_parameters_for_bedrock(&schema)["properties"]["value"],
+            normalize_tool_parameters_for_object_root(&schema)["properties"]["value"],
             json!({"allOf":[{"type":"integer","minimum":0},{"type":"integer","maximum":10}]})
         );
+    }
+
+    #[test]
+    fn object_root_prunes_boolean_and_impossible_branches() {
+        let open = normalize_tool_parameters_for_object_root(&obj(json!({
+            "type": "object",
+            "properties": {"code": {"type": "string"}},
+            "anyOf": [{"required": ["code"]}, true]
+        })));
+        assert!(!open.contains_key("anyOf"));
+        assert_eq!(open["properties"]["code"]["type"], json!("string"));
+        assert!(open.get("required").is_none_or(Value::is_null));
+
+        let closed = normalize_tool_parameters_for_object_root(&obj(json!({
+            "type": "object",
+            "properties": {"code": {"type": "string"}},
+            "anyOf": [{"required": ["code"]}, false]
+        })));
+        assert!(!closed.contains_key("anyOf"));
+        assert_eq!(closed["required"], json!(["code"]));
+
+        for impossible in [
+            json!({"type": "string"}),
+            json!({"type": "null"}),
+            json!({"type": ["array", "number"]}),
+        ] {
+            let pruned = normalize_tool_parameters_for_object_root(&obj(json!({
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "anyOf": [{"required": ["code"]}, impossible]
+            })));
+            assert!(!pruned.contains_key("anyOf"));
+            assert_eq!(pruned["required"], json!(["code"]));
+        }
+    }
+
+    #[test]
+    fn object_root_projects_object_admitting_type_list_and_keeps_nested_lists() {
+        for combiner in ["anyOf", "oneOf", "allOf"] {
+            let schema = obj(json!({
+                combiner: [{"type": ["object", "null"], "properties": {"path": {"type": "string"}}}]
+            }));
+            let flattened = normalize_tool_parameters_for_object_root(&schema);
+            assert!(!flattened.contains_key(combiner));
+            assert_eq!(flattened["type"], json!("object"));
+            assert_eq!(flattened["properties"]["path"]["type"], json!("string"));
+        }
+        let flattened = normalize_tool_parameters_for_object_root(&obj(json!({
+            "anyOf": [{
+                "type": ["object", "null"],
+                "properties": {"options": {"type": ["object", "null"], "properties": {"depth": {"type": "integer"}}}}
+            }]
+        })));
+        assert!(!flattened.contains_key("anyOf"));
+        assert_eq!(flattened["type"], json!("object"));
+        assert_eq!(
+            flattened["properties"]["options"],
+            json!({"type": ["object", "null"], "properties": {"depth": {"type": "integer"}}})
+        );
+    }
+
+    #[test]
+    fn object_root_root_level_type_list_projects_to_object() {
+        let flattened = normalize_tool_parameters_for_object_root(&obj(json!({
+            "type": ["object", "null"],
+            "properties": {"path": {"type": "string"}}
+        })));
+        assert_eq!(flattened["type"], json!("object"));
+        assert_eq!(flattened["properties"]["path"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn object_root_oneof_true_branch_keeps_required_empty() {
+        let opened = normalize_tool_parameters_for_object_root(&obj(json!({
+            "type": "object",
+            "properties": {"code": {"type": "string"}},
+            "oneOf": [{"required": ["code"]}, true]
+        })));
+        assert!(!opened.contains_key("oneOf"));
+        assert!(opened.get("required").is_none_or(Value::is_null));
+    }
+
+    #[test]
+    fn object_root_all_pruned_union_drops_the_combiner_key() {
+        let pruned = normalize_tool_parameters_for_object_root(&obj(json!({
+            "type": "object",
+            "properties": {"code": {"type": "string"}},
+            "anyOf": [{"type": "string"}, {"type": "null"}, false]
+        })));
+        assert!(!pruned.contains_key("anyOf"));
+        if let Some(Value::Array(branches)) = pruned.get("anyOf") {
+            assert!(!branches.is_empty());
+        }
     }
 
     #[test]

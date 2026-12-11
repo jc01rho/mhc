@@ -218,14 +218,19 @@ pub async fn stop_child(
         return Ok(());
     }
     let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    let stall_wait_ms = crate::host_lifecycle_stall_wait::wait_out_stalled_child(
-        &mut *child,
-        generation,
-        signalled_at,
-        &env,
-        now,
-    )
-    .await;
+    // An owner's stop wants the turn ended: it does not wait out a stalled child (senpi#7811).
+    let stall_wait_ms = if intent.immediate {
+        0
+    } else {
+        crate::host_lifecycle_stall_wait::wait_out_stalled_child(
+            &mut *child,
+            generation,
+            signalled_at,
+            &env,
+            now,
+        )
+        .await
+    };
     if child_exited(child) {
         return Ok(());
     }
@@ -701,6 +706,67 @@ mod tests {
             .await
             .unwrap();
         reap_child_after_failure(&mut child, false).await.unwrap();
+    }
+
+    /// senpi#7814: an owner's immediate stop does not wait out a stalled child: a child that ignores SIGTERM is killed
+    /// after the ordinary window although fresh stall evidence would otherwise hold it up to the stall bound.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_immediate_stop_skips_the_stall_wait() {
+        use tokio::io::AsyncBufReadExt;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::host_daemon_paths::host_daemon_directory_paths(temp.path());
+        let generation = crate::host_daemon_paths::generation_paths(&paths, "gen-1");
+        std::fs::create_dir_all(&generation.dir).unwrap();
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 300"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        tokio::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .await
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let pid = child.id().unwrap();
+        let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        std::fs::write(
+            &generation.stalled_file,
+            serde_json::json!({"at": at, "driftMs": 6000, "processCpuMs": 5900, "heapDeltaMb": 0})
+                .to_string(),
+        )
+        .unwrap();
+        let mut owner = crate::host_stop_intent::layered_supervisor_intent(
+            None,
+            crate::host_stop_intent::HostStopSender {
+                pid: std::process::id(),
+                kind: "stop".into(),
+                generation: None,
+            },
+            pid,
+            "operator_stop",
+            &at,
+        );
+        owner.immediate = true;
+        crate::host_stop_intent::write_stop_intent(&generation, &owner, |_| {});
+        let started = std::time::Instant::now();
+
+        stop_child(&mut child, &generation, "gen-1", "signal:SIGTERM")
+            .await
+            .unwrap();
+
+        assert!(child_exited(&mut child));
+        // The stall wait alone would hold a stalled child for SENPI_RPC_CHILD_STALLED_STOP_MAX_MS (60 s).
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        let intent = crate::host_stop_intent::read_stop_intent(
+            &generation,
+            crate::host_stalled_evidence::now_ms(),
+            None,
+        )
+        .unwrap();
+        assert!(intent.immediate);
+        assert!(!intent.reason.contains("escalated_after_stall_wait"));
     }
 
     #[cfg(unix)]
