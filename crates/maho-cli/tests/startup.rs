@@ -104,6 +104,17 @@ fn mode_selection_respects_explicit_protocols_and_terminal_state() {
     );
 }
 #[test]
+fn empty_print_or_json_run_is_a_usage_error() {
+    // senpi#3521: print/json에서 프롬프트가 없으면 빈 성공이 아니라 usage 오류다.
+    for mode in [AppMode::Print, AppMode::Json] {
+        let error = print_mode_empty_prompt_error(mode, false).expect("empty prompt is an error");
+        assert!(error.contains("Print mode requires a prompt"), "{error}");
+        assert!(print_mode_empty_prompt_error(mode, true).is_none());
+    }
+    assert!(print_mode_empty_prompt_error(AppMode::Interactive, false).is_none());
+    assert!(print_mode_empty_prompt_error(AppMode::Rpc, false).is_none());
+}
+#[test]
 fn auto_title_preserves_context_and_session_override_precedence() {
     let parsed = Args::default();
     assert!(resolve_auto_title_sessions(

@@ -1108,6 +1108,14 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                     maho_core::timings::TimingLabel::Main,
                 );
                 maho_core::timings::print_timings();
+                // senpi main.ts (#3521): print/json 빈 실행은 성공이 아니라 usage 오류다. stdin·@file이
+                // 초기 메시지를 만들면 프롬프트가 있는 것으로 본다.
+                if let Some(error) = startup::print_mode_empty_prompt_error(
+                    mode,
+                    initial.initial_message.is_some() || !parsed.messages.is_empty(),
+                ) {
+                    return Err(error);
+                }
                 // senpi print-mode.ts `runPrintMode`: the session header, session events (not raw agent
                 // events) as JSON lines, fallback diagnostics and the text result all come from the
                 // shared native print runner.

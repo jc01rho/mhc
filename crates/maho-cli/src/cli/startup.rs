@@ -16,6 +16,18 @@ pub fn resolve_app_mode(parsed: &Args, stdin_is_tty: bool, stdout_is_tty: bool) 
         }
     }
 }
+/// senpi main.ts (#3521): print/json 모드에서 초기 메시지도 positional 메시지도 없으면 빈 실행을
+/// 성공으로 끝내지 않고 usage 오류로 실패시킨다.
+pub fn print_mode_empty_prompt_error(mode: AppMode, has_prompt: bool) -> Option<String> {
+    if matches!(mode, AppMode::Print | AppMode::Json) && !has_prompt {
+        Some(format!(
+            "Error: Print mode requires a prompt. Use \"{}\" --help\" for usage.",
+            maho_core::config::app_command()
+        ))
+    } else {
+        None
+    }
+}
 pub fn resolve_auto_title_sessions(
     mode: AppMode,
     parsed: &Args,
