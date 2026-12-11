@@ -174,30 +174,26 @@ pub(crate) fn responses_stream_error(
     if let Some(param) = failure.unsupported_parameter.take() {
         message.push_str(&format!("\nUnsupported parameter: {param}"));
     }
-    ResponsesApiError::Provider {
+    ResponsesApiError::Provider(Box::new(ProviderErrorFields {
         message,
         diagnostic: failure.diagnostic.take(),
         error_cause: failure.error_cause.take(),
-    }
+    }))
 }
 
 pub(crate) fn responses_transport_error(error: reqwest::Error) -> ResponsesApiError {
-    ResponsesApiError::Provider {
+    ResponsesApiError::Provider(Box::new(ProviderErrorFields {
         diagnostic: crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(&error),
         message: error.to_string(),
         error_cause: None,
-    }
+    }))
 }
 
 pub(crate) fn apply_responses_failure(output: &mut AssistantMessage, error: &ResponsesApiError) {
     match error {
-        ResponsesApiError::Provider {
-            diagnostic,
-            error_cause,
-            ..
-        } => {
-            output.provider_diagnostic = diagnostic.clone();
-            output.error_cause = error_cause.clone();
+        ResponsesApiError::Provider(fields) => {
+            output.provider_diagnostic = fields.diagnostic.clone();
+            output.error_cause = fields.error_cause.clone();
         }
         ResponsesApiError::Http { status_code, body }
         | ResponsesApiError::HttpWithHeaders {
@@ -531,15 +527,20 @@ pub fn sanitize_unsupported_native_tools(
     sanitized
 }
 
+/// The `Provider` variant's payload, boxed so the error enum stays small (`clippy::result_large_err`):
+/// senpi#8286 grew `ProviderDiagnostic` past the limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderErrorFields {
+    pub message: String,
+    pub diagnostic: Option<crate::types::ProviderDiagnostic>,
+    pub error_cause: Option<crate::types::AssistantErrorCause>,
+}
+
 /// The api's thrown-error shape: a senpi `Error` (optionally an SDK HTTP error).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponsesApiError {
     Message(String),
-    Provider {
-        message: String,
-        diagnostic: Option<crate::types::ProviderDiagnostic>,
-        error_cause: Option<crate::types::AssistantErrorCause>,
-    },
+    Provider(Box<ProviderErrorFields>),
     WebSocketClose(crate::api::websocket_transport_failure::WebSocketCloseError),
     Http {
         status_code: u16,
@@ -556,7 +557,7 @@ impl std::fmt::Display for ResponsesApiError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ResponsesApiError::Message(message) => write!(formatter, "{message}"),
-            ResponsesApiError::Provider { message, .. } => write!(formatter, "{message}"),
+            ResponsesApiError::Provider(fields) => write!(formatter, "{}", fields.message),
             ResponsesApiError::WebSocketClose(error) => write!(formatter, "{error}"),
             ResponsesApiError::Http { status_code, body }
             | ResponsesApiError::HttpWithHeaders {
@@ -589,7 +590,7 @@ impl ProviderRequestError for ResponsesApiError {
             }),
             ResponsesApiError::Message(_)
             | ResponsesApiError::WebSocketClose(_)
-            | ResponsesApiError::Provider { .. } => None,
+            | ResponsesApiError::Provider(_) => None,
         }
     }
 }
@@ -611,12 +612,10 @@ pub fn format_openai_responses_error(error: &ResponsesApiError, provider: &str) 
         }
         ResponsesApiError::Message(_)
         | ResponsesApiError::WebSocketClose(_)
-        | ResponsesApiError::Provider { .. } => {
-            ThrownProviderError::Error(Box::new(SdkErrorShape {
-                message: error.to_string(),
-                ..SdkErrorShape::default()
-            }))
-        }
+        | ResponsesApiError::Provider(_) => ThrownProviderError::Error(Box::new(SdkErrorShape {
+            message: error.to_string(),
+            ..SdkErrorShape::default()
+        })),
     };
     let label = format!(
         "{} API error",
@@ -1488,14 +1487,14 @@ pub(crate) async fn connect_web_socket_typed(
             Some(ms) if ms > 0 => {
                 match tokio::time::timeout(Duration::from_millis(ms), connect).await {
                     Ok(result) => result.map_err(websocket_connect_error),
-                    Err(_) => Err(ResponsesApiError::Provider {
+                    Err(_) => Err(ResponsesApiError::Provider(Box::new(ProviderErrorFields {
                         message: format!("WebSocket connect timeout after {ms}ms"),
                         diagnostic:
                             crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(
                                 &std::io::Error::from(std::io::ErrorKind::TimedOut),
                             ),
                         error_cause: None,
-                    }),
+                    }))),
                 }
             }
             _ => connect.await.map_err(websocket_connect_error),
@@ -1521,11 +1520,11 @@ fn websocket_connect_error(error: tokio_tungstenite::tungstenite::Error) -> Resp
             headers: response.headers().clone(),
         };
     }
-    ResponsesApiError::Provider {
+    ResponsesApiError::Provider(Box::new(ProviderErrorFields {
         diagnostic: crate::utils::provider_diagnostic_carrier::diagnostic_from_transport(&error),
         message: error.to_string(),
         error_cause: None,
-    }
+    }))
 }
 
 /// A failure `parseWebSocket` throws once its queue drains.
@@ -1917,11 +1916,11 @@ async fn process_web_socket_stream(
                 WebSocketStreamFailure::DiagnosedTransport {
                     message,
                     diagnostic,
-                } => ResponsesApiError::Provider {
+                } => ResponsesApiError::Provider(Box::new(ProviderErrorFields {
                     message,
                     diagnostic,
                     error_cause: None,
-                },
+                })),
                 other => ResponsesApiError::Message(other.message()),
             });
         }
@@ -1983,7 +1982,7 @@ async fn run_stream(
             } => (Some(*status_code), Some(body.as_str())),
             ResponsesApiError::Message(_)
             | ResponsesApiError::WebSocketClose(_)
-            | ResponsesApiError::Provider { .. } => (None, None),
+            | ResponsesApiError::Provider(_) => (None, None),
         };
         if output.stop_reason != StopReason::Aborted {
             if uses_siwc(&model) && status.is_some() {

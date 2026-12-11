@@ -31,6 +31,9 @@ use tokio::sync::Notify;
 
 pub const DEFAULT_OAUTH_REFRESH_TIMEOUT_MS: u64 = 15_000;
 
+/// How a provider names the account a credential belongs to (senpi `OAuthAuth.accountIdentity`).
+pub type AccountIdentityFn<'a> = dyn Fn(&str) -> Option<String> + Send + Sync + 'a;
+
 pub struct OAuthRefreshRequest {
     pub credentials: Arc<dyn CredentialStore>,
     pub provider_id: String,
@@ -347,7 +350,7 @@ fn recorded_field(credential: &OAuthCredential, field: &str) -> bool {
 pub fn compare_oauth_accounts(
     original: &OAuthCredential,
     current: &OAuthCredential,
-    account_identity: Option<&(dyn Fn(&str) -> Option<String> + Send + Sync)>,
+    account_identity: Option<&AccountIdentityFn<'_>>,
 ) -> OAuthAccountComparison {
     let original_route = original.get_extra_str("route").unwrap_or("codex");
     let current_route = current.get_extra_str("route").unwrap_or("codex");
@@ -386,7 +389,7 @@ fn assert_account_continuity(
     provider_id: &str,
     original: &OAuthCredential,
     current: &OAuthCredential,
-    account_identity: Option<&(dyn Fn(&str) -> Option<String> + Send + Sync)>,
+    account_identity: Option<&AccountIdentityFn<'_>>,
 ) -> Result<(), RefreshError> {
     if compare_oauth_accounts(original, current, account_identity)
         == OAuthAccountComparison::Changed
@@ -509,16 +512,16 @@ async fn serialize_exchange(
                                 )?;
                             }
                         }
-                        exchange_and_store(
-                            &credentials,
-                            &provider_id,
-                            &oauth,
-                            slot_name.as_deref(),
-                            &is_stale,
-                            &lock_signal,
+                        exchange_and_store(ExchangeArgs {
+                            credentials: credentials.clone(),
+                            provider_id: provider_id.clone(),
+                            oauth: oauth.clone(),
+                            slot_name: slot_name.clone(),
+                            is_stale: is_stale.clone(),
+                            signal: lock_signal.clone(),
                             latest,
-                            &stale_owned,
-                        )
+                            stale: stale_owned.clone(),
+                        })
                         .await
                     })
                 }),
@@ -552,22 +555,39 @@ fn refresh_view(
         .then_some(projected)
 }
 
-async fn exchange_and_store(
-    credentials: &Arc<dyn CredentialStore>,
-    provider_id: &str,
-    oauth: &Arc<dyn OAuthAuth>,
-    slot_name: Option<&str>,
-    is_stale: &Arc<dyn Fn(&OAuthCredential) -> bool + Send + Sync>,
-    signal: &AbortSignal,
+/// Everything one exchange-and-store round needs, grouped from the values `serialize_exchange`
+/// already owns under the refresh lock.
+struct ExchangeArgs {
+    credentials: Arc<dyn CredentialStore>,
+    provider_id: String,
+    oauth: Arc<dyn OAuthAuth>,
+    slot_name: Option<String>,
+    is_stale: Arc<dyn Fn(&OAuthCredential) -> bool + Send + Sync>,
+    signal: AbortSignal,
     latest: Option<Credential>,
-    stale: &OAuthCredential,
-) -> Result<Option<Credential>, RefreshError> {
+    stale: OAuthCredential,
+}
+
+async fn exchange_and_store(args: ExchangeArgs) -> Result<Option<Credential>, RefreshError> {
+    let ExchangeArgs {
+        credentials,
+        provider_id,
+        oauth,
+        slot_name,
+        is_stale,
+        signal,
+        latest,
+        stale,
+    } = &args;
+    let provider_id: &str = provider_id;
+    let slot_name: Option<&str> = slot_name.as_deref();
+    let stale: &OAuthCredential = stale;
     let current = match refresh_view(latest.as_ref(), slot_name) {
         Some(current) => current,
         None => return Ok(None),
     };
     if !is_stale(&current) {
-        return Ok(latest);
+        return Ok(latest.clone());
     }
 
     let exchange_signal = signal.clone();
