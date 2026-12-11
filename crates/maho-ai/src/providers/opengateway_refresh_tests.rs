@@ -104,10 +104,10 @@ fn applies_the_openai_input_cap_to_added_gpt_models() {
 }
 
 fn refresh_context(stored: ModelsStoreEntry) -> RefreshModelsContext {
-    RefreshModelsContext {
-        credential: None,
-        stored: Some(stored),
-        publish: std::sync::Arc::new(|publication| {
+    RefreshModelsContext::new(
+        None,
+        Some(stored),
+        std::sync::Arc::new(|publication| {
             Box::pin(async move {
                 if let Some(update) = publication.update {
                     update();
@@ -115,10 +115,10 @@ fn refresh_context(stored: ModelsStoreEntry) -> RefreshModelsContext {
                 Ok(true)
             })
         }),
-        allow_network: false,
-        force: None,
-        signal: crate::utils::abort::AbortController::new().signal(),
-    }
+        false,
+        None,
+        crate::utils::abort::AbortController::new().signal(),
+    )
 }
 
 #[tokio::test]

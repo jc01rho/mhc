@@ -813,6 +813,18 @@ pub struct RefreshModelsContext {
 }
 
 impl RefreshModelsContext {
+    /// Builds a refresh context around a custom publish callback (tests and embedding hosts).
+    pub fn new(
+        credential: Option<Credential>,
+        stored: Option<ModelsStoreEntry>,
+        publish: PublishFn,
+        allow_network: bool,
+        force: Option<bool>,
+        signal: AbortSignal,
+    ) -> Self {
+        Self { credential, stored, publish, allow_network, force, signal }
+    }
+
     /// Persists and applies a model update unless the refresh was superseded or aborted.
     pub async fn publish(&self, publication: ModelsPublication) -> Result<bool, AbortReason> {
         (self.publish)(publication).await
