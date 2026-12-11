@@ -1097,7 +1097,10 @@ fn run_omo_entry(argv: &[String]) -> Option<Result<(), String>> {
     if memory_role == Some(maho_omo_memory::mcp_memory_server::MEMORY_MCP_ENTRY_FLAG) {
         return Some(maho_omo_memory::mcp_memory_server::run_memory_mcp_stdio_entry());
     }
-    if memory_role == Some("--memory-supervisor") || memory_role == Some("--child-bootstrap") {
+    if memory_role == Some("--memory-supervisor")
+        || memory_role == Some("--child-bootstrap")
+        || memory_role == Some("--group-guard")
+    {
         return Some((|| {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1166,7 +1169,7 @@ fn omo_entry_unavailable(argv: &[String]) -> Option<i32> {
         "account" => "mhc account",
         "sync" => "mhc sync",
         "login" | "whoami" | "logout" => "mhc login, whoami and logout",
-        "--memory-supervisor" | "--child-bootstrap" => "the memory supervisor",
+        "--memory-supervisor" | "--child-bootstrap" | "--group-guard" => "the memory supervisor",
         _ => return None,
     };
     maho_core::output_guard::maho_write_stderr(&format!(

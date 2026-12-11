@@ -32,7 +32,18 @@ impl SupervisorAdmission {
     pub fn retain_for_child(&self, pid: u32) -> Result<(), String> {
         let process_start = get_supervisor_process_start(pid);
         self.lease
-            .retain_for(pid, process_start.as_deref())
+            .retain_for(pid, process_start.as_deref(), None)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Hands the slot to the supervisor's own pid with the detached bootstrap group recorded:
+    /// reclaim must then prove the whole group empty, even if the reader and bootstrap died
+    /// (upstream `retainFor(process.pid, …, bootstrapPid)` in `memory-run-supervisor.ts`).
+    pub fn retain_for_supervisor_group(&self, posix_group: u32) -> Result<(), String> {
+        let own_pid = std::process::id();
+        let process_start = get_supervisor_process_start(own_pid);
+        self.lease
+            .retain_for(own_pid, process_start.as_deref(), Some(posix_group))
             .map_err(|error| error.to_string())
     }
 }

@@ -49,6 +49,7 @@ fn given_valid_serialized_record_when_parsed_then_matches() {
         created_at: "2026-09-28T12:00:00.000Z".to_string(),
         purpose: "reflection-scheduler".to_string(),
         run_id: Some("run-abc".to_string()),
+        posix_pgid: None,
         git_activity_lock: Some(true),
     };
     let json = serde_json::to_string(&original).unwrap();

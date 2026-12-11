@@ -1,0 +1,200 @@
+//! POSIX group guard for a detached reflection bootstrap (upstream `supervisor-group-guard.ts`).
+//!
+//! The guard is a second member of the bootstrap's detached group, started before the model so
+//! containment can be requested from inside the owned group instead of signaling a remembered
+//! group number after the leader was reaped. The bootstrap releases it (`finished`) only while
+//! the run is in time; any other exit — parent death or the supervisor's command pipe closing —
+//! contains the whole group with SIGKILL.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::Stdio;
+
+use tokio::io::AsyncWriteExt;
+
+use super::supervisor_process_identity::signal_own_supervisor_group;
+
+const READY: &str = "ready";
+const FINISHED: &str = "finished";
+const GROUP_PROBE_INTERVAL_MS: u64 = 100;
+
+/// Spawns the guard as a non-detached child sharing this process group, and waits for its
+/// `ready` handshake on stdout. The guard's stdin is the private command pipe (upstream fd 4);
+/// the supervisor forwards deadline signals onto it. Returns a handle whose `finish` releases
+/// the guard on the in-time path (upstream `finishGuard()`).
+pub async fn start_group_guard(
+    executable: &std::path::Path,
+    prefix: &[String],
+    leader_pid: u32,
+) -> Result<GroupGuard, String> {
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args(prefix)
+        .arg("--group-guard")
+        .arg(leader_pid.to_string())
+        .env_clear()
+        .envs(std::env::vars())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(false);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("group guard spawn failed: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("group guard stdout pipe is unavailable")?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or("group guard stdin pipe is unavailable")?;
+    let mut reader = tokio::io::BufReader::new(stdout);
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        reader.read_line(&mut line),
+    )
+    .await
+    .map_err(|_| "group guard startup timed out".to_string())?
+    .map_err(|error| format!("group guard handshake read failed: {error}"))?;
+    if read == 0 || line.trim() != READY {
+        return Err(format!("group guard handshake failed: {:?}", line.trim()));
+    }
+    Ok(GroupGuard {
+        stdin: Some(stdin),
+        child,
+    })
+}
+
+/// Handle to the spawned guard. Dropping it without `finish` leaves the guard to contain the
+/// group on command-pipe EOF, which is exactly the supervisor-death path.
+pub struct GroupGuard {
+    stdin: Option<tokio::process::ChildStdin>,
+    child: tokio::process::Child,
+}
+
+impl GroupGuard {
+    /// Lets the guard exit without containing the group (upstream `finishGuard()`).
+    pub async fn finish(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(FINISHED.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+            let _ = stdin.flush().await;
+        }
+    }
+
+    /// Forwards a deadline signal request onto the guard's command pipe.
+    pub async fn request_signal(&mut self, signal: &str) {
+        if let Some(stdin) = self.stdin.as_mut() {
+            let _ = stdin.write_all(signal.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+            let _ = stdin.flush().await;
+        }
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        // Closing the command pipe is the containment trigger when the bootstrap dies without
+        // finishing the guard; an explicit finish already sent `finished`, so this is inert.
+        self.stdin.take();
+        let _ = self.child.try_wait();
+    }
+}
+
+/// Runs inside the guard child: answers commands on stdin until `finished`, then exits. EOF on
+/// stdin means the supervisor (or bootstrap) is gone: contain the group. The guard is itself a
+/// member at the kill syscall, which a reaped leader's remembered PGID could never establish.
+pub fn run_group_guard(leader_pid: u32, env: &BTreeMap<String, String>) {
+    let own_pid = std::process::id();
+    if own_pid == leader_pid {
+        // Defensive: a guard spawned with the leader's own pid would signal the wrong group.
+        return;
+    }
+    {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{READY}");
+        let _ = stdout.flush();
+    }
+
+    // SIGTERM/SIGINT are absorbed: containment arrives over the command pipe, and an
+    // interrupting signal must not strand the group (upstream `runGroupGuard`).
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+        // SAFETY: registering SIG_IGN-equivalent handlers only; no user data is touched.
+        unsafe {
+            let action = SigAction::new(SigHandler::SigIgn, SigSet::empty(), SaFlags::empty());
+            let _ = sigaction(Signal::SIGTERM, &action);
+            let _ = sigaction(Signal::SIGINT, &action);
+        }
+    }
+
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break, // EOF: the command pipe closed under us.
+            Ok(_) => {
+                let command = line.trim();
+                if command == FINISHED {
+                    return;
+                }
+                if command == "SIGKILL" || command == "SIGTERM" {
+                    let _ = signal_own_supervisor_group(leader_pid, command, env);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = signal_own_supervisor_group(leader_pid, "SIGKILL", env);
+}
+
+/// Polls the process table until every other member of this group is the bootstrap's own child
+/// (the guard, or the probe itself). An unreadable table counts as occupied: the grace kill
+/// still ends the group (upstream `waitUntilOnlyOwnChildrenRemain`, de6b26b0bd).
+pub async fn wait_until_only_own_children_remain() {
+    while group_has_foreign_members() {
+        tokio::time::sleep(std::time::Duration::from_millis(GROUP_PROBE_INTERVAL_MS)).await;
+    }
+}
+
+fn group_has_foreign_members() -> bool {
+    let own_pid = std::process::id();
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid="])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines().any(|line| {
+        let mut fields = line.split_whitespace().map(str::parse::<u32>);
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some(Ok(pid)), Some(Ok(ppid)), Some(Ok(pgid))) => {
+                pgid == own_pid && pid != own_pid && ppid != own_pid
+            }
+            _ => false,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_member_probe_counts_the_guard_as_own_child() {
+        // The current process has no other members in its group besides its own children; the
+        // probe itself must never report this test process as foreign.
+        assert!(!group_has_foreign_members());
+    }
+}

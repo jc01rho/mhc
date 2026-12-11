@@ -234,6 +234,32 @@ pub fn start_identities_comparable(recorded: &str, actual: &str) -> bool {
     identity_scheme(recorded) == identity_scheme(actual)
 }
 
+/// Probes whether a process *group* still has members: signal 0 to the negative pid. Only ESRCH
+/// (`Dead`) proves the whole group is gone; EPERM means something lives there and keeps the slot.
+/// Windows has no process groups, so this is always `Unknown` there.
+pub fn get_process_group_liveness(pgid: u32) -> ProcessLiveness {
+    #[cfg(unix)]
+    {
+        let Ok(raw) = i32::try_from(pgid) else {
+            return ProcessLiveness::Unknown;
+        };
+        // SAFETY: signal 0 performs only an existence/permission check; no signal is delivered.
+        if unsafe { libc::kill(-raw, 0) } == 0 {
+            return ProcessLiveness::Alive;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => ProcessLiveness::Dead,
+            Some(libc::EPERM) => ProcessLiveness::Alive,
+            _ => ProcessLiveness::Unknown,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        ProcessLiveness::Unknown
+    }
+}
+
 /// Probes whether a process with the given PID is currently alive, dead, or unknown.
 pub fn get_pid_liveness(pid: u32) -> ProcessLiveness {
     if pid == 0 {

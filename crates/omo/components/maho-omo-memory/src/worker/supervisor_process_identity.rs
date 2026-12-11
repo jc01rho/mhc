@@ -217,6 +217,68 @@ pub fn signal_supervisor_process_group(
     }
 }
 
+/// Signals the caller's own process group (kill(2) to pid 0): only a detached bootstrap and its
+/// non-detached guard call this, from inside the owned group. The leader pid is recorded for
+/// test seams only, never used as a kill target (upstream `signalOwnSupervisorGroup`).
+pub fn signal_own_supervisor_group(
+    leader_pid: u32,
+    signal: &str,
+    env: &BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    record_test_termination(env, &format!("posix-{signal}"), leader_pid)?;
+    if cfg!(windows)
+        && let Some(command) = test_command(env, "OMO_MEMORY_SUPERVISOR_POSIX_SIGNAL_COMMAND")?
+    {
+        return spawn_termination_command(
+            &command,
+            &[
+                "--signal-group".into(),
+                leader_pid.to_string(),
+                signal.into(),
+            ],
+            env,
+            false,
+        );
+    }
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, kill};
+        let signal = signal.parse::<Signal>().map_err(std::io::Error::other)?;
+        match kill(nix::unistd::Pid::from_raw(0), signal) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+            Err(error) => Err(std::io::Error::from_raw_os_error(error as i32)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "POSIX process groups are unavailable",
+        ))
+    }
+}
+
+/// True when no process remains in `pid`'s group (upstream `isSupervisorProcessGroupGone`).
+pub fn is_supervisor_process_group_gone(pid: u32) -> bool {
+    memory_core::locks::get_process_group_liveness(pid) == memory_core::locks::ProcessLiveness::Dead
+}
+
+/// taskkill /T /F for `pid`; `synchronous` settles only after taskkill finishes.
+pub fn taskkill_tree(
+    pid: u32,
+    synchronous: bool,
+    env: &BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    let command = test_command(env, "OMO_MEMORY_SUPERVISOR_TASKKILL_COMMAND")?
+        .unwrap_or_else(|| vec!["taskkill".into()]);
+    spawn_termination_command(
+        &command,
+        &["/pid".into(), pid.to_string(), "/T".into(), "/F".into()],
+        env,
+        synchronous,
+    )
+}
+
 /// Kills `pid`'s whole tree and settles only after taskkill has finished, `true` when it exited 0.
 /// Callers that record the run's exit must await this: the model can close while taskkill is still
 /// walking its descendants, and a failed taskkill must not be reported as a contained tree.
