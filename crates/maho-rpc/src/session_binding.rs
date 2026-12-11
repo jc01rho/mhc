@@ -867,7 +867,9 @@ impl RpcSessionBinding {
         ) && command["secret"] != true
             && self.answerers.is_some()
         {
-            let answerers = self.answerers.as_ref().expect("checked above");
+            let Some(answerers) = self.answerers.as_ref() else {
+                return Ok(());
+            };
             let attached = self
                 .attached_to
                 .as_ref()

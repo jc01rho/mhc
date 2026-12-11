@@ -4360,23 +4360,22 @@ impl HostCore {
         if capabilities
             .iter()
             .any(|capability| capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY)
-            && runtime.is_some()
         {
-            let fanout = std::sync::Arc::clone(&self.fanout);
-            runtime
-                .as_ref()
-                .expect("runtime")
-                .session()
-                .replay_extension_events(&move |name, data| {
-                    let record = serde_json::json!({
-                        "type":"extension_event","name":name,"data":data, "sessionId":session_id
+            if let Some(runtime) = runtime.as_ref() {
+                let fanout = std::sync::Arc::clone(&self.fanout);
+                runtime
+                    .session()
+                    .replay_extension_events(&move |name, data| {
+                        let record = serde_json::json!({
+                            "type":"extension_event","name":name,"data":data, "sessionId":session_id
+                        });
+                        let enqueued = fanout
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .enqueue_for_attachment(session_id, connection, &record);
+                        let _enqueued = enqueued;
                     });
-                    let enqueued = fanout
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .enqueue_for_attachment(session_id, connection, &record);
-                    let _enqueued = enqueued;
-                });
+            }
         }
         let Some(runtime) = runtime else {
             return Ok(());
