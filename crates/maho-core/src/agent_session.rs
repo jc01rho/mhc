@@ -19740,7 +19740,7 @@ impl AgentSession {
             crate::diagnostics::ResourceDiagnostic {
                 category: None,
                 diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Collision,
-                kind: None,
+                kind: Some(crate::diagnostics::ResourceDiagnosticKind::Collision),
                 hint: None,
                 message,
                 path: Some(loser.to_owned()),

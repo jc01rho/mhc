@@ -401,14 +401,11 @@ fn classified(
 
 const SCALAR_REPAIR_HINT: &str = "Check YAML scalars: quote values containing ': ' or use a block scalar such as description: >-.";
 
-fn scalar_repair_hint(message: &str, raw_content: &str) -> Option<String> {
+fn scalar_repair_hint(message: &str) -> Option<String> {
     let looks_like_mapping_value = message.contains("could not find expected ':'")
         || message.contains("mapping values are not allowed")
         || message.contains("BLOCK_AS_IMPLICIT_KEY");
-    if looks_like_mapping_value && raw_content.contains(": ") {
-        return Some(SCALAR_REPAIR_HINT.to_owned());
-    }
-    None
+    looks_like_mapping_value.then(|| SCALAR_REPAIR_HINT.to_owned())
 }
 
 /// `loadSkillFromFile`.
@@ -465,7 +462,7 @@ pub fn load_skill_from_file_internal(
         Ok(parsed) => parsed,
         Err(error) => {
             if is_declared_skill {
-                let hint = scalar_repair_hint(&error.message, &raw_content);
+                let hint = scalar_repair_hint(&error.message);
                 diagnostics.push(classified(
                     ResourceDiagnosticKind::ParseError,
                     error.message,
@@ -692,7 +689,7 @@ pub fn load_skills_with_provenance(
                 result.diagnostics.push(ResourceDiagnostic {
                     category: None,
                     diagnostic_type: ResourceDiagnosticType::Collision,
-                    kind: None,
+                    kind: Some(crate::diagnostics::ResourceDiagnosticKind::Collision),
                     hint: None,
                     message: format!("name \"{}\" collision", skill.name),
                     path: Some(skill.file_path.clone()),
@@ -746,7 +743,7 @@ pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
                 Some((_, existing)) => collisions.push(ResourceDiagnostic {
                     category: None,
                     diagnostic_type: ResourceDiagnosticType::Collision,
-                    kind: None,
+                    kind: Some(crate::diagnostics::ResourceDiagnosticKind::Collision),
                     hint: None,
                     message: format!("name \"{}\" collision", skill.name),
                     path: Some(skill.file_path.clone()),

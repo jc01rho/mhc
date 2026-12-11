@@ -405,7 +405,7 @@ pub fn dedupe_prompts(
             diagnostics.push(ResourceDiagnostic {
                 category: None,
                 diagnostic_type: ResourceDiagnosticType::Collision,
-                kind: None,
+                kind: Some(crate::diagnostics::ResourceDiagnosticKind::Collision),
                 hint: None,
                 message: format!("name \"/{}\" collision", prompt.name),
                 path: Some(prompt.file_path.clone()),

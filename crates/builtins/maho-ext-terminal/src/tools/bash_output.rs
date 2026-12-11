@@ -103,7 +103,7 @@ pub fn execute_bash_output_view<R: BashOutputRuntime>(
     let empty = match filter {
         None => "(no new output)",
         Some(_) if delta_empty => {
-            "(no unread output to filter; output shown at background start or on an earlier read is already consumed)"
+            "(no unread output to filter; nothing new since the last read, or the job has printed nothing yet)"
         }
         Some(_) => "(no new output lines matched the filter)",
     };

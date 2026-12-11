@@ -98,6 +98,8 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<FinishOutcome, S
     })
 }
 /// Any ownership entry for `move_id` that belongs to the file's own session (an inherited one names another session).
+/// Fail-closed before a destructive cleanup: both ids must be present and equal (upstream also accepts a missing id;
+/// this port does not, because `export` always records `session_id` on the release entry).
 fn held_by_move(entries: &[serde_json::Value], move_id: &str) -> bool {
     let own = header_session_id(entries);
     entries.iter().any(|entry| {
@@ -117,7 +119,7 @@ fn held_by_move(entries: &[serde_json::Value], move_id: &str) -> bool {
         let named = data
             .and_then(|value| value.get("session_id"))
             .and_then(serde_json::Value::as_str);
-        named.is_none() || own.is_none() || named == own
+        matches!((named, own), (Some(named), Some(own)) if named == own)
     })
 }
 async fn take_back(file: &Path, bundle: &Path, mut data: serde_json::Value) -> Result<(), String> {

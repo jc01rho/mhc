@@ -246,19 +246,18 @@ pub fn extract_external_paths(command: &str, cwd: &Path, home: &Path) -> Vec<Str
         .filter(|token| is_external_path(token, cwd, home))
         .collect()
 }
+const NETWORK_URL_SCHEMES: [&str; 12] = [
+    "http", "https", "ftp", "ftps", "sftp", "ssh", "git", "ws", "wss", "s3", "gs", "smb",
+];
+
 fn is_network_url(token: &str) -> bool {
-    let Some((scheme, _)) = token.split_once("://") else {
+    let Some((scheme, rest)) = token.split_once("://") else {
         return false;
     };
-    scheme.len() >= 2
-        && scheme
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-        && !scheme.eq_ignore_ascii_case("file")
+    NETWORK_URL_SCHEMES
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+        && !rest.is_empty()
 }
 
 /// Path-like shell tokens (external or not), plus bare credential file names.
@@ -367,6 +366,22 @@ mod tests {
                 .iter()
                 .any(|path| path.contains("/var/data/report.txt"))
         );
+    }
+
+    #[test]
+    fn an_unknown_scheme_traversal_token_is_still_a_command_path() {
+        for command in [
+            "cat ab://../../x",
+            "cat zz://secret/file",
+            "cat git@host:path/x",
+        ] {
+            assert!(
+                !extract_command_paths(command).is_empty(),
+                "{command} must stay visible to the path guard"
+            );
+        }
+        assert!(extract_command_paths("curl HTTPS://host.example/a").is_empty());
+        assert!(extract_command_paths("curl s3://bucket/key").is_empty());
     }
 
     #[cfg(windows)]
