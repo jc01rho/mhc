@@ -576,6 +576,14 @@ impl FactsExtractorRunner {
                     warn,
                     runtime_dir: Some(&self.identity.paths.runtime),
                 };
+                // A chain a provider refused for now is an unavailable model: it keeps backing off
+                // instead of parking (upstream mhc 2401b7c21).
+                let reason = if error.provider_unavailable() {
+                    memory_core::facts::FactsFailureReason::QuickCategoryUnavailable
+                } else {
+                    memory_core::facts::FactsFailureReason::ChildExit
+                };
+                let detail = error.to_string();
                 crate::facts_terminal_writes::FactsTerminalWrites {
                     failures: &self.failures,
                     io: &mut io,
@@ -585,8 +593,8 @@ impl FactsExtractorRunner {
                     run_id: run,
                     batch_id: batch,
                     targets: &targets,
-                    reason: memory_core::facts::FactsFailureReason::ChildExit,
-                    detail: &error,
+                    reason,
+                    detail: &detail,
                     outcome: None,
                 })
                 .map_err(|error| error.to_string())?;
@@ -835,6 +843,15 @@ impl FactsExtractorRunner {
             };
             let reason = if session_result.timed_out {
                 memory_core::facts::FactsFailureReason::DeadlineExceeded
+            } else if !session_result.cancelled
+                && session_result
+                    .error_message
+                    .as_deref()
+                    .is_some_and(crate::worker::model_miss::is_provider_unavailable)
+            {
+                // A provider refusing for now is an unavailable model: it keeps backing off instead
+                // of parking (upstream mhc 2401b7c21).
+                memory_core::facts::FactsFailureReason::QuickCategoryUnavailable
             } else {
                 memory_core::facts::FactsFailureReason::ChildExit
             };
@@ -1513,5 +1530,139 @@ mod tests {
         assert!(matches!(result, FactsLaunchResult::NoFacts { .. }));
         assert!(dir.join("extraction.jsonl").exists());
         assert!(dir.join("outcome.json").exists());
+    }
+
+    struct RefusingFactsChildSpawner;
+    impl crate::facts_child_spawner::FactsChildSessionSpawner for RefusingFactsChildSpawner {
+        fn spawn<'a>(
+            &'a self,
+            _input: crate::facts_child_spawner::FactsChildSpawnInput,
+        ) -> crate::facts_child_spawner::FactsChildSpawnFuture<'a> {
+            Box::pin(async move {
+                Ok(crate::facts_child_spawner::FactsChildSessionResult {
+                    completed: false,
+                    timed_out: false,
+                    cancelled: false,
+                    error_message: Some("Error: 429: too many requests".into()),
+                    attempt: 1,
+                    model: Some("mock/model".into()),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_in_process_provider_refusal_is_recorded_as_an_unavailable_model() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runner = runner(root.path());
+        runner.spawner = Some(Arc::new(RefusingFactsChildSpawner));
+        crate::engine_session::prepare_memory_engine_session(
+            &runner.identity.id,
+            &runner.identity.paths,
+            Default::default(),
+        )
+        .unwrap();
+        let entry = memory_core::facts::FactsQueueEntry {
+            lead: None,
+            version: memory_core::facts::FACTS_QUEUE_VERSION,
+            identity: "agent".into(),
+            session_id: "session".into(),
+            conversation_id: "conversation".into(),
+            range: memory_core::facts::FactsQueueRange {
+                start_message_id: "m1".into(),
+                end_message_id: "m2".into(),
+                start_line: 0,
+                end_snapshot_line: 1,
+            },
+            enqueued_at: "1970-01-01T00:00:00.000Z".into(),
+            entries: vec![],
+        };
+        let dir = crate::facts_run_storage::reserve_facts_run_dir(
+            &crate::facts_run_storage::ReserveFactsRunDirOptions {
+                facts_dir: &runner.identity.paths.facts,
+                locks_dir: &runner.identity.paths.locks,
+                entries: std::slice::from_ref(&entry),
+                batch_id: "batch-refused",
+                launched_at: 0,
+                deadline_ms: None,
+                termination_grace_ms: None,
+                lock_wait_ms: None,
+                receipts_dir: None,
+                receipts: None,
+                warn: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let payload = FactsPayload {
+            version: 1,
+            agreement_event_version: Some(1),
+            identity: "agent".into(),
+            today: "1970-01-01".into(),
+            known_people: vec![],
+            primary_human: memory_core::facts::FactsPrimaryHuman {
+                slug: "human".into(),
+                aliases: vec![],
+            },
+            entries: vec![entry],
+            agreements: None,
+        };
+        let run_id = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let resolution = ReflectionModelResolution::Resolved {
+            category: "quick".into(),
+            model: "mock/model".into(),
+            thinking: None,
+            source: None,
+            fallbacks: vec![],
+        };
+        let mut cache = crate::worker::model_preflight::ModelPreflight::default();
+        let people = memory_core::facts::person_routing::FactsPeopleRouting {
+            enabled: true,
+            max_entries: 40,
+            max_entry_chars: 200,
+        };
+        let input = crate::worker::facts_child_launch::FactsChildLaunchInput {
+            sandbox: None,
+            run_id: &run_id,
+            run_dir: &dir,
+            payload: (&payload).into(),
+            do_not_record: &[],
+            oversized: false,
+            agreements: false,
+            record_limits: None,
+            resolution: &resolution,
+            env: &std::collections::BTreeMap::new(),
+            config_sources: &[],
+            launch: &crate::worker::model_preflight::Launcher {
+                command: "must-not-run".into(),
+                prefix_args: vec![],
+            },
+            hard_deadline_at: 100_000.0,
+            options: crate::worker::spawn_supervisor::FactsChildOptions {
+                termination_grace_ms: 100.0,
+                max_output_bytes: 1024,
+                supervisor_command: Path::new("must-not-run"),
+                supervisor_args: &[],
+                batch_id: "batch-refused",
+                queued: &[],
+                launched_at: 0,
+            },
+            signal: None,
+        };
+        let mut warn = |_: &str| {};
+        let result = runner
+            .execute_child(&mut cache, input, &people, &mut warn)
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, FactsLaunchResult::Failed { .. }),
+            "{result:?}"
+        );
+        let failures = runner.failures.read_failures().unwrap();
+        assert_eq!(failures.entries.len(), 1);
+        assert_eq!(
+            failures.entries[0].last_reason,
+            memory_core::facts::FactsFailureReason::QuickCategoryUnavailable
+        );
     }
 }

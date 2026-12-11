@@ -95,6 +95,29 @@ fn test_fifth_failure_parks_without_eligibility() {
 }
 
 #[test]
+fn test_unavailable_model_and_timeout_keep_backing_off_past_the_park_streak() {
+    for reason in [
+        FactsFailureReason::QuickCategoryUnavailable,
+        FactsFailureReason::DeadlineExceeded,
+    ] {
+        // given / when
+        let entries = apply_streak((PARK_AT_STREAK + 2) as usize, reason);
+
+        // then: still in backoff at the longest step after the last failure
+        let record = &entries[0];
+        let last_failure_at = T0_MILLIS + (PARK_AT_STREAK as i64 + 1) * 60_000;
+        assert_eq!(record.streak, PARK_AT_STREAK + 2, "{reason:?}");
+        assert_eq!(record.state, FactsFailureState::Backoff, "{reason:?}");
+        assert_eq!(
+            record.next_eligible_at,
+            Some(format_rfc3339_millis(last_failure_at + 120 * 60_000)),
+            "{reason:?}"
+        );
+        assert_eq!(record.parked_at, None, "{reason:?}");
+    }
+}
+
+#[test]
 fn test_parked_entry_stays_parked_with_growing_streak() {
     // given
     let parked = apply_streak(5, FactsFailureReason::ChildExit);
