@@ -689,16 +689,16 @@ pub fn validate_profile_paths(
     }
     // senpi `validateProfile`: a durable id must be one the session manager accepts (`assertValidSessionId`, checked
     // here instead of asserted: the native assertion panics).
-    if let Some(id) = &profile.durable_session_id {
-        if !is_valid_session_id(id) {
-            return Err(RpcSessionRegistryError::new(
-                "invalid_session_id",
-                Some(
-                    "Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character",
-                ),
-                None,
-            ));
-        }
+    if let Some(id) = &profile.durable_session_id
+        && !is_valid_session_id(id)
+    {
+        return Err(RpcSessionRegistryError::new(
+            "invalid_session_id",
+            Some(
+                "Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character",
+            ),
+            None,
+        ));
     }
     Ok(())
 }
