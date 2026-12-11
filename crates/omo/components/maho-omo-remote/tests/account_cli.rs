@@ -1047,7 +1047,10 @@ async fn session_failure_with_a_journal_deadline_reports_uncertain_with_the_dead
     h.deps.refresh_token = Arc::new(move |_, _| {
         let journal_store = Arc::clone(&journal_store);
         Box::pin(async move {
-            if let Some(mut current) = lock(&journal_store.value).clone() {
+            // Drop the guard before re-locking: an if-let scrutinee temporary lives through the
+            // then block (Rust 2024), and std Mutex is not reentrant.
+            let current = lock(&journal_store.value).clone();
+            if let Some(mut current) = current {
                 current.refresh_attempt = Some(json!({ "deadline": deadline_ms }));
                 *lock(&journal_store.value) = Some(current);
             }

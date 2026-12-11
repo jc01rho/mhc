@@ -442,6 +442,7 @@ mod threshold_tests {
 #[cfg(test)]
 mod lock_clock_tests {
     use super::*;
+    use crate::team_state_store::lock_record::mark_lock_record_held;
     use std::sync::atomic::{AtomicI64, Ordering};
 
     /// A clock that advances only by the waiter's own retry sleeps (omo 59a3b394a5).
