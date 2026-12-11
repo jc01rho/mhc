@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use maho_omo_comment_checker::resolver::default_comment_checker_cache_dir;
@@ -128,9 +129,21 @@ fn prune_dir(dir: &Path, cutoff: SystemTime, budget: &mut PruneBudget) {
 
 /// The deferred task compose schedules once per process when omo chose the prefix.
 pub fn prune_task(root: PathBuf) -> DeferredTask {
+    // The prune is blocking file I/O over up to PYTHON_BYTECODE_PRUNE_MAX_ENTRIES entries: it runs on its
+    // own thread, not on whichever thread delivers deferred work (a Tokio worker, or the UI at first paint).
     Box::new(move || {
-        prune_python_bytecode_cache(&root, PruneOptions::default());
+        std::thread::spawn(move || {
+            prune_python_bytecode_cache(&root, PruneOptions::default());
+        });
     })
+}
+
+static PRUNE_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+/// True for the first caller in this process only: the prune is scheduled once per process, however
+/// many times the extension registers (reloads, several sessions).
+pub fn claim_process_prune() -> bool {
+    !PRUNE_SCHEDULED.swap(true, Ordering::SeqCst)
 }
 
 #[cfg(test)]

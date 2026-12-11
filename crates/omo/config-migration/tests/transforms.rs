@@ -416,9 +416,33 @@ fn mapped_keys_import_and_only_unmapped_keys_are_reported() {
     );
     // Fork divergence: rewritten agents/categories stay in the view, so nothing is reported here.
     assert_eq!(result.diagnostics, Vec::<String>::new());
-    for diagnostic in &result.diagnostics {
-        assert!(diagnostic.starts_with("not imported: "), "{diagnostic}");
-    }
+}
+
+#[test]
+fn an_unmapped_legacy_key_is_dropped_and_reported() {
+    let root = DiscoveredLegacyConfigSource {
+        base_root: Some("/home/alice/.config/opencode".into()),
+        ..source(
+            LegacyConfigSourceKind::UserConfig,
+            "/home/alice/.config/opencode/oh-my-opencode.json",
+        )
+    };
+    let result = transform_open_code_sources(&TransformOpenCodeSourcesInput {
+        discovered: std::slice::from_ref(&root),
+        scope: &OpenCodeTransformScope::User,
+        sources: &[loaded(
+            &root,
+            json!({
+                "foo": { "kept": false },
+                "tmux": { "enabled": true },
+            }),
+        )],
+    });
+    assert_eq!(
+        result.document["[opencode]"],
+        json!({ "tmux": { "enabled": true } })
+    );
+    assert_eq!(result.diagnostics, vec!["not imported: foo".to_string()]);
 }
 
 #[test]

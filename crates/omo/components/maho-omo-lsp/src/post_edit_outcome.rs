@@ -81,6 +81,22 @@ mod tests {
     use maho_ext_api::{ToolContent, ToolResultEvent};
     use serde_json::json;
 
+    #[test]
+    fn a_freshness_timeout_error_kind_maps_to_freshness_guidance() {
+        let result = ToolExecutionResult {
+            content: vec![json!({"type": "text", "text": "diagnostics still settling"})],
+            is_error: false,
+            details: Some(json!({
+                "errorKind": "freshness_timeout",
+                "availability": {"kind": "not_configured", "extension": ".rs"},
+            })),
+        };
+        assert_eq!(
+            post_edit_outcome_from_daemon_result(&result),
+            PostEditDiagnosticsOutcome::FreshnessTimeout("diagnostics still settling".into())
+        );
+    }
+
     async fn append(
         root: &std::path::Path,
         agent: &std::path::Path,

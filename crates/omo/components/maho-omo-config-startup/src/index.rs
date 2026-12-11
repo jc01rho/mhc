@@ -29,8 +29,6 @@ pub struct SenpiStartupMigrationResult {
     /// Where each migrated legacy source was backed up, so dropped keys can point somewhere.
     pub legacy_backup_paths: Vec<String>,
     pub migrated_from: Vec<String>,
-    /// Legacy top-level keys the transform could not map into the unified config (#10957).
-    pub not_imported_keys: Vec<String>,
     pub results: Vec<MigrationRunResult>,
 }
 
@@ -44,16 +42,6 @@ pub struct SenpiStartupMigrationOptions<'a> {
     pub is_process_alive: Option<Box<dyn Fn(u32) -> bool + 'a>>,
     pub on_boundary: Option<Box<MigrationBoundaryHook<'a>>>,
     pub platform: Option<config_migration::Platform>,
-}
-
-fn not_imported_keys(results: &[MigrationRunResult]) -> Vec<String> {
-    let keys: BTreeSet<String> = results
-        .iter()
-        .flat_map(|result| result.diagnostics.iter())
-        .filter_map(|diagnostic| diagnostic.strip_prefix(NOT_IMPORTED_PREFIX))
-        .map(str::to_string)
-        .collect();
-    keys.into_iter().collect()
 }
 
 pub fn run_senpi_startup_migration(
@@ -198,7 +186,6 @@ pub fn run_senpi_startup_migration_with_options<'a>(
                 journal_resumed: batch.journal_resumed,
                 legacy_backup_paths: legacy_backup_paths.into_iter().collect(),
                 migrated_from: migrated_from.into_iter().collect(),
-                not_imported_keys: not_imported_keys(&batch.results),
                 results: batch.results,
             }
         }
@@ -365,24 +352,10 @@ pub fn notification_messages(
         let dropped_keys = migration_diagnostics
             .iter()
             .any(|diagnostic| diagnostic.starts_with(NOT_IMPORTED_PREFIX));
-        let backups: Vec<String> = if dropped_keys {
-            let mut paths: BTreeSet<String> = migration
-                .results
-                .iter()
-                .filter(|result| result.status == MigrationStatus::Migrated)
-                .flat_map(|result| {
-                    result
-                        .preview
-                        .iter()
-                        .flat_map(|preview| preview.backup_moves.iter().map(|m| m.to.clone()))
-                })
-                .collect();
-            if paths.is_empty() {
-                paths.extend(migration.legacy_backup_paths.iter().cloned());
-            }
-            paths.into_iter().collect()
+        let backups: &[String] = if dropped_keys {
+            &migration.legacy_backup_paths
         } else {
-            Vec::new()
+            &[]
         };
         let backup_suffix = if backups.is_empty() {
             String::new()

@@ -8,6 +8,8 @@ const BACKSTOP: Duration = Duration::from_millis(750);
 
 #[derive(Default)]
 struct State {
+    /// Test override of [`BACKSTOP`].
+    backstop: Option<Duration>,
     opened: bool,
     retired: bool,
     next: u64,
@@ -35,7 +37,7 @@ impl StartupDeferral {
                 if state.opened {
                     Duration::ZERO
                 } else {
-                    BACKSTOP
+                    state.backstop.unwrap_or(BACKSTOP)
                 },
             )
         };
@@ -105,6 +107,36 @@ impl StartupDeferral {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn without_a_runtime_unopened_work_waits_for_the_backstop_or_the_open() {
+        // An hour-long backstop the test never reaches: only open() can deliver the work.
+        let gate = StartupDeferral::default();
+        gate.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .backstop = Some(Duration::from_secs(3_600));
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        gate.schedule(Box::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(count.load(Ordering::SeqCst), 0, "the fallback thread waits");
+        gate.open();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn without_a_runtime_work_scheduled_after_open_runs_on_the_fallback_thread() {
+        let gate = StartupDeferral::default();
+        gate.open();
+        let (ran, runs) = std::sync::mpsc::channel();
+        gate.schedule(Box::new(move || {
+            ran.send(()).expect("test receiver");
+        }));
+        runs.recv_timeout(Duration::from_secs(5))
+            .expect("opened work runs at once");
+    }
 
     #[tokio::test]
     async fn opening_delivers_once_and_retirement_drops_waiting_work() {

@@ -260,7 +260,9 @@ impl Extension for OmoExtension {
         };
         *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&runtime));
         // One bounded prune per process, deferred past first paint, only for the prefix omo chose.
-        if let Some(prefix) = owned_python_bytecode_cache {
+        if let Some(prefix) = owned_python_bytecode_cache
+            && crate::python_bytecode_cache::claim_process_prune()
+        {
             runtime
                 .startup_deferral()
                 .schedule(crate::python_bytecode_cache::prune_task(prefix));

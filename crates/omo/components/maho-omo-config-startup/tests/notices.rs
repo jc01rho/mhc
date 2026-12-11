@@ -248,6 +248,7 @@ fn notification_messages_name_each_dropped_key_once_with_the_backup_location() {
         status: MigrationStatus::Migrated,
     };
     let migration = SenpiStartupMigrationResult {
+        legacy_backup_paths: vec![legacy_backup_path.into()],
         migrated_from: vec!["/home/alice/.config/opencode/oh-my-openagent.json".into()],
         results: vec![
             migrated_result(vec!["not imported: agents".into()]),
