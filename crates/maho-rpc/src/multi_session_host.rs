@@ -247,6 +247,7 @@ pub struct HostHandoverGate {
     pub runtime_build_id: Option<String>,
 }
 /// A refused open: the wire message, and the registry code when one carried it (`session_path_in_use`).
+#[derive(Debug)]
 struct OpenRefusal {
     message: String,
     code: Option<String>,
