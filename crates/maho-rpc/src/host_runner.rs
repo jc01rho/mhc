@@ -964,12 +964,18 @@ mod stale_install_tests {
             "reason": "bad\nreason with spaces and a very long tail tail tail tail tail tail tail",
         });
         let detail = stale_install_detail(&handover).expect("detail");
+        let prefix = "stale install: handover blocked (";
+        assert!(detail.starts_with(prefix), "{detail}");
+        assert!(detail.ends_with(')'), "{detail}");
+        let token = &detail[prefix.len()..detail.len() - 1];
+        assert!(!token.contains('\n'), "{detail}");
         assert!(
-            detail.starts_with("stale install: handover blocked ("),
+            token
+                .chars()
+                .all(|char| char.is_ascii_alphanumeric() || matches!(char, '_' | '-' | '.')),
             "{detail}"
         );
-        assert!(!detail.contains('\n'), "{detail}");
-        assert!(!detail.contains(' '), "{detail}");
+        assert!(token.len() <= 64, "{detail}");
     }
 
     #[test]
