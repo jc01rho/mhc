@@ -99,6 +99,40 @@ fn directory_changes_and_sibling_deletion_attributed() -> Result<(), std::io::Er
     Ok(())
 }
 #[test]
+fn a_reload_introducing_a_bare_agent_model_is_rejected() -> Result<(), std::io::Error> {
+    // given: an agent model written with its provider.
+    let root = tempfile::tempdir()?;
+    let project = root.path().join("project");
+    let config = project.join(".omo/omo.jsonc");
+    std::fs::create_dir_all(config.parent().expect("parent"))?;
+    std::fs::write(
+        &config,
+        r#"{"agents":{"oracle":{"model":"anthropic/claude-opus-5-5"}}}"#,
+    )?;
+    let env = std::collections::BTreeMap::from([(
+        "HOME".into(),
+        root.path().to_string_lossy().into_owned(),
+    )]);
+    let mut validator = OmoConfigValidator::new(project.to_string_lossy().into_owned(), env);
+
+    // when: the edit drops the provider.
+    std::fs::write(
+        &config,
+        r#"{"agents":{"oracle":{"model":"claude-opus-5-5"}}}"#,
+    )?;
+    let ConfigWatchValidation::Rejected { errors } = validator.validate(&[config]) else {
+        panic!("expected the bare-model diagnostic to reject");
+    };
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("agents.oracle.model")),
+        "{errors:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn catalog_cycle_and_unreadable_file_rejected() -> Result<(), std::io::Error> {
     let root = tempfile::tempdir()?;
     let project = root.path().join("project");
