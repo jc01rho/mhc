@@ -58,6 +58,16 @@ struct WorkerPort {
     ordered: std::sync::atomic::AtomicBool,
     output_ordinal: std::sync::atomic::AtomicU64,
 }
+#[cfg(test)]
+thread_local! {
+    static PRE_ANSWER_GRANTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+/// Answers the next worker request from the test itself, so a credit path can be run without waiting its bound.
+#[cfg(test)]
+fn answer_next_request(granted: bool) {
+    PRE_ANSWER_GRANTED.with(|code| code.set(Some(granted)));
+}
+
 impl WorkerPort {
     fn send(&self, message: &crate::session_worker_protocol::SessionWorkerWire) {
         use std::io::Write;
@@ -102,6 +112,12 @@ impl WorkerPort {
         let bound_ms = site.bound_ms();
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let signal = crate::session_worker_signals::WorkerSignal::default();
+        #[cfg(test)]
+        PRE_ANSWER_GRANTED.with(|granted| {
+            if let Some(granted) = granted.take() {
+                signal.acknowledge(granted);
+            }
+        });
         lock(&self.pending).insert(id, signal.clone());
         self.send(&build(id));
         let code = signal.wait(std::time::Duration::from_millis(bound_ms));
@@ -773,6 +789,34 @@ pub async fn run_session_worker(configure: ConfigureSessionWorker) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// senpi#4696: the worker's own credit exchange asks for the deadlock backstop. The answer comes from the test, so
+    /// the wait returns at once while the bound the path picked is still recorded.
+    #[test]
+    fn the_worker_credit_exchange_waits_on_the_deadlock_backstop() {
+        let port = WorkerPort {
+            out: std::sync::Mutex::new(std::io::stdout()),
+            pending: Default::default(),
+            next: std::sync::atomic::AtomicU64::new(1),
+            ordered: std::sync::atomic::AtomicBool::new(false),
+            output_ordinal: std::sync::atomic::AtomicU64::new(0),
+        };
+        let _ = crate::session_worker_credit::take_credit_wait_trace();
+        answer_next_request(true);
+        let _ = port.exchange(
+            |_| crate::session_worker_protocol::SessionWorkerWire::Failure {
+                error: "credit".into(),
+            },
+            "session_worker_output_denied",
+        );
+        assert_eq!(
+            crate::session_worker_credit::take_credit_wait_trace(),
+            [(
+                crate::session_worker_credit::CreditWaitSite::WorkerExchange,
+                crate::session_worker_protocol::SESSION_WORKER_LIMITS.credit_deadlock_ms
+            )]
+        );
+    }
+
     fn idle_worker() -> std::sync::Arc<WorkerState> {
         let port = std::sync::Arc::new(WorkerPort {
             out: std::sync::Mutex::new(std::io::stdout()),
