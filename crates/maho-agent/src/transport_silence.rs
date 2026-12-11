@@ -146,7 +146,9 @@ impl TransportSilenceWatch {
     }
 
     fn spawn_notice(state: Arc<Mutex<SilenceState>>, delay_ms: u64) {
+        let task_state = Arc::clone(&state);
         let handle = tokio::spawn(async move {
+            let state = task_state;
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             let (fire, rearm) = {
                 let guard = state
@@ -232,7 +234,9 @@ impl TransportSilenceWatch {
     }
 
     fn spawn_expiry(state: Arc<Mutex<SilenceState>>, bound: u64, delay_ms: u64) {
+        let task_state = Arc::clone(&state);
         let handle = tokio::spawn(async move {
+            let state = task_state;
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             let (fire, rearm) = {
                 let guard = state
