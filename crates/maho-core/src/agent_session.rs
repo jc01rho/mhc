@@ -1308,7 +1308,7 @@ pub struct AgentSessionInner {
         Mutex<BTreeMap<String, crate::tool_dispatch::tool_dispatcher::ToolPlacementInfo>>,
     /// Per parent tool call: the recorder and the counter that give each nested host call its `<parent>/<n>` id.
     nested_host_calls: Mutex<BTreeMap<String, NestedHostCallSlot>>,
-    /// Last `<parent>/<n>` id handed out per caller, kept after the caller's slot is gone so a late nested call never reuses an id (senpi#4278).
+    /// Last `<parent>/<n>` id handed out per caller, kept after the caller's slot is gone so a late nested call never reuses an id (senpi#4278). Bounded by the number of distinct top-level tool-call ids in the session; cleared on dispose.
     nested_last_ids: Mutex<BTreeMap<String, u64>>,
     html_theme_resolver: Mutex<Option<HtmlThemeResolver>>,
     /// senpi `getToolDefinition` over `_baseToolDefinitions`: the built-in tool definitions carry

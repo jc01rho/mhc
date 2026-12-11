@@ -65,6 +65,7 @@ pub struct RunBackgroundStopOutcome {
 struct Registered {
     next_id: u64,
     by_turn: BTreeMap<String, Vec<(u64, RunBackgroundJob, bool)>>,
+    in_flight: BTreeMap<String, Arc<tokio::sync::Mutex<Option<RunBackgroundStopOutcome>>>>,
 }
 
 fn lock(registered: &Mutex<Registered>) -> MutexGuard<'_, Registered> {
@@ -146,11 +147,22 @@ impl RunBackgroundJobs {
     }
 
     /// Stops the jobs `turn_id` started, in start order, and forgets the ones that stopped. A job whose stop
-    /// fails stays registered (not stopping) so a later stop retries only it; a job still settling is skipped.
+    /// fails stays registered (not stopping) so a later stop retries only it. A concurrent stop for the same
+    /// turn waits for the in-flight one and returns its outcome instead of an empty one, so the caller can
+    /// tell "nothing was running" from "still settling".
     pub async fn stop(&self, turn_id: &str) -> RunBackgroundStopOutcome {
-        let jobs: Vec<(u64, RunBackgroundJob)> = {
+        let (jobs, slot) = {
             let mut registered = lock(&self.registered);
+            if let Some(slot) = registered.in_flight.get(turn_id).cloned() {
+                drop(registered);
+                return slot.lock().await.clone().unwrap_or_default();
+            }
+            let slot = Arc::new(tokio::sync::Mutex::new(None));
+            registered
+                .in_flight
+                .insert(turn_id.to_owned(), Arc::clone(&slot));
             let Some(entries) = registered.by_turn.get_mut(turn_id) else {
+                registered.in_flight.remove(turn_id);
                 return RunBackgroundStopOutcome::default();
             };
             let mut picked = Vec::new();
@@ -160,7 +172,7 @@ impl RunBackgroundJobs {
                     picked.push((*id, job.clone()));
                 }
             }
-            picked
+            (picked, slot)
         };
         let mut outcome = RunBackgroundStopOutcome::default();
         let mut pending: Vec<StoppingGuard> = jobs
@@ -197,6 +209,11 @@ impl RunBackgroundJobs {
                 }
             }
         }
+        {
+            let mut registered = lock(&self.registered);
+            registered.in_flight.remove(turn_id);
+        }
+        *slot.lock().await = Some(outcome.clone());
         outcome
     }
 }
@@ -366,13 +383,16 @@ mod tests {
         runtime.block_on(async move {
             let pending = tokio::spawn(async move { leader.stop("7").await });
             entered_signal.notified().await;
-            let concurrent = jobs.stop("7").await;
-            assert_eq!(concurrent, RunBackgroundStopOutcome::default());
+            let mut concurrent = Box::pin(jobs.stop("7"));
+            assert!(futures_poll_once(concurrent.as_mut()).is_none());
+            let concurrent = tokio::spawn(async move { concurrent.await });
             let sender = gate.lock().unwrap().pop().expect("pending stop");
             sender
                 .send(Err(ExtensionFailure::new("still running")))
                 .expect("release");
             let first = pending.await.expect("leader");
+            let shared = concurrent.await.expect("concurrent");
+            assert_eq!(shared, first);
             assert_eq!(
                 first
                     .stopped

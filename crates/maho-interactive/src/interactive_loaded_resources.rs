@@ -906,6 +906,62 @@ mod tests {
     }
 
     #[test]
+    fn skill_diagnostics_split_into_conflicts_and_invalid_files_with_hints() {
+        use maho_core::diagnostics::{
+            ResourceDiagnosticKind, ResourceDiagnosticType as DiagnosticType,
+        };
+        let theme =
+            Theme::builtin("dark", crate::theme::ColorMode::Color256).expect("builtin theme");
+        let resources = LoadedResources {
+            cwd: "/w".into(),
+            context_paths: Vec::new(),
+            skills: Vec::new(),
+            skill_diagnostics: vec![
+                ResourceDiagnostic {
+                    category: None,
+                    diagnostic_type: DiagnosticType::Collision,
+                    kind: Some(ResourceDiagnosticKind::Collision),
+                    hint: None,
+                    message: "name \"dup\" collision".into(),
+                    path: Some("/w/dup/SKILL.md".into()),
+                    collision: Some(maho_core::diagnostics::ResourceCollision {
+                        resource_type: maho_core::diagnostics::ResourceCollisionType::Skill,
+                        name: "dup".into(),
+                        winner_path: "/w/first/SKILL.md".into(),
+                        loser_path: "/w/dup/SKILL.md".into(),
+                        winner_source: None,
+                        loser_source: None,
+                    }),
+                },
+                ResourceDiagnostic {
+                    category: None,
+                    diagnostic_type: DiagnosticType::Warning,
+                    kind: Some(ResourceDiagnosticKind::ParseError),
+                    hint: Some("Check YAML scalars".into()),
+                    message: "mapping values are not allowed".into(),
+                    path: Some("/w/bad/SKILL.md".into()),
+                    collision: None,
+                },
+            ],
+            prompts: Vec::new(),
+            prompt_diagnostics: Vec::new(),
+            extensions: Vec::new(),
+            extension_diagnostics: Vec::new(),
+            themes: Vec::new(),
+            theme_diagnostics: Vec::new(),
+        };
+        let view = build_loaded_resources(&resources, true, true, false, false, &theme);
+        let mut text = String::new();
+        for child in &view.children {
+            text.push_str(&child.borrow_mut().render(120));
+            text.push('\n');
+        }
+        assert!(text.contains("Skill conflicts"), "{text}");
+        assert!(text.contains("Invalid skill files"), "{text}");
+        assert!(text.contains("Check YAML scalars"), "{text}");
+    }
+
+    #[test]
     fn compact_section_is_hidden_when_only_system_resources_load() {
         let theme =
             Theme::builtin("dark", crate::theme::ColorMode::Color256).expect("builtin theme");
