@@ -263,8 +263,10 @@ impl AttachDialogs {
         if is_current {
             self.dismiss();
         }
-        if waiting && let Some(device) = answered_by.and_then(origin_device) {
-            (self.report)(format!("Answered on {device}"));
+        if waiting {
+            if let Some(device) = answered_by.and_then(origin_device) {
+                (self.report)(format!("Answered on {device}"));
+            }
         }
     }
 
