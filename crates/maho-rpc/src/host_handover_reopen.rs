@@ -257,6 +257,17 @@ async fn reopen_one(
         }
         return;
     }
+    // senpi#4791: an explicit close_session clears the park without telling this watch, so a park gone since this pass
+    // read the record was closed and is never reopened from that stale read; a park written again for the same path
+    // since is a different park and is not reopened from what this pass read either.
+    if !store
+        .read()
+        .await
+        .iter()
+        .any(|park| is_same_park(park, &entry))
+    {
+        return;
+    }
     let path = entry.session_path.clone();
     match open(entry).await {
         Ok(()) => {
@@ -291,6 +302,12 @@ async fn reopen_one(
             eprintln!("senpi rpc successor reopen parked session {path} failed: {cause}");
         }
     }
+}
+/// The park this pass read, still in place: same path, same writer, same durable session.
+fn is_same_park(park: &HandoverParkedEntry, read: &HandoverParkedEntry) -> bool {
+    park.session_path == read.session_path
+        && park.parked_by == read.parked_by
+        && park.durable_session_id == read.durable_session_id
 }
 /// The park's identity (its recorded durable id, then its transcript's header id) when it is not a valid session id.
 fn unreadable_parked_identity(entry: &HandoverParkedEntry) -> Option<String> {
@@ -450,6 +467,95 @@ mod tests {
             .map(|parked| parked.session_path.clone())
             .collect();
         assert_eq!(kept, [malformed]);
+    }
+    /// senpi#4791 rig: one inherited park for a real file; `between` runs after the watch read the record and before it
+    /// opens what it read (the `on_progress` report); the host stops reopening after its first pass.
+    async fn reopen_with_change_between_read_and_open(
+        between: impl Fn(&MemoryStore) + Send + Sync,
+    ) -> (Vec<String>, Vec<HandoverParkedEntry>) {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("retained.jsonl");
+        std::fs::write(
+            &file,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"47910000-0000-4000-8000-000000000001\"}\n",
+        )
+        .unwrap();
+        let mut parked = entry(&file.to_string_lossy());
+        parked.durable_session_id = Some("47910000-0000-4000-8000-000000000001".into());
+        let store = MemoryStore::default();
+        store
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(parked);
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        let passes = AtomicUsize::new(0);
+        let should = move || passes.fetch_add(1, Ordering::SeqCst) < 2;
+        let on_progress = |state: Option<InheritedHandover>| {
+            if state.is_some_and(|state| state.pending > 0) {
+                between(&store);
+            }
+        };
+        let holder = ReopenHolder {
+            host_instance: "successor".into(),
+            host_socket: None,
+            should_reopen: Some(&should),
+            paths: None,
+            on_progress: Some(&on_progress),
+        };
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        let opened = opened
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let left = store
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        (opened, left)
+    }
+    #[tokio::test]
+    async fn a_park_an_explicit_close_cleared_after_the_read_is_not_reopened() {
+        let (opened, left) = reopen_with_change_between_read_and_open(|store| {
+            store
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        })
+        .await;
+        assert!(opened.is_empty());
+        assert!(left.is_empty());
+    }
+    #[tokio::test]
+    async fn a_path_closed_and_parked_again_by_this_host_is_not_reopened_from_the_stale_read() {
+        let (opened, _) = reopen_with_change_between_read_and_open(|store| {
+            for park in store
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter_mut()
+            {
+                park.parked_by = Some("successor".into());
+            }
+        })
+        .await;
+        assert!(opened.is_empty());
+    }
+    #[tokio::test]
+    async fn a_park_nobody_closed_is_still_reopened() {
+        let (opened, left) = reopen_with_change_between_read_and_open(|_| {}).await;
+        assert_eq!(opened.len(), 1);
+        assert!(left.is_empty());
     }
     #[test]
     fn a_recorded_durable_id_that_is_not_a_session_id_makes_the_park_unreadable() {
