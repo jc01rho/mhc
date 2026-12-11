@@ -3655,8 +3655,6 @@ mod new_session_tests {
         );
     }
 
-    use crate::session_held::test_support::plant_foreign_holder;
-
     #[cfg(unix)]
     pub(crate) fn held_session_file(dir: &std::path::Path) -> std::path::PathBuf {
         let path = dir.join("held.jsonl");
