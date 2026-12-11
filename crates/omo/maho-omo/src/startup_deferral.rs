@@ -40,10 +40,19 @@ impl StartupDeferral {
             )
         };
         let this = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            this.run_one(id);
-        });
+        // register() runs synchronously and may have no Tokio runtime: spawn through the
+        // current handle when one exists, else fall back to a thread (mirrors scheduler.rs).
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    this.run_one(id);
+                });
+            }
+            Err(_) => {
+                std::thread::spawn(move || this.run_one(id));
+            }
+        }
     }
 
     fn run_one(&self, id: u64) {

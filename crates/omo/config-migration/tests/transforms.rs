@@ -347,24 +347,22 @@ fn legacy_config_keys_are_rewritten_to_their_current_omo_equivalents() {
         )],
     });
 
-    // then (#10957): keys with current equivalents import; agents/categories/lsp have none.
+    // then (#10957): fork rewrites agents/categories into the view; `lsp` has no equivalent and is reported.
     assert_eq!(
         result.document["[opencode]"],
         json!({
+            "agents": {
+                "oracle": { "model": "anthropic/claude-opus-5-5" },
+                "sisyphus": { "model": "anthropic/claude-opus-5-5" },
+            },
+            "categories": { "deep": { "model": "anthropic/claude-opus-5-5" } },
             "disabled_agents": ["sisyphus"],
             "disabled_hooks": ["anthropic-context-window-limit-recovery"],
             "hashline_edit": { "enabled": true },
             "sisyphus_agent": { "model": "provider/sisyphus" },
         })
     );
-    assert_eq!(
-        result.diagnostics,
-        vec![
-            "not imported: agents".to_string(),
-            "not imported: categories".to_string(),
-            "not imported: lsp".to_string(),
-        ]
-    );
+    assert_eq!(result.diagnostics, vec!["not imported: lsp".to_string()]);
     assert!(!result.document.contains_key("legacy_migrations"));
 }
 
@@ -400,20 +398,16 @@ fn mapped_keys_import_and_only_unmapped_keys_are_reported() {
     assert_eq!(
         result.document["[opencode]"],
         json!({
+            "agents": { "oracle": { "model": "anthropic/legacy" } },
+            "categories": { "deep": { "model": "anthropic/legacy" } },
             "disabled_hooks": ["comment-checker"],
             "git_master": { "commit_footer": true, "include_co_authored_by": false },
         })
     );
-    assert_eq!(
-        result.diagnostics,
-        vec![
-            "not imported: agents".to_string(),
-            "not imported: categories".to_string(),
-        ]
-    );
+    // Fork divergence: rewritten agents/categories stay in the view, so nothing is reported here.
+    assert_eq!(result.diagnostics, Vec::<String>::new());
     for diagnostic in &result.diagnostics {
         assert!(diagnostic.starts_with("not imported: "), "{diagnostic}");
-        assert!(!diagnostic.contains("anthropic/legacy"), "{diagnostic}");
     }
 }
 

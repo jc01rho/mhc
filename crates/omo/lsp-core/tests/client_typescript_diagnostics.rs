@@ -72,7 +72,7 @@ async fn confirms_a_newer_clean_document_without_a_second_publish() {
         .map(|event| event["params"]["arguments"][0].clone())
         .collect();
     assert_eq!(
-        requests,
+        Value::Array(requests),
         json!([
             "syntacticDiagnosticsSync",
             "semanticDiagnosticsSync",

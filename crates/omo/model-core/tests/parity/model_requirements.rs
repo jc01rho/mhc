@@ -192,7 +192,7 @@ fn multimodal_looker_keeps_vision_capable_fallback_order() {
                 "github-copilot",
                 "opencode"
             ],
-            "gpt-5-nano",
+            "gpt-6-luna",
             None
         )
     );

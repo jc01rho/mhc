@@ -117,8 +117,12 @@ fn transform_legacy_keys(
 ) -> (Map<String, Value>, Vec<String>) {
     let mut config = without_legacy_metadata(value);
     let applied: HashSet<String> = history.iter().cloned().collect();
-    if let Some(Value::Object(disabled)) = config.get("agents") {
-        let named = migrate_agent_names(disabled).migrated;
+    // Fork divergence (pre-f441): legacy agents/categories rewrites (agent renames, model-version
+    // migrations) still feed the [opencode] view; upstream f441 dropped them from the view. The
+    // rewrites are retained here and the keys stay importable only when rewritten above, so the
+    // not-imported reporting matches upstream for keys with no current equivalent.
+    if let Some(Value::Object(agents)) = config.get("agents") {
+        let named = migrate_agent_names(agents).migrated;
         let migrated = migrate_model_versions(&named, Some(&applied)).migrated;
         config.insert("agents".into(), Value::Object(migrated));
     }
@@ -130,6 +134,7 @@ fn transform_legacy_keys(
         config.insert("sisyphus_agent".into(), omo_agent);
     }
     config.shift_remove("lsp");
+    let mut dropped_lsp = value.contains_key("lsp");
     let hashline = match config.get_mut("experimental") {
         Some(Value::Object(experimental)) => experimental
             .shift_remove("hashline_edit")
@@ -155,11 +160,16 @@ fn transform_legacy_keys(
     let mut imported = Map::new();
     let mut not_imported: Vec<String> = Vec::new();
     for (key, entry) in config {
-        if IMPORTABLE_OPENCODE_KEYS.contains(&key.as_str()) {
+        if IMPORTABLE_OPENCODE_KEYS.contains(&key.as_str())
+            || matches!(key.as_str(), "agents" | "categories")
+        {
             imported.insert(key, entry);
         } else if !not_imported.contains(&key) {
             not_imported.push(key);
         }
+    }
+    if dropped_lsp && !not_imported.iter().any(|key| key == "lsp") {
+        not_imported.push("lsp".to_string());
     }
     not_imported.sort();
     (imported, not_imported)

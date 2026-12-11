@@ -19,21 +19,11 @@ pub const PYTHON_BYTECODE_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 pub const PYTHON_BYTECODE_PRUNE_MAX_ENTRIES: usize = 20_000;
 
 /// Options for [`prune_python_bytecode_cache`]; defaults mirror upstream.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PruneOptions {
     pub now: Option<SystemTime>,
     pub max_age_ms: Option<u64>,
     pub max_entries: Option<usize>,
-}
-
-impl Default for PruneOptions {
-    fn default() -> Self {
-        Self {
-            now: None,
-            max_age_ms: None,
-            max_entries: None,
-        }
-    }
 }
 
 /// What one prune visited and removed.

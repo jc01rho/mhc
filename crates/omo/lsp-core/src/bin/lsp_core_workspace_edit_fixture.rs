@@ -159,6 +159,7 @@ impl Server {
             .unwrap_or_default();
         for step in steps {
             let fallback = fallback_uri.clone();
+            let version_override = version_override.clone();
             self.later(delay_ms(step.get("delayMs")), move |server| {
                 let mut params = serde_json::Map::new();
                 params.insert(
