@@ -43,9 +43,10 @@ async fn rename_edit_reaching_outside_the_workspace_changes_nothing() {
             timings: ClientTimings::immediate(),
             ..LspManagerOptions::default()
         }),
+        // A project file cannot name a server command, so the fake server is a user-level entry.
         ConfigPaths {
-            project: vec![config],
-            user: vec![],
+            project: vec![],
+            user: vec![config],
         },
     );
     let source = cwd.join("a.zig");
