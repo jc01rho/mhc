@@ -28,6 +28,17 @@ pub struct ResumeCredential {
     token: Arc<()>,
 }
 
+impl ResumeCredential {
+    /// A credential rebuilt from persisted state on restore (fresh token, same identity).
+    pub fn restored(pause_seq: u64, resume_id: String) -> Self {
+        Self {
+            pause_seq,
+            resume_id,
+            token: Arc::new(()),
+        }
+    }
+}
+
 impl PartialEq for ResumeCredential {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.token, &other.token)
@@ -377,10 +388,26 @@ impl AdmissionBarrier {
         }
     }
 
+    /// Revives the released credential on a root restored Open: a same-process restore keeps
+    /// the live one; a fresh root (restart) rebuilds it from the persisted resume identity,
+    /// so post-release retries reuse it instead of a stale in-memory credential (d3076fc909).
+    pub fn revive_released_credential(&self, id: &str, credential: ResumeCredential) {
+        let root = self.root(id);
+        let mut barrier = root.lock().unwrap_or_else(PoisonError::into_inner);
+        if barrier.state == AdmissionState::Open && barrier.credential.is_none() {
+            barrier.credential = Some(credential);
+        }
+    }
+
     /// Rebuilds a root from persisted state; a superseded or non-newest sequence stays closed.
     pub fn restore(&self, id: &str, state: AdmissionState, newest_seq: u64, superseded: bool) {
         let root = self.root(id);
         let mut barrier = root.lock().unwrap_or_else(PoisonError::into_inner);
+        // Keep a live released credential when this root is restored Open for the same
+        // pause seq it names; otherwise it is dropped with the rebuild (d3076fc909).
+        let keep = barrier.credential.clone().filter(|credential| {
+            state == AdmissionState::Open && !superseded && credential.pause_seq == newest_seq
+        });
         barrier.credential = None;
         barrier.high_water = newest_seq;
         barrier.state = match &state {
@@ -411,6 +438,9 @@ impl AdmissionBarrier {
                 resume_id: resume_id.clone(),
                 token: Arc::new(()),
             });
+        }
+        if barrier.state == AdmissionState::Open && barrier.credential.is_none() {
+            barrier.credential = keep;
         }
     }
 }
