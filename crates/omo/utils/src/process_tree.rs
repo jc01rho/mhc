@@ -470,11 +470,35 @@ fn terminate_process_tree(
     wait_ms: u64,
 ) -> ProcessTreeTerminationReport {
     let taskkill = |signal: TreeSignal| {
-        let mut args = vec!["/PID".to_string(), pid.to_string(), "/T".to_string()];
-        if signal == TreeSignal::Kill {
-            args.push("/F".to_string());
-        }
-        match Command::new("taskkill.exe").args(&args).output() {
+        // Creation-checked descendant PIDs only (#11006): a bare `/T` would also end an older
+        // unrelated process naming a recycled parent PID. A listing that cannot be read
+        // plans nothing and reports Failed, never a guessed tree kill.
+        let args =
+            crate::windows_taskkill_args::windows_taskkill_args(pid, signal == TreeSignal::Kill);
+        let planned = match args {
+            Ok(planned) if !planned.is_empty() => planned,
+            Ok(_) => {
+                return ProcessTreeSignalAttempt {
+                    error: Some(format!(
+                        "pid {pid} was not signalled: its process tree could not be listed or is protected"
+                    )),
+                    outcome: ProcessTreeSignalOutcome::Failed,
+                    pid,
+                    signal,
+                    target: ProcessTreeSignalTarget::ProcessTree,
+                };
+            }
+            Err(error) => {
+                return ProcessTreeSignalAttempt {
+                    error: Some(error),
+                    outcome: ProcessTreeSignalOutcome::Failed,
+                    pid,
+                    signal,
+                    target: ProcessTreeSignalTarget::ProcessTree,
+                };
+            }
+        };
+        match Command::new("taskkill.exe").args(&planned).output() {
             Ok(output) if output.status.success() => ProcessTreeSignalAttempt {
                 error: None,
                 outcome: ProcessTreeSignalOutcome::Sent,

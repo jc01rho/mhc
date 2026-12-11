@@ -72,11 +72,33 @@ impl ProcessKiller for WindowsKiller {
     }
 
     fn kill(&self, pid: u32) -> Result<(), String> {
-        run_for_stdout("taskkill.exe", &["/PID", &pid.to_string(), "/T", "/F"]).map(drop)
+        taskkill_tree(pid, true)
     }
 
     fn terminate(&self, pid: u32) -> Result<(), String> {
-        run_for_stdout("taskkill.exe", &["/PID", &pid.to_string(), "/T"]).map(drop)
+        taskkill_tree(pid, false)
+    }
+}
+
+/// Ends `pid`'s tree by creation-checked PIDs (#11006) instead of a bare `taskkill /T`.
+/// A tree that cannot be listed is a FAILED signal, not a kill: when the target is still
+/// alive the sweep must report a failure and never claim it killed (659129970a).
+fn taskkill_tree(pid: u32, force: bool) -> Result<(), String> {
+    match crate::windows_taskkill_args::windows_taskkill_args(pid, force) {
+        Ok(args) if !args.is_empty() => {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_for_stdout("taskkill.exe", &refs).map(drop)
+        }
+        Ok(_) => {
+            if !default_is_process_alive(pid) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "pid {pid} was not signalled: its process tree could not be listed or is protected"
+                ))
+            }
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -102,12 +124,8 @@ fn signal_pid(pid: u32, signal: Signal) -> Result<(), String> {
 
 #[cfg(not(unix))]
 fn signal_pid(pid: u32, signal: Signal) -> Result<(), String> {
-    let mut args = vec!["/PID".to_string(), pid.to_string(), "/T".to_string()];
-    if matches!(signal, Signal::Kill) {
-        args.push("/F".to_string());
-    }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_for_stdout("taskkill.exe", &refs).map(drop)
+    // Same creation-checked planning as the sweep killer; never a bare `/T` fallback.
+    taskkill_tree(pid, matches!(signal, Signal::Kill))
 }
 
 fn run_for_stdout(program: &str, args: &[&str]) -> Result<String, String> {

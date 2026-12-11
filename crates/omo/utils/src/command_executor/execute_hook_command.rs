@@ -122,12 +122,20 @@ fn signal_group(child_pid: u32, signal: libc::c_int) {
 
 #[cfg(not(unix))]
 fn kill_windows_tree(child_pid: u32) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &child_pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    // Creation-checked PIDs only (#11006); planning spawns PowerShell in a thread so the
+    // listing never blocks the caller that already has its timeout result (62d945611f).
+    std::thread::spawn(move || {
+        if let Ok(args) = crate::windows_taskkill_args::windows_taskkill_args(child_pid, true)
+            && !args.is_empty()
+        {
+            let _ = Command::new("taskkill")
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    });
 }
 
 fn spawn_reader(

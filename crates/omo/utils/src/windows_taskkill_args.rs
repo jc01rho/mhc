@@ -42,8 +42,34 @@ pub trait WindowsProcessTable {
 
 struct PowerShellTable;
 
+/// One listing serves a whole sweep burst: kill/terminate per target would otherwise spawn
+/// a fresh PowerShell Get-CimInstance (hundreds of ms) per PID. The cache lives 250ms —
+/// long enough for one sweep's Term+Kill pass, short enough that a later sweep re-lists.
+static LISTING_CACHE: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
+const LISTING_CACHE_TTL: Duration = Duration::from_millis(250);
+
+fn cached_listing() -> Option<String> {
+    let guard = LISTING_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match guard.as_ref() {
+        Some((at, stdout)) if at.elapsed() < LISTING_CACHE_TTL => Some(stdout.clone()),
+        _ => None,
+    }
+}
+
+fn store_listing(stdout: &str) {
+    let mut guard = LISTING_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some((Instant::now(), stdout.to_string()));
+}
+
 impl WindowsProcessTable for PowerShellTable {
     fn list(&self) -> Result<String, String> {
+        if let Some(cached) = cached_listing() {
+            return Ok(cached);
+        }
         let mut child = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", LISTING_SCRIPT])
             .stdin(Stdio::null())
@@ -100,6 +126,7 @@ impl WindowsProcessTable for PowerShellTable {
                     .map_or_else(|| "?".to_owned(), |code| code.to_string())
             ));
         }
+        store_listing(&stdout);
         Ok(stdout)
     }
 }
@@ -223,18 +250,19 @@ fn plan_tree_kill_args(
     // Upstream contract (windows-process-tree.mjs, 3c7923ff35): pids follow Set insertion order —
     // the root first, then descendants in the order the tree grew. A BTreeSet here sorted by PID
     // value put a small descendant PID (5001) before the root (2147480001); emit root-first instead.
-    let mut pids: Vec<u32> = if refused.is_empty() {
-        let mut ordered = vec![root_pid];
-        ordered.extend(tree.iter().copied().filter(|pid| *pid != root_pid));
-        ordered
-    } else if refused.contains(&root_pid) {
-        Vec::new()
-    } else {
-        vec![root_pid]
-    };
-    if !root_exists {
-        pids.retain(|pid| *pid != root_pid);
+    // Only the refused PIDs themselves (protected image / self-ancestor) are dropped: a refused
+    // descendant must not silently discard its legitimate siblings, and a missing root must not
+    // discard creation-checked descendants that remain.
+    let refused_set: BTreeSet<u32> = refused.iter().copied().collect();
+    let mut pids: Vec<u32> = Vec::new();
+    if root_exists && !refused_set.contains(&root_pid) {
+        pids.push(root_pid);
     }
+    pids.extend(
+        tree.iter()
+            .copied()
+            .filter(|pid| *pid != root_pid && !refused_set.contains(pid)),
+    );
     if pids.is_empty() {
         return Vec::new();
     }
@@ -314,5 +342,44 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn refused_descendant_is_filtered_but_siblings_and_root_remain() {
+        // 5001 is a protected image, 5003 is a legitimate descendant: only 5001 is dropped.
+        let rows = "100 4 200 node.exe\r\n5001 100 300 services.exe\r\n5003 100 400 bash.exe";
+        let args = windows_taskkill_args_with(100, false, &Rows(rows), 9999, None).unwrap();
+        assert_eq!(args, vec!["/PID", "100", "/PID", "5003"]);
+        let forced = windows_taskkill_args_with(100, true, &Rows(rows), 9999, None).unwrap();
+        assert_eq!(forced, vec!["/F", "/PID", "100", "/PID", "5003"]);
+    }
+
+    #[test]
+    fn refused_root_signals_nothing() {
+        // The root itself is protected: nothing in the tree may be signalled.
+        let rows = "100 4 200 services.exe\r\n5003 100 400 bash.exe";
+        assert!(
+            windows_taskkill_args_with(100, true, &Rows(rows), 9999, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn missing_root_still_signals_verified_descendants_root_first_excluded() {
+        // Root 100 is gone from the listing but its spawn-time bound is known: the verified
+        // descendant 5003 is signalled and the missing root itself is never a kill target.
+        let rows = "5003 100 400 bash.exe";
+        let args = windows_taskkill_args_with(100, true, &Rows(rows), 9999, Some(50)).unwrap();
+        assert_eq!(args, vec!["/F", "/PID", "5003"]);
+    }
+
+    #[test]
+    fn self_ancestor_descendant_is_filtered() {
+        // Tree root 100; self pid 9999 descends from 100 through 5003, so 5003 is our ancestor
+        // chain member and must be refused while the root still signals.
+        let rows = "100 4 200 node.exe\r\n5003 100 300 bash.exe\r\n9999 5003 400 node.exe";
+        let args = windows_taskkill_args_with(100, false, &Rows(rows), 9999, None).unwrap();
+        assert_eq!(args, vec!["/PID", "100"]);
     }
 }
