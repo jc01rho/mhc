@@ -344,7 +344,6 @@ struct ActiveRun {
     abort_controller: AbortController,
     suppress_queued_message_drain: bool,
     listener_waits: Arc<Mutex<HashSet<u64>>>,
-    next_wait_id: AtomicU64,
     retired_listeners: Arc<Mutex<HashSet<u64>>>,
     listener_failure: Arc<Mutex<Option<String>>>,
 }
@@ -1422,7 +1421,6 @@ impl Agent {
                 abort_controller: abort_controller.clone(),
                 suppress_queued_message_drain: false,
                 listener_waits: Arc::new(Mutex::new(HashSet::new())),
-                next_wait_id: AtomicU64::new(0),
                 retired_listeners: Arc::new(Mutex::new(HashSet::new())),
                 listener_failure: Arc::new(Mutex::new(None)),
             });
@@ -1658,9 +1656,8 @@ impl Agent {
             if lock(&run.retired_listeners).contains(&listener_id) {
                 return;
             }
-            let id = run.next_wait_id.fetch_add(1, Ordering::SeqCst);
-            lock(&run.listener_waits).insert(id);
-            id
+            lock(&run.listener_waits).insert(listener_id);
+            listener_id
         };
         let (waits, retired, failure_slot, controller) = {
             let active = lock(&self.inner.active_run);
@@ -1676,12 +1673,19 @@ impl Agent {
         };
         let listener_fut = listener(event.clone(), signal.clone());
         let timeout_ms = self.listener_timeout_ms();
+        tokio::pin!(listener_fut);
         let outcome = tokio::select! {
             biased;
-            _ = listener_fut => 0u8,
+            _ = &mut listener_fut => 0u8,
             _ = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => 1u8,
             _ = signal.cancelled() => 2u8,
         };
+        if outcome == 2 {
+            // Abort releases the wait without abandoning the listener: dropping its future would
+            // cancel whatever it owns (a held extension handler's registration included) before
+            // the session's grace release can report it (senpi#4054 settlement order).
+            listener_fut.await;
+        }
         let was_held = lock(&waits).remove(&wait_id);
         if !was_held {
             return;
