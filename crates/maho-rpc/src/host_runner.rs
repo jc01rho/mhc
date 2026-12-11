@@ -195,6 +195,9 @@ pub async fn ensure_outcome(
         request.client.launch_profile.as_ref().map(|profile| {
             crate::runtime_build_id::RuntimeBuildIdInput::from_profile(&profile.core)
         });
+    // senpi 2026.11.23 (upstream 1169f4681): the fallback gate only asks whether the running host can
+    // serve this client at all; FallbackReason has no launch-profile case. The full client, profile
+    // included, goes to prepare_ensure_host below, which decides reuse versus replace.
     if request.policy == crate::host_decision::HostDecisionPolicy::Fallback
         && let crate::host_decision::HostDecision::Fallback { reason, .. } =
             crate::host_decision::decide_host_action(

@@ -1338,6 +1338,9 @@ pub(crate) async fn session_held_refusal(
         },
     })
 }
+// Reached only through `dispatch_session_command`, whose two callers both run the holder guard
+// first: the typed entry `handle_session_command`, and the line entries (guarded at their top, or by
+// the connection entry before it passes `held_checked`).
 async fn handle_session_command_with_sink(
     session: &AgentSession,
     command: &RpcCommand,

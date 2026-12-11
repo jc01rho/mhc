@@ -7141,7 +7141,14 @@ impl InteractiveMode {
                             crate::resume_rebind::choose_resume_path(&path, &source, &ui, &probes)
                                 .await
                         }
-                        Err(_) => None,
+                        // Without process probes the holder check cannot run; refuse visibly
+                        // rather than resuming a session another process may hold.
+                        Err(error) => {
+                            *ui.error.borrow_mut() = Some(format!(
+                                "Cannot check whether another process holds this session: {error}"
+                            ));
+                            None
+                        }
                     };
                     (target, ui.error.into_inner())
                 },

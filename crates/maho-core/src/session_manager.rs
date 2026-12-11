@@ -4228,6 +4228,33 @@ mod tests {
         assert_eq!((len, tail), (7, full));
     }
 
+    /// The boundaries the lazy consumers rely on: branch visits run root to leaf (so the last
+    /// binding marker seen is the newest), and a tail always keeps the entry whose predicate ended
+    /// it - a stored marker, or the Nth distinct id of a bounded window like the tool watch's 256.
+    #[test]
+    fn branch_visits_run_root_to_leaf_and_tails_keep_the_satisfying_entry() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        for n in 0..5 {
+            manager.append_message(
+                json!({ "role": "user", "content": format!("u{n}"), "timestamp": n }),
+            );
+        }
+        let full = manager.current_branch();
+        let mut visited = Vec::new();
+        manager.visit_branch_unmaterialized(&mut |entry: &Value| visited.push(entry["id"].clone()));
+        let ids: Vec<Value> = full.iter().map(|entry| entry["id"].clone()).collect();
+        assert_eq!(visited, ids);
+        let mut seen = 0;
+        let (len, tail) = manager.current_branch_tail(0, &mut |_: &Value| {
+            seen += 1;
+            seen == 2
+        });
+        assert_eq!((len, tail.as_slice()), (5, &full[3..]));
+        let marker = full[1]["id"].clone();
+        let (_, tail) = manager.current_branch_tail(0, &mut |entry: &Value| entry["id"] == marker);
+        assert_eq!(tail.as_slice(), &full[1..]);
+    }
+
     #[test]
     fn latest_branch_entry_id_by_type_matches_materialized_branch_lookup() {
         let mut manager = SessionManager::in_memory("/tmp", None, None);

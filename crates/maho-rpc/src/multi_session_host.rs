@@ -3811,6 +3811,10 @@ impl HostCore {
                     )
                     .await
                     {
+                        // mark_close(detach: false) drops this open's attachment and ignores
+                        // retain_on_disconnect, so a fresh runtime only this open holds is always
+                        // finalized here. A claim without the finalizer means another opener joined
+                        // (it keeps the session) or a close is already finalizing it (upstream 12b0242a9).
                         let finalized = {
                             let mut registry = self.registry.lock().await;
                             match registry.mark_close(&handle, false) {

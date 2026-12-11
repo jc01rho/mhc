@@ -289,6 +289,22 @@ fn take_run(
     };
     Ok(run)
 }
+/// Builds the watch engine off the async workers: creating it walks and hashes every target, so the
+/// initial start and both rebuild paths run it on the blocking pool when a runtime is present.
+async fn build_watch_engine(
+    watched: Vec<crate::watch_engine::WatchTarget>,
+    on_error: crate::watch_event_source::WatchErrorListener,
+    debounce: Duration,
+) -> Result<NativeWatchEngine, String> {
+    let build = move || NativeWatchEngine::with_debounce(watched, on_error, debounce);
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle
+            .spawn_blocking(build)
+            .await
+            .map_err(|error| error.to_string())?,
+        Err(_) => build(),
+    }
+}
 async fn stop(state: &Arc<Mutex<State>>, clear_pending: bool) -> Result<(), ExtensionFailure> {
     let run = take_run(state, clear_pending)?;
     if let Some(run) = run {
@@ -373,18 +389,9 @@ async fn start(
         let _ = scoped_errors((message, path));
     });
     let debounce = Duration::from_secs_f64(resolved.debounce_ms / 1000.0);
-    let mut engine = {
-        let on_error = Arc::clone(&on_error);
-        let build = move || NativeWatchEngine::with_debounce(watched, on_error, debounce);
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => handle
-                .spawn_blocking(build)
-                .await
-                .map_err(|error| ExtensionFailure::new(error.to_string()))?
-                .map_err(ExtensionFailure::new)?,
-            Err(_) => build().map_err(ExtensionFailure::new)?,
-        }
-    };
+    let mut engine = build_watch_engine(watched, Arc::clone(&on_error), debounce)
+        .await
+        .map_err(ExtensionFailure::new)?;
     if let Some(clock) = &state
         .lock()
         .map_err(|error| ExtensionFailure::new(error.to_string()))?
@@ -438,7 +445,7 @@ async fn start(
                     targets = build_builtin_watch_targets(&ctx.cwd, &ctx.agent_dir, ctx.is_project_trusted(), &resolved, &skill_paths);
                     targets.extend(build_external_watch_targets(&ctx.cwd, &registrations));
                     let watched: Vec<_> = targets.iter().map(|active| active.target.clone()).collect();
-                    engine = NativeWatchEngine::with_debounce(watched, Arc::clone(&on_error), debounce)?;
+                    engine = build_watch_engine(watched, Arc::clone(&on_error), debounce).await?;
                     if let Some(clock) = &shared.lock().map_err(|error| error.to_string())?.clock { engine.set_clock(Arc::clone(clock)); }
                     events.emit(CONFIG_WATCH_READY, &serde_json::json!({"enabled":true}));
                     continue;
@@ -484,8 +491,7 @@ async fn start(
                     .snapshot();
                 targets.extend(build_external_watch_targets(&ctx.cwd, &registrations));
                 let watched = targets.iter().map(|active| active.target.clone()).collect();
-                engine =
-                    NativeWatchEngine::with_debounce(watched, Arc::clone(&on_error), debounce)?;
+                engine = build_watch_engine(watched, Arc::clone(&on_error), debounce).await?;
                 if let Some(clock) = &shared.lock().map_err(|error| error.to_string())?.clock {
                     engine.set_clock(Arc::clone(clock));
                 }

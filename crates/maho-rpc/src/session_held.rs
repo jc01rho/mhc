@@ -209,6 +209,10 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Vec<u32>>,
 {
+    // No file, no lease to read: a probe failure must not refuse an in-memory session.
+    if session_file.is_none() {
+        return Ok(());
+    }
     let probes = native_probes().map_err(|error| HeldRefusal::LookupFailed(error.to_string()))?;
     session_held_check(session_file, session_id, &probes, daemon_pids).await
 }

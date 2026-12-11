@@ -418,6 +418,82 @@ mod tests {
         .unwrap();
         assert!(!total.partial);
     }
+    /// The streaming scans (`*_visiting`) must answer exactly what the materialized scans answer,
+    /// across compaction and branch-summary resets, non-assistant entries and model switches.
+    #[test]
+    fn streaming_scans_match_the_materialized_scans() {
+        let user = json!({"type":"message","message":{"role":"user","content":"x"}});
+        let fixtures = vec![
+            {
+                let mut entries = turns();
+                entries.push(entry(message(0.0, 0.0, 110_000.0, "m", 120_000)));
+                entries
+            },
+            vec![
+                turns().remove(0),
+                json!({"type":"compaction"}),
+                entry(message(0.0, 0.0, 20_000.0, "m", 0)),
+            ],
+            vec![
+                turns().remove(0),
+                json!({"type":"branch_summary"}),
+                entry(message(0.0, 0.0, 20_000.0, "m", 0)),
+            ],
+            vec![
+                turns().remove(0),
+                entry(message(0.0, 0.0, 100_000.0, "other", 0)),
+            ],
+            {
+                let mut entries = turns();
+                entries.push(user);
+                entries.push(entry(message(0.0, 0.0, 110_000.0, "m", 120_000)));
+                entries
+            },
+            Vec::new(),
+        ];
+        let next_turns = [
+            message(0.0, 0.0, 110_000.0, "m", 600_000),
+            message(0.0, 105_000.0, 2_000.0, "m", 120_000),
+            message(0.0, 0.0, 110_000.0, "other", 120_000),
+        ];
+        for entries in &fixtures {
+            let materialized: Vec<(Value, Value, CacheMiss)> =
+                collect_cache_misses(entries, &prices)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(message, miss)| {
+                        (message["timestamp"].clone(), message["model"].clone(), miss)
+                    })
+                    .collect();
+            let streamed = collect_cache_misses_visiting(
+                |visit: &mut dyn FnMut(&Value)| {
+                    for entry in entries {
+                        visit(entry);
+                    }
+                },
+                &prices,
+            )
+            .unwrap();
+            assert_eq!(streamed, materialized, "{entries:?}");
+            for next in &next_turns {
+                let streamed = detect_cache_miss_visiting(
+                    |visit: &mut dyn FnMut(&Value)| {
+                        for entry in entries {
+                            visit(entry);
+                        }
+                    },
+                    next,
+                    &prices,
+                )
+                .unwrap();
+                assert_eq!(
+                    streamed,
+                    detect_cache_miss(entries, next, &prices).unwrap(),
+                    "{entries:?} then {next}"
+                );
+            }
+        }
+    }
     #[test]
     fn first_turn_is_not_a_miss() {
         assert!(
