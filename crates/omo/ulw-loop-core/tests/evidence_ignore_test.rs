@@ -13,7 +13,9 @@ use ulw_loop_core::plan_io::{with_ulw_loop_mutation_lock, write_plan};
 fn sample_plan() -> UlwLoopPlan {
     UlwLoopPlan {
         version: 1,
-        revision: Some(1),
+        // Upstream makePlan carries no revision, so the first save publishes
+        // revisions/00000001.json (commit writes plan.revision + 1).
+        revision: None,
         brief: Some("sample brief".into()),
         goals_path: ".omo/ulw-loop/goals.json".into(),
         ledger_path: ".omo/ulw-loop/ledger.jsonl".into(),

@@ -158,7 +158,7 @@ async fn faux_component_runs_real_session_startup_and_turn() {
     );
     assert_eq!(
         *events.lock().expect("lifecycle events"),
-        ["session_start", "turn_end", "session_shutdown"]
+        ["before_agent_start", "turn_end", "session_shutdown"]
     );
     assert!(
         std::fs::read_dir(state.path())
@@ -326,7 +326,7 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
         is_project_trusted_fn: Arc::new(|| true),
         is_compacting_fn: Arc::new(|| false),
         get_system_prompt_fn: Arc::new(|| "base".into()),
-        get_system_prompt_options_fn: Arc::new(|| BuildSystemPromptOptions::default()),
+        get_system_prompt_options_fn: Arc::new(BuildSystemPromptOptions::default),
         registered_mcp_servers: Vec::new(),
         update_tool_hook_status: None,
         idle_coordinator: None,

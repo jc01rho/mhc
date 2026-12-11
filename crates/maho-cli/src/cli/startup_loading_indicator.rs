@@ -11,9 +11,17 @@ use tokio::{task::JoinHandle, time::Instant};
 pub const SHARED_SPINNER_FRAME_MS: u64 = 90;
 const SHARED_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-pub fn shared_spinner_frame(now_ms: i64) -> &'static str {
+/// Index into the shared 10-frame cycle for `now_ms`; negative times wrap
+/// (rem_euclid), matching `utils::loading_spinner_frame`.
+fn shared_spinner_phase(now_ms: i64) -> usize {
     let frame = i64::try_from(SHARED_SPINNER_FRAME_MS).unwrap_or(90);
-    SHARED_FRAMES[(now_ms.div_euclid(frame) % 10) as usize]
+    now_ms
+        .div_euclid(frame)
+        .rem_euclid(SHARED_FRAMES.len() as i64) as usize
+}
+
+pub fn shared_spinner_frame(now_ms: i64) -> &'static str {
+    SHARED_FRAMES[shared_spinner_phase(now_ms)]
 }
 
 pub fn delay_to_next_shared_frame(now_ms: i64) -> u64 {
@@ -76,9 +84,7 @@ impl State {
         // Custom frame sets keep their counter sequence; the shared braille
         // set (10 frames) takes the epoch phase so surfaces align.
         let frame = if self.options.frames.len() == SHARED_FRAMES.len() {
-            let phase = (wall_now_ms()
-                .div_euclid(i64::try_from(SHARED_SPINNER_FRAME_MS).unwrap_or(90))
-                % 10) as usize;
+            let phase = shared_spinner_phase(wall_now_ms());
             self.options
                 .frames
                 .get(phase)

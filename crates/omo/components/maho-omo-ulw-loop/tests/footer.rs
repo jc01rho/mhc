@@ -21,7 +21,7 @@ fn shared_frames_publish_then_clear() -> Result<(), Box<dyn std::error::Error>> 
     let calls = ui.0.lock().expect("status");
     // omo abb79507f4: epoch-anchored braille cycle at 90ms, not dotted frames.
     let expected: Vec<Option<String>> = (0..4)
-        .map(|tick| Some(footer_frame(i64::try_from(tick).unwrap_or(0) * 90)))
+        .map(|tick| Some(footer_frame(i64::from(tick) * 90)))
         .collect();
     assert_eq!(&calls[..4], &expected[..]);
     assert_eq!(calls[0], Some("⚡ ⠋ ultraworking".to_string()));

@@ -20,7 +20,9 @@ struct Timers {
 }
 impl StatusUiTimers for Timers {
     fn set(&self, callback: TimerCallback, ms: u64) -> u64 {
-        assert_eq!(ms, 250);
+        // omo 53bda65e39: the live repaint waits until the next shared 90ms
+        // boundary from the fixture clock (now = 1000ms -> 1080ms).
+        assert_eq!(ms, utils::delay_to_next_loading_spinner_frame(1000));
         let mut next = self.next.lock().expect("next");
         *next += 1;
         self.pending

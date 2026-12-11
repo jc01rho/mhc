@@ -183,13 +183,15 @@ async fn monotonic_schedule_ignores_wall_clock_steps() {
     // Before grace elapses: no new frame, whatever the wall clock does.
     indicator.advance(now + Duration::from_millis(119));
     assert_eq!(writes.lock().unwrap().len(), 1);
+    // The grace boundary only arms the animation: the first frame was already
+    // drawn synchronously by start(), so +120 writes nothing new.
     indicator.advance(now + Duration::from_millis(120));
-    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(writes.lock().unwrap().len(), 1);
     // Frame boundaries on the monotonic grid: +210, +300 (120 + 90k).
     indicator.advance(now + Duration::from_millis(209));
-    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(writes.lock().unwrap().len(), 1);
     indicator.advance(now + Duration::from_millis(210));
-    assert_eq!(writes.lock().unwrap().len(), 3);
+    assert_eq!(writes.lock().unwrap().len(), 2);
     indicator.advance(now + Duration::from_millis(300));
-    assert_eq!(writes.lock().unwrap().len(), 4);
+    assert_eq!(writes.lock().unwrap().len(), 3);
 }

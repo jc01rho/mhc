@@ -10,7 +10,10 @@ const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 /// The glyph for `now_ms` (epoch milliseconds). Negative times wrap into the cycle.
 pub fn loading_spinner_frame(now_ms: i64) -> &'static str {
-    let phase = (now_ms.div_euclid(LOADING_SPINNER_FRAME_MS) % 10) as usize;
+    // rem_euclid keeps negative times in 0..10 like upstream's `phase < 0 ? phase + length : phase`.
+    let phase = now_ms
+        .div_euclid(LOADING_SPINNER_FRAME_MS)
+        .rem_euclid(FRAMES.len() as i64) as usize;
     FRAMES[phase]
 }
 

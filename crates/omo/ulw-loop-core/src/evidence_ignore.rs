@@ -22,33 +22,36 @@ pub fn ensure_evidence_ignored(repo_root: impl AsRef<Path>) {
 fn ensure_evidence_ignored_inner(repo_root: &Path) -> std::io::Result<()> {
     let workspace = repo_root.join(".omo");
     let root = workspace.join("evidence");
-    // lstat semantics: symlink_metadata does not follow the final segment.
-    if workspace.exists() {
-        let meta = fs::symlink_metadata(&workspace)?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                ".omo is not a real directory",
-            ));
-        }
+    // Upstream order (fd7d1d8f2e): lstat `.omo`, mkdir `evidence` tolerating
+    // EEXIST, lstat `evidence`, then a `wx` write tolerating EEXIST.
+    // symlink_metadata is lstat: a symlinked segment is never followed.
+    if !fs::symlink_metadata(&workspace)?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            ".omo is not a real directory",
+        ));
     }
-    if root.exists() {
-        let meta = fs::symlink_metadata(&root)?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                ".omo/evidence is not a real directory",
-            ));
-        }
+    if let Err(error) = fs::create_dir(&root)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error);
     }
-    fs::create_dir(&root)?;
+    if !fs::symlink_metadata(&root)?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            ".omo/evidence is not a real directory",
+        ));
+    }
     // create_new is the `wx` flag: an existing custom .gitignore is preserved byte-for-byte.
-    let mut file = OpenOptions::new()
+    match OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(root.join(".gitignore"))?;
-    file.write_all(b"*\n")?;
-    Ok(())
+        .open(root.join(".gitignore"))
+    {
+        Ok(mut file) => file.write_all(b"*\n"),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
@@ -62,6 +65,9 @@ mod tests {
     #[test]
     fn creates_self_ignoring_gitignore() {
         let root = repo();
+        // The caller (plan commit) has always published `.omo/ulw-loop` by now;
+        // upstream lstats `.omo` and only warns when it is missing.
+        std::fs::create_dir_all(root.path().join(".omo")).expect("mkdir .omo");
         ensure_evidence_ignored(root.path());
         let ignore = root.path().join(".omo/evidence/.gitignore");
         assert_eq!(std::fs::read_to_string(&ignore).expect("ignore"), "*\n");
