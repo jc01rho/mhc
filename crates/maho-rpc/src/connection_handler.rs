@@ -3226,6 +3226,7 @@ pub(crate) mod test_support {
     pub(crate) fn session() -> super::AgentSession {
         super::new_session_tests::session()
     }
+    pub(crate) use super::new_session_tests::{held_session_file, plant_foreign_holder};
 }
 #[cfg(test)]
 mod new_session_tests {
@@ -3612,7 +3613,10 @@ mod new_session_tests {
     /// Plant a provable foreign holder: a real live process whose lease names its own pid and the
     /// start time the production probe reads, so the holder read can verify it rather than guess.
     #[cfg(unix)]
-    async fn plant_foreign_holder(session_path: &str, session_id: &str) -> std::process::Child {
+    pub(crate) async fn plant_foreign_holder(
+        session_path: &str,
+        session_id: &str,
+    ) -> std::process::Child {
         use maho_core::schedule::runner_lease::ProcessProbes;
         let child = std::process::Command::new("sleep")
             .arg("300")
@@ -3654,7 +3658,7 @@ mod new_session_tests {
     }
 
     #[cfg(unix)]
-    fn held_session_file(dir: &std::path::Path) -> std::path::PathBuf {
+    pub(crate) fn held_session_file(dir: &std::path::Path) -> std::path::PathBuf {
         let path = dir.join("held.jsonl");
         std::fs::write(
             &path,

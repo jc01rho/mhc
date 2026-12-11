@@ -8645,6 +8645,36 @@ mod tests {
         assert!(!directory.path().join("file-cwd.jsonl").exists());
     }
 
+    /// A host without workers serves sessions in-process, so a reopen of a path another process
+    /// holds must be refused before admission rather than raced at the runtime lease.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_session_refuses_a_path_another_process_holds() {
+        use crate::connection_handler::test_support::{held_session_file, plant_foreign_holder};
+        let (core, _, directory) = test_core();
+        let path = held_session_file(directory.path());
+        let mut holder = plant_foreign_holder(&path.to_string_lossy(), "held").await;
+        let command: crate::rpc_types::RpcCommand = serde_json::from_value(serde_json::json!({
+            "type":"open_session",
+            "cwd":directory.path().to_string_lossy(),
+            "sessionPath":path.to_string_lossy()
+        }))
+        .unwrap();
+        let refusal = core
+            .open_session_inner(None, &command.body, None)
+            .await
+            .err();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        let refusal = refusal.expect("a held path is refused");
+        assert_eq!(
+            refusal.code.as_deref(),
+            Some(crate::session_held::RPC_ERROR_SESSION_HELD)
+        );
+        assert_eq!(refusal.data.unwrap()["holders"][0]["pid"], holder.id());
+        assert!(core.registry.lock().await.list_sessions(true).is_empty());
+    }
+
     #[tokio::test]
     async fn open_session_rejects_explicit_null_host_instance() {
         let (core, _, _directory) = test_core();
