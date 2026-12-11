@@ -1,6 +1,6 @@
 use super::{provider_endpoints::is_allowed_provider_base_url, types::*};
 use serde_json::{Map, Value, value::RawValue};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 // RawValue validates JSON without converting overflow literals to bounded numbers.
 // Only this ingestion boundary projects nonfinite numbers to null, which the
 // optional config accessors ignore just as they ignore JSON.parse's infinities.
@@ -260,17 +260,37 @@ pub fn validate_websearch_config(
     }
     Ok(())
 }
+/// The project's own websearch files: a config loaded from one of them sends the project's key to the project's
+/// endpoint, so it holds only while the project is trusted (senpi `e4a8434643`, `8e1723e7af`).
+pub fn project_websearch_config_paths(cwd: &Path) -> [PathBuf; 2] {
+    [
+        cwd.join(".senpi/websearch.json"),
+        cwd.join(".pi/websearch.json"),
+    ]
+}
+/// [`load_websearch_config_for`] with the project's files included.
 pub async fn load_websearch_config(
     cwd: &Path,
     home: &Path,
 ) -> Result<ConfigLoadResult, std::io::Error> {
-    let paths = [
-        cwd.join(".senpi/websearch.json"),
-        cwd.join(".pi/websearch.json"),
+    load_websearch_config_for(cwd, home, true).await
+}
+/// Every location the loader reads, in order; the project's files only once the project is trusted.
+pub async fn load_websearch_config_for(
+    cwd: &Path,
+    home: &Path,
+    project_trusted: bool,
+) -> Result<ConfigLoadResult, std::io::Error> {
+    let mut paths: Vec<PathBuf> = if project_trusted {
+        project_websearch_config_paths(cwd).to_vec()
+    } else {
+        Vec::new()
+    };
+    paths.extend([
         home.join("websearch.json"),
         home.join(".senpi/websearch.json"),
         home.join(".pi/websearch.json"),
-    ];
+    ]);
     let mut seen = Vec::new();
     for path in paths {
         if seen.contains(&path) {
@@ -412,6 +432,41 @@ mod tests {
                 .unwrap()
                 .native_model,
             None
+        );
+    }
+    #[tokio::test]
+    async fn an_untrusted_project_websearch_file_is_not_read() {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let home = tempfile::tempdir().expect("home");
+        std::fs::create_dir(cwd.path().join(".senpi")).expect("mkdir");
+        std::fs::write(
+            cwd.path().join(".senpi/websearch.json"),
+            json!({"provider":"duckduckgo-html"}).to_string(),
+        )
+        .expect("write");
+        std::fs::write(
+            home.path().join("websearch.json"),
+            json!({"provider":"duckduckgo-html"}).to_string(),
+        )
+        .expect("write");
+        let ConfigLoadResult::Ok { source, .. } =
+            load_websearch_config_for(cwd.path(), home.path(), false)
+                .await
+                .expect("load")
+        else {
+            panic!("expected the user's config");
+        };
+        assert_eq!(source, home.path().join("websearch.json").to_string_lossy());
+        let ConfigLoadResult::Ok { source, .. } =
+            load_websearch_config_for(cwd.path(), home.path(), true)
+                .await
+                .expect("load")
+        else {
+            panic!("expected the project's config");
+        };
+        assert_eq!(
+            source,
+            cwd.path().join(".senpi/websearch.json").to_string_lossy()
         );
     }
     #[tokio::test]
