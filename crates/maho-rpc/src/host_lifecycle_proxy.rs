@@ -30,6 +30,9 @@ pub struct PublicProxyOptions {
     pub require_token: bool,
     /// Shared authority for stopping, protocol replies and new-session admission.
     pub admission: Arc<HostAdmission>,
+    /// Keep one already-authenticated engine hop ready for the next public client (senpi#7055, opted in by the
+    /// supervisor).
+    pub spare_hop: bool,
 }
 
 /// Opens the internal side of one public client: `None` while stopping, the sealed stream when a key is set.
@@ -51,18 +54,44 @@ async fn open_internal(options: &PublicProxyOptions) -> std::io::Result<Option<B
     }))
 }
 
+/// Opens one engine hop through the same internal handshake a client hop uses (the spare's opener).
+#[cfg(unix)]
+async fn open_sealed_hop(options: &PublicProxyOptions) -> std::io::Result<BoxedHop> {
+    let internal = tokio::net::UnixStream::connect(&options.internal_socket).await?;
+    let key = options
+        .internal_key
+        .expect("a spare exists only with an internal key");
+    Ok(Box::new(
+        connect_internal_connection(internal, &key, None)
+            .await
+            .map_err(|error| std::io::Error::other(error.0))?,
+    ) as BoxedHop)
+}
+
 /// One accepted public client (senpi `createPublicProxy`'s connection handler).
 #[cfg(unix)]
-pub async fn proxy_public_client(
+pub async fn proxy_public_client_with_spare(
     client: tokio::net::UnixStream,
     options: PublicProxyOptions,
+    spare: Option<Arc<crate::host_spare_hop::SpareHop>>,
 ) -> std::io::Result<()> {
-    let hop = open_internal(&options).await?;
+    // A ready spare is already authenticated: the challenge costs one engine turn, not three (senpi#7055).
+    let spare_hop = match spare {
+        Some(spare) if !options.admission.stopping() => spare.take().await,
+        _ => None,
+    };
+    let hop = match spare_hop {
+        Some(hop) => Ok(Some(hop)),
+        None => open_internal(&options).await,
+    }?;
     let client: BoxedHop = match &options.public_endpoint {
-        Some(endpoint) => Box::new(crate::rpc_public_auth::public_rpc_stream(
+        // The supervisor gives every public filter the challenge budget (senpi#7055): a challenge the engine
+        // has not answered within 1.5 s is refused typed, never left to the client's silent timeout.
+        Some(endpoint) => Box::new(crate::rpc_public_auth::public_rpc_stream_with_budget(
             client,
             endpoint.clone(),
             options.require_token,
+            Some(crate::socket_transport::CHALLENGE_BUDGET_MS),
         )),
         None => Box::new(client),
     };
@@ -78,6 +107,14 @@ pub async fn run_public_proxy(
     mut draining: tokio::sync::watch::Receiver<bool>,
     connections: tokio::sync::watch::Sender<usize>,
 ) -> std::io::Result<()> {
+    // The supervisor keeps one spare authenticated engine hop for the next public client (senpi#7055).
+    let spare = (options.spare_hop && options.internal_key.is_some()).then(|| {
+        let opener_options = options.clone();
+        crate::host_spare_hop::SpareHop::new(move || {
+            let opener_options = opener_options.clone();
+            Box::pin(async move { open_sealed_hop(&opener_options).await })
+        })
+    });
     let mut clients = tokio::task::JoinSet::new();
     let address = listener
         .local_addr()
@@ -98,10 +135,17 @@ pub async fn run_public_proxy(
                     crate::host_listener_log::log_listener_loss(&address, Some(error), *draining.borrow());
                 })?;
                 if *draining.borrow() { break; }
-                clients.spawn(proxy_public_client(client, options.clone()));
+                clients.spawn(proxy_public_client_with_spare(
+                    client,
+                    options.clone(),
+                    spare.clone(),
+                ));
                 connections.send_replace(clients.len());
             }
         }
+    }
+    if let Some(spare) = &spare {
+        spare.dispose();
     }
     drop(listener);
     while clients.join_next().await.is_some() {

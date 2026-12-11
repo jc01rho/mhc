@@ -902,6 +902,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             public_endpoint: public_endpoint.clone(),
             require_token: crate::rpc_public_auth::PublicRpcConnection::require_token_from_env(),
             admission: admission.clone(),
+            // senpi#7055: the supervisor keeps one spare authenticated engine hop (`spareHop: true`).
+            spare_hop: true,
         },
         draining_rx.clone(),
         connections_tx,

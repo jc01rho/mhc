@@ -97,12 +97,15 @@ pub struct ProbeOutcome {
 pub struct IdentityRefusal {
     pub code: &'static str,
     pub detail: String,
+    /// Set on `host_overloaded` (senpi#7055): when a new connection may succeed.
+    pub retry_after_ms: Option<u64>,
 }
 impl From<crate::socket_auth::RpcIdentityError> for IdentityRefusal {
     fn from(error: crate::socket_auth::RpcIdentityError) -> Self {
         Self {
             code: error.code,
             detail: error.to_string(),
+            retry_after_ms: error.retry_after_ms,
         }
     }
 }
@@ -495,6 +498,22 @@ pub async fn authenticated_host_socket(
         Ok(info) => info,
         Err(error) => return Err(error.into()),
     };
+    // senpi#7055: a supervisor that could not get its engine to answer the challenge refuses it typed, with
+    // `errorData.retry_after_ms`, instead of letting this client's handshake deadline expire in silence.
+    if info["success"] == false
+        && (info["errorCode"] == socket_auth::RPC_HOST_OVERLOADED
+            || info["error"] == socket_auth::RPC_HOST_OVERLOADED)
+    {
+        return Err(Box::new(socket_auth::host_overloaded_error(
+            endpoint,
+            socket_auth::retry_after_ms(&info["errorData"]),
+        )));
+    }
+    if info["success"] == false
+        && (info["errorCode"] == "auth_required" || info["error"] == "auth_required")
+    {
+        return Err(Box::new(socket_auth::auth_required_error(endpoint)));
+    }
     if let Some(auth) = info.get("data").and_then(|data| data.get("auth")) {
         let launch = auth["launch_id"]
             .as_str()
@@ -506,6 +525,7 @@ pub async fn authenticated_host_socket(
                 code: "host_identity_unproven",
                 location: endpoint.into(),
                 detail: "invalid launch".into(),
+                retry_after_ms: None,
             })?;
         for field in ["server_nonce", "server_proof"] {
             if !auth[field].as_str().is_some_and(|value| {
@@ -518,6 +538,7 @@ pub async fn authenticated_host_socket(
                     code: "host_identity_unproven",
                     location: endpoint.into(),
                     detail: format!("invalid {field}"),
+                    retry_after_ms: None,
                 }));
             }
         }
@@ -545,6 +566,7 @@ pub async fn authenticated_host_socket(
                     code: "auth_failed",
                     location: endpoint.into(),
                     detail: "client proof refused".into(),
+                    retry_after_ms: None,
                 }));
             }
         } else {

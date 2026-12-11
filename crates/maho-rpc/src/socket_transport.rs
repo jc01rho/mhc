@@ -6,6 +6,11 @@ pub const SOCKET_SECRET_SUFFIX: &str = ".secret";
 pub const SOCKET_SECRET_FILE_ENV: &str = "SENPI_RPC_SOCKET_SECRET_FILE";
 pub const SOCKET_HANDSHAKE_TIMEOUT_MS: u64 = 2000;
 
+/// The supervisor's bound on its engine answering a client's challenge (senpi#7055). The supervisor's loop stays
+/// idle while the engine's is busy, so this fires on time and the client hears a typed `host_overloaded` before
+/// its own handshake deadline, never a silent timeout.
+pub const CHALLENGE_BUDGET_MS: u64 = SOCKET_HANDSHAKE_TIMEOUT_MS - 500;
+
 /// A pre-auth deadline that judges the client's lateness, not this process's (senpi `preAuthDeadline`, omo#15004).
 /// After a stall (a starved runtime on a loaded host) due timers can run before the sockets are read, so a frame the
 /// client sent in time may still be unread when an ordinary timer fires. A fire later than half a window past its due
