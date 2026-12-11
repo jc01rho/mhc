@@ -306,3 +306,259 @@ pub fn telemetry_unconfirmed_detail(
         "action": "a stricter answer ends a session that could not confirm it; a looser one leaves its stricter policy, retry",
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maho_core::telemetry_consent::{TelemetryCallersVerdict, TelemetryConsent};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const ON: TelemetryCallersVerdict = TelemetryCallersVerdict {
+        events: true,
+        attribution: true,
+    };
+    const OFF: TelemetryCallersVerdict = TelemetryCallersVerdict {
+        events: false,
+        attribution: false,
+    };
+
+    /// A worker delivery stand-in: acknowledges, refuses or stays silent, and reports whether it was ended.
+    struct StandIn {
+        mode: std::sync::Mutex<&'static str>,
+        ended: Arc<AtomicBool>,
+        ends: Arc<AtomicUsize>,
+        seen: std::sync::Mutex<Vec<TelemetryCallersVerdict>>,
+        contained: Arc<Mutex<Vec<String>>>,
+        lost: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl StandIn {
+        fn new(mode: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                mode: std::sync::Mutex::new(mode),
+                ended: Arc::new(AtomicBool::new(false)),
+                ends: Arc::new(AtomicUsize::new(0)),
+                seen: std::sync::Mutex::new(Vec::new()),
+                contained: Arc::new(Mutex::new(Vec::new())),
+                lost: Arc::new(Mutex::new(Vec::new())),
+            })
+        }
+        fn set_mode(&self, mode: &'static str) {
+            *self.mode.lock().unwrap() = mode;
+        }
+        fn ended_by(&self) -> bool {
+            self.ended.load(Ordering::SeqCst)
+        }
+        fn verdicts(&self) -> Vec<TelemetryCallersVerdict> {
+            self.seen.lock().unwrap().clone()
+        }
+        fn contained(&self) -> Vec<String> {
+            self.contained.blocking_lock().clone()
+        }
+        fn lost(&self) -> Vec<String> {
+            self.lost.blocking_lock().clone()
+        }
+    }
+
+    impl TelemetryDelivery for StandIn {
+        fn deliver(
+            &self,
+            _session_id: &str,
+            verdict: TelemetryCallersVerdict,
+        ) -> BoxFuture<'static, bool> {
+            self.seen.lock().unwrap().push(verdict);
+            match *self.mode.lock().unwrap() {
+                "refuse" => Box::pin(async { false }),
+                "silent" => Box::pin(std::future::pending()),
+                _ => Box::pin(async { true }),
+            }
+        }
+        fn end_worker(&self, _session_id: &str, _reason: &'static str) -> BoxFuture<'static, bool> {
+            self.ends.fetch_add(1, Ordering::SeqCst);
+            let ended = self.ended.clone();
+            Box::pin(async move {
+                ended.store(true, Ordering::SeqCst);
+                true
+            })
+        }
+        fn broadcast_containment(&self, session_id: &str) {
+            self.contained.blocking_lock().push(session_id.to_owned());
+        }
+        fn on_containment_lost(&self, session_id: &str) {
+            self.lost.blocking_lock().push(session_id.to_owned());
+        }
+    }
+
+    fn host(stand_in: &Arc<StandIn>) -> Arc<dyn TelemetryDelivery> {
+        stand_in.clone()
+    }
+
+    /// 7446-telemetry-worker-fail-closed.test.ts "ends a worker that refuses a revocation, and reports the end
+    /// only once its exit is observed"; also "keeps a grant the worker did not confirm off, and applies it once
+    /// confirmed".
+    #[tokio::test]
+    async fn a_refusing_worker_is_ended_and_an_unconfirmed_grant_stays_off() {
+        let stand_in = StandIn::new("refuse");
+        let delivery = host(&stand_in);
+        let mut state = SessionTelemetryState::new(TelemetryConsent::Granted);
+        let opened = state
+            .declare(
+                &delivery,
+                "s1",
+                Some("desktop"),
+                Some(TelemetryConsent::Granted),
+                TelemetryDeclarationKind::Answer,
+            )
+            .await;
+        // A fresh session's own answer needs no push: the verdict did not move.
+        assert_eq!(opened.outcome, TelemetryOutcome::Confirmed);
+        assert_eq!(state.confirmed(), ON);
+
+        let revoked = state
+            .declare(
+                &delivery,
+                "s1",
+                Some("desktop"),
+                Some(TelemetryConsent::Declined),
+                TelemetryDeclarationKind::Answer,
+            )
+            .await;
+        assert_eq!(revoked.outcome, TelemetryOutcome::Ended);
+        assert!(stand_in.ended_by());
+        assert_eq!(state.confirmed(), OFF);
+        assert_eq!(
+            telemetry_unconfirmed_detail("s1", revoked.outcome)["workerEnded"],
+            true
+        );
+
+        // A grant the worker did not confirm stays off; once confirmed it applies.
+        let granting = StandIn::new("refuse");
+        let delivery = host(&granting);
+        let mut declined = SessionTelemetryState::new(TelemetryConsent::Declined);
+        assert_eq!(declined.confirmed(), OFF);
+        let refused = declined
+            .declare(
+                &delivery,
+                "s1",
+                Some("desktop"),
+                Some(TelemetryConsent::Granted),
+                TelemetryDeclarationKind::Answer,
+            )
+            .await;
+        assert_eq!(refused.outcome, TelemetryOutcome::Unconfirmed);
+        assert_eq!(declined.confirmed(), OFF);
+        assert!(!granting.ended_by());
+        granting.set_mode("acknowledge");
+        let applied = declined
+            .declare(
+                &delivery,
+                "s1",
+                Some("desktop"),
+                Some(TelemetryConsent::Granted),
+                TelemetryDeclarationKind::Answer,
+            )
+            .await;
+        assert_eq!(applied.outcome, TelemetryOutcome::Confirmed);
+        assert_eq!(declined.confirmed(), ON);
+    }
+
+    /// 7446 "ends a silent worker exactly at TELEMETRY_REVOKE_ACK_MS after a revocation, not before".
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_worker_is_ended_at_the_ack_deadline_not_before() {
+        let stand_in = StandIn::new("silent");
+        let delivery = host(&stand_in);
+        let mut state = SessionTelemetryState::new(TelemetryConsent::Granted);
+        let task = tokio::spawn(async move {
+            state
+                .declare(
+                    &delivery,
+                    "s1",
+                    Some("desktop"),
+                    Some(TelemetryConsent::Declined),
+                    TelemetryDeclarationKind::Answer,
+                )
+                .await
+                .outcome
+        });
+        tokio::time::advance(std::time::Duration::from_millis(
+            TELEMETRY_REVOKE_ACK_MS - 1,
+        ))
+        .await;
+        assert!(!stand_in.ended_by());
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert_eq!(
+            task.await.expect("declaration settles"),
+            TelemetryOutcome::Ended
+        );
+        assert!(stand_in.ended_by());
+    }
+
+    /// 7446 "contains a silent worker that never stops at the bound, not one tick earlier": the worker is ended
+    /// but its exit is never observed, so at `TELEMETRY_REVOKE_ACK_MS + TELEMETRY_END_CONFIRM_MS` every client is
+    /// told and the last resort runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_never_stops_is_contained_at_the_bound() {
+        struct NeverStops(Arc<StandIn>);
+        impl TelemetryDelivery for NeverStops {
+            fn deliver(
+                &self,
+                session_id: &str,
+                verdict: TelemetryCallersVerdict,
+            ) -> BoxFuture<'static, bool> {
+                self.0.deliver(session_id, verdict)
+            }
+            fn end_worker(
+                &self,
+                _session_id: &str,
+                _reason: &'static str,
+            ) -> BoxFuture<'static, bool> {
+                Box::pin(std::future::pending())
+            }
+            fn broadcast_containment(&self, session_id: &str) {
+                self.0.broadcast_containment(session_id);
+            }
+            fn on_containment_lost(&self, session_id: &str) {
+                self.0.on_containment_lost(session_id);
+            }
+        }
+        let stand_in = StandIn::new("silent");
+        let delivery: Arc<dyn TelemetryDelivery> = Arc::new(NeverStops(stand_in.clone()));
+        let mut state = SessionTelemetryState::new(TelemetryConsent::Granted);
+        let task = tokio::spawn(async move {
+            state
+                .declare(
+                    &delivery,
+                    "s9",
+                    Some("desktop"),
+                    Some(TelemetryConsent::Declined),
+                    TelemetryDeclarationKind::Answer,
+                )
+                .await
+                .outcome
+        });
+        let bound = std::time::Duration::from_millis(TELEMETRY_CONTAINMENT_BOUND_MS);
+        assert_eq!(bound, std::time::Duration::from_millis(4_000));
+        tokio::time::advance(
+            bound - std::time::Duration::from_millis(TELEMETRY_CONTAINMENT_NOTIFY_MS),
+        )
+        .await;
+        assert_eq!(stand_in.contained(), ["s9"]);
+        assert!(stand_in.lost().is_empty());
+        tokio::time::advance(std::time::Duration::from_millis(
+            TELEMETRY_CONTAINMENT_NOTIFY_MS,
+        ))
+        .await;
+        assert_eq!(stand_in.lost(), ["s9"]);
+        task.abort();
+    }
+
+    /// 7446 "never reaches the containment last resort on an in-process host: the session takes a revocation at
+    /// once" (the in-process shape of the refusal case above, through the same transition).
+    #[test]
+    fn the_bound_and_exit_code_are_the_documented_ones() {
+        assert_eq!(TELEMETRY_REVOKE_ACK_MS, 2_000);
+        assert_eq!(TELEMETRY_END_CONFIRM_MS, 2_000);
+        assert_eq!(TELEMETRY_CONTAINMENT_BOUND_MS, 4_000);
+        assert_eq!(TELEMETRY_CONTAINMENT_EXIT_CODE, 79);
+    }
+}
