@@ -123,6 +123,64 @@ async fn given_a_schema_without_tools_when_tools_are_requested_then_they_are_dro
 }
 
 #[tokio::test]
+async fn given_a_partial_schema_when_all_optional_keys_are_requested_then_only_listed_keys_are_sent()
+ {
+    let fixture = fixture("ok", json!({}));
+    let tools = task_schema(&["isolated"]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    invoke_with(
+        json!({"prompt":"p","tools":["a"],"isolated":true,"apply":true,"merge":true}),
+        &fixture,
+        Some(&tools),
+        Some(Arc::new(move |event| seen.lock().unwrap().push(event))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture.calls.lock().unwrap()[0],
+        json!({"prompt":"p","run_in_background":false,"isolated":true})
+    );
+    let warnings = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["warning"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        warnings,
+        ["the task tool does not accept tools, apply, merge; not sent"]
+    );
+}
+
+#[tokio::test]
+async fn given_no_schema_on_the_first_call_when_a_schema_arrives_then_it_is_probed_again() {
+    let fixture = fixture("ok", json!({}));
+    let bridge = AgentBridge::default();
+    let args = json!({"prompt":"p","tools":["a"]});
+    let tools = task_schema(&["tools"]);
+    for schema in [None, Some(tools.as_slice())] {
+        bridge
+            .run(
+                &args,
+                AgentBridgeOptions {
+                    call_id: "call",
+                    task_tool_name: "task",
+                    executor: &fixture,
+                    tools: schema,
+                    execute_options: ExecuteToolOptions::default(),
+                    emit_status: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let calls = fixture.calls.lock().unwrap();
+    assert!(calls[0].get("tools").is_none());
+    assert_eq!(calls[1]["tools"], json!(["a"]));
+}
+
+#[tokio::test]
 async fn schema_mapping_and_json_parsing() {
     let fixture = fixture("{\"answer\":42}", json!({}));
     let value = invoke(json!({"prompt":"solve","agent":"reviewer","model":"slow","label":"lane","schema":{"type":"object"}}), &fixture).await.unwrap();

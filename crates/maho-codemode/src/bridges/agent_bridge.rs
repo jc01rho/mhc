@@ -97,25 +97,29 @@ impl AgentBridge {
                 .task_capabilities
                 .lock()
                 .expect("agent capability cache poisoned");
-            capabilities
-                .entry(options.task_tool_name.into())
-                .or_insert_with(|| {
-                    let schema = options
-                        .tools
-                        .and_then(|tools| {
-                            tools
-                                .iter()
-                                .find(|tool| tool.name == options.task_tool_name)
-                        })
-                        .and_then(|tool| tool.parameters.as_ref());
-                    OPTIONAL_TASK_KEYS
-                        .into_iter()
-                        .filter(|key| {
-                            schema.is_some_and(|schema| schema["properties"].get(*key).is_some())
-                        })
-                        .collect()
-                })
-                .clone()
+            if let Some(known) = capabilities.get(options.task_tool_name) {
+                known.clone()
+            } else {
+                let schema = options
+                    .tools
+                    .and_then(|tools| {
+                        tools
+                            .iter()
+                            .find(|tool| tool.name == options.task_tool_name)
+                    })
+                    .and_then(|tool| tool.parameters.as_ref());
+                let probed: HashSet<&'static str> = OPTIONAL_TASK_KEYS
+                    .into_iter()
+                    .filter(|key| {
+                        schema.is_some_and(|schema| schema["properties"].get(*key).is_some())
+                    })
+                    .collect();
+                // An unseen schema is not a verdict: probe again on the next call.
+                if schema.is_some() {
+                    capabilities.insert(options.task_tool_name.into(), probed.clone());
+                }
+                probed
+            }
         };
         let dropped = OPTIONAL_TASK_KEYS
             .into_iter()
