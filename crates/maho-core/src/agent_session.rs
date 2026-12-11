@@ -6075,8 +6075,8 @@ impl AgentSession {
             self.session_id(),
             self.reserve_queued_input_order()
         );
-        let handled = match self
-            .run_input_handlers(
+        let handled = matches!(
+            self.run_input_handlers(
                 content,
                 None,
                 Some(maho_ext_api::InputSource::SessionControl),
@@ -6086,11 +6086,9 @@ impl AgentSession {
                     maho_ext_api::StreamingBehavior::FollowUp
                 }),
             )
-            .await
-        {
-            Ok(None) => true,
-            _ => false,
-        };
+            .await,
+            Ok(None)
+        );
         if handled {
             self.external_admission.observe_handled(&delivery_id);
             if let Some(ticket) = message_ticket(&message) {

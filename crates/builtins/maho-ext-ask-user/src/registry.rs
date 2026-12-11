@@ -8,6 +8,9 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// Settles a blocking question with a submitted message; `false` when it cannot.
+pub type AnswerWithMessage = dyn Fn(&str, Option<Vec<ImageContent>>) -> bool + Send + Sync;
+
 pub struct PendingQuestionEntry {
     pub request: QuestionRequest,
     pub completion: watch::Receiver<Option<QuestionResponse>>,
@@ -21,7 +24,7 @@ pub struct PendingQuestionEntry {
     pub publication: Arc<Mutex<watch::Sender<bool>>>,
     pub deadline_at_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// Settles a blocking question with a message the user submitted; false when it cannot.
-    pub answer_with_message: Arc<dyn Fn(&str, Option<Vec<ImageContent>>) -> bool + Send + Sync>,
+    pub answer_with_message: Arc<AnswerWithMessage>,
 }
 #[derive(Clone)]
 pub struct QuestionOwner {
