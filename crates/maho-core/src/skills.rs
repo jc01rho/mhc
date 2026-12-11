@@ -380,18 +380,6 @@ fn load_skills_from_dir_internal(
     }
 }
 
-fn warning(message: impl Into<String>, path: &str) -> ResourceDiagnostic {
-    ResourceDiagnostic {
-        category: None,
-        diagnostic_type: ResourceDiagnosticType::Warning,
-        kind: None,
-        hint: None,
-        message: message.into(),
-        path: Some(path.to_string()),
-        collision: None,
-    }
-}
-
 fn classified(
     kind: ResourceDiagnosticKind,
     message: impl Into<String>,

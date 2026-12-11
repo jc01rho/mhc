@@ -272,9 +272,7 @@ mod tests {
     #[test]
     fn a_failed_stop_is_retained_and_retried_without_double_stopping() {
         let jobs = RunBackgroundJobs::default();
-        let gate = Arc::new(Mutex::new(
-            Vec::<tokio::sync::oneshot::Sender<Result<(), ExtensionFailure>>>,
-        ));
+        let gate = Arc::new(Mutex::new(Vec::new()));
         let attempts = Arc::new(Mutex::new(0u32));
         let make = |id: &str, fail_first: bool| {
             let gate = Arc::clone(&gate);

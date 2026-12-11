@@ -758,29 +758,36 @@ pub fn build_loaded_resources(
                     .push(build_notice_box(&spec, tool_output_expanded, theme));
                 view.children.push(Rc::new(RefCell::new(Spacer::new(1))));
             };
-        let (skill_conflicts, invalid_skills): (Vec<ResourceDiagnostic>, Vec<ResourceDiagnostic>) =
-            resources
-                .skill_diagnostics
-                .iter()
-                .partition(|diagnostic| is_collision_diagnostic(diagnostic));
-        let add_skill_notice = |view: &mut LoadedResourcesView,
-                                title: &str,
-                                why: &str,
-                                diagnostics: &[ResourceDiagnostic]| {
-            if diagnostics.is_empty() {
-                return;
-            }
-            let spec = NoticeSpec {
-                title: title.to_owned(),
-                tone: Some(ThemeColor::Warning),
-                why: why.to_owned(),
-                extra: format_diagnostics(diagnostics, &source_infos),
-                expanded_line: None,
+        let (skill_conflicts, invalid_skills): (
+            Vec<&ResourceDiagnostic>,
+            Vec<&ResourceDiagnostic>,
+        ) = resources
+            .skill_diagnostics
+            .iter()
+            .partition(|diagnostic| is_collision_diagnostic(diagnostic));
+        let add_skill_notice =
+            |view: &mut LoadedResourcesView,
+             title: &str,
+             why: &str,
+             diagnostics: &[&ResourceDiagnostic]| {
+                if diagnostics.is_empty() {
+                    return;
+                }
+                let owned: Vec<ResourceDiagnostic> = diagnostics
+                    .iter()
+                    .map(|diagnostic| (*diagnostic).clone())
+                    .collect();
+                let spec = NoticeSpec {
+                    title: title.to_owned(),
+                    tone: Some(ThemeColor::Warning),
+                    why: why.to_owned(),
+                    extra: format_diagnostics(&owned, &source_infos),
+                    expanded_line: None,
+                };
+                view.children
+                    .push(build_notice_box(&spec, tool_output_expanded, theme));
+                view.children.push(Rc::new(RefCell::new(Spacer::new(1))));
             };
-            view.children
-                .push(build_notice_box(&spec, tool_output_expanded, theme));
-            view.children.push(Rc::new(RefCell::new(Spacer::new(1))));
-        };
         add_skill_notice(
             &mut view,
             "Skill conflicts",
