@@ -483,16 +483,18 @@ async fn native_faux_nudge_persists_accepted_input_provenance() {
         .unwrap();
     session.agent_session().wait_for_idle().await;
     let entries = session.entries();
-    let sessions = sessions.lock().unwrap();
-    assert_eq!(sessions.len(), 1);
+    let session_id = {
+        let sessions = sessions.lock().unwrap();
+        assert_eq!(sessions.len(), 1);
+        sessions[0].clone()
+    };
     assert_eq!(
-        wiring.lock().unwrap().provenance(&sessions[0]).unwrap()["userTurns"],
+        wiring.lock().unwrap().provenance(&session_id).unwrap()["userTurns"],
         1
     );
     assert!(entries.iter().any(|entry| entry["customType"]
         == maho_omo_memory::nudge_wiring::ACCEPTED_TURNS_ENTRY_TYPE
         && entry["data"]["priorUserTurns"] == 1));
-    drop(sessions);
     session.close().await;
 }
 
