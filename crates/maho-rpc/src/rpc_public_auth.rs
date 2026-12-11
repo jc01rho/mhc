@@ -385,9 +385,10 @@ where
             Ok(lines) => lines,
             Err(_) => return,
         };
-        let deadline = tokio::time::sleep(std::time::Duration::from_millis(
-            crate::socket_transport::SOCKET_HANDSHAKE_TIMEOUT_MS,
-        ));
+        // Judges the client's lateness, not a starved host's stall (senpi#7717).
+        let deadline = crate::socket_transport::pre_auth_deadline(
+            std::time::Duration::from_millis(crate::socket_transport::SOCKET_HANDSHAKE_TIMEOUT_MS),
+        );
         tokio::pin!(deadline);
         let mut deadline_done = false;
         let mut input_open = true;
