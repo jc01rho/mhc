@@ -59,11 +59,15 @@ pub trait ShutdownEvaluator: Send {
 pub struct ShutdownDrain<S> {
     pub steps: S,
     pub(crate) evaluators: Vec<Box<dyn ShutdownEvaluator>>,
+    /// Completed step names for the session this drain most recently ran, kept so a budget
+    /// warning after the drain can list every completed step (#11696).
+    pub detached_steps: std::collections::BTreeMap<String, Vec<String>>,
 }
 pub fn create_shutdown_drain<S: ShutdownDrainSteps>(steps: S) -> ShutdownDrain<S> {
     ShutdownDrain {
         steps,
         evaluators: vec![],
+        detached_steps: std::collections::BTreeMap::new(),
     }
 }
 pub fn shutdown_deadline_at(now: impl FnOnce() -> f64) -> f64 {
@@ -72,6 +76,10 @@ pub fn shutdown_deadline_at(now: impl FnOnce() -> f64) -> f64 {
 impl<S: ShutdownDrainSteps> ShutdownDrain<S> {
     pub fn register_evaluator(&mut self, evaluator: Box<dyn ShutdownEvaluator>) {
         self.evaluators.push(evaluator);
+    }
+    /// Removes the session's detached-step record once the last post-drain settle has been raced (#11696).
+    pub fn release_detached(&mut self, session_id: &str) {
+        self.detached_steps.remove(session_id);
     }
     pub async fn run<N: Fn() -> f64 + ?Sized, W: FnMut(&str, Option<&str>) + ?Sized>(
         &mut self,
@@ -103,7 +111,13 @@ impl<S: ShutdownDrainSteps> ShutdownDrain<S> {
                 "skills-usage-flush" => self.steps.flush_skills_usage(session, signal.clone()),
                 _ => self.steps.launch_facts(session, signal.clone()),
             };
-            if !run_step(work, name, deadline, now, &signal, warn).await {
+            let completed = run_step(work, name, deadline, now, &signal, warn).await;
+            if completed {
+                self.detached_steps
+                    .entry(session.to_string())
+                    .or_default()
+                    .push(name.to_string());
+            } else {
                 return;
             }
         }
@@ -120,7 +134,13 @@ impl<S: ShutdownDrainSteps> ShutdownDrain<S> {
                 deadline_at: deadline,
                 signal: signal.clone(),
             });
-            if !run_step(work, name, deadline, now, &signal, warn).await {
+            let completed = run_step(work, name, deadline, now, &signal, warn).await;
+            if completed {
+                self.detached_steps
+                    .entry(session.to_string())
+                    .or_default()
+                    .push(name.to_string());
+            } else {
                 return;
             }
         }
@@ -363,6 +383,33 @@ mod tests {
             .await;
         assert!(drain.steps.order.is_empty());
         assert_eq!(warnings, 1);
+    }
+    #[tokio::test]
+    async fn completed_steps_are_recorded_and_released() {
+        let mut drain = create_shutdown_drain(Steps::default());
+        drain
+            .run(
+                ShutdownReason::Quit,
+                "session",
+                1500.0,
+                &|| 0.0,
+                &mut |_, _| panic!("warn"),
+            )
+            .await;
+        assert_eq!(
+            drain.detached_steps.get("session").map(Vec::as_slice),
+            Some(
+                [
+                    "journal-flush",
+                    "facts-enqueue",
+                    "skills-usage-flush",
+                    "facts-launch"
+                ]
+                .as_slice()
+            )
+        );
+        drain.release_detached("session");
+        assert!(!drain.detached_steps.contains_key("session"));
     }
     #[tokio::test]
     async fn failed_step_continues() {
