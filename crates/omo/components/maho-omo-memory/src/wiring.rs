@@ -993,36 +993,50 @@ impl MemoryWiring {
         };
         // A holder that died after this session reconciled would keep the reflection lock for good, so each
         // later settled turn settles a provably dead one before anything else queues behind it.
-        self.recover_stale_holder_after_turn_observed(session, &identity, signal)?;
-        if !entries.is_empty() && !identity.memory_write_denied {
-            self.runtime
-                .journal_wiring_for(&identity)
-                .reconcile_session_with_signal(Some(session), entries, signal, warn)
-                .map_err(|error| error.to_string())?;
+        // The settle tail (status sync below) runs whatever this block does: a reconcile that fails
+        // or is aborted must not skip it (#15915, upstream `finally` checkAfterSettle parity).
+        let settle_result = (|| -> Result<(), String> {
+            self.recover_stale_holder_after_turn_observed(session, &identity, signal)?;
+            if !entries.is_empty() && !identity.memory_write_denied {
+                self.runtime
+                    .journal_wiring_for(&identity)
+                    .reconcile_session_with_signal(Some(session), entries, signal, warn)
+                    .map_err(|error| error.to_string())?;
+                throw_if_aborted(signal)?;
+                if !still_bound(self) {
+                    return Ok(());
+                }
+                if let Some(facts) = self.runtime.existing_facts_wiring(&identity.identity) {
+                    if let Some(prov) = self.provenance_by_session.get(session) {
+                        facts.set_provenance(session, Some(prov.clone()));
+                    }
+                    let facts_signal =
+                        signal.map(|_| memory_core::facts::queue::FactsAbortSignal::new());
+                    if let (Some(source), Some(target)) = (signal, &facts_signal)
+                        && source.is_aborted()
+                    {
+                        target.abort();
+                    }
+                    facts.on_settled_with_signal(session, facts_signal.as_ref());
+                }
+            }
             throw_if_aborted(signal)?;
-            if !still_bound(self) {
-                return Ok(());
-            }
-            if let Some(facts) = self.runtime.existing_facts_wiring(&identity.identity) {
-                if let Some(prov) = self.provenance_by_session.get(session) {
-                    facts.set_provenance(session, Some(prov.clone()));
-                }
-                let facts_signal =
-                    signal.map(|_| memory_core::facts::queue::FactsAbortSignal::new());
-                if let (Some(source), Some(target)) = (signal, &facts_signal)
-                    && source.is_aborted()
-                {
-                    target.abort();
-                }
-                facts.on_settled_with_signal(session, facts_signal.as_ref());
-            }
-        }
-        throw_if_aborted(signal)?;
+            Ok(())
+        })();
         if !still_bound(self) {
-            return Ok(());
+            return settle_result;
         }
-        self.reflection_live
-            .on_settled_observed(session, api, now, ui, signal)
+        // The status sync runs in a finally-like position: it is reached even when the reconcile
+        // above was aborted or failed, and its own result is the settle's result when the earlier
+        // block already succeeded.
+        let live_result = self
+            .reflection_live
+            .on_settled_observed(session, api, now, ui, signal);
+        match (settle_result, live_result) {
+            (Ok(()), live) => live,
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(_)) => Err(error),
+        }
     }
     pub fn shutdown(&mut self, session: &str) {
         let identity = self
@@ -1102,6 +1116,8 @@ impl MemoryWiring {
                 drain.register_evaluator(evaluator);
             }
             drain.run(reason, session, deadline, now, warn).await;
+            // The last settle has been raced: the session's detached-step record can go (#11696).
+            drain.release_detached(session);
             std::mem::take(&mut drain.evaluators)
         };
         if !denied {
