@@ -270,12 +270,12 @@ struct RetryClock {
 
 impl LockClock for RetryClock {
     fn now_ms(&self) -> i64 {
-        *self.now.lock().unwrap()
+        *self.now.lock().expect("clock mutex poisoned")
     }
 
     fn sleep(&self, ms: u64) {
-        *self.sleeps.lock().unwrap() += 1;
-        *self.now.lock().unwrap() += ms as i64;
+        *self.sleeps.lock().expect("clock mutex poisoned") += 1;
+        *self.now.lock().expect("clock mutex poisoned") += ms as i64;
     }
 }
 

@@ -29,6 +29,9 @@ impl fmt::Display for ColdWakeUnitError {
 
 impl std::error::Error for ColdWakeUnitError {}
 
+/// Runtime lookup by name (upstream `findRuntime`).
+pub type RuntimeFinder = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// What a unit launches: the mhc binary, the agent dir and the PATH it runs with.
 #[derive(Clone, Default)]
 pub struct UnitLaunchOptions {
@@ -40,7 +43,7 @@ pub struct UnitLaunchOptions {
     /// `SENPI_RUNTIME` upstream: which runtime a compiled caller prefers for a `.js` launcher.
     pub preferred_runtime: Option<String>,
     /// When given, the runtime lookup a compiled caller uses instead of the unit PATH.
-    pub find_runtime: Option<std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    pub find_runtime: Option<RuntimeFinder>,
 }
 
 impl PartialEq for UnitLaunchOptions {
