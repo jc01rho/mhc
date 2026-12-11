@@ -4,7 +4,7 @@
 //! counts and states only, never a token, an account name or a profile field.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -149,10 +149,12 @@ pub fn anthropic_subscription_lines(
         .unwrap_or_default();
     let cli_slots: Vec<&serde_json::Map<String, Value>> = stored
         .iter()
+        .copied()
         .filter(|slot| slot.get("store").and_then(Value::as_str) == Some("claude-cli"))
         .collect();
     let listed: Vec<&serde_json::Map<String, Value>> = cli_slots
         .iter()
+        .copied()
         .filter(|slot| {
             slot.get("name")
                 .and_then(Value::as_str)
@@ -194,19 +196,18 @@ pub fn anthropic_subscription_lines(
         return Vec::new();
     }
 
-    let accounts: Vec<&serde_json::Map<String, Value>> =
-        listed.iter().copied().chain(env_slots.iter()).collect();
-    let lane = settings
-        .token_injection
-        .clone()
-        .unwrap_or_else(|| {
-            if accounts.is_empty() {
-                "ambient".to_owned()
-            } else {
-                "oauth-slots".to_owned()
-            }
-        })
-        .to_owned();
+    let accounts: Vec<&serde_json::Map<String, Value>> = listed
+        .iter()
+        .copied()
+        .chain(env_slots.iter())
+        .collect::<Vec<_>>();
+    let lane = settings.token_injection.clone().unwrap_or_else(|| {
+        if accounts.is_empty() {
+            "ambient".to_owned()
+        } else {
+            "oauth-slots".to_owned()
+        }
+    });
     let mut lines = Vec::new();
     if retired > 0 {
         lines.push(format!(
