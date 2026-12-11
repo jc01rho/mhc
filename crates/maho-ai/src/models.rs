@@ -522,6 +522,9 @@ impl ModelsAuth for ProviderModelsAuth {
                                             LoginSlotOrigin::Provider => {
                                                 AccountLoginOrigin::Provider
                                             }
+                                            LoginSlotOrigin::Replaced => {
+                                                AccountLoginOrigin::Replaced
+                                            }
                                         },
                                     ));
                                 },

@@ -220,6 +220,8 @@ fn parse_catalog(
 struct CatalogState {
     catalogs: HashMap<String, Vec<OpenAIChatGptCatalogModel>>,
     generations: HashMap<String, u64>,
+    /// The generation whose list `catalogs` holds; an older refresh finishing later must not replace it.
+    published: HashMap<String, u64>,
     active_key: Option<String>,
     active_needs_refresh: bool,
 }
@@ -327,7 +329,15 @@ impl OpenAIChatGptModelCatalog {
                 .await
                 .map_err(|error| match signal.reason() {
                     Some(reason) => OpenAIChatGptModelCatalogError::from_abort(&reason),
-                    None => OpenAIChatGptModelCatalogError::new(error.to_string()),
+                    // senpi#5107: a fetch that never answered is still a typed catalog failure, cause kept.
+                    None => OpenAIChatGptModelCatalogError::Catalog {
+                        error: ModelsError::with_cause(
+                            ModelsErrorCode::ModelSource,
+                            "SIWC model catalog request failed",
+                            &error.to_string(),
+                        ),
+                        status: None,
+                    },
                 })?;
         if !response.ok() {
             return Err(OpenAIChatGptModelCatalogError::http_status(response.status));
@@ -341,9 +351,14 @@ impl OpenAIChatGptModelCatalog {
             .map_err(|reason| OpenAIChatGptModelCatalogError::from_abort(&reason))?;
         {
             let mut state = self.state();
-            if state.generations.get(&key).copied() == Some(generation) {
-                state.catalogs.insert(key, models.clone());
+            // senpi#5107: an older refresh finishing after a newer one published returns the newer list.
+            if let Some(published) = state.published.get(&key).copied()
+                && published > generation
+            {
+                return Ok(state.catalogs.get(&key).cloned().unwrap_or_default());
             }
+            state.published.insert(key.clone(), generation);
+            state.catalogs.insert(key, models.clone());
         }
         Ok(models)
     }

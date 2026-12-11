@@ -589,11 +589,8 @@ async fn exchange_and_store(
         Err(_elapsed) => return Err(RefreshError::Exchange("timed out".into())),
     };
     let can_revoke = oauth.has_revoke();
-    if !can_revoke {
-        signal
-            .throw_if_aborted()
-            .map_err(|reason| RefreshError::Aborted(reason.to_string()))?;
-    }
+    // senpi#5107: the exchange spent `current.refresh`, so its replacement is stored even when the
+    // caller left; the CAS below still refuses it after a sign-out or a concurrent rotation.
     let discarded = Arc::new(AtomicBool::new(false));
     let account_changed = Arc::new(AtomicBool::new(false));
     let stored = credentials
@@ -619,7 +616,6 @@ async fn exchange_and_store(
                             });
                         if slot.is_none_or(|slot| slot.refresh != current_refresh)
                             || changed_account
-                            || (can_revoke && signal.aborted())
                         {
                             discarded.store(true, Ordering::Relaxed);
                             if changed_account {

@@ -61,22 +61,46 @@ pub fn describe_account_block(blocked: bool, reason: Option<&str>, until: Option
 /// `describeCredentialAccount`: one `/account`-style list row: label, source, health, per-model limits and pin.
 /// Never key material.
 pub fn describe_credential_account(account: &CredentialAccountSummary) -> String {
-    let availability = if account.unused {
-        "unused (other login kind; switch with /login)".to_owned()
-    } else {
-        describe_account_block(
-            account.blocked,
-            account.blocked_reason,
-            account
-                .blocked_until
-                .and_then(|until| i64::try_from(until).ok()),
-        )
-    };
+    describe_credential_account_with_state(account, None)
+}
+
+/// One `/account`-style list row with an optional state override (e.g. "signed out") taking the health
+/// column's place; any block or unused detail follows it (senpi#5107).
+pub fn describe_credential_account_with_state(
+    account: &CredentialAccountSummary,
+    state: Option<&str>,
+) -> String {
     let mut states = vec![
         maho_ai::auth::pool::slots::account_label(&account.name, account.display_name.as_deref()),
         account.source.as_str().to_owned(),
-        availability,
     ];
+    if let Some(state) = state {
+        states.push(state.to_owned());
+        if account.blocked {
+            states.push(describe_account_block(
+                account.blocked,
+                account.blocked_reason,
+                account
+                    .blocked_until
+                    .and_then(|until| i64::try_from(until).ok()),
+            ));
+        }
+        if account.unused {
+            states.push("unused (other login kind; switch with /login)".to_owned());
+        }
+    } else {
+        states.push(if account.unused {
+            "unused (other login kind; switch with /login)".to_owned()
+        } else {
+            describe_account_block(
+                account.blocked,
+                account.blocked_reason,
+                account
+                    .blocked_until
+                    .and_then(|until| i64::try_from(until).ok()),
+            )
+        });
+    }
     for block in &account.blocked_models {
         states.push(format!(
             "blocked for {} until {}",

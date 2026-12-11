@@ -3,7 +3,7 @@
 use super::*;
 use crate::auth::oauth::openai_id_token::test_support::{claims, discovery, jwks, signed_token};
 use crate::auth::oauth::transport::{ScriptedResponse, ScriptedTransport};
-use crate::auth::types::{AuthInteraction, PlanUsageConsent};
+use crate::auth::types::AuthInteraction;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -523,7 +523,8 @@ async fn distinguishes_state_bound_consent_declines_from_unrelated_callbacks() {
 }
 
 #[tokio::test]
-async fn requests_explicit_plan_consent_only_for_its_saved_client() {
+async fn requests_explicit_plan_consent_for_the_saved_account_with_its_hints() {
+    // senpi#5107: a consent re-run is a reauthorization of the saved account, with every check that implies.
     for (callback_client, succeeds) in [
         (None, true),
         (Some(ISSUED_CLIENT), true),
@@ -541,9 +542,8 @@ async fn requests_explicit_plan_consent_only_for_its_saved_client() {
             &flow,
             &fake,
             Some(LoginOptions {
-                plan_usage_consent: Some(PlanUsageConsent {
-                    client_id: ISSUED_CLIENT.into(),
-                }),
+                reauthorize: Some(saved()),
+                plan_usage_consent: true,
                 ..Default::default()
             }),
             false,
@@ -555,41 +555,35 @@ async fn requests_explicit_plan_consent_only_for_its_saved_client() {
         assert_eq!(query["client_id"], ISSUED_CLIENT);
         assert_eq!(query["prompt"], "consent");
         assert_eq!(query["scope"], SCOPE);
+        assert_eq!(query["id_token_hint"], "retained-id-token");
         if succeeds {
             assert_eq!(
                 result.unwrap().get_extra("planUsageEnabled"),
                 Some(&json!(true))
             );
         } else {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("consent callback client ID mismatch")
-            );
+            let error = result.unwrap_err();
+            assert!(error.is::<OpenAIReauthorizationError>());
             assert!(transport.scripted.requests().is_empty());
         }
     }
-    for client_id in ["", DYNAMIC_CLIENT_ID] {
+    // No saved account / a saved account without an issued client: refused before authorization.
+    for saved_account in [None, Some(OAuthCredential::new("a", "r", 0.0))] {
         let (flow, fake, _) = fixture(CallbackKind::Manual, None, false, "test-subject", SCOPE, 0);
-        assert!(
-            login_with_callback(
-                &flow,
-                &fake,
-                Some(LoginOptions {
-                    plan_usage_consent: Some(PlanUsageConsent {
-                        client_id: client_id.into()
-                    }),
-                    ..Default::default()
-                }),
-                false,
-                None
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("requires the saved issued client ID")
-        );
+        let error = login_with_callback(
+            &flow,
+            &fake,
+            Some(LoginOptions {
+                reauthorize: saved_account,
+                plan_usage_consent: true,
+                ..Default::default()
+            }),
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<OpenAIReauthorizationError>());
         assert!(fake.urls.lock().unwrap().is_empty());
     }
 }

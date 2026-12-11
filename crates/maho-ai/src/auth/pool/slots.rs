@@ -813,8 +813,12 @@ pub fn assert_login_pooled_key_present(
 }
 
 pub enum LoginSlotOrigin {
+    /// A new account named by the store.
     Generated,
+    /// A new account the provider named.
     Provider,
+    /// The login signed a saved account in again, keeping its name and display name (senpi#5107).
+    Replaced,
 }
 
 pub fn append_login_slot(
@@ -837,6 +841,52 @@ type AccountIdentity<'a> = &'a (dyn Fn(&str) -> Option<String> + Sync);
 pub struct AppendLoginSlotOptions<'a> {
     pub account_identity: Option<AccountIdentity<'a>>,
     pub reauthorize_slot: Option<&'a str>,
+}
+
+/// The saved SIWC account a login signs in again: SIWC names an account by issuer, subject and issued
+/// client ID, which a sign-out keeps. An environment account is configuration, never rewritten by a login.
+fn find_same_siwc_account(
+    slots: &[CredentialSlot],
+    flat: &PooledCredential,
+) -> Option<CredentialSlot> {
+    if flat.credential_type != PooledCredentialType::OAuth || oauth_route(&flat.extra) != "siwc" {
+        return None;
+    }
+    slots
+        .iter()
+        .find(|slot| {
+            slot.source != Some(CredentialSlotSource::Env)
+                && oauth_route(&slot.extra) == "siwc"
+                && ["issuer", "subject", "clientId"].into_iter().all(|field| {
+                    let value = flat.extra.get(field);
+                    value
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|v| !v.trim().is_empty())
+                        && slot.extra.get(field) == value
+                })
+        })
+        .cloned()
+}
+
+/// A whole signed-out pool that a provider-owned login gave a signed-in account projects that account
+/// again (senpi#5107).
+fn signed_in_projection(pool: &PooledCredential) -> PooledCredential {
+    if !signed_out(pool) {
+        return pool.clone();
+    }
+    let Some(active) = list_slots(Some(pool)).into_iter().find(|slot| {
+        slot.extra
+            .get("signedOut")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+            && slot.access.as_ref().is_some_and(|v| !v.is_empty())
+            && slot.refresh.as_ref().is_some_and(|v| !v.is_empty())
+    }) else {
+        return pool.clone();
+    };
+    let mut next = project_flat_fields(pool, &active);
+    next.extra.remove("signedOut");
+    next
 }
 
 pub fn append_login_slot_with_options(
@@ -888,7 +938,7 @@ pub fn append_login_slot_with_options(
             .and_then(|name| find_slot(Some(&current), name))
     {
         assert_same_reauthorized_account(&target, &flat, options.account_identity)?;
-        on_allocated(&target.name, LoginSlotOrigin::Generated);
+        on_allocated(&target.name, LoginSlotOrigin::Replaced);
         if stored_accounts.as_ref().is_none_or(Vec::is_empty) {
             return Ok(flat);
         }
@@ -906,6 +956,23 @@ pub fn append_login_slot_with_options(
         return Ok(next);
     }
     if provided.is_none() && signed_out(&current) {
+        // senpi#5107: the same SIWC account is restored in place; another one takes over as a new
+        // account and a pin on a signed-out account is dropped.
+        if let Some(same) = find_same_siwc_account(&list_slots(Some(&current)), &flat)
+            && stored_accounts.is_some()
+        {
+            let incoming = flat
+                .to_flat_credential()
+                .ok_or_else(|| anyhow::anyhow!("cannot derive flat credential"))?;
+            let mut fresh = slot_from_flat_credential_named(&incoming, &same.name);
+            fresh.extra.remove("signedOut");
+            let mut next =
+                upsert_slot(Some(current.clone()), fresh.clone()).map_err(anyhow::Error::msg)?;
+            next = project_flat_fields(&next, &fresh);
+            next.extra.remove("signedOut");
+            on_allocated(&same.name, LoginSlotOrigin::Replaced);
+            return Ok(next);
+        }
         let (name, mut next) = if stored_accounts.is_some() {
             let name = next_login_slot_name(&current).map_err(anyhow::Error::msg)?;
             let incoming = flat
@@ -920,26 +987,33 @@ pub fn append_login_slot_with_options(
             (DEFAULT_SLOT_NAME.to_owned(), flat)
         };
         next.extra.remove("signedOut");
+        if let Some(pinned) = &next.pinned
+            && stored_accounts.as_ref().is_some_and(|slots| {
+                slots.iter().any(|slot| {
+                    &slot.name == pinned
+                        && slot
+                            .extra
+                            .get("signedOut")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                })
+            })
+        {
+            next.pinned = None;
+        }
         on_allocated(&name, LoginSlotOrigin::Generated);
         return Ok(next);
     }
     if let Some(provided) = provided {
         return Ok(match stored_accounts {
-            Some(stored) => merge_provided_pool(&current, &stored, &provided),
+            Some(stored) => {
+                signed_in_projection(&merge_provided_pool(&current, &stored, &provided))
+            }
             None => flat,
         });
     }
     if flat.credential_type == PooledCredentialType::OAuth && oauth_route(&flat.extra) == "siwc" {
-        if let Some(target) = list_slots(Some(&current)).into_iter().find(|slot| {
-            oauth_route(&slot.extra) == "siwc"
-                && ["issuer", "subject", "clientId"].into_iter().all(|field| {
-                    let value = flat.extra.get(field);
-                    value
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
-                        && slot.extra.get(field) == value
-                })
-        }) {
+        if let Some(target) = find_same_siwc_account(&list_slots(Some(&current)), &flat) {
             let fresh = replacement_slot(&flat, &target)?;
             let mut next = if slot_mirrors_flat(&current, &target) {
                 project_flat_fields(&current, &fresh)
@@ -951,7 +1025,7 @@ pub fn append_login_slot_with_options(
             {
                 *slot = fresh;
             }
-            on_allocated(&target.name, LoginSlotOrigin::Generated);
+            on_allocated(&target.name, LoginSlotOrigin::Replaced);
             return Ok(next);
         }
     } else if let Some(identity) = options.account_identity
@@ -968,7 +1042,7 @@ pub fn append_login_slot_with_options(
             })
             .collect::<Vec<_>>();
         if let Some(kept) = matches.first() {
-            on_allocated(&kept.name, LoginSlotOrigin::Generated);
+            on_allocated(&kept.name, LoginSlotOrigin::Replaced);
             if stored_accounts.as_ref().is_none_or(Vec::is_empty) {
                 return Ok(flat);
             }
