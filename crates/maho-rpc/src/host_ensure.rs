@@ -788,8 +788,29 @@ pub use crate::host_ensure_types::{EnsureHostOptions, EnsuredHostInfo, HostUpgra
 pub enum EnsureHostError {
     #[error("host ensure refused: {0}")]
     Refused(&'static str),
+    /// A generation is still draining after its stop (senpi#7811): `retry_after_ms` is at most what is left of its
+    /// stop budget, so the caller asks again then or sooner instead of being told only the bare code.
+    #[error("host ensure refused: host_stopping: {detail} (retry after {retry_after_ms} ms)")]
+    Stopping { detail: String, retry_after_ms: u64 },
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+impl EnsureHostError {
+    /// The refusal code a caller branches on (`host_stopping` for a stopping generation).
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Refused(reason) => reason,
+            Self::Stopping { .. } => "host_stopping",
+            Self::Io(_) => "host_error",
+        }
+    }
+    /// How long to wait before asking again, when the refusal carried that hint (`host_stopping` only).
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        match self {
+            Self::Stopping { retry_after_ms, .. } => Some(*retry_after_ms),
+            _ => None,
+        }
+    }
 }
 /** The supervisor argv an ensure hands its spawned host, matching `parse_supervisor_args`. */
 pub fn ensure_supervisor_args(socket: &str, agent_dir: &str, host_args: &[String]) -> Vec<String> {
@@ -941,7 +962,13 @@ async fn ensure_host_in_key_root(
     match outcome {
         EnsuredHost::Refused(reason) => Err(EnsureHostError::Refused(reason)),
         EnsuredHost::ForeignWriter(_) => Err(EnsureHostError::Refused("foreign_writer")),
-        EnsuredHost::Stopping { .. } => Err(EnsureHostError::Refused("host_stopping")),
+        EnsuredHost::Stopping {
+            detail,
+            retry_after_ms,
+        } => Err(EnsureHostError::Stopping {
+            detail,
+            retry_after_ms,
+        }),
         EnsuredHost::Reused { pid } => Ok(EnsuredHostInfo {
             pid,
             socket,
@@ -1172,6 +1199,22 @@ mod tests {
             stopping_budget_left(&generation, budget, chrono::Utc::now().timestamp_millis()),
             budget
         );
+    }
+    // senpi#7811 review: the library ensure surfaces the stopping hint instead of collapsing it to the bare code,
+    // so a caller can ask again when the budget ends rather than polling blind.
+    #[test]
+    fn a_stopping_ensure_error_carries_its_retry_hint() {
+        let error = EnsureHostError::Stopping {
+            detail:
+                "still stopping; up to 42s of its stop budget left, ask again when it has exited"
+                    .into(),
+            retry_after_ms: 42_000,
+        };
+        assert_eq!(error.reason(), "host_stopping");
+        assert_eq!(error.retry_after_ms(), Some(42_000));
+        assert!(error.to_string().contains("42"));
+        assert_eq!(EnsureHostError::Refused("host_busy").reason(), "host_busy");
+        assert_eq!(EnsureHostError::Refused("host_busy").retry_after_ms(), None);
     }
     #[tokio::test]
     async fn ensure_refuses_a_foreign_writer_without_starting() {

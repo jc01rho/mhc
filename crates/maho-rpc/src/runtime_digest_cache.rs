@@ -3,15 +3,17 @@
 //! part of a cold host start. A file whose identity is unchanged keeps its digest; any change to it reads and digests
 //! it again.
 //!
-//! Identity is the real path, size, modification time in nanoseconds, device and inode. Replacing a file in place
-//! (same path, even same size) moves its mtime or inode, so it never reuses a digest. The cache is one owner-only file;
-//! one that is missing, unreadable, foreign or malformed is ignored and rewritten, never trusted.
+//! Identity is the real path, size, modification and change time in nanoseconds, device and inode. ctime matters:
+//! a same-size in-place rewrite that restores the old mtime (`tar`, `cp -p`, `rsync --inplace`) keeps size, mtime and
+//! inode, but ctime moves on every write and cannot be set back from userland, so it is the one timestamp a
+//! preserved-mtime replacement cannot fake. The cache is one owner-only file; one that is missing, unreadable,
+//! foreign or malformed is ignored and rewritten, never trusted.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const SCHEMA: u64 = 1;
+const SCHEMA: u64 = 2;
 /// Bounds the file: a cache entry per distinct runtime file identity, the oldest dropped past this.
 const MAX_ENTRIES: usize = 4_096;
 
@@ -30,18 +32,26 @@ fn identity_of(file: &Path) -> std::io::Result<String> {
     let real = std::fs::canonicalize(file)?;
     let metadata = std::fs::metadata(&real)?;
     #[cfg(unix)]
-    let (mtime_ns, dev, ino) = {
+    let (mtime_ns, ctime_ns, dev, ino) = {
         use std::os::unix::fs::MetadataExt;
+        let stamp =
+            |seconds: i64, nanos: i64| i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
         (
-            i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec()),
+            stamp(metadata.mtime(), metadata.mtime_nsec()),
+            stamp(metadata.ctime(), metadata.ctime_nsec()),
             metadata.dev(),
             metadata.ino(),
         )
     };
     #[cfg(not(unix))]
-    let (mtime_ns, dev, ino) = (
+    let (mtime_ns, ctime_ns, dev, ino) = (
         metadata
             .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos() as i128),
+        metadata
+            .created()
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |duration| duration.as_nanos() as i128),
@@ -52,6 +62,7 @@ fn identity_of(file: &Path) -> std::io::Result<String> {
         real.to_string_lossy(),
         metadata.len().to_string(),
         mtime_ns.to_string(),
+        ctime_ns.to_string(),
         dev.to_string(),
         ino.to_string(),
     ])
@@ -289,6 +300,50 @@ mod tests {
                 .digest(&scratch.file)
                 .expect("digest"),
             sha("build two")
+        );
+    }
+
+    // A same-size in-place rewrite that RESTORES the old mtime (tar / cp -p / rsync --inplace) keeps size, mtime and
+    // inode identical: only ctime, which no userland call can set back, betrays it. The poisoned cache proves the
+    // entry was not served.
+    #[cfg(unix)]
+    #[test]
+    fn a_preserved_mtime_rewrite_is_digested_again_because_ctime_moved() {
+        let scratch = scratch();
+        std::fs::write(&scratch.file, "build one").expect("write");
+        let original_mtime = std::fs::metadata(&scratch.file)
+            .expect("stat")
+            .modified()
+            .expect("mtime");
+        let mut first = RuntimeDigestCache::open(&scratch.cache);
+        first.digest(&scratch.file).expect("digest");
+        assert!(first.save());
+        poison(&scratch.cache);
+
+        std::fs::write(&scratch.file, "build two").expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&scratch.file)
+            .expect("open")
+            .set_modified(original_mtime)
+            .expect("restore mtime");
+        use std::os::unix::fs::MetadataExt;
+        let restored = std::fs::metadata(&scratch.file).expect("stat");
+        assert_eq!(restored.len(), 9);
+        assert_eq!(
+            restored.mtime_nsec(),
+            original_mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("epoch")
+                .subsec_nanos() as i64
+        );
+
+        assert_eq!(
+            RuntimeDigestCache::open(&scratch.cache)
+                .digest(&scratch.file)
+                .expect("digest"),
+            sha("build two"),
+            "a preserved-mtime rewrite must not reuse the poisoned digest"
         );
     }
 

@@ -57,6 +57,18 @@ pub struct InputStat {
 /// the frozen timestamps of a coarse filesystem clock (senpi#4561).
 pub type StatInput<'a> = &'a dyn Fn(&Path) -> Option<InputStat>;
 
+/// The cache write's clock, in epoch milliseconds. Production uses the wall clock; a test pins it so the racy
+/// window is decided against the same frozen instant the stat reports, never against a later real now (a >2 s
+/// scheduling pause between capturing `frozen` and writing would otherwise silently drop the content digest).
+pub type ClockInput<'a> = &'a dyn Fn() -> u64;
+
+pub fn system_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn millis(time: Option<SystemTime>) -> f64 {
     time.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_secs_f64() * 1000.0)
@@ -112,18 +124,32 @@ fn racy_content(path: &Path, now_ms: f64, stat: StatInput<'_>) -> Option<String>
 }
 
 fn content_digest(path: &Path, stat: StatInput<'_>) -> Option<String> {
-    let bytes = if stat(path)?.dir {
+    let mut hasher = Sha256::new();
+    if stat(path)?.dir {
         let mut names: Vec<String> = fs::read_dir(path)
             .ok()?
             .filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        names.join("\0").into_bytes()
+        for name in &names {
+            hasher.update(name.as_bytes());
+            hasher.update(b"\0");
+        }
     } else {
-        fs::read(path).ok()?
-    };
-    Some(format!("{:x}", Sha256::digest(bytes)))
+        // Streamed, like the runtime digest cache: a help probe must never hold a whole extension file in memory.
+        use std::io::Read as _;
+        let mut file = fs::File::open(path).ok()?;
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut chunk).ok()?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(chunk.get(..read)?);
+        }
+    }
+    Some(format!("{:x}", hasher.finalize()))
 }
 fn read_file(scope: &HelpFlagsScope) -> Option<Value> {
     let value: Value = serde_json::from_slice(&fs::read(cache_path(scope)).ok()?).ok()?;
@@ -172,6 +198,17 @@ pub fn write_help_flags_cache_with(
     version: &str,
     stat: StatInput<'_>,
 ) {
+    write_help_flags_cache_at(scope, flags, extension_paths, version, stat, &system_now_ms);
+}
+
+pub fn write_help_flags_cache_at(
+    scope: &HelpFlagsScope,
+    flags: &[Value],
+    extension_paths: &[PathBuf],
+    version: &str,
+    stat: StatInput<'_>,
+    now_ms: ClockInput<'_>,
+) {
     let write = || -> std::io::Result<()> {
         let mut paths = BTreeSet::from([
             scope.agent_dir.join("settings.json"),
@@ -196,10 +233,7 @@ pub fn write_help_flags_cache_with(
         let mut scopes: BTreeMap<String, Value> = read_file(scope)
             .and_then(|value| serde_json::from_value(value["scopes"].clone()).ok())
             .unwrap_or_default();
-        let written_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let written_at = now_ms();
         let inputs: Vec<Value> = paths
             .iter()
             .map(|path| {

@@ -495,6 +495,22 @@ pub async fn stop_outcome_with(
         instance_id,
         wait_ms,
     } = options;
+    // `immediate` is a hard stop, never a drain (senpi#7811): refused here too, not only in the CLI parser, so a
+    // caller that skips the parser cannot drain an owner's stop into a stall wait.
+    if immediate && drain {
+        return Ok(refusal(
+            false,
+            None,
+            serde_json::Map::from_iter([
+                ("reason".into(), "invalid_argument".into()),
+                ("socket".into(), socket.into()),
+                (
+                    "detail".into(),
+                    "immediate is for a hard stop, not drain".into(),
+                ),
+            ]),
+        ));
+    }
     if let Some(expected) = &expected_generation
         && let Some(reason) = stale_stop_generation(socket, agent_dir, expected)?
     {
@@ -793,5 +809,27 @@ mod tests {
             "upgrade_unsupported"
         );
         assert_eq!(upgrade_refusal("unknown_owner"), "unknown_owner");
+    }
+    // senpi#7811: the runner refuses immediate+drain before any probe, so the core contract holds without the CLI.
+    #[tokio::test]
+    async fn an_immediate_drain_is_refused_invalid_argument() {
+        let temp = tempfile::tempdir().unwrap();
+        let outcome = stop_outcome_with(
+            temp.path().join("absent.sock").to_str().unwrap(),
+            temp.path(),
+            StopOptions {
+                drain: true,
+                immediate: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.exit_code, HOST_EXIT_REFUSED);
+        assert_eq!(outcome.payload["reason"], "invalid_argument");
+        assert_eq!(
+            outcome.payload["detail"],
+            "immediate is for a hard stop, not drain"
+        );
     }
 }

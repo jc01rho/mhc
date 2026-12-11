@@ -155,7 +155,10 @@ fn help_cache_rejects_same_tick_edits_on_a_coarse_clock() {
     };
     let extension_paths = vec![extension_path.clone()];
 
-    write_help_flags_cache_with(&scope, &flags, &extension_paths, "1.0", &coarse);
+    // The write clock is pinned to the same frozen tick: racy-ness is judged against it, so a scheduling pause
+    // between capturing `frozen` and writing cannot silently drop the content digest.
+    let clock = || frozen as u64;
+    write_help_flags_cache_at(&scope, &flags, &extension_paths, "1.0", &coarse, &clock);
     assert_eq!(
         read_help_flags_cache_with(&scope, "1.0", &coarse),
         Some(flags.clone())
@@ -164,7 +167,9 @@ fn help_cache_rejects_same_tick_edits_on_a_coarse_clock() {
     std::fs::write(&extension_path, "export default function omega() {}\n").unwrap();
     assert!(read_help_flags_cache_with(&scope, "1.0", &coarse).is_none());
 
-    write_help_flags_cache_with(&scope, &flags, &extension_paths, "1.0", &coarse);
+    // The write clock is pinned to the same frozen tick: racy-ness is judged against it, so a scheduling pause
+    // between capturing `frozen` and writing cannot silently drop the content digest.
+    write_help_flags_cache_at(&scope, &flags, &extension_paths, "1.0", &coarse, &clock);
     std::fs::write(
         extensions_dir.join("probe-2.js"),
         "export default function beta() {}\n",

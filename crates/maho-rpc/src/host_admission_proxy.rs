@@ -199,17 +199,12 @@ async fn proxy_frames<C, I>(
                         response.insert("success".into(), true.into());
                         response.insert("data".into(), Value::Object(admission.protocol()));
                         reply(&client, &line_of(&Value::Object(response))).await?;
-                    } else if let Some(detail) =
-                        hop_failure.as_deref().filter(|_| internal_write.is_none())
-                    {
-                        reply(
-                            &client,
-                            &line_of(&host_unavailable_response(id, &command_of(kind), detail)),
-                        )
-                        .await?;
                     } else if admission.stopping()
                         && (kind == Some(&json!("open_session")) || internal_write.is_none())
                     {
+                        // Stopping is judged first, hop failure second (senpi#7388 review): a client that connects
+                        // as admission stops gets `host_stopping`, never `host_unavailable` for a host that is
+                        // deliberately ending.
                         let command = kind
                             .map(|kind| {
                                 kind.as_str()
@@ -219,6 +214,14 @@ async fn proxy_frames<C, I>(
                         reply(
                             &client,
                             &line_of(&host_stopping_response(id, &command, &admission)),
+                        )
+                        .await?;
+                    } else if let Some(detail) =
+                        hop_failure.as_deref().filter(|_| internal_write.is_none())
+                    {
+                        reply(
+                            &client,
+                            &line_of(&host_unavailable_response(id, &command_of(kind), detail)),
                         )
                         .await?;
                     } else if let Some(internal) = internal_write.as_mut() {
@@ -481,6 +484,60 @@ mod tests {
         assert_eq!(
             (refused["command"].clone(), refused["errorCode"].clone()),
             (json!("list_sessions"), json!("host_stopping"))
+        );
+        drop(client);
+        proxy.await.expect("proxy");
+    }
+
+    // senpi#7388 review: a stopping host answers as stopping even when the hop also failed - `host_stopping`, never
+    // `host_unavailable`, for a client that connects as admission stops.
+    #[tokio::test]
+    async fn a_stopping_host_answers_stopping_even_when_the_hop_failed() {
+        let (mut client, proxied) = tokio::io::duplex(4096);
+        let admission = admission();
+        admission.stop();
+        let proxy = tokio::spawn(proxy_with_hop_failure(
+            proxied,
+            admission,
+            "connection refused".into(),
+        ));
+        client
+            .write_all(b"{\"id\":\"o\",\"type\":\"open_session\"}\n{\"id\":\"l\",\"type\":\"list_sessions\"}\n")
+            .await
+            .expect("w");
+        let open = read_line(&mut client).await;
+        assert_eq!(
+            (open["command"].clone(), open["errorCode"].clone()),
+            (json!("open_session"), json!("host_stopping"))
+        );
+        let list = read_line(&mut client).await;
+        assert_eq!(
+            (list["command"].clone(), list["errorCode"].clone()),
+            (json!("list_sessions"), json!("host_stopping"))
+        );
+        drop(client);
+        proxy.await.expect("proxy");
+    }
+
+    // senpi#7388: without a stop, a failed hop answers every request `host_unavailable` naming the cause.
+    #[tokio::test]
+    async fn a_failed_hop_without_a_stop_answers_host_unavailable() {
+        let (mut client, proxied) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_with_hop_failure(
+            proxied,
+            admission(),
+            "connection refused".into(),
+        ));
+        client
+            .write_all(b"{\"id\":\"o\",\"type\":\"open_session\"}\n")
+            .await
+            .expect("w");
+        let refused = read_line(&mut client).await;
+        assert_eq!(refused["errorCode"], "host_unavailable");
+        assert_eq!(refused["error"], "host_unavailable: connection refused");
+        assert_eq!(
+            refused["errorData"],
+            json!({"reason": "internal_connection_failed", "detail": "connection refused"})
         );
         drop(client);
         proxy.await.expect("proxy");

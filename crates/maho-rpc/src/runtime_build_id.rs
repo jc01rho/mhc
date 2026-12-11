@@ -279,11 +279,39 @@ mod tests {
         );
         assert!(parse_runtime_build_id(&serde_json::json!(first)).is_some());
         std::fs::write(two.path().join("lib/a.js"), "b").expect("write");
-        // A same-size rewrite inside one timestamp tick keeps the file's identity, so this content check reads
-        // through a cache that has not seen the file.
-        let mut changed = input(two.path(), vec![]);
-        changed.digest_cache_path = Some(two.path().join(".fresh-digests.json"));
-        assert_ne!(first, compute_runtime_build_id(&changed).expect("id"));
+        // Same size, same cache path: the rewrite moved ctime, so the cached digest is not reused and the id moves.
+        assert_ne!(
+            first,
+            compute_runtime_build_id(&input(two.path(), vec![])).expect("id")
+        );
+    }
+
+    // A same-size rewrite that restores the old mtime (tar / cp -p) at the SAME cache path must still change the id:
+    // ctime moved, so the digest cache cannot serve the previous entry.
+    #[cfg(unix)]
+    #[test]
+    fn a_preserved_mtime_rewrite_changes_the_id_through_the_same_cache() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let file = root.path().join("a.js");
+        std::fs::write(&file, "a").expect("write");
+        let original_mtime = std::fs::metadata(&file)
+            .expect("stat")
+            .modified()
+            .expect("mtime");
+        let first = compute_runtime_build_id(&input(root.path(), vec![])).expect("id");
+
+        std::fs::write(&file, "b").expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .expect("open")
+            .set_modified(original_mtime)
+            .expect("restore mtime");
+
+        assert_ne!(
+            first,
+            compute_runtime_build_id(&input(root.path(), vec![])).expect("id")
+        );
     }
 
     #[test]
