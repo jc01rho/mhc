@@ -11,8 +11,8 @@ use super::creator_handoff::{
 };
 use super::darwin_backend::{
     DarwinBackend, DarwinBackendOptions, KeychainError, KeychainHelperOptions, ROW_9B_DEFAULT,
-    Row9bChoice, Secrets, create_darwin_backend, dedicated_helper_missing, guard_helperless_read,
-    helper_access, owner_marker_probe,
+    Row9bChoice, Secrets, create_darwin_backend, dedicated_helper_missing,
+    guard_helperless_read_with_found, helper_access, owner_marker_probe,
 };
 use super::darwin_read::Row8bChoice;
 use super::darwin_store::{DarwinSection, WriteError, WriteIntent};
@@ -284,8 +284,15 @@ impl HelperBinding {
             )));
         }
         let probe = self.owner_marker.clone().unwrap_or_else(owner_marker_probe);
-        guard_helperless_read(&self.key_service, &self.key_name, self.row9b, &probe)
-            .map_err(|refusal| KeychainError::Store(refusal.to_string()))
+        let found_invalid = matches!((self.access)(), HelperAccess::Invalid { .. });
+        guard_helperless_read_with_found(
+            &self.key_service,
+            &self.key_name,
+            self.row9b,
+            &probe,
+            found_invalid,
+        )
+        .map_err(|refusal| KeychainError::Store(refusal.to_string()))
     }
 }
 
