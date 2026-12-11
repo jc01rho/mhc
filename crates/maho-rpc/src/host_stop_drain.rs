@@ -155,7 +155,7 @@ pub async fn drain_host(
     };
     let owner = crate::host_daemon_registration::proven_owner(registered.as_ref(), &options.socket);
     if options.if_idle {
-        return conditional_drain(owner.as_ref(), options).await;
+        return conditional_drain(owner, options).await;
     }
     if let Some(owner) = owner {
         let generation = generation_paths(paths, &owner.instance_id);
@@ -274,10 +274,10 @@ async fn conditional_drain(
         .and_then(|reply| reply.get("data"))
         .and_then(crate::host_conditional_drain::conditional_drain_decision)
     else {
-        let drained = reply.as_ref().is_some_and(|reply| {
+        let host_drained = reply.as_ref().is_some_and(|reply| {
             reply.get("success") == Some(&Value::Bool(true)) && reply["data"]["action"] == "drained"
         });
-        if !drained {
+        if !host_drained {
             return Ok(DrainHostResult::Refuse {
                 reason: Refusal::DrainUnsupported.as_str(),
             });

@@ -557,8 +557,11 @@ impl HostCore {
     }
     /// senpi `closeIdleDrainAdmission`: a conditional drain of THIS generation, settled synchronously and refused
     /// while the host is busy or attached, with admission untouched. `begin_drain` then parks what settled.
+    ///
+    /// It takes `Arc<Self>` because the settled drain it starts is the ordinary one (`begin_drain`, itself an
+    /// `Arc<Self>` method that runs a sweep); the verdict itself needs only `&self`.
     async fn conditional_drain(
-        &self,
+        self: &std::sync::Arc<Self>,
         instance_id: &str,
     ) -> crate::host_conditional_drain::ConditionalDrainDecision {
         use crate::host_conditional_drain::{ConditionalDrainEvidence, close_idle_drain_admission};
@@ -636,14 +639,8 @@ impl HostCore {
             evidence,
         );
         if decision == crate::host_conditional_drain::ConditionalDrainDecision::Drained {
-            self.drain
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .begin();
-            if let Some(parks) = self.parks.get() {
-                parks.stop().await;
-            }
-            let _ = self.drain_sweep().await;
+            // The same drain `begin_drain` starts: guards closed, parks stopped, one sweep to park what settled.
+            self.clone().begin_drain().await;
         }
         decision
     }
