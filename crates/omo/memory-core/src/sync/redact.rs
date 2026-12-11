@@ -38,7 +38,7 @@ pub const SECRET_PATTERN_SOURCES: [(SecretPatternClass, &str, &str); 5] = [
     ),
     (
         SecretPatternClass::CredentialAssignment,
-        r#"\b(?:bearer|token|api[_-]?key|secret|password|passwd|pwd)\s*[=:]\s*(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{1,256}"#,
+        r#"\b(?:bearer|token|api[_-]?key|secret|password|passwd|pwd)\s*[=:]\s*["']?(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{1,256}"#,
         "i",
     ),
     (
@@ -57,7 +57,7 @@ pub const SECRET_PATTERN_SOURCES: [(SecretPatternClass, &str, &str); 5] = [
         "",
     ),
 ];
-const SPLIT_CREDENTIAL_ASSIGNMENT: &str = r#"(?:a\s*u\s*t\s*h\s*o\s*r\s*i\s*z\s*a\s*t\s*i\s*o\s*n|p\s*a\s*s\s*s\s*w\s*(?:o\s*r\s*)?d|s\s*e\s*c\s*r\s*e\s*t|t\s*o\s*k\s*e\s*n|a\s*p\s*i\s*[_-]?\s*k\s*e\s*y)\s*[:=]\s*(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{6,256}"#;
+const SPLIT_CREDENTIAL_ASSIGNMENT: &str = r#"(?:a\s*u\s*t\s*h\s*o\s*r\s*i\s*z\s*a\s*t\s*i\s*o\s*n|p\s*a\s*s\s*s\s*w\s*(?:o\s*r\s*)?d|s\s*e\s*c\s*r\s*e\s*t|t\s*o\s*k\s*e\s*n|a\s*p\s*i\s*[_-]?\s*k\s*e\s*y)\s*[:=]\s*(?:["'](?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{5,256}|(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{6,256})"#;
 
 /// Compiled once. Upstream keeps a non-global and a global copy of every pattern
 /// only because a JavaScript `RegExp` carries `lastIndex` state; `regress`
@@ -226,12 +226,24 @@ fn keep_uncovered(matches: &mut Vec<SecretMatch>, candidates: Vec<SecretMatch>) 
     }
 }
 
+/// Whether the seam pass may skip a start that lies inside the previous accepted match of the same
+/// pattern. That is safe only when the match's end does not depend on where it starts: the pattern ends
+/// in one unbounded run, so any later start inside the accepted match reaches the same run end. A
+/// bounded tail (a fixed length, or a value capped at 256 characters) can end past the accepted match
+/// from a later start, so its starts must all be tried (#9726).
+fn seam_skips_start_inside_match(class: SecretPatternClass) -> bool {
+    matches!(
+        class,
+        SecretPatternClass::OpenaiKey | SecretPatternClass::VendorToken
+    )
+}
+
 struct SeamPattern {
     sticky: regress::Regex,
     whole: regress::Regex,
     boundary: regress::Regex,
     trailing: bool,
-    unbounded_tail: bool,
+    skips_starts_inside_match: bool,
 }
 
 static SEAM_PATTERNS: LazyLock<Vec<SeamPattern>> = LazyLock::new(|| {
@@ -249,7 +261,7 @@ static SEAM_PATTERNS: LazyLock<Vec<SeamPattern>> = LazyLock::new(|| {
                 whole: compile(&format!("^(?:{body})$")),
                 boundary: compile(&format!(r"\b{body}")),
                 trailing,
-                unbounded_tail: body.ends_with("]+"),
+                skips_starts_inside_match: seam_skips_start_inside_match(*class),
             }
         })
         .collect()
@@ -286,7 +298,7 @@ fn seam_matches(shadow: &SecretShadow) -> Vec<SecretMatch> {
         }
         let mut accepted_end = 0;
         for start in starts {
-            if pattern.unbounded_tail && start < accepted_end {
+            if pattern.skips_starts_inside_match && start < accepted_end {
                 continue;
             }
             let Some(matched) = pattern
@@ -825,6 +837,81 @@ mod reference_value_tests {
                 contains_secret_like_material(text),
                 "credential was missed: {text}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod seam_skip_tests {
+    use super::*;
+
+    // #9726: the seam pass skips starts inside a previous accepted match only for the two
+    // unbounded-run token classes; a bounded tail retries every start.
+    #[test]
+    fn seam_skip_is_only_for_the_unbounded_run_token_classes() {
+        assert!(seam_skips_start_inside_match(SecretPatternClass::OpenaiKey));
+        assert!(seam_skips_start_inside_match(
+            SecretPatternClass::VendorToken
+        ));
+        for class in [
+            SecretPatternClass::AwsAccessKey,
+            SecretPatternClass::CredentialAssignment,
+            SecretPatternClass::AuthorizationHeader,
+        ] {
+            assert!(!seam_skips_start_inside_match(class), "{class:?}");
+        }
+    }
+
+    #[test]
+    fn credential_assignment_after_a_glued_match_is_masked_whole() {
+        for mid in ['\u{200b}', '\u{0}', '\u{1b}'] {
+            let embedded = format!(
+                "note x\u{e0020}token=abc123def456\u{e0020}password: hunt{mid}er2xyz after"
+            );
+            assert_eq!(
+                redact_secret_like_material(&embedded),
+                "note x\u{e0020}*** after",
+                "{mid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn aws_key_after_two_glued_keys_is_masked_whole() {
+        for mid in ['\u{200b}', '\u{0}', '\u{1b}'] {
+            let embedded =
+                format!("note AKIA\u{e0020}AKIA\u{e0020}AKIAQWERTYUI{mid}OPASDFGH after");
+            assert_eq!(
+                redact_secret_like_material(&embedded),
+                "note *** after",
+                "{mid:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod quoted_assignment_tests {
+    use super::*;
+
+    // #9982: a value opening with one quote is screened exactly like an unquoted one, reference
+    // exclusion included.
+    #[test]
+    fn quoted_assignment_values_are_screened_like_the_hook() {
+        for line in [
+            r#"apiKey: "!op read example""#,
+            "password: 'hunter2Abrx9'",
+            "client_secret: 'abcDEF123456'",
+        ] {
+            assert!(contains_secret_like_material(line), "refused: {line}");
+        }
+        for line in [
+            "token: \"example\"",
+            "password: 'null'",
+            "secret: \"$GITHUB_TOKEN\"",
+            "client_secret: 'abcd'",
+        ] {
+            assert!(!contains_secret_like_material(line), "allowed: {line}");
         }
     }
 }
