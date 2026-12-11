@@ -1,5 +1,7 @@
 //! Port of senpi `packages/tui/src/viewport-shift.ts` (#3649, #3669).
 
+use std::cell::RefCell;
+
 /// For each `shift` in 1..`length`, how many rows the rows ending at `end` (read upwards) keep
 /// matching the same rows read `shift` rows higher: the Z-array of `lines[end - 1]`,
 /// `lines[end - 2]`, ... over `length` rows.
@@ -45,7 +47,9 @@ pub fn shifted_block_check<'a>(
     first_changed: usize,
     max_shift: usize,
 ) -> impl Fn(usize) -> bool + 'a {
-    let mut unchanged_above: Option<(isize, usize, Vec<usize>)> = None;
+    // Interior state: the checker is an `Fn`, so the lazy unchanged-above computation
+    // must live behind a RefCell rather than in a directly assigned capture.
+    let unchanged_above: RefCell<Option<(isize, usize, Vec<usize>)>> = RefCell::new(None);
     move |shift: usize| -> bool {
         if shift == 0 || shift > prev_viewport_top {
             return false;
@@ -65,7 +69,8 @@ pub fn shifted_block_check<'a>(
         if skipped_row_moved {
             return true;
         }
-        if unchanged_above.is_none() {
+        let mut cached = unchanged_above.borrow_mut();
+        if cached.is_none() {
             let floor = first_changed;
             let mut last_changed: isize = prev_viewport_top as isize - 1;
             while last_changed >= floor as isize
@@ -82,9 +87,9 @@ pub fn shifted_block_check<'a>(
                 prev_viewport_top,
                 prev_viewport_top.min(run + max_shift),
             );
-            unchanged_above = Some((last_changed, run, repeats));
+            *cached = Some((last_changed, run, repeats));
         }
-        let (last_changed, run, repeats) = unchanged_above.as_ref().expect("computed above");
+        let (last_changed, run, repeats) = cached.as_ref().expect("computed above");
         if *last_changed < shift as isize {
             return false;
         }

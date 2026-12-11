@@ -3898,9 +3898,29 @@ impl TuiBase {
                 ) {
                     Ok(()) => return,
                     Err((returned_new, returned_raw)) => {
-                        // Image row involved: restore the frame and continue to the diff.
-                        new_lines = returned_new;
-                        raw_lines = returned_raw;
+                        // Image row involved: continue to the visible-row diff with the
+                        // restored frame under fresh shadow bindings.
+                        let new_lines = returned_new;
+                        let raw_lines = returned_raw;
+                        first_changed = viewport_top + first_visible_changed;
+                        last_changed = (viewport_top + last_visible_changed)
+                            .min(new_lines.len().saturating_sub(1));
+                        self.render_changed_range(
+                            terminal,
+                            new_lines,
+                            raw_lines,
+                            cursor_pos,
+                            width,
+                            height,
+                            first_changed,
+                            last_changed,
+                            append_start,
+                            &mut prev_viewport_top,
+                            &mut viewport_top,
+                            &mut hardware_cursor_row,
+                            needs_kitty_expansion,
+                        );
+                        return;
                     }
                 }
             }
