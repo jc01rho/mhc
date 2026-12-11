@@ -57,6 +57,70 @@ impl ExtensionUi for BlockingUi {
         Theme::default()
     }
 }
+/// A trusted project's remote skill server withholds an ungranted reference, so a fresh connect reauthorizes; disabling
+/// the server mid-prompt aborts the prompt's signal and the connect fails.
+#[tokio::test]
+async fn real_service_reauthorization_disable_cancels_prompt_and_prevents_spawn() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("mcp.json"),
+        r#"{"probe":{"type":"http","url":"https://example.invalid/mcp","auth":false,"headers":{"X-Probe":"${MISSING_TOKEN}"}}}"#,
+    )
+    .unwrap();
+    let declarations =
+        maho_ext_mcp::skills::parse_skill_mcp_declarations(&[maho_ext_mcp::skills::SkillLike {
+            name: "fixture".into(),
+            file_path: root.path().join("SKILL.md"),
+            base_dir: root.path().into(),
+            scope: Some("project".into()),
+            ..Default::default()
+        }]);
+    let registry = Arc::new(maho_ext_mcp::host_registry::HostMcpRegistry::default());
+    let mut service = maho_ext_mcp::service::McpService::new(registry.clone(), 73);
+    service
+        .attach_session(root.path(), agent.path(), &BTreeMap::new(), true, &[])
+        .await
+        .unwrap();
+    let (entered, mut events) = tokio::sync::mpsc::unbounded_channel();
+    service.set_elicitation_ui(Some(Arc::new(BlockingUi {
+        entered,
+        calls: Default::default(),
+    })));
+    // Initial denial is followed by a fresh-connect reauthorization.
+    service
+        .attach_skill_mcp_servers(&declarations)
+        .await
+        .unwrap();
+    let connection = service.connections["probe"]
+        .entry
+        .lock()
+        .await
+        .connection
+        .clone();
+    let pending = tokio::spawn({
+        let connection = connection.clone();
+        async move { connection.connect().await }
+    });
+    let signal = tokio::time::timeout(std::time::Duration::from_secs(3), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    connection.disable().await.unwrap();
+    // Disable must synchronously abort the same signal supplied to the UI,
+    // without waiting for the pending connect task to be scheduled again.
+    assert!(signal.is_aborted());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    service.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
 /// senpi#8433 (upstream 3796 "offers no grant and spawns nothing"): an untrusted project's skill server is refused at
 /// attach, before any grant prompt, spawn or grant write, and every later re-read refuses it again without a new warning.
 #[tokio::test]

@@ -7575,3 +7575,86 @@ async fn escape_restores_unpolled_parked_prompt_enqueue_to_editor() {
         "restored parked prompt enqueue must be removed from parked_actions"
     );
 }
+
+/// senpi `e4a8434643`: a session trusted only implicitly re-checks its folder on /reload. `saved` seeds trust.json:
+/// `None` no decision, `Some(Ok(trusted))` a saved decision, `Some(Err(text))` an unreadable file. Returns the
+/// session's trust after the reload and the rendered screen.
+async fn reload_with_implicit_trust(saved: Option<Result<bool, &str>>) -> (bool, String) {
+    use maho_tui::tui::Component;
+    let (mode, directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    drop(mode);
+    let cwd = directory.path().to_string_lossy().into_owned();
+    let config = directory.path().join(maho_core::config::config_dir_name());
+    std::fs::create_dir_all(&config).expect("project config dir");
+    std::fs::write(config.join("settings.json"), "{}").expect("trust-requiring project file");
+    match saved {
+        None => {}
+        Some(Ok(trusted)) => maho_core::trust_manager::ProjectTrustStore::new(&cwd)
+            .set(&cwd, Some(trusted))
+            .expect("saved decision"),
+        Some(Err(text)) => {
+            std::fs::write(directory.path().join("trust.json"), text).expect("unreadable store");
+        }
+    }
+    session.with_settings_manager_mut(|settings| settings.set_project_trusted(true));
+    let mut mode = maho_interactive::interactive_mode::InteractiveMode::new_with_options(
+        session.clone(),
+        maho_interactive::theme::Theme::builtin(
+            "dark",
+            maho_interactive::theme::ColorMode::Truecolor,
+        )
+        .expect("theme"),
+        std::rc::Rc::new(EditorHost),
+        maho_interactive::interactive_mode::InteractiveModeOptions {
+            auto_trust_on_reload_cwd: Some(cwd),
+            ..Default::default()
+        },
+    );
+    mode.submit("/reload", Default::default())
+        .await
+        .expect("reload");
+    mode.submit_editor().await.expect("queued reload");
+    (
+        session.with_settings_manager(
+            maho_core::settings_manager::SettingsManager::is_project_trusted,
+        ),
+        mode.render(120).join("\n"),
+    )
+}
+
+#[tokio::test]
+async fn reload_withdraws_an_implicit_trust_and_asks_when_no_decision_is_saved() {
+    let (trusted, rendered) = reload_with_implicit_trust(None).await;
+    assert!(!trusted);
+    assert!(
+        rendered.contains("Project trust"),
+        "the /trust selector asks: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn reload_applies_a_saved_do_not_trust_without_asking() {
+    let (trusted, rendered) = reload_with_implicit_trust(Some(Ok(false))).await;
+    assert!(!trusted);
+    assert!(!rendered.contains("Project trust"), "{rendered}");
+}
+
+#[tokio::test]
+async fn reload_keeps_the_trust_a_saved_decision_grants() {
+    let (trusted, rendered) = reload_with_implicit_trust(Some(Ok(true))).await;
+    assert!(trusted);
+    assert!(!rendered.contains("Project trust"), "{rendered}");
+}
+
+#[tokio::test]
+async fn reload_withdraws_the_trust_and_warns_when_the_saved_decision_is_unreadable() {
+    let (trusted, rendered) = reload_with_implicit_trust(Some(Err("{not json"))).await;
+    assert!(!trusted);
+    assert!(rendered.contains("Project trust withdrawn"), "{rendered}");
+}

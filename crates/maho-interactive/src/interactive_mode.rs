@@ -6059,8 +6059,15 @@ impl InteractiveMode {
             .session
             .with_session_manager(|manager| manager.cwd().to_owned());
         let store = maho_core::trust_manager::ProjectTrustStore::new(&self.session.agent_dir());
-        if !matches!(store.get(&cwd), Ok(None)) {
-            return;
+        match store.get(&cwd) {
+            Ok(None) => {}
+            Ok(Some(_)) => return,
+            Err(error) => {
+                self.show_warning(&format!(
+                    "Project trust decision could not be read ({error}); /trust asks again."
+                ));
+                return;
+            }
         }
         if let Err(error) = self.dispatch_command("/trust") {
             self.show_error(&error);

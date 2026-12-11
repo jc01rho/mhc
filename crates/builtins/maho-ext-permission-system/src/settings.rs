@@ -90,11 +90,12 @@ fn honoured_project_rules(project_trusted: bool, rules: Ruleset) -> (Ruleset, Op
     if ignored.is_empty() {
         return (kept, None);
     }
-    let mut names = ignored
+    let names = ignored
         .iter()
         .map(|rule| rule.permission.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect::<Vec<_>>();
-    names.dedup();
     (
         kept,
         Some(format!(

@@ -939,11 +939,8 @@ impl SettingsManager {
 
     fn record_load_error(&mut self, scope: SettingsScope, error: Option<String>) {
         if let Some(error) = error {
-            self.errors.push(SettingsError {
-                scope,
-                path: self.settings_paths.get(&scope).cloned(),
-                error,
-            });
+            let path = self.selected_path(scope);
+            self.errors.push(SettingsError { scope, path, error });
         }
     }
 
@@ -951,7 +948,7 @@ impl SettingsManager {
         for warning in warnings {
             self.errors.push(SettingsError {
                 scope,
-                path: self.settings_paths.get(&scope).cloned(),
+                path: self.selected_path(scope),
                 error: warning,
             });
         }
