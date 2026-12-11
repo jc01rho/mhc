@@ -40,34 +40,117 @@ fn scope_key(scope: &HelpFlagsScope) -> String {
     );
     format!("{:x}", Sha256::digest(material.join("\0")))[..32].to_owned()
 }
-fn stamp(path: &Path) -> String {
-    let Ok(metadata) = fs::metadata(path) else {
+/// Coarse filesystem clocks (FAT's 2 s, HFS+'s 1 s) can hide a later write inside the stamped tick (senpi#4561).
+const RACY_TIMESTAMP_MS: f64 = 2_000.0;
+
+/// What the cache reads of an input: its kind, inode, timestamps and size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputStat {
+    pub dir: bool,
+    pub ino: u64,
+    pub mtime_ms: f64,
+    pub ctime_ms: f64,
+    pub size: u64,
+}
+
+/// How the cache reads an input's timestamps and size. Production uses [`fs_stat`]; a test passes a stat that reports
+/// the frozen timestamps of a coarse filesystem clock (senpi#4561).
+pub type StatInput<'a> = &'a dyn Fn(&Path) -> Option<InputStat>;
+
+fn millis(time: Option<SystemTime>) -> f64 {
+    time.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+pub fn fs_stat(path: &Path) -> Option<InputStat> {
+    let metadata = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (ino, ctime_ms) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            metadata.ino(),
+            metadata.ctime() as f64 * 1000.0 + metadata.ctime_nsec() as f64 / 1_000_000.0,
+        )
+    };
+    #[cfg(not(unix))]
+    let (ino, ctime_ms) = (0, millis(metadata.created().ok()));
+    Some(InputStat {
+        dir: metadata.is_dir(),
+        ino,
+        mtime_ms: millis(metadata.modified().ok()),
+        ctime_ms,
+        size: metadata.len(),
+    })
+}
+
+/// A path's identity for cache validation. Directories carry their inode, mtime and ctime, which change when an
+/// extension file is added or removed inside them; files also carry their size, so an in-place upgrade of a bundled
+/// plugin invalidates the entry it produced. ctime moves on every write and cannot be set back from userland, so
+/// restoring an old mtime does not hide an edit (senpi#4561).
+fn stamp(path: &Path, stat: StatInput<'_>) -> String {
+    let Some(stats) = stat(path) else {
         return "absent".to_owned();
     };
-    let milliseconds = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs_f64() * 1000.0)
-        .unwrap_or(0.0);
-    if metadata.is_dir() {
-        format!("d:{milliseconds}")
+    let identity = format!("{}:{}:{}", stats.ino, stats.mtime_ms, stats.ctime_ms);
+    if stats.dir {
+        format!("d:{identity}")
     } else {
-        format!("f:{milliseconds}:{}", metadata.len())
+        format!("f:{identity}:{}", stats.size)
     }
+}
+
+/// The content of an input whose newest timestamp falls within the racy window of the cache write (git's "racy clean"
+/// rule): a change in the same coarse tick leaves every timestamp unchanged, so such an entry is validated by content.
+/// Settled inputs pay nothing on the cache-hit path.
+fn racy_content(path: &Path, now_ms: f64, stat: StatInput<'_>) -> Option<String> {
+    let stats = stat(path)?;
+    if now_ms - stats.mtime_ms.max(stats.ctime_ms) > RACY_TIMESTAMP_MS {
+        return None;
+    }
+    content_digest(path, stat)
+}
+
+fn content_digest(path: &Path, stat: StatInput<'_>) -> Option<String> {
+    let bytes = if stat(path)?.dir {
+        let mut names: Vec<String> = fs::read_dir(path)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names.join("\0").into_bytes()
+    } else {
+        fs::read(path).ok()?
+    };
+    Some(format!("{:x}", Sha256::digest(bytes)))
 }
 fn read_file(scope: &HelpFlagsScope) -> Option<Value> {
     let value: Value = serde_json::from_slice(&fs::read(cache_path(scope)).ok()?).ok()?;
     (value["version"] == 1 && value["scopes"].is_object()).then_some(value)
 }
 pub fn read_help_flags_cache(scope: &HelpFlagsScope, version: &str) -> Option<Vec<Value>> {
+    read_help_flags_cache_with(scope, version, &fs_stat)
+}
+
+pub fn read_help_flags_cache_with(
+    scope: &HelpFlagsScope,
+    version: &str,
+    stat: StatInput<'_>,
+) -> Option<Vec<Value>> {
     let file = read_file(scope)?;
     let cached = &file["scopes"][scope_key(scope)];
     if cached["appVersion"].as_str()? != version {
         return None;
     }
     for input in cached["inputs"].as_array()? {
-        if stamp(Path::new(input["path"].as_str()?)) != input["state"].as_str()? {
+        let path = Path::new(input["path"].as_str()?);
+        if stamp(path, stat) != input["state"].as_str()? {
+            return None;
+        }
+        if let Some(content) = input["content"].as_str()
+            && content_digest(path, stat).as_deref() != Some(content)
+        {
             return None;
         }
     }
@@ -78,6 +161,16 @@ pub fn write_help_flags_cache(
     flags: &[Value],
     extension_paths: &[PathBuf],
     version: &str,
+) {
+    write_help_flags_cache_with(scope, flags, extension_paths, version, &fs_stat);
+}
+
+pub fn write_help_flags_cache_with(
+    scope: &HelpFlagsScope,
+    flags: &[Value],
+    extension_paths: &[PathBuf],
+    version: &str,
+    stat: StatInput<'_>,
 ) {
     let write = || -> std::io::Result<()> {
         let mut paths = BTreeSet::from([
@@ -103,7 +196,25 @@ pub fn write_help_flags_cache(
         let mut scopes: BTreeMap<String, Value> = read_file(scope)
             .and_then(|value| serde_json::from_value(value["scopes"].clone()).ok())
             .unwrap_or_default();
-        scopes.insert(scope_key(scope), json!({"writtenAt": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64, "appVersion": version, "inputs": paths.iter().map(|path| json!({"path": path, "state": stamp(path)})).collect::<Vec<_>>(), "flags": flags}));
+        let written_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let inputs: Vec<Value> = paths
+            .iter()
+            .map(|path| {
+                let content = racy_content(path, written_at as f64, stat);
+                let state = stamp(path, stat);
+                match content {
+                    Some(content) => json!({"path": path, "state": state, "content": content}),
+                    None => json!({"path": path, "state": state}),
+                }
+            })
+            .collect();
+        scopes.insert(
+            scope_key(scope),
+            json!({"writtenAt": written_at, "appVersion": version, "inputs": inputs, "flags": flags}),
+        );
         let mut sorted: Vec<_> = scopes.into_iter().collect();
         sorted
             .sort_by_key(|(_, value)| std::cmp::Reverse(value["writtenAt"].as_u64().unwrap_or(0)));

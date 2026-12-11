@@ -120,6 +120,58 @@ fn help_cache_invalidates_when_discovery_inputs_appear() {
     std::fs::write(scope.agent_dir.join("settings.json"), "{}").unwrap();
     assert!(read_help_flags_cache(&scope, "1.0").is_none());
 }
+// senpi#4561: on a filesystem whose clock is coarser than the write (FAT, HFS+), a change made in the same tick as the
+// cache write leaves mtime, ctime and size unchanged. The stat below reports the timestamps the coarse clock would,
+// frozen at the tick of the write.
+#[test]
+fn help_cache_rejects_same_tick_edits_on_a_coarse_clock() {
+    use maho_cli::cli::help_flags_cache::*;
+    let host = tempfile::tempdir().unwrap();
+    let agent_dir = host.path().join("agent");
+    let project_dir = host.path().join("project");
+    let extensions_dir = agent_dir.join("extensions");
+    let extension_path = extensions_dir.join("probe.js");
+    std::fs::create_dir_all(&extensions_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(&extension_path, "export default function alpha() {}\n").unwrap();
+    let scope = HelpFlagsScope {
+        cwd: project_dir,
+        agent_dir,
+        cli_extension_paths: Vec::new(),
+        no_extensions: false,
+        project_trusted: true,
+    };
+    let flags = vec![serde_json::json!({"name":"probe","type":"boolean","default":false})];
+    let frozen = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64;
+    let coarse = |path: &std::path::Path| {
+        fs_stat(path).map(|stats| InputStat {
+            mtime_ms: frozen,
+            ctime_ms: frozen,
+            ..stats
+        })
+    };
+    let extension_paths = vec![extension_path.clone()];
+
+    write_help_flags_cache_with(&scope, &flags, &extension_paths, "1.0", &coarse);
+    assert_eq!(
+        read_help_flags_cache_with(&scope, "1.0", &coarse),
+        Some(flags.clone())
+    );
+
+    std::fs::write(&extension_path, "export default function omega() {}\n").unwrap();
+    assert!(read_help_flags_cache_with(&scope, "1.0", &coarse).is_none());
+
+    write_help_flags_cache_with(&scope, &flags, &extension_paths, "1.0", &coarse);
+    std::fs::write(
+        extensions_dir.join("probe-2.js"),
+        "export default function beta() {}\n",
+    )
+    .unwrap();
+    assert!(read_help_flags_cache_with(&scope, "1.0", &coarse).is_none());
+}
 #[test]
 fn ansi_strips_color_and_osc_sequences() {
     assert_eq!(
