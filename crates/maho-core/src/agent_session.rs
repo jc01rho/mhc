@@ -1208,8 +1208,7 @@ pub struct AgentSessionInner {
     retry_random: Arc<dyn Fn() -> f64 + Send + Sync>,
     fallback_validation_warnings: Vec<String>,
     agent_subscription: Mutex<Option<maho_agent::agent::AgentSubscription>>,
-    agent_run_continuations: Arc<crate::agent_run_continuation::AgentRunContinuations>,
-    transport_silence_subscription: Mutex<Option<maho_agent::agent::AgentSubscription>>,
+    transport_silence_subscription: Mutex<Option<maho_agent::TransportSilenceSubscription>>,
     prompt_admission: tokio::sync::Mutex<()>,
     nested_tool_queue: tokio::sync::Mutex<()>,
     reload_admission: tokio::sync::Mutex<()>,
@@ -4883,9 +4882,6 @@ impl AgentSession {
                 retry_random: config.retry_random.unwrap_or_else(|| Arc::new(rand_unit)),
                 fallback_validation_warnings,
                 agent_subscription: Mutex::new(None),
-                agent_run_continuations: Arc::new(
-                    crate::agent_run_continuation::AgentRunContinuations::new(),
-                ),
                 transport_silence_subscription: Mutex::new(None),
                 prompt_admission: tokio::sync::Mutex::new(()),
                 nested_tool_queue: tokio::sync::Mutex::new(()),
@@ -5182,7 +5178,6 @@ impl AgentSession {
 
     async fn process_agent_event_inner(&self, mut event: maho_agent::types::AgentEvent) {
         use maho_agent::types::AgentEvent;
-        self.agent_run_continuations.observe(&event);
         let mut recovery = self.observe_recovery(&event);
         let _persistence = if let AgentEvent::MessageEnd { message } = &event {
             let id = uuid::Uuid::new_v4();
@@ -8871,6 +8866,7 @@ impl AgentSession {
     ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
         let agent = self.agent.clone();
         let session = Arc::downgrade(&self.inner);
+        let subscription = lock(&self.agent_subscription).clone();
         let prep_done = self
             .state()
             .prompt_prep_done
@@ -8880,15 +8876,24 @@ impl AgentSession {
             if let Some(mut prep_done) = prep_done {
                 let _ = prep_done.wait_for(|done| *done).await;
             }
-            let idle = agent.wait_for_idle();
-            tokio::pin!(idle);
+            // The agent stops waiting on its subscribers at the abort (senpi#4054); the session's own
+            // handling of the run may still be running detached behind a held handler.
+            let settled = async {
+                agent.wait_for_idle().await;
+                if let Some(subscription) = &subscription {
+                    agent.wait_for_detached_listener_work(subscription).await;
+                }
+            };
+            tokio::pin!(settled);
             let grace =
                 std::time::Duration::from_millis(crate::turn_deadline::TURN_DEADLINE_GRACE_MS);
-            if tokio::time::timeout(grace, &mut idle).await.is_err() {
+            if tokio::time::timeout(grace, &mut settled).await.is_err() {
                 if let Some(inner) = session.upgrade() {
                     AgentSession { inner }.release_held_extension_handlers_now();
                 }
-                idle.await;
+                if tokio::time::timeout(grace, &mut settled).await.is_err() {
+                    agent.wait_for_idle().await;
+                }
             }
         }
     }
@@ -9012,6 +9017,8 @@ impl AgentSession {
                 .join_open_boundary(maho_ext_api::AbortSource::User)
                 .is_some()
         {
+            // senpi#4054 (ce3cc093a4): signal the raw subscriber holding the core's finalization at
+            // the agent_end boundary, without awaiting this boundary from itself.
             if !self.agent.signal().is_some_and(|signal| signal.aborted()) {
                 self.agent.abort(None);
             }
@@ -9216,21 +9223,18 @@ impl AgentSession {
         // turn is owned by the system, and the compaction reason makes it read as a pause
         // (senpi#4172) instead of a provider failure.
         let streaming = self.is_streaming();
-        let compaction_reason = Some(maho_agent::CompactionAbortError::new().into_abort_reason());
         if lock(&self.user_abort_wait).is_some() {
-            let joined = self
-                .state()
+            self.state()
                 .abort_provenance
                 .join(maho_ext_api::AbortSource::System, streaming);
-            if joined.abort_current_agent {
-                self.agent.abort(compaction_reason.clone());
-            }
         } else if streaming {
             self.state()
                 .abort_provenance
                 .begin(maho_ext_api::AbortSource::System);
-            self.agent.abort(compaction_reason);
         }
+        self.agent.abort(Some(
+            maho_agent::CompactionAbortError::new().into_abort_reason(),
+        ));
         self.abort_retry();
         let signal = pending.signal();
         let admission = tokio::select! {
@@ -18952,30 +18956,9 @@ impl AgentSession {
 
     async fn emit_agent_settled(&self) {
         if self.is_streaming() {
-            let timeout_ms = self
-                .agent
-                .listener_settlement_timeout_ms()
-                .saturating_add(1_000);
-            let options = crate::agent_run_continuation::SettlementWaitOptions::new(timeout_ms)
-                .with_signal_opt(self.agent.signal());
-            match self
-                .agent_run_continuations
-                .idle_or_continued_bounded(None, self.agent.wait_for_idle(), &options)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {}
-                Err(error) => {
-                    if error.reason() == crate::agent_run_continuation::SettlementInterrupt::Timeout
-                    {
-                        eprintln!("Agent settlement deadline reached; releasing run-owned waits");
-                    }
-                    self.agent.abort(error.abort_reason());
-                    self.release_held_extension_handlers_now();
-                    self.agent.wait_for_idle().await;
-                }
-            }
+            self.agent.wait_for_idle().await;
         }
+        self.settle_own_listener_work().await;
         if !self.agent_run_active.load(Ordering::SeqCst) {
             self.state().abort_provenance.close_agent_end_boundary();
             return;
@@ -19039,6 +19022,50 @@ impl AgentSession {
             // Run settlement is a settle point even when a deferred turn takes over above.
             session.settle_input_release().await;
         });
+    }
+
+    /// senpi#4054: the session's own event handler is one of the agent's raw subscribers. When a run
+    /// stops waiting on it (abort, release, its budget), its call keeps running detached and it gets
+    /// the rest of the run's events from a background queue, so the run is settled for the session
+    /// only once that work drains. Bounded by the listener-settlement budget; past it the held
+    /// handlers are released and the drain gets one more budget.
+    async fn settle_own_listener_work(&self) {
+        let subscription = lock(&self.agent_subscription).clone();
+        let Some(subscription) = subscription else {
+            return;
+        };
+        if !self.agent.has_detached_listener_work(&subscription) {
+            return;
+        }
+        let budget = std::time::Duration::from_millis(
+            self.agent
+                .listener_settlement_timeout_ms()
+                .saturating_add(1_000),
+        );
+        if tokio::time::timeout(
+            budget,
+            self.agent.wait_for_detached_listener_work(&subscription),
+        )
+        .await
+        .is_ok()
+        {
+            return;
+        }
+        crate::output_guard::maho_write_stderr(
+            "Agent settlement deadline reached; releasing run-owned waits\n",
+        );
+        self.release_held_extension_handlers_now();
+        if tokio::time::timeout(
+            budget,
+            self.agent.wait_for_detached_listener_work(&subscription),
+        )
+        .await
+        .is_err()
+        {
+            crate::output_guard::maho_write_stderr(
+                "Agent settlement: the session's event handling still runs after the release\n",
+            );
+        }
     }
 
     async fn emit_late_user_abort(&self) {

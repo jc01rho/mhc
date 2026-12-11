@@ -268,18 +268,29 @@ impl BranchSummaryMessage {
     }
 }
 
+/// senpi `replyLanguageNote` (omo#11527): the note naming the user's reply language after a long
+/// stretch of harness text. maho-core's reply-language insertion uses this same text.
+pub fn reply_language_note(language: &str) -> String {
+    format!(
+        "Reply language: the language of the user's messages ({language}). The text since the user's last message is tool output, files, notices or a summary; keep writing to the user in {language}."
+    )
+}
+
 impl CompactionSummaryMessage {
+    /// The summary as a user turn; one that carries `userLanguage` (set from the session's
+    /// projection) ends with the reply-language note after the closing tag, as senpi's does.
     pub fn to_llm(&self) -> Message {
-        let mut summary = self.summary.clone();
-        if let Some(language) = &self.user_language {
-            summary.push_str(&format!(
-                "\n\nReply language: the language of the user's messages ({language}). The text since the user's last message is tool output, files, notices or a summary; keep writing to the user in {language}."
-            ));
-        }
+        let suffix = match &self.user_language {
+            Some(language) => format!(
+                "{COMPACTION_SUMMARY_SUFFIX}\n\n{}",
+                reply_language_note(language)
+            ),
+            None => COMPACTION_SUMMARY_SUFFIX.to_owned(),
+        };
         summary_to_llm(
-            &summary,
+            &self.summary,
             COMPACTION_SUMMARY_PREFIX,
-            COMPACTION_SUMMARY_SUFFIX,
+            &suffix,
             self.timestamp,
         )
     }

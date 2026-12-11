@@ -563,11 +563,18 @@ async fn abort_releases_a_held_subscriber_without_waiting_for_its_deadline() {
         prompt_agent.prompt(AgentPromptInput::text("first")).await;
     });
     let _ = entered_rx.await;
-    agent.abort(None);
-    tokio::time::timeout(std::time::Duration::from_secs(5), prompt)
+    // A subscriber that never completes must not hold the abort: the agent stops waiting on it and
+    // its pending work detaches, whatever its own deadline is (senpi#4054).
+    let prompt_state = agent.clone();
+    let prompt_done = tokio::spawn(async move {
+        prompt_state.abort(None);
+        prompt.await;
+    });
+    tokio::time::timeout(std::time::Duration::from_millis(500), prompt_done)
         .await
-        .expect("abort releases the held subscriber")
-        .expect("prompt task");
+        .expect("abort releases the held subscriber without waiting out its deadline")
+        .expect("abort task");
+    assert!(!agent.state().is_streaming);
     let _ = release_tx.send(());
 }
 
@@ -577,14 +584,20 @@ async fn subscription_order_is_preserved_for_a_slow_subscriber_inside_its_budget
     let order: Arc<std::sync::Mutex<Vec<&'static str>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
     let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
     let first_order = Arc::clone(&order);
     agent.subscribe(Arc::new(move |event, _signal| {
         let first_order = Arc::clone(&first_order);
         let release_rx = Arc::clone(&release_rx);
+        let entered_tx = Arc::clone(&entered_tx);
         Box::pin(async move {
             if !matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. }) {
                 return;
+            }
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
             }
             let rx = release_rx.lock().unwrap().take();
             if let Some(rx) = rx {
@@ -606,6 +619,10 @@ async fn subscription_order_is_preserved_for_a_slow_subscriber_inside_its_budget
     let prompt = tokio::spawn(async move {
         prompt_agent.prompt(AgentPromptInput::text("first")).await;
     });
+    // The second subscriber does not run until the slow first one finishes.
+    let _ = entered_rx.await;
+    assert_eq!(*order.lock().unwrap(), Vec::<&str>::new());
+    assert!(agent.state().is_streaming);
     let _ = release_tx.send(());
     tokio::time::timeout(std::time::Duration::from_secs(5), prompt)
         .await
@@ -754,15 +771,30 @@ async fn a_silent_keep_alive_route_ends_with_a_retryable_stall() {
     assert!(maho_ai::utils::retry::is_provider_stream_stall_error(
         &provider_message
     ));
+    let shown = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|status| status.is_some())
+        .count();
+    assert_eq!(
+        shown, 0,
+        "the 80ms bound ends the request before the 15s notice"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_compaction_abort_reason_pauses_the_turn_instead_of_failing_it() {
-    let agent = agent_with(Arc::new(|_model, _context, options| {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+    let agent = agent_with(Arc::new(move |_model, _context, options| {
         let stream = AssistantMessageEventStream::assistant();
         let signal = options
             .as_ref()
             .and_then(|options| options.simple.stream.request.signal.clone());
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
         let stream_for_task = stream.clone();
         tokio::spawn(async move {
             if let Some(signal) = signal {
@@ -776,13 +808,12 @@ async fn a_compaction_abort_reason_pauses_the_turn_instead_of_failing_it() {
     let prompt = tokio::spawn(async move {
         prompt_agent.prompt(AgentPromptInput::text("go")).await;
     });
-    // Abort with the compaction reason once the run is streaming.
-    for _ in 0..200 {
-        if agent.state().is_streaming {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    // Abort with the compaction reason once the stream has started, so the abort cannot be lost
+    // before the provider request exists.
+    tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+        .await
+        .expect("the provider stream starts")
+        .ok();
     agent.abort(Some(
         maho_agent::CompactionAbortError::new().into_abort_reason(),
     ));

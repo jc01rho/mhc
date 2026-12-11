@@ -8,8 +8,9 @@
 //! the messages themselves, at fixed positions, so every request extends the previous one
 //! unchanged and the provider's cache prefix stays valid.
 
-use std::collections::HashMap;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::Value;
 
 use crate::tool_result_user_words::{follower_message, tool_result_user_words};
@@ -17,11 +18,7 @@ use crate::tool_result_user_words::{follower_message, tool_result_user_words};
 /// Harness text (tool output, notices, summaries) since the user's last message that earns a note.
 pub const REPLY_LANGUAGE_NOTE_MIN_CHARS: usize = 4000;
 
-pub fn reply_language_note(language: &str) -> String {
-    format!(
-        "Reply language: the language of the user's messages ({language}). The text since the user's last message is tool output, files, notices or a summary; keep writing to the user in {language}."
-    )
-}
+pub use maho_agent::harness::messages::reply_language_note;
 
 fn noted_language(text: &str) -> Option<String> {
     let start = text.find("Reply language: the language of the user's messages (")?;
@@ -141,131 +138,168 @@ pub enum ReplyLanguageReading {
     Language(String),
 }
 
-/// Fenced or inline code, links and tagged blocks are not the user's prose.
+/// senpi `SCRIPTS`: a word is read by the first script in this order it contains.
+const SCRIPT_ORDER: [ScriptName; 9] = [
+    ScriptName::Hangul,
+    ScriptName::Kana,
+    ScriptName::Han,
+    ScriptName::Thai,
+    ScriptName::Greek,
+    ScriptName::Hebrew,
+    ScriptName::Cyrillic,
+    ScriptName::Arabic,
+    ScriptName::Devanagari,
+];
+
+static FENCED_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)```.*?```").unwrap_or_else(|error| panic!("fenced code: {error}"))
+});
+static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new("`[^`\n]*`").unwrap_or_else(|error| panic!("inline code: {error}"))
+});
+
+/// Fenced or inline code, links and tagged blocks (`<environment_context>`, reminders) are not the
+/// user's prose. Every step works on byte offsets of `str` matches, so multi-byte text around or
+/// inside them is kept intact.
 fn user_prose(text: &str) -> String {
-    let mut out = text.to_owned();
-    while let Some(start) = out.find("```") {
-        let Some(end) = out[start + 3..].find("```") else {
-            break;
-        };
-        let end = start + 3 + end + 3;
-        out.replace_range(start..end, " ");
-    }
-    let mut cleaned = String::with_capacity(out.len());
-    let mut chars = out.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '`' {
-            let mut closed = false;
-            for inner in chars.by_ref() {
-                if inner == '`' {
-                    closed = true;
-                    break;
-                }
-                if inner == '\n' {
-                    cleaned.push('\n');
-                    break;
-                }
-            }
-            if closed {
-                cleaned.push(' ');
-            }
-            continue;
-        }
-        if ch == '<' {
-            let rest: String = chars.clone().take(64).collect();
-            if let Some(close) = rest.find('>') {
-                let tag_inner = &rest[..close];
-                let name_end = tag_inner
-                    .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
-                    .unwrap_or(tag_inner.len());
-                let name = &tag_inner[..name_end];
-                let valid_name = !name.is_empty()
-                    && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-                if valid_name {
-                    let closing = format!("</{name}>");
-                    let after_tag = close + 1;
-                    let tail: String = chars.clone().skip(after_tag).take(4096).collect();
-                    if let Some(end_rel) = tail.find(&closing) {
-                        for _ in 0..(after_tag + end_rel + closing.len()) {
-                            chars.next();
-                        }
-                        cleaned.push(' ');
-                        continue;
-                    }
-                }
-            }
-        }
-        cleaned.push(ch);
-    }
-    let mut result = String::with_capacity(cleaned.len());
-    let mut rest = cleaned.as_str();
-    loop {
-        let lower_start = rest
-            .char_indices()
-            .find(|(_, ch)| *ch == 'h')
-            .map(|(index, _)| index);
-        let Some(start) = lower_start.filter(|index| {
-            rest[*index..].starts_with("http://") || rest[*index..].starts_with("https://")
-        }) else {
-            result.push_str(rest);
-            break;
-        };
-        result.push_str(&rest[..start]);
-        let url_len = rest[start..]
-            .chars()
-            .take_while(|ch| !ch.is_whitespace())
-            .map(char::len_utf8)
-            .sum::<usize>();
-        result.push(' ');
-        rest = &rest[start + url_len..];
-    }
-    result
+    let text = FENCED_CODE.replace_all(text, " ");
+    let text = INLINE_CODE.replace_all(&text, " ");
+    strip_urls(&strip_tagged_blocks(&text))
 }
 
-pub fn read_reply_language(text: &str) -> ReplyLanguageReading {
-    let prose = user_prose(text);
-    let mut weights: HashMap<ScriptName, f64> = HashMap::new();
-    let mut latin_words: f64 = 0.0;
-    for word in prose.split_whitespace() {
-        let mut scripted = false;
-        let mut counts: HashMap<ScriptName, usize> = HashMap::new();
-        for ch in word.chars() {
-            if let Some(script) = script_of(ch) {
-                *counts.entry(script).or_default() += 1;
+/// senpi `[A-Za-z][\w-]*` (JS `\w` without the `u` flag is ASCII), shortened so the name ends on a
+/// word character: the `\b` after it must sit on a word boundary.
+fn tag_name_len(after_open: &str) -> usize {
+    let bytes = after_open.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        return 0;
+    }
+    let mut len = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_' || **byte == b'-')
+        .count();
+    while len > 0 && bytes[len - 1] == b'-' {
+        len -= 1;
+    }
+    len
+}
+
+/// senpi `/<([A-Za-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1>/g`: a tag, its attributes, and everything up to
+/// the nearest closing tag of the same name.
+fn strip_tagged_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let name_len = tag_name_len(after);
+        let close = if name_len > 0 {
+            after[name_len..].find('>')
+        } else {
+            None
+        };
+        let stripped = close.and_then(|close| {
+            let body = name_len + close + 1;
+            let closing = format!("</{}>", &after[..name_len]);
+            after[body..]
+                .find(&closing)
+                .map(|end| body + end + closing.len())
+        });
+        match stripped {
+            Some(consumed) => {
+                out.push_str(&rest[..open]);
+                out.push(' ');
+                rest = &after[consumed..];
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = after;
             }
         }
-        for (script, count) in counts {
-            let weight = if is_spaced(script) {
+    }
+    out.push_str(rest);
+    out
+}
+
+/// senpi `/\bhttps?:\/\/\S+/g`: every `http://` or `https://` that starts a word, up to the next
+/// whitespace.
+fn strip_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("http") {
+        let at_url = rest[start..].starts_with("http://") || rest[start..].starts_with("https://");
+        let at_word_start = rest[..start]
+            .as_bytes()
+            .last()
+            .is_none_or(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'));
+        if !(at_url && at_word_start) {
+            out.push_str(&rest[..start + 4]);
+            rest = &rest[start + 4..];
+            continue;
+        }
+        let url_len = rest[start..]
+            .find(char::is_whitespace)
+            .unwrap_or(rest.len() - start);
+        out.push_str(&rest[..start]);
+        out.push(' ');
+        rest = &rest[start + url_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The weight one word adds, by the first script (in `SCRIPT_ORDER`) it contains.
+fn word_weight(word: &str) -> Option<(ScriptName, f64)> {
+    SCRIPT_ORDER.iter().find_map(|script| {
+        let count = word
+            .chars()
+            .filter(|ch| script_of(*ch) == Some(*script))
+            .count();
+        (count > 0).then(|| {
+            let weight = if is_spaced(*script) {
                 1.0
             } else {
                 count as f64 / UNSPACED_CHARS_PER_WORD
             };
-            *weights.entry(script).or_insert(0.0) += weight;
-            scripted = true;
-        }
-        if !scripted && word.chars().any(is_latin) {
-            latin_words += 1.0;
+            (*script, weight)
+        })
+    })
+}
+
+pub fn read_reply_language(text: &str) -> ReplyLanguageReading {
+    let prose = user_prose(text);
+    // In first-seen order, like the senpi `Map`, so a tie resolves the same way every time.
+    let mut weights: Vec<(ScriptName, f64)> = Vec::new();
+    let mut latin_words: f64 = 0.0;
+    for word in prose.split_whitespace() {
+        match word_weight(word) {
+            Some((script, weight)) => match weights.iter().position(|(seen, _)| *seen == script) {
+                Some(index) => weights[index].1 += weight,
+                None => weights.push((script, weight)),
+            },
+            None if word.chars().any(is_latin) => latin_words += 1.0,
+            None => {}
         }
     }
-    let kana = weights.get(&ScriptName::Kana).copied().unwrap_or(0.0);
-    let han = weights.get(&ScriptName::Han).copied().unwrap_or(0.0);
-    if kana > 0.0 {
-        weights.insert(ScriptName::Kana, kana + han);
-        weights.remove(&ScriptName::Han);
+    // Japanese mixes kana with Han characters; Han without kana is Chinese.
+    let han = weights
+        .iter()
+        .position(|(script, _)| *script == ScriptName::Han);
+    let kana = weights
+        .iter()
+        .position(|(script, _)| *script == ScriptName::Kana);
+    if let (Some(han), Some(kana)) = (han, kana) {
+        weights[kana].1 += weights[han].1;
+        weights.remove(han);
     }
-    let mut best: Option<(ScriptName, f64)> = None;
-    let mut total = latin_words;
-    for (name, weight) in &weights {
-        total += *weight;
-        if best.is_none_or(|(_, best_weight)| *weight > best_weight) {
-            best = Some((*name, *weight));
-        }
-    }
+    let total = latin_words + weights.iter().map(|(_, weight)| weight).sum::<f64>();
     if total == 0.0 {
         return ReplyLanguageReading::None;
+    }
+    let mut best: Option<(ScriptName, f64)> = None;
+    for (script, weight) in &weights {
+        if best.is_none_or(|(_, best_weight)| *weight > best_weight) {
+            best = Some((*script, *weight));
+        }
     }
     let Some((best_name, best_weight)) = best else {
         return ReplyLanguageReading::Latin;
@@ -274,17 +308,17 @@ pub fn read_reply_language(text: &str) -> ReplyLanguageReading {
         return ReplyLanguageReading::Latin;
     }
     let language = match best_name {
-        ScriptName::Han => "Chinese".to_owned(),
-        ScriptName::Hangul => "Korean".to_owned(),
-        ScriptName::Kana => "Japanese".to_owned(),
-        ScriptName::Thai => "Thai".to_owned(),
-        ScriptName::Greek => "Greek".to_owned(),
-        ScriptName::Hebrew => "Hebrew".to_owned(),
-        ScriptName::Cyrillic => "Cyrillic script".to_owned(),
-        ScriptName::Arabic => "Arabic script".to_owned(),
-        ScriptName::Devanagari => "Devanagari script".to_owned(),
+        ScriptName::Han => "Chinese",
+        ScriptName::Hangul => "Korean",
+        ScriptName::Kana => "Japanese",
+        ScriptName::Thai => "Thai",
+        ScriptName::Greek => "Greek",
+        ScriptName::Hebrew => "Hebrew",
+        ScriptName::Cyrillic => "Cyrillic script",
+        ScriptName::Arabic => "Arabic script",
+        ScriptName::Devanagari => "Devanagari script",
     };
-    ReplyLanguageReading::Language(language)
+    ReplyLanguageReading::Language(language.to_owned())
 }
 
 fn text_of(content: &Value) -> String {
@@ -472,6 +506,41 @@ mod tests {
         assert_eq!(
             read_reply_language("```\n빌드 실패\n```"),
             ReplyLanguageReading::None
+        );
+    }
+
+    #[test]
+    fn multi_byte_text_inside_a_tag_keeps_the_prose_after_it() {
+        assert_eq!(user_prose("<note>한글</note> 고쳐줘"), "  고쳐줘");
+        assert_eq!(
+            read_reply_language("<note>한글</note> 고쳐줘"),
+            ReplyLanguageReading::Language("Korean".to_owned())
+        );
+        assert_eq!(
+            read_reply_language("<note>please fix the build</note> 고쳐줘"),
+            ReplyLanguageReading::Language("Korean".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_url_anywhere_in_the_text_is_not_prose() {
+        assert_eq!(
+            user_prose("check https://example.com/로그 now"),
+            "check   now"
+        );
+        assert_eq!(user_prose("see http://a.b"), "see  ");
+        assert_eq!(user_prose("xhttps://a b"), "xhttps://a b");
+    }
+
+    #[test]
+    fn a_tie_resolves_to_the_script_seen_first() {
+        assert_eq!(
+            read_reply_language("안녕 привет"),
+            ReplyLanguageReading::Language("Korean".to_owned())
+        );
+        assert_eq!(
+            read_reply_language("привет 안녕"),
+            ReplyLanguageReading::Language("Cyrillic script".to_owned())
         );
     }
 

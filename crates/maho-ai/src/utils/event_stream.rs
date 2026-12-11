@@ -79,8 +79,6 @@ type CancellationHandler =
 struct State<T, R> {
     queue: VecDeque<Record<T>>,
     waiting: VecDeque<Waiter<T>>,
-    /// Last usage pushed on this stream, shared until it changes (senpi#8230).
-    last_pushed_usage: Option<crate::types::Usage>,
     /// Assistant capture bookkeeping; unused by non-assistant streams.
     capture: CaptureSlot,
     done: bool,
@@ -150,7 +148,6 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
                 state: Mutex::new(State {
                     queue: VecDeque::new(),
                     waiting: VecDeque::new(),
-                    last_pushed_usage: None,
                     capture: CaptureSlot::default(),
                     done: false,
                     error: None,
@@ -331,26 +328,11 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
             Some(hook) => hook(&mut event, &mut state.capture, &hint, carried.is_some()),
             None => None,
         };
+        // The partial's usage as it stood at this push; the provider keeps writing the shared
+        // partial while consumers handle earlier events (senpi#8230). `Usage` is `Copy`.
         let usage_at_push = carried_usage.or_else(|| {
-            crate::utils::assistant_capture_record::event_partial_usage_for_push::<T>(&event).map(
-                |usage| {
-                    let frozen = crate::utils::assistant_capture_record::frozen_usage(&usage);
-                    match &state.last_pushed_usage {
-                        Some(last)
-                            if crate::utils::assistant_capture_record::same_value(
-                                &frozen, last,
-                            ) =>
-                        {
-                            *last
-                        }
-                        _ => frozen,
-                    }
-                },
-            )
+            crate::utils::assistant_capture_record::event_partial_usage_for_push::<T>(&event)
         });
-        if let Some(usage) = usage_at_push {
-            state.last_pushed_usage = Some(usage);
-        }
         let event = Captured {
             value: event,
             capture: carried.or(fresh),

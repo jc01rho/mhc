@@ -33,11 +33,14 @@ impl ProviderWaitStatus {
         }
     }
 
-    /// The wait changed: `Some(silent_since)` shows/updates it, `None` clears it.
+    /// The wait changed: `Some(silent_since)` shows/updates it, `None` clears it. A clear keeps the
+    /// last rendered line, so the next tick hands the caller's own line back (`Some(None)`).
     pub fn update(&mut self, silent_since: Option<i64>) {
         self.silent_since = silent_since;
         self.disposed = false;
-        self.last_rendered = None;
+        if silent_since.is_some() {
+            self.last_rendered = None;
+        }
     }
 
     /// The current line to show, if the wait is active; recomputed on each tick so the count

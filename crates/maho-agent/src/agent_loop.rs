@@ -80,11 +80,6 @@ fn snapshot_at_push(event: &CapturedEvent, partial: &AssistantMessage) -> Assist
     }
 }
 
-/// `usageAtPush` for a captured carrier (senpi#8230).
-pub fn usage_at_push(event: &CapturedEvent) -> Option<Usage> {
-    event.usage_at_push
-}
-
 /// Start an agent loop with a new prompt message.
 /// The prompt is added to the context and events are emitted for it.
 pub fn agent_loop(
@@ -1120,10 +1115,7 @@ async fn stream_assistant_response(
             let watch = crate::transport_silence::TransportSilenceWatch::new(
                 timeout_ms,
                 move |error: crate::transport_silence::StreamTransportSilentError| {
-                    controller.abort(Some(AbortReason::new(
-                        "StreamTransportSilentError",
-                        error.message(),
-                    )));
+                    controller.abort(Some(error.into_abort_reason()));
                 },
                 on_status.map(|listener| move |status| listener(status)),
             );
@@ -1715,13 +1707,14 @@ fn stream_error(error: StreamError) -> AgentStreamError {
 /// `abortSource: "provider"`.
 fn abort_error(signal: Option<&AbortSignal>) -> AgentStreamError {
     match signal.and_then(AbortSignal::reason) {
-        Some(reason) if reason.name == "StreamTransportSilentError" => {
+        Some(reason)
+            if reason
+                .payload::<crate::transport_silence::StreamTransportSilentError>()
+                .is_some() =>
+        {
             let timeout_ms = reason
-                .message
-                .split_whitespace()
-                .find_map(|word| word.strip_suffix("ms"))
-                .and_then(|digits| digits.parse::<u64>().ok())
-                .unwrap_or(0);
+                .payload::<crate::transport_silence::StreamTransportSilentError>()
+                .map_or(0, |error| error.timeout_ms);
             AgentStreamError::TransportSilent { timeout_ms }
         }
         Some(reason)

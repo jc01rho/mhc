@@ -29,13 +29,6 @@ pub fn is_local_failure(error: &(dyn Error + 'static)) -> bool {
     error.is::<LocalFailure>()
 }
 
-/// Mark a failure message as local (senpi `markLocalFailure`): the Rust port keeps the typed
-/// `LocalFailure` for tagged errors and this message-level tag for subscriber deadlines, whose
-/// terminal message is emitted with `failureSource: "local"` by the run lifecycle.
-pub fn mark_local_failure_message(message: &str) -> LocalFailure {
-    LocalFailure(message.to_owned())
-}
-
 /// Wraps a port so every error it reports is tagged local. `claim` and `release` cannot fail in
 /// the Rust trait; `commit_local` exposes the typed commit error.
 pub struct LocalFailurePort {

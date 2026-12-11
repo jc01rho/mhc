@@ -4,7 +4,7 @@
 //! mutates its own fields from concurrent callbacks, so this port keeps the same shape with an
 //! `Arc<AgentInner>` and interior mutability: `Agent` is a cheap clone of that handle.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -190,7 +190,8 @@ pub struct AgentOptions {
     pub transport: Option<Transport>,
     pub timeout_ms: Option<u64>,
     pub stream_start_timeout_ms: Option<u64>,
-    /// Maximum time to await each raw subscriber; defaults to 60 seconds (senpi#4054).
+    /// Maximum time to await each raw subscriber; unset or 0 means the 60-second default
+    /// (senpi#4054).
     pub listener_timeout_ms: Option<u64>,
     /// Optional bound on a provider request that receives no bytes at all, on routes that send
     /// keep-alives (senpi#4608).
@@ -339,13 +340,33 @@ fn is_background_notice(message: &AgentMessage) -> bool {
     )
 }
 
+/// senpi `listenerTimeoutMs` default (senpi#4054).
+const DEFAULT_LISTENER_TIMEOUT_MS: u64 = 60_000;
+
+/// The rest of a run's events for a subscriber the run stopped waiting on.
+type RetiredQueue = tokio::sync::mpsc::UnboundedSender<(AgentEvent, AbortSignal)>;
+type RetiredListeners = Arc<Mutex<HashMap<u64, RetiredQueue>>>;
+
 struct ActiveRun {
     completion: tokio::sync::watch::Sender<bool>,
     abort_controller: AbortController,
     suppress_queued_message_drain: bool,
+    /// Subscribers whose call this run is waiting on, by subscription id.
     listener_waits: Arc<Mutex<HashSet<u64>>>,
-    retired_listeners: Arc<Mutex<HashSet<u64>>>,
+    /// Subscribers this run stopped waiting on (abort, release, budget). Each still receives the
+    /// rest of the run's events, in order, from a background queue behind its detached call.
+    retired_listeners: RetiredListeners,
     listener_failure: Arc<Mutex<Option<String>>>,
+    /// Bumped by `release_held_listeners` to wake the waits it released.
+    listener_release: tokio::sync::watch::Sender<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListenerOutcome {
+    Settled,
+    TimedOut,
+    Aborted,
+    Released,
 }
 
 struct RunGuard<'a> {
@@ -374,6 +395,13 @@ pub struct AgentSubscription {
     id: u64,
 }
 
+/// Handle returned by [`Agent::on_transport_silence`]; pass it back to
+/// [`Agent::remove_transport_silence_listener`] (senpi#4608).
+#[derive(Clone)]
+pub struct TransportSilenceSubscription {
+    id: u64,
+}
+
 impl AgentSubscription {
     pub fn id(&self) -> u64 {
         self.id
@@ -385,6 +413,9 @@ struct AgentInner {
     internal_channel: Option<crate::internal_events::InternalAgentChannel>,
     state: Mutex<AgentState>,
     listeners: Mutex<Listeners>,
+    /// Detached subscriber work still running, by subscription id (senpi#4054).
+    detached_listener_work: Arc<tokio::sync::watch::Sender<BTreeMap<u64, usize>>>,
+    next_transport_silence_id: AtomicU64,
     transport_silence_listeners:
         Mutex<Vec<(u64, crate::transport_silence::TransportSilenceListener)>>,
     steering_queue: Mutex<PendingMessageQueue>,
@@ -442,11 +473,10 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(options: AgentOptions) -> Self {
-        let listener_timeout_ms = options.listener_timeout_ms.unwrap_or(60_000);
-        assert!(
-            listener_timeout_ms > 0,
-            "listener_timeout_ms must be positive and finite"
-        );
+        let listener_timeout_ms = options
+            .listener_timeout_ms
+            .filter(|timeout_ms| *timeout_ms > 0)
+            .unwrap_or(DEFAULT_LISTENER_TIMEOUT_MS);
         let initial_state = options.initial_state.clone().unwrap_or_default();
         let mut state = AgentState::new(
             initial_state.system_prompt.clone().unwrap_or_default(),
@@ -506,6 +536,8 @@ impl Agent {
                     next_id: 0,
                     entries: Vec::new(),
                 }),
+                detached_listener_work: Arc::new(tokio::sync::watch::Sender::new(BTreeMap::new())),
+                next_transport_silence_id: AtomicU64::new(0),
                 transport_silence_listeners: Mutex::new(Vec::new()),
                 steering_queue: Mutex::new(PendingMessageQueue::new(
                     options.steering_mode.unwrap_or(QueueMode::OneAtATime),
@@ -795,37 +827,36 @@ impl Agent {
         lock(&self.inner.settings).listener_timeout_ms
     }
 
-    /// Release observer waits owned by the current run without retiring their subscriptions (senpi#4054).
+    /// senpi `releaseHeldListeners` (senpi#4054): stop waiting on the subscribers the current run is
+    /// holding. A released call keeps running detached, and its subscriber receives the rest of the
+    /// run's events behind it. Returns how many waits were released.
     pub fn release_held_listeners(&self) -> usize {
-        let (waits, retired) = {
-            let active = lock(&self.inner.active_run);
-            let Some(run) = active.as_ref() else {
-                return 0;
-            };
-            let waits: Vec<u64> = lock(&run.listener_waits).iter().copied().collect();
-            let retired: Vec<u64> = waits
-                .iter()
-                .filter_map(|id| {
-                    lock(&self.inner.listeners)
-                        .entries
-                        .iter()
-                        .find(|(entry, _)| entry == id)
-                        .map(|(entry, _)| *entry)
-                })
-                .collect();
-            (waits, retired)
+        let active = lock(&self.inner.active_run);
+        let Some(run) = active.as_ref() else {
+            return 0;
         };
-        if let Some(run) = lock(&self.inner.active_run).as_ref() {
-            let mut set = lock(&run.listener_waits);
-            for id in &waits {
-                set.remove(id);
-            }
-            let mut retired_set = lock(&run.retired_listeners);
-            for id in retired {
-                retired_set.insert(id);
-            }
+        let released = std::mem::take(&mut *lock(&run.listener_waits)).len();
+        if released > 0 {
+            run.listener_release
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
-        waits.len()
+        released
+    }
+
+    /// Whether `subscription` still has a call a run stopped waiting on, or events queued behind it
+    /// (senpi#4054).
+    pub fn has_detached_listener_work(&self, subscription: &AgentSubscription) -> bool {
+        self.inner
+            .detached_listener_work
+            .borrow()
+            .contains_key(&subscription.id)
+    }
+
+    /// Resolves once `subscription` has no detached work left (senpi#4054).
+    pub async fn wait_for_detached_listener_work(&self, subscription: &AgentSubscription) {
+        let id = subscription.id;
+        let mut work = self.inner.detached_listener_work.subscribe();
+        let _ = work.wait_for(|work| !work.contains_key(&id)).await;
     }
 
     /// An independent settlement guard must allow each ordered subscriber its own budget (senpi#4054).
@@ -1179,9 +1210,13 @@ impl Agent {
         config.stream_start_timeout_ms = settings.stream_start_timeout_ms;
         config.transport_silence_timeout_ms = settings.transport_silence_timeout_ms;
         {
-            let agent = self.clone();
+            // Weak: the loop config must not keep the agent alive through its own callback.
+            let agent = Arc::downgrade(&self.inner);
             config.on_transport_silence = Some(Arc::new(move |status| {
-                let listeners: Vec<_> = lock(&agent.inner.transport_silence_listeners)
+                let Some(inner) = agent.upgrade() else {
+                    return;
+                };
+                let listeners: Vec<_> = lock(&inner.transport_silence_listeners)
                     .iter()
                     .map(|(_, listener)| Arc::clone(listener))
                     .collect();
@@ -1421,8 +1456,9 @@ impl Agent {
                 abort_controller: abort_controller.clone(),
                 suppress_queued_message_drain: false,
                 listener_waits: Arc::new(Mutex::new(HashSet::new())),
-                retired_listeners: Arc::new(Mutex::new(HashSet::new())),
+                retired_listeners: Arc::new(Mutex::new(HashMap::new())),
                 listener_failure: Arc::new(Mutex::new(None)),
+                listener_release: tokio::sync::watch::Sender::new(0),
             });
         }
         let mut guard = RunGuard {
@@ -1446,19 +1482,8 @@ impl Agent {
             .map(|run| Arc::clone(&run.listener_failure));
 
         crate::heap_future::heap_future(|| executor(Some(abort_controller.signal()))).await;
-
-        if let Some(failure) = listener_failure_slot.and_then(|slot| lock(&slot).clone()) {
-            let config = self.create_loop_config(PromptRunOptions::default());
-            crate::agent_loop::emit_run_failure(
-                &config,
-                failure,
-                true,
-                &agent_event_sink(self.clone()),
-            )
+        self.emit_listener_failure(listener_failure_slot.as_ref())
             .await;
-            guard.finished = true;
-            return Ok(());
-        }
 
         // A provider-returned terminal error/abort has no safe implicit owner for
         // queued work. Park it until an external retry/compaction owner continues,
@@ -1481,6 +1506,8 @@ impl Agent {
             }
             self.run_queued_messages_after_agent_end(Some(abort_controller.signal()))
                 .await;
+            self.emit_listener_failure(listener_failure_slot.as_ref())
+                .await;
         }
 
         // Follow-ups an error-ended run parked join the next run's first turn boundary, so their
@@ -1502,6 +1529,25 @@ impl Agent {
 
         guard.finished = true;
         Ok(())
+    }
+
+    /// A subscriber that ran out of its budget ends the run as a local failure (senpi#4054). The
+    /// Rust event sink cannot throw into the loop, so the loop's own terminal events come first and
+    /// the failure follows as a second terminal sequence, as senpi's `handleRunFailure` emits after
+    /// a throwing `agent_end` listener. The slot is drained, so a later timeout reports once more.
+    async fn emit_listener_failure(&self, slot: Option<&Arc<Mutex<Option<String>>>>) {
+        let failure = slot.and_then(|slot| lock(slot).take());
+        let Some(failure) = failure else {
+            return;
+        };
+        let config = self.create_loop_config(PromptRunOptions::default());
+        crate::agent_loop::emit_run_failure(
+            &config,
+            failure,
+            true,
+            &agent_event_sink(self.clone()),
+        )
+        .await;
     }
 
     fn can_drain_queued_messages_after_run(&self) -> bool {
@@ -1641,6 +1687,10 @@ impl Agent {
         }
     }
 
+    /// senpi `awaitListener` (senpi#4054): one subscriber's call, bounded by its budget, ended early
+    /// by the run's abort or by `release_held_listeners`. An unfinished call is never dropped
+    /// (dropping cancels what it owns, a held extension handler's registration included): it keeps
+    /// running detached, and the subscriber receives the rest of the run's events behind it.
     async fn await_listener(
         &self,
         listener_id: u64,
@@ -1648,81 +1698,107 @@ impl Agent {
         event: AgentEvent,
         signal: AbortSignal,
     ) {
-        let wait_id = {
+        let handles = {
             let active = lock(&self.inner.active_run);
-            let Some(run) = active.as_ref() else {
-                return;
-            };
-            if lock(&run.retired_listeners).contains(&listener_id) {
-                return;
-            }
-            lock(&run.listener_waits).insert(listener_id);
-            listener_id
+            active.as_ref().map(|run| {
+                let queued = lock(&run.retired_listeners).get(&listener_id).cloned();
+                if queued.is_none() {
+                    lock(&run.listener_waits).insert(listener_id);
+                }
+                (
+                    queued,
+                    Arc::clone(&run.listener_waits),
+                    Arc::clone(&run.retired_listeners),
+                    Arc::clone(&run.listener_failure),
+                    run.abort_controller.clone(),
+                    run.listener_release.subscribe(),
+                )
+            })
         };
-        let (waits, retired, failure_slot, controller) = {
-            let active = lock(&self.inner.active_run);
-            let Some(run) = active.as_ref() else {
-                return;
-            };
-            (
-                run.listener_waits.clone(),
-                run.retired_listeners.clone(),
-                run.listener_failure.clone(),
-                run.abort_controller.clone(),
-            )
+        let Some((queued, waits, retired, failure_slot, controller, mut release)) = handles else {
+            // No run owns this event: the subscriber hears it unbounded, as before senpi#4054.
+            listener(event, signal).await;
+            return;
         };
-        let listener_fut = listener(event.clone(), signal.clone());
-        let timeout_ms = self.listener_timeout_ms();
-        tokio::pin!(listener_fut);
-        let outcome = tokio::select! {
-            biased;
-            _ = &mut listener_fut => 0u8,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => 1u8,
-            _ = signal.cancelled() => 2u8,
-        };
-        if outcome == 2 {
-            // Abort releases the wait without abandoning the listener: dropping its future would
-            // cancel whatever it owns (a held extension handler's registration included) before
-            // the session's grace release can report it (senpi#4054 settlement order).
-            listener_fut.await;
-        }
-        let was_held = lock(&waits).remove(&wait_id);
-        if !was_held {
+        if let Some(queue) = queued {
+            let _closed = queue.send((event, signal));
             return;
         }
-        match outcome {
-            0 => {}
-            2 => {
-                lock(&retired).insert(listener_id);
+        let mut call = listener(event.clone(), signal.clone());
+        let timeout_ms = self.listener_timeout_ms();
+        let released = async {
+            if release.changed().await.is_err() {
+                std::future::pending::<()>().await;
             }
-            _ => {
-                lock(&retired).insert(listener_id);
-                let name = format!("subscriber #{}", listener_id + 1);
-                let message = format!(
-                    "Agent subscriber {} timed out during {} after {}ms",
-                    name,
-                    agent_event_type_name(&event),
-                    timeout_ms
-                );
-                crate::local_failure::mark_local_failure_message(&message);
-                eprintln!(
-                    "Agent subscriber timeout listener={} event={} timeoutMs={}",
-                    name,
-                    agent_event_type_name(&event),
-                    timeout_ms
-                );
-                {
-                    let mut slot = lock(&failure_slot);
-                    if slot.is_none() {
-                        *slot = Some(message.clone());
-                    }
-                }
-                controller.abort(Some(maho_ai::utils::abort::AbortReason::new(
-                    "LocalFailure",
-                    message,
-                )));
+        };
+        let outcome = tokio::select! {
+            biased;
+            () = &mut call => ListenerOutcome::Settled,
+            () = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => {
+                ListenerOutcome::TimedOut
+            }
+            () = signal.cancelled() => ListenerOutcome::Aborted,
+            () = released => ListenerOutcome::Released,
+        };
+        let was_held = lock(&waits).remove(&listener_id);
+        if outcome == ListenerOutcome::Settled {
+            return;
+        }
+        self.retire_listener(listener_id, listener, call, &retired);
+        if outcome != ListenerOutcome::TimedOut || !was_held {
+            return;
+        }
+        let name = format!("subscriber #{}", listener_id + 1);
+        let message = format!(
+            "Agent subscriber {name} timed out during {} after {timeout_ms}ms",
+            agent_event_type_name(&event)
+        );
+        eprintln!(
+            "Agent subscriber timeout listener={name} event={} timeoutMs={timeout_ms}",
+            agent_event_type_name(&event)
+        );
+        {
+            let mut slot = lock(&failure_slot);
+            if slot.is_none() {
+                *slot = Some(message.clone());
             }
         }
+        controller.abort(Some(maho_ai::utils::abort::AbortReason::new(
+            "LocalFailure",
+            message,
+        )));
+    }
+
+    /// Detach `call` and route the subscriber's later events of this run through an ordered queue
+    /// served behind it, so a stuck subscriber can no longer hold the run (senpi#4054).
+    fn retire_listener(
+        &self,
+        listener_id: u64,
+        listener: &AgentListener,
+        call: maho_ai::types::BoxFuture<'static, ()>,
+        retired: &RetiredListeners,
+    ) {
+        let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel();
+        lock(retired).insert(listener_id, queue);
+        let work = Arc::clone(&self.inner.detached_listener_work);
+        work.send_modify(|work| *work.entry(listener_id).or_insert(0) += 1);
+        let listener = Arc::clone(listener);
+        tokio::spawn(async move {
+            call.await;
+            while let Some((event, signal)) = queued.recv().await {
+                listener(event, signal).await;
+            }
+            work.send_modify(|work| {
+                let remaining = work
+                    .get(&listener_id)
+                    .map_or(0, |count| count.saturating_sub(1));
+                if remaining == 0 {
+                    work.remove(&listener_id);
+                } else {
+                    work.insert(listener_id, remaining);
+                }
+            });
+        });
     }
 
     /// Emit a host-generated event through the normal listener pipeline.
@@ -1893,14 +1969,16 @@ impl Agent {
     pub fn on_transport_silence(
         &self,
         listener: crate::transport_silence::TransportSilenceListener,
-    ) -> AgentSubscription {
-        let mut listeners = lock(&self.inner.transport_silence_listeners);
-        let id = listeners.len() as u64;
-        listeners.push((id, listener));
-        AgentSubscription { id }
+    ) -> TransportSilenceSubscription {
+        let id = self
+            .inner
+            .next_transport_silence_id
+            .fetch_add(1, Ordering::SeqCst);
+        lock(&self.inner.transport_silence_listeners).push((id, listener));
+        TransportSilenceSubscription { id }
     }
 
-    pub fn remove_transport_silence_listener(&self, subscription: &AgentSubscription) {
+    pub fn remove_transport_silence_listener(&self, subscription: &TransportSilenceSubscription) {
         lock(&self.inner.transport_silence_listeners).retain(|(id, _)| *id != subscription.id);
     }
 

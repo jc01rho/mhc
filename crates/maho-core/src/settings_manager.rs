@@ -1952,15 +1952,18 @@ impl SettingsManager {
     /// send keep-alives. `retry.provider.transportSilenceTimeoutMs` overrides the 60-second
     /// default; 0 disables it (senpi#4608).
     pub fn get_agent_transport_silence_timeout_ms(&self) -> Result<Option<u64>, String> {
-        let explicit = self
+        let raw = self
             .get_value("retry")
             .and_then(|retry| retry.get("provider"))
-            .and_then(|provider| provider.get("transportSilenceTimeoutMs"))
-            .and_then(settings_ms);
-        if let Some(explicit) = explicit {
-            return Ok((explicit > 0).then_some(explicit));
+            .and_then(|provider| provider.get("transportSilenceTimeoutMs"));
+        match raw.and_then(settings_ms) {
+            Some(explicit) => Ok((explicit > 0).then_some(explicit)),
+            None if raw.is_some() => Err(format!(
+                "Invalid transportSilenceTimeoutMs setting: {}",
+                raw.expect("present").to_string()
+            )),
+            None => Ok(Some(DEFAULT_TRANSPORT_SILENCE_TIMEOUT_MS)),
         }
-        Ok(Some(DEFAULT_TRANSPORT_SILENCE_TIMEOUT_MS))
     }
 
     /// `getWebSocketConnectTimeoutMs`: an invalid value is an error
@@ -3380,6 +3383,14 @@ mod tests {
         assert_eq!(
             manager.get_agent_transport_silence_timeout_ms(),
             Ok(Some(45_000))
+        );
+        let manager = SettingsManager::in_memory(
+            settings("{\"retry\":{\"provider\":{\"transportSilenceTimeoutMs\":\"soon\"}}}"),
+            false,
+        );
+        assert_eq!(
+            manager.get_agent_transport_silence_timeout_ms(),
+            Err("Invalid transportSilenceTimeoutMs setting: \"soon\"".to_owned())
         );
     }
 
