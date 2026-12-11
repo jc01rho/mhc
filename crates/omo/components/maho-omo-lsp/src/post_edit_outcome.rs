@@ -16,6 +16,15 @@ pub fn post_edit_outcome_from_daemon_result(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    if result
+        .details
+        .as_ref()
+        .and_then(|details| details.get("errorKind"))
+        .and_then(serde_json::Value::as_str)
+        == Some("freshness_timeout")
+    {
+        return PostEditDiagnosticsOutcome::FreshnessTimeout(text);
+    }
     let Some(availability) = result
         .details
         .as_ref()
