@@ -310,3 +310,70 @@ fn an_installed_unit_reads_back_every_argument() {
         None
     );
 }
+
+// omo#13781 (baa5012f4a, c9598c6c5d): a compiled caller writing the unit for an npm launcher must not
+// pair its own executable with omo.js; the launcher runs under a JS runtime instead.
+#[test]
+fn an_npm_launcher_runs_under_a_js_runtime_from_a_compiled_caller() {
+    let base = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        find_runtime: Some(Arc::new(|name: &str| Some(format!("/runtime/{name}")))),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&base).expect("launch");
+    assert_eq!(
+        launch.argv(),
+        ["/runtime/bun", "/npm/bin/omo.js", "host", "ensure"]
+    );
+    let preferred_node = UnitLaunchOptions {
+        preferred_runtime: Some("node".into()),
+        ..base.clone()
+    };
+    let launch = SessionHostLaunch::session_host(&preferred_node).expect("launch");
+    assert_eq!(launch.argv()[0], "/runtime/node");
+    let node_only = UnitLaunchOptions {
+        find_runtime: Some(Arc::new(|name: &str| {
+            if name == "node" {
+                Some("/usr/bin/node".to_owned())
+            } else {
+                None
+            }
+        })),
+        ..base
+    };
+    let launch = SessionHostLaunch::session_host(&node_only).expect("launch");
+    assert_eq!(launch.argv()[0], "/usr/bin/node");
+}
+
+#[test]
+fn an_npm_launcher_refuses_without_any_js_runtime() {
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        find_runtime: Some(Arc::new(|_: &str| None)),
+        ..UnitLaunchOptions::default()
+    };
+    assert!(SessionHostLaunch::session_host(&options).is_err());
+}
+
+#[test]
+fn an_npm_launcher_finds_its_runtime_on_the_unit_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (name, mode) in [("bun", 0o644), ("node", 0o755)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "").expect("runtime stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("mode");
+    }
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        path: Some(format!("/missing:{}", dir.path().display())),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&options).expect("launch");
+    assert_eq!(launch.argv()[0], dir.path().join("node").to_string_lossy());
+}
