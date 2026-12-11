@@ -147,12 +147,18 @@ impl ModelCatalogRefreshCoordinator {
     }
 }
 
-fn coordinator() -> &'static Arc<ModelCatalogRefreshCoordinator> {
+fn offline_coordinator() -> &'static Arc<ModelCatalogRefreshCoordinator> {
     static COORDINATOR: OnceLock<Arc<ModelCatalogRefreshCoordinator>> = OnceLock::new();
     COORDINATOR.get_or_init(|| Arc::new(ModelCatalogRefreshCoordinator::new()))
 }
 
-/// senpi's module-level `refreshModelCatalogs(modelRuntime, signal)`.
+fn network_coordinator() -> &'static Arc<ModelCatalogRefreshCoordinator> {
+    static COORDINATOR: OnceLock<Arc<ModelCatalogRefreshCoordinator>> = OnceLock::new();
+    COORDINATOR.get_or_init(|| Arc::new(ModelCatalogRefreshCoordinator::new()))
+}
+
+/// senpi's module-level `refreshModelCatalogs(modelRuntime, signal)`: runs under the runtime's
+/// own network policy (offline for session runtimes, the startup path).
 pub async fn refresh_model_catalogs<F, Fut>(
     runtime_key: u64,
     signal: &AbortSignal,
@@ -162,7 +168,80 @@ where
     F: FnOnce(AbortSignal) -> Fut + Send + 'static,
     Fut: Future<Output = ModelsRefreshResult> + Send + 'static,
 {
-    coordinator().refresh(runtime_key, signal, start).await
+    offline_coordinator()
+        .refresh(runtime_key, signal, start)
+        .await
+}
+
+/// A refresh the user explicitly asked for (opening `/model`, `/model <term>`, the scoped-model
+/// picker): fetch provider catalogs over the network, unless OFFLINE is set. Without this, a
+/// credentialed provider whose stored catalog is empty (for example Ollama with only an env key)
+/// never lists a model (senpi#839). The explicit refresh never joins an in-flight offline
+/// startup refresh (senpi#839 follow-up): the two coordinators key their waiters separately.
+pub async fn refresh_model_catalogs_on_request<F, Fut>(
+    runtime_key: u64,
+    signal: &AbortSignal,
+    env: &std::collections::HashMap<String, String>,
+    start: F,
+) -> Result<ModelsRefreshResult, AbortReason>
+where
+    F: FnOnce(AbortSignal) -> Fut + Send + 'static,
+    Fut: Future<Output = ModelsRefreshResult> + Send + 'static,
+{
+    if maho_core::brand::env_value("OFFLINE", env).is_none() {
+        network_coordinator()
+            .refresh(runtime_key, signal, start)
+            .await
+    } else {
+        offline_coordinator()
+            .refresh(runtime_key, signal, start)
+            .await
+    }
+}
+
+/// `describe_model_refresh_errors` over a refresh result's error map (insertion order kept).
+pub fn describe_refresh_result_errors(
+    result: &ModelsRefreshResult,
+    reopen_command: &str,
+) -> Option<String> {
+    let entries: Vec<(String, maho_ai::models::ModelsError)> = result
+        .errors
+        .iter()
+        .map(|(provider, error)| (provider.clone(), error.clone()))
+        .collect();
+    describe_model_refresh_errors(&entries, reopen_command)
+}
+
+/// Name each provider that failed to refresh together with its last error, so the cause is
+/// visible. `reopen_command` is the command that opens the picker showing the message, which is
+/// how the user retries (senpi#839).
+pub fn describe_model_refresh_errors(
+    errors: &[(String, maho_ai::models::ModelsError)],
+    reopen_command: &str,
+) -> Option<String> {
+    if errors.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = errors
+        .iter()
+        .map(|(provider, error)| format!("{provider}: {}", error.message))
+        .collect();
+    let head = if errors.len() == 1 {
+        format!("Could not refresh {}", lines[0])
+    } else {
+        format!(
+            "Could not refresh {} model catalogs:\n{}",
+            errors.len(),
+            lines
+                .iter()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    Some(format!(
+        "{head}\nShowing cached models; reopen {reopen_command} to retry."
+    ))
 }
 
 #[cfg(test)]
@@ -341,6 +420,79 @@ mod tests {
         assert_eq!(dropped.await.expect("join").unwrap_err().name, "AbortError");
         release_tx.send_replace(true);
         assert!(kept.await.expect("join").is_ok());
+    }
+
+    #[test]
+    fn describe_names_each_failed_provider_with_its_error() {
+        // senpi#839: one and two failures, reopen hint names the picker.
+        let err = |msg: &str| {
+            maho_ai::models::ModelsError::new(maho_ai::models::ModelsErrorCode::Provider, msg)
+        };
+        assert_eq!(describe_model_refresh_errors(&[], "/model"), None);
+        let one = describe_model_refresh_errors(
+            &[("ollama".to_owned(), err("401 Unauthorized"))],
+            "/model",
+        )
+        .expect("one failure described");
+        assert!(one.contains("ollama: 401 Unauthorized"), "{one}");
+        assert!(one.ends_with("reopen /model to retry."), "{one}");
+        let two = describe_model_refresh_errors(
+            &[
+                ("openai".to_owned(), err("timeout")),
+                ("ollama".to_owned(), err("401 Unauthorized")),
+            ],
+            "/scoped-models",
+        )
+        .expect("two failures described");
+        assert!(two.contains("openai: timeout"), "{two}");
+        assert!(two.contains("ollama: 401 Unauthorized"), "{two}");
+        assert!(two.ends_with("reopen /scoped-models to retry."), "{two}");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_refresh_does_not_join_an_inflight_offline_refresh() {
+        // senpi#839 follow-up: network and offline coordinators are separate, so an explicit
+        // request starts its own operation instead of riding the startup refresh.
+        let offline = Arc::new(ModelCatalogRefreshCoordinator::new());
+        let network = Arc::new(ModelCatalogRefreshCoordinator::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = gate();
+        let (release_tx, release_rx) = gate();
+        let signal = AbortController::new().signal();
+        let make = {
+            let calls = Arc::clone(&calls);
+            let started_tx = started_tx.clone();
+            let release_rx = release_rx.clone();
+            move |_shared: AbortSignal| {
+                let calls = Arc::clone(&calls);
+                let started_tx = started_tx.clone();
+                let release_rx = release_rx.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send_replace(true);
+                    let _ = release_rx.clone().wait_for(|open| *open).await;
+                    ModelsRefreshResult::default()
+                }
+            }
+        };
+        let first = {
+            let coordinator = Arc::clone(&offline);
+            let signal = signal.clone();
+            let make = make.clone();
+            tokio::spawn(async move { coordinator.refresh(21, &signal, make).await })
+        };
+        opened(started_rx).await;
+        let second = {
+            let coordinator = Arc::clone(&network);
+            let signal = signal.clone();
+            let make = make.clone();
+            tokio::spawn(async move { coordinator.refresh(21, &signal, make).await })
+        };
+        wait_for_waiters(&network, 21, 1).await;
+        release_tx.send_replace(true);
+        assert!(first.await.expect("join").is_ok());
+        assert!(second.await.expect("join").is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

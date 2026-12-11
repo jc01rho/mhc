@@ -3711,6 +3711,7 @@ impl InteractiveMode {
                     let mut runtime = runtime;
                     runtime
                         .refresh(maho_ai::models::ModelsRefreshOptions {
+                            allow_network: Some(true),
                             signal: Some(signal),
                             ..Default::default()
                         })
@@ -3720,9 +3721,10 @@ impl InteractiveMode {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     controller.abort(None);
                 });
-                let outcome = crate::model_catalog_refresh::refresh_model_catalogs(
+                let outcome = crate::model_catalog_refresh::refresh_model_catalogs_on_request(
                     runtime_key,
                     &signal,
+                    &maho_core::config::current_env(),
                     start,
                 )
                 .await;
@@ -3748,10 +3750,15 @@ impl InteractiveMode {
             Ok(result) if result.aborted && timed_out => {
                 self.show_warning("Model refresh timed out; searching cached models.")
             }
-            Ok(result) if !result.errors.is_empty() => self.show_warning(&format!(
-                "Could not refresh {}; searching cached models.",
-                result.errors.keys().cloned().collect::<Vec<_>>().join(", ")
-            )),
+            Ok(result) if !result.errors.is_empty() => {
+                let described =
+                    crate::model_catalog_refresh::describe_refresh_result_errors(result, "/model")
+                        .unwrap_or_else(|| "Could not refresh model catalogs.".to_owned());
+                self.show_warning(&described.replace(
+                    "Showing cached models; reopen /model to retry.",
+                    "searching cached models.",
+                ))
+            }
             Ok(_) => {}
             Err(_) if timed_out => {
                 self.show_warning("Model refresh timed out; searching cached models.")
@@ -10685,17 +10692,20 @@ impl InteractiveMode {
                             let mut runtime = runtime;
                             runtime
                                 .refresh(maho_ai::models::ModelsRefreshOptions {
+                                    allow_network: Some(true),
                                     signal: Some(signal),
                                     ..Default::default()
                                 })
                                 .await
                         };
-                        let outcome = crate::model_catalog_refresh::refresh_model_catalogs(
-                            runtime_key,
-                            &signal,
-                            start,
-                        )
-                        .await;
+                        let outcome =
+                            crate::model_catalog_refresh::refresh_model_catalogs_on_request(
+                                runtime_key,
+                                &signal,
+                                &maho_core::config::current_env(),
+                                start,
+                            )
+                            .await;
                         timer.abort();
                         let _ = sender.send((
                             outcome,
@@ -10718,7 +10728,7 @@ impl InteractiveMode {
                     }
                     let (message, color) = match outcome {
                         Ok(result) if result.aborted && timed_out => ("Model refresh timed out; showing cached models.".to_owned(), ThemeColor::Warning),
-                        Ok(result) if !result.errors.is_empty() => (format!("Could not refresh {}; showing cached models.", result.errors.keys().cloned().collect::<Vec<_>>().join(", ")), ThemeColor::Warning),
+                        Ok(result) if !result.errors.is_empty() => (crate::model_catalog_refresh::describe_refresh_result_errors(&result, "/scoped-models").unwrap_or_else(|| "Could not refresh model catalogs.".to_owned()), ThemeColor::Warning),
                         Ok(_) => ("Model catalogs refreshed.".to_owned(), ThemeColor::Success),
                         Err(_) if timed_out => ("Model refresh timed out; showing cached models.".to_owned(), ThemeColor::Warning),
                         Err(error) => (format!("Could not refresh model catalogs: {error}"), ThemeColor::Warning),

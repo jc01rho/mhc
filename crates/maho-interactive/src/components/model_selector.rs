@@ -25,7 +25,9 @@ use super::favorite_model_ids::{
 };
 use super::keybinding_hints::key_hint;
 use super::theme_selector::dynamic_border;
-use crate::model_catalog_refresh::refresh_model_catalogs;
+use crate::model_catalog_refresh::{
+    describe_refresh_result_errors, refresh_model_catalogs_on_request,
+};
 use crate::model_search::ModelSearchItem;
 use crate::model_search_rank::rank_model_search_items;
 use crate::theme::theme::{Theme, ThemeColor};
@@ -309,7 +311,7 @@ impl ModelSelectorComponent {
         let mut timed_out = false;
         let outcome = tokio::select! {
             biased;
-            result = refresh_model_catalogs(self.runtime_key, &signal, start) => result.ok(),
+            result = refresh_model_catalogs_on_request(self.runtime_key, &signal, &maho_core::config::current_env(), start) => result.ok(),
             () = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
                 timed_out = true;
                 controller.abort(None);
@@ -326,18 +328,8 @@ impl ModelSelectorComponent {
         self.refresh_status_message = String::new();
         if result.aborted && timed_out {
             self.error_message = Some("Model refresh timed out; showing cached models.".to_owned());
-        } else if result.errors.len() == 1 {
-            let provider = result.errors.keys().next().cloned().unwrap_or_default();
-            self.error_message = Some(format!(
-                "Could not refresh {provider}; showing cached models."
-            ));
-        } else if result.errors.len() > 1 {
-            let providers: Vec<String> = result.errors.keys().cloned().collect();
-            self.error_message = Some(format!(
-                "Could not refresh {} model catalogs ({}); showing cached models.",
-                result.errors.len(),
-                providers.join(", ")
-            ));
+        } else if !result.errors.is_empty() {
+            self.error_message = describe_refresh_result_errors(&result, "/model");
         } else {
             self.refresh_status_message = "Model catalogs refreshed.".to_owned();
             self.refresh_status_success = true;
