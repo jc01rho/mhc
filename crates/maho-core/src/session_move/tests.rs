@@ -74,7 +74,7 @@ impl Fixture {
         })
         .await
     }
-    async fn finish(&self, answer: &MoveStatus) -> Result<(), String> {
+    async fn finish(&self, answer: &MoveStatus) -> Result<finish::FinishOutcome, String> {
         finish::finish_move(finish::FinishMoveOptions {
             session_file: &self.sender,
             bundle_dir: &self.bundle,
@@ -278,6 +278,31 @@ async fn finish_fault_boundaries_requeue_exactly_once() {
             1
         );
     }
+}
+#[tokio::test]
+async fn finish_of_a_file_the_move_never_held_changes_nothing_and_says_so() {
+    let f = Fixture::new().await;
+    let other = f._root.path().join("other/session.jsonl");
+    std::fs::create_dir_all(other.parent().expect("parent")).expect("dir");
+    std::fs::write(
+        &other,
+        format!("{}\n", json!({"type":"session","id":"s2","cwd":"/old"})),
+    )
+    .expect("session");
+    let outcome = finish::finish_move(finish::FinishMoveOptions {
+        session_file: &other,
+        bundle_dir: &f.bundle,
+        move_id: "m1",
+        answer: &MoveStatus::Accepted,
+        guard: None,
+    })
+    .await
+    .expect("finish");
+    assert!(!outcome.held_this_move);
+    assert!(f.bundle.exists());
+    let held = f.finish(&MoveStatus::Accepted).await.expect("held finish");
+    assert!(held.held_this_move);
+    assert!(!f.bundle.exists());
 }
 #[tokio::test]
 async fn payloads_are_verified_staged_and_redelivered_on_fresh_attempt_copies() {

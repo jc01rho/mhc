@@ -11,7 +11,11 @@ pub struct FinishMoveOptions<'a> {
     pub answer: &'a MoveStatus,
     pub guard: Option<super::session_lock::MoveGuard<'a>>,
 }
-pub async fn finish_move(options: FinishMoveOptions<'_>) -> Result<(), String> {
+/// `held_this_move`: the session file holds an entry for this move of its own session (only a held file is cleaned up).
+pub struct FinishOutcome {
+    pub held_this_move: bool,
+}
+pub async fn finish_move(options: FinishMoveOptions<'_>) -> Result<FinishOutcome, String> {
     super::session_lock::with_session_move_lock(
         options.session_file,
         settle_move(&options),
@@ -19,7 +23,7 @@ pub async fn finish_move(options: FinishMoveOptions<'_>) -> Result<(), String> {
     )
     .await
 }
-async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<(), String> {
+async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<FinishOutcome, String> {
     let FinishMoveOptions {
         session_file,
         bundle_dir,
@@ -39,6 +43,11 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<(), String> {
     let entries = super::entries(session_file).await;
     let owner = match session_ownership(&entries) {
         SessionOwnership::Writable => {
+            if !held_by_move(&entries, move_id) {
+                return Ok(FinishOutcome {
+                    held_this_move: false,
+                });
+            }
             if entries.iter().any(|e| {
                 e["type"] == "custom"
                     && e["customType"] == SESSION_RECLAIMED
@@ -46,7 +55,10 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<(), String> {
             }) {
                 requeue_dropped_input(session_file, bundle_dir).await?;
             }
-            return discard_move_files(session_file, bundle_dir, move_id).await;
+            discard_move_files(session_file, bundle_dir, move_id).await?;
+            return Ok(FinishOutcome {
+                held_this_move: true,
+            });
         }
         SessionOwnership::Refused(owner) => owner,
     };
@@ -62,11 +74,14 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<(), String> {
                 "move_already_moved: receiver revoked {move_id}, but this session was already marked moved; no copy is writable"
             ));
         }
-        return discard_move_files(session_file, bundle_dir, move_id).await;
+        discard_move_files(session_file, bundle_dir, move_id).await?;
+        return Ok(FinishOutcome {
+            held_this_move: true,
+        });
     }
     let session_id = header_session_id(&entries).unwrap_or_default();
     match answer {
-        MoveStatus::Receiving => return Ok(()),
+        MoveStatus::Receiving => return Ok(FinishOutcome { held_this_move: true }),
         MoveStatus::Accepted => {
             super::append_custom(session_file, SESSION_MOVED, json!({"move_id":move_id,"session_id":session_id,"target":owner.target,"moved_at":crate::session_manager::now_iso_millis()})).await?;
             move_step(MoveStep::FinishRecorded)?;
@@ -76,7 +91,33 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<(), String> {
         MoveStatus::Failed { reason } => take_back(session_file, bundle_dir, json!({"move_id":move_id,"session_id":session_id,"reason":"failed","detail":reason.as_str()})).await?,
     }
     move_step(MoveStep::FinishRequeued)?;
-    discard_move_files(session_file, bundle_dir, move_id).await
+    discard_move_files(session_file, bundle_dir, move_id).await?;
+    Ok(FinishOutcome {
+        held_this_move: true,
+    })
+}
+/// Any ownership entry for `move_id` that belongs to the file's own session (an inherited one names another session).
+fn held_by_move(entries: &[serde_json::Value], move_id: &str) -> bool {
+    let own = header_session_id(entries);
+    entries.iter().any(|entry| {
+        if entry.get("type").and_then(serde_json::Value::as_str) != Some("custom")
+            || !is_ownership_entry_type(entry.get("customType").and_then(serde_json::Value::as_str))
+        {
+            return false;
+        }
+        let data = entry.get("data");
+        if data
+            .and_then(|value| value.get("move_id"))
+            .and_then(serde_json::Value::as_str)
+            != Some(move_id)
+        {
+            return false;
+        }
+        let named = data
+            .and_then(|value| value.get("session_id"))
+            .and_then(serde_json::Value::as_str);
+        named.is_none() || own.is_none() || named == own
+    })
 }
 async fn take_back(file: &Path, bundle: &Path, mut data: serde_json::Value) -> Result<(), String> {
     data["reclaimed_at"] = json!(crate::session_manager::now_iso_millis());
