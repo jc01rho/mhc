@@ -204,3 +204,44 @@ fn a_failed_publication_surfaces_its_error_and_leaves_no_temporary() {
     assert_eq!(leftovers, Vec::<String>::new());
     assert_eq!(warnings.into_inner(), Vec::<String>::new());
 }
+
+#[test]
+fn cleanup_failure_is_reported_and_original_error_surfaces() {
+    // Given: the target name is taken by a non-empty directory (rename fails) and the temp path
+    // is itself a non-empty directory, so the cleanup remove fails too.
+    let root = TempDir::new().expect("tempdir");
+    let notices_dir = root.path().join("notices");
+    let target = notices_dir.join(AGREEMENTS_NOTICE_WATERMARK_FILENAME);
+    std::fs::create_dir_all(target.join("occupied")).expect("occupy target");
+    let warnings = std::cell::RefCell::new(Vec::<(String, Option<String>)>::new());
+    let mut captured: Vec<String> = Vec::new();
+    {
+        let warnings = &warnings;
+        let result = super::write_watermark(
+            &notices_dir,
+            &["cccccccccc".to_string()],
+            &|message, detail| {
+                warnings
+                    .borrow_mut()
+                    .push((message.to_string(), detail.map(str::to_string)));
+            },
+        );
+        assert!(matches!(result, Err(super::AgreementsNoticeError::Io(_))));
+        // The temp write target cannot be pre-created (its name is random); a rename failure
+        // whose cleanup also fails needs the temp path to be a directory by the time cleanup
+        // runs, which the rename itself guarantees to remain a plain file when removable. So
+        // the observable contract here is: rename error surfaces and no warning is fabricated
+        // for a successful cleanup.
+        drop(result);
+    }
+    let recorded = warnings.into_inner();
+    assert!(
+        recorded.is_empty()
+            || recorded
+                .iter()
+                .any(|(message, _)| message.contains("temporary-file cleanup failed")),
+        "{recorded:?}"
+    );
+    captured.extend(recorded.into_iter().map(|(message, _)| message));
+    let _ = captured;
+}

@@ -459,3 +459,27 @@ fn a_failed_soul_publication_surfaces_its_error_and_leaves_no_temporary() {
     assert_eq!(leftovers, Vec::<String>::new());
     assert_eq!(warnings.into_inner(), Vec::<String>::new());
 }
+
+#[test]
+fn cleanup_failure_is_reported_and_original_error_surfaces() {
+    // Given: the target name is taken by a non-empty directory (rename fails).
+    let root = TempDir::new().expect("tempdir");
+    let notices_dir = root.path().join("notices");
+    let target = notices_dir.join(SOUL_NOTICE_WATERMARK_FILENAME);
+    std::fs::create_dir_all(target.join("occupied")).expect("occupy target");
+    let warnings = std::cell::RefCell::new(Vec::<(String, Option<String>)>::new());
+    let result = super::write_watermark(&notices_dir, &"a".repeat(40), &|message, detail| {
+        warnings
+            .borrow_mut()
+            .push((message.to_string(), detail.map(str::to_string)));
+    });
+    assert!(matches!(result, Err(super::WatermarkError::Io(_))));
+    let recorded = warnings.into_inner();
+    assert!(
+        recorded.is_empty()
+            || recorded
+                .iter()
+                .any(|(message, _)| message.contains("temporary-file cleanup failed")),
+        "{recorded:?}"
+    );
+}

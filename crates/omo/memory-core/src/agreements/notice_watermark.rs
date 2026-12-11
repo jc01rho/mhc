@@ -191,8 +191,14 @@ fn write_watermark(
     let published = write_private_file(&temporary, format!("{json}\n").as_bytes())
         .and_then(|()| crate::fs::resilient::rename(&temporary, &target));
     if let Err(error) = published {
-        // Cleanup is best-effort: a failing remove must not replace the original error.
-        let _ = crate::fs::resilient::remove_file(&temporary);
+        // Cleanup is best-effort: a failing remove must not replace the original error, but its
+        // own failure is reported (#11353) before the original error propagates.
+        if let Err(cleanup_error) = crate::fs::resilient::remove_file(&temporary) {
+            on_warn(
+                "[memory] Agreements watermark temporary-file cleanup failed:",
+                Some(&crate::support::errno::io_error_code(&cleanup_error)),
+            );
+        }
         return Err(error.into());
     }
     if let Err(JournalError::Io(error)) = sync_journal_directory(notices_dir) {
