@@ -20,6 +20,63 @@ struct LoadedConfig<'a> {
     value: Map<String, Value>,
 }
 
+/// Legacy top-level keys deliberately left unimported: `agents` and `categories` overrides moved to
+/// the shared base and `[native]` blocks with different shapes (#10139), so they have no
+/// unambiguous current equivalent and are reported as not imported instead.
+pub const OMITTED_LEGACY_OPENCODE_KEYS: [&str; 2] = ["agents", "categories"];
+
+/// Legacy top-level keys the current `[opencode]` view still accepts under the same name
+/// (upstream `omo.schema.json` `#/definitions/opencode`), plus `models`, which predates the view
+/// schema and has always been carried by this transform. Every other legacy key has no current
+/// equivalent and is reported as `not imported: <key>` so no value is dropped silently (#10957).
+/// The fork's `[opencode]` block is `record(any())`, so the upstream key list is carried verbatim
+/// as the import contract.
+pub const IMPORTABLE_OPENCODE_KEYS: [&str; 43] = [
+    "agent_definitions",
+    "agent_order",
+    "auto_update",
+    "babysitting",
+    "background_task",
+    "browser_automation_engine",
+    "claude_code",
+    "comment_checker",
+    "default_mode",
+    "default_run_agent",
+    "disabled_agents",
+    "disabled_commands",
+    "disabled_hooks",
+    "disabled_mcps",
+    "disabled_providers",
+    "disabled_skills",
+    "disabled_tools",
+    "experimental",
+    "git_master",
+    "goal",
+    "hashline_edit",
+    "i18n",
+    "keyword_detector",
+    "mcp_env_allowlist",
+    "model_capabilities",
+    "model_fallback",
+    "models",
+    "monitor",
+    "new_task_system_enabled",
+    "notification",
+    "openclaw",
+    "ralph_loop",
+    "runtime_fallback",
+    "sisyphus",
+    "sisyphus_agent",
+    "skills",
+    "start_work",
+    "team_mode",
+    "telemetry",
+    "tmux",
+    "tui",
+    "ulw_execute",
+    "websearch",
+];
+
 fn replace_disabled_agents(value: &Value) -> Value {
     let Value::Array(entries) = value else {
         return value.clone();
@@ -54,11 +111,14 @@ fn replace_disabled_hooks(value: &Value) -> Value {
     )
 }
 
-fn transform_legacy_keys(value: &Map<String, Value>, history: &[String]) -> Map<String, Value> {
+fn transform_legacy_keys(
+    value: &Map<String, Value>,
+    history: &[String],
+) -> (Map<String, Value>, Vec<String>) {
     let mut config = without_legacy_metadata(value);
     let applied: HashSet<String> = history.iter().cloned().collect();
-    if let Some(Value::Object(agents)) = config.get("agents") {
-        let named = migrate_agent_names(agents).migrated;
+    if let Some(Value::Object(disabled)) = config.get("agents") {
+        let named = migrate_agent_names(disabled).migrated;
         let migrated = migrate_model_versions(&named, Some(&applied)).migrated;
         config.insert("agents".into(), Value::Object(migrated));
     }
@@ -92,7 +152,17 @@ fn transform_legacy_keys(value: &Map<String, Value>, history: &[String]) -> Map<
         let replaced = replace_disabled_hooks(disabled);
         config.insert("disabled_hooks".into(), replaced);
     }
-    config
+    let mut imported = Map::new();
+    let mut not_imported: Vec<String> = Vec::new();
+    for (key, entry) in config {
+        if IMPORTABLE_OPENCODE_KEYS.contains(&key.as_str()) {
+            imported.insert(key, entry);
+        } else if !not_imported.contains(&key) {
+            not_imported.push(key);
+        }
+    }
+    not_imported.sort();
+    (imported, not_imported)
 }
 
 fn history_strings(history: &Map<String, Value>, config_path: &str) -> Vec<String> {
@@ -112,9 +182,10 @@ fn history_strings(history: &Map<String, Value>, config_path: &str) -> Vec<Strin
 fn loaded_configs<'a>(
     discovered: &'a [DiscoveredLegacyConfigSource],
     sources: &[LoadedLegacyConfigSource],
-) -> Vec<LoadedConfig<'a>> {
+) -> (Vec<LoadedConfig<'a>>, Vec<String>) {
     let history_by_config_path = legacy_migration_history(discovered, sources);
     let mut configs = Vec::new();
+    let mut not_imported_set: Vec<String> = Vec::new();
     for source in sources {
         let Some(metadata) = discovered
             .iter()
@@ -130,12 +201,19 @@ fn loaded_configs<'a>(
             continue;
         }
         let history = history_strings(&history_by_config_path, &metadata.config_path);
+        let (imported, not_imported) = transform_legacy_keys(value, &history);
         configs.push(LoadedConfig {
             metadata,
-            value: transform_legacy_keys(value, &history),
+            value: imported,
         });
+        for key in not_imported {
+            if !not_imported_set.contains(&key) {
+                not_imported_set.push(key);
+            }
+        }
     }
-    configs
+    not_imported_set.sort();
+    (configs, not_imported_set)
 }
 
 fn merged_configs(configs: &[&LoadedConfig<'_>]) -> Map<String, Value> {
@@ -151,6 +229,7 @@ fn document_with_history(
     profiles: Map<String, Value>,
     discovered: &[DiscoveredLegacyConfigSource],
     sources: &[LoadedLegacyConfigSource],
+    not_imported: &[String],
 ) -> ConfigMigrationTransformResult {
     let history = legacy_migration_history(discovered, sources);
     let mut document = Map::new();
@@ -165,7 +244,10 @@ fn document_with_history(
         document.insert("legacy_migrations".into(), Value::Object(history));
     }
     ConfigMigrationTransformResult {
-        diagnostics: Vec::new(),
+        diagnostics: not_imported
+            .iter()
+            .map(|key| format!("not imported: {key}"))
+            .collect(),
         document,
     }
 }
@@ -184,7 +266,7 @@ fn transform_user_sources(
     discovered: &[DiscoveredLegacyConfigSource],
     sources: &[LoadedLegacyConfigSource],
 ) -> ConfigMigrationTransformResult {
-    let configs = loaded_configs(discovered, sources);
+    let (configs, not_imported) = loaded_configs(discovered, sources);
     let root_configs: Vec<&LoadedConfig<'_>> = configs
         .iter()
         .filter(|config| config.metadata.kind == LegacyConfigSourceKind::UserConfig)
@@ -247,6 +329,7 @@ fn transform_user_sources(
         profiles,
         &user_discovered,
         sources,
+        &not_imported,
     )
 }
 
@@ -260,9 +343,15 @@ fn transform_project_sources(
         .filter(|source| source.project_root.as_deref() == Some(project_root))
         .cloned()
         .collect();
-    let configs = loaded_configs(&discovered, input.sources);
+    let (configs, not_imported) = loaded_configs(&discovered, input.sources);
     let merged = merged_configs(&configs.iter().collect::<Vec<_>>());
-    document_with_history(merged, Map::new(), &discovered, input.sources)
+    document_with_history(
+        merged,
+        Map::new(),
+        &discovered,
+        input.sources,
+        &not_imported,
+    )
 }
 
 pub fn transform_open_code_sources(

@@ -347,22 +347,74 @@ fn legacy_config_keys_are_rewritten_to_their_current_omo_equivalents() {
         )],
     });
 
-    // then
+    // then (#10957): keys with current equivalents import; agents/categories/lsp have none.
     assert_eq!(
         result.document["[opencode]"],
         json!({
-            "agents": {
-                "oracle": { "model": "anthropic/claude-opus-5-5" },
-                "sisyphus": { "model": "anthropic/claude-opus-5-5" },
-            },
-            "categories": { "deep": { "model": "anthropic/claude-opus-5-5" } },
             "disabled_agents": ["sisyphus"],
             "disabled_hooks": ["anthropic-context-window-limit-recovery"],
             "hashline_edit": { "enabled": true },
             "sisyphus_agent": { "model": "provider/sisyphus" },
         })
     );
+    assert_eq!(
+        result.diagnostics,
+        vec![
+            "not imported: agents".to_string(),
+            "not imported: categories".to_string(),
+            "not imported: lsp".to_string(),
+        ]
+    );
     assert!(!result.document.contains_key("legacy_migrations"));
+}
+
+#[test]
+fn importable_keys_match_the_opencode_contract_minus_the_deliberately_omitted() {
+    // given/then (#10957): the importable set is the upstream contract the fork carries verbatim
+    // (`[opencode]` is record(any())), minus `agents`/`categories` which report as not imported.
+    assert!(config_migration::OMITTED_LEGACY_OPENCODE_KEYS.contains(&"agents"));
+}
+
+#[test]
+fn mapped_keys_import_and_only_unmapped_keys_are_reported() {
+    let root = DiscoveredLegacyConfigSource {
+        base_root: Some("/home/alice/.config/opencode".into()),
+        ..source(
+            LegacyConfigSourceKind::UserConfig,
+            "/home/alice/.config/opencode/oh-my-opencode.json",
+        )
+    };
+    let result = transform_open_code_sources(&TransformOpenCodeSourcesInput {
+        discovered: std::slice::from_ref(&root),
+        scope: &OpenCodeTransformScope::User,
+        sources: &[loaded(
+            &root,
+            json!({
+                "agents": { "oracle": { "model": "anthropic/legacy" } },
+                "categories": { "deep": { "model": "anthropic/legacy" } },
+                "disabled_hooks": ["comment-checker"],
+                "git_master": { "commit_footer": true, "include_co_authored_by": false },
+            }),
+        )],
+    });
+    assert_eq!(
+        result.document["[opencode]"],
+        json!({
+            "disabled_hooks": ["comment-checker"],
+            "git_master": { "commit_footer": true, "include_co_authored_by": false },
+        })
+    );
+    assert_eq!(
+        result.diagnostics,
+        vec![
+            "not imported: agents".to_string(),
+            "not imported: categories".to_string(),
+        ]
+    );
+    for diagnostic in &result.diagnostics {
+        assert!(diagnostic.starts_with("not imported: "), "{diagnostic}");
+        assert!(!diagnostic.contains("anthropic/legacy"), "{diagnostic}");
+    }
 }
 
 #[test]
