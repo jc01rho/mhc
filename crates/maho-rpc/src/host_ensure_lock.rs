@@ -8,16 +8,35 @@ use crate::ownership_safe_lock::{
 };
 use crate::socket_transport::resolve_socket_transport_address;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Each SQLite busy wait stays short: it blocks the loop, so a same-process holder could never finish.
 const LOCK_BUSY_WAIT_MS: u64 = 100;
 
-/// The endpoint lock every ensure of `socket` serializes on, without its `.lock` suffix.
+/// This OS user's id: the lock directory is one per user. Windows has no uid here and keeps `0`.
+fn current_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        rustix::process::getuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// The directory every endpoint lock lives in: one per OS user (senpi#6738). A single shared directory in the shared
+/// temp dir was created by whichever user started an engine first, and every other user of the computer could then
+/// not start one (EACCES).
+fn host_lock_directory(base: &Path, uid: u32) -> PathBuf {
+    base.join(format!("senpi-rpc-host-locks-{uid}"))
+}
+
+/// The endpoint lock every ensure of `socket` serializes on, without its `.lock` suffix. The root is per user; the
+/// socket name inside it is unchanged, so existing single-user installs keep their lock files' names.
 pub fn host_ensure_lock_target(socket: &str, platform: &str) -> PathBuf {
-    std::env::temp_dir()
-        .join("senpi-rpc-host-locks")
+    host_lock_directory(&std::env::temp_dir(), current_uid())
         .join(create_socket_lock_name(socket, platform))
 }
 
@@ -90,6 +109,23 @@ mod tests {
         let options = host_ensure_lock_options(2_050);
         assert_eq!(options.retries, 21);
         assert_eq!(options.max_timeout, Duration::from_millis(100));
+    }
+
+    // senpi#6738: each OS user gets its own lock root, `senpi-rpc-host-locks-<uid>`.
+    #[test]
+    fn the_lock_root_is_per_user() {
+        let target = host_ensure_lock_target("/tmp/x.sock", "linux");
+        let root = target.parent().expect("lock root");
+        assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(
+            root.file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            Some(format!("senpi-rpc-host-locks-{}", current_uid()))
+        );
+        assert_ne!(
+            host_lock_directory(Path::new("/t"), 1000),
+            host_lock_directory(Path::new("/t"), 1001)
+        );
     }
 
     #[tokio::test]
