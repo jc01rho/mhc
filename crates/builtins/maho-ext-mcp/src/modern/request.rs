@@ -8,7 +8,7 @@ use super::{
     elicitation::{MrtrInputResponse, collect_mrtr_form},
     errors::{McpMrtrError, McpMrtrErrorCode, McpMrtrErrorDetails, as_mcp_mrtr_error},
     form_schema::validate_mrtr_form,
-    inputs::parse_inputs,
+    inputs::{McpMrtrInputMode, parse_inputs},
     tasks::{MCP_TASK_EXTENSION, McpTaskOptions, follow_mcp_task, mcp_task_timeout_ms},
     wire::HEADER_MISMATCH,
 };
@@ -241,7 +241,20 @@ impl Operation {
             None => false,
         };
         if forms {
-            capabilities.insert("elicitation".into(), json!({}));
+            // Private presenters show forms only; a host presentation also shows URL-mode consent.
+            let private = self
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.private_forms_enforced);
+            capabilities.insert(
+                "elicitation".into(),
+                if private {
+                    json!({})
+                } else {
+                    super::url_elicitation::mcp_elicitation_form_and_url_capability()["elicitation"]
+                        .clone()
+                },
+            );
         }
         if self.tasks_enabled {
             capabilities.insert("extensions".into(), json!({ MCP_TASK_EXTENSION: {} }));
@@ -286,6 +299,11 @@ impl Operation {
                 return Err(code(McpMrtrErrorCode::ProcessingUnavailable));
             }
             let origin = self.origin.as_ref();
+            if let McpMrtrInputMode::Url(_) = input.mode
+                && origin.is_some_and(|origin| origin.private_forms_enforced)
+            {
+                return Err(code(McpMrtrErrorCode::UnsupportedInput));
+            }
             let answer = if let Some(origin) = origin.filter(|origin| origin.private_forms_enforced)
             {
                 let Some(presenter) = origin.private_form.as_ref().filter(|form| (form.ready)())
@@ -364,13 +382,28 @@ impl Operation {
                 let answer = mcp_interrupted(
                     queued_form(origin.binding, &linked.signal, || {
                         presented.store(true, Ordering::Release);
-                        collect_mrtr_form(
-                            &presentation,
-                            &origin.server_label,
-                            &input.message,
-                            &input.requested_schema,
-                            &linked.signal,
-                        )
+                        match &input.mode {
+                            McpMrtrInputMode::Url(url) => futures::future::ready(
+                                super::url_elicitation::collect_url_consent(
+                                    &presentation,
+                                    &origin.server_label,
+                                    &input.message,
+                                    url,
+                                    &linked.signal,
+                                    &crate::auth::challenge_login::system_browser_opener(),
+                                )
+                                .await,
+                            )
+                            .boxed(),
+                            McpMrtrInputMode::Form => collect_mrtr_form(
+                                &presentation,
+                                &origin.server_label,
+                                &input.message,
+                                &input.requested_schema,
+                                &linked.signal,
+                            )
+                            .boxed(),
+                        }
                     }),
                     active,
                 )

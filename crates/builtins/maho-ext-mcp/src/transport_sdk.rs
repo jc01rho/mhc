@@ -1697,6 +1697,7 @@ impl McpClient {
     fn legacy_initialize_params(&self) -> Value {
         let capabilities = crate::elicitation::mcp_client_capabilities(
             self.protocol.legacy_form_eligible().unwrap_or(true),
+            !self.protocol.private_forms.load(Ordering::Acquire),
         );
         json!({"protocolVersion":crate::modern::era::LATEST_PROTOCOL_VERSION,"capabilities":capabilities,"clientInfo":mcp_client_info()})
     }
