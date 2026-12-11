@@ -1,6 +1,10 @@
 use crate::support;
 use maho_ext_mcp::resources::*;
-use serde_json::json;
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 #[test]
 fn binary_resource_preserves_placeholder_size() {
     assert_eq!(
@@ -81,6 +85,7 @@ async fn utility_tools_list_and_read_the_real_server() {
         output_guard: None,
         request_timeout: Duration::from_secs(3),
         resources,
+        resource_templates: Vec::new(),
         connection: None,
         request_origin: None,
         ensure_fresh: None,
@@ -173,4 +178,68 @@ async fn mention_expansion_redacts_resolved_reference_values() {
     );
     assert_eq!(result.text, "@mcp:<redacted>/some://uri");
     assert!(result.changed);
+}
+
+fn template_server(templates: Vec<Value>, leaked: &'static std::path::Path) -> McpResourceServer {
+    McpResourceServer {
+        server: "fx".into(),
+        client: Arc::new(Mutex::new(McpLogger::new("fx", leaked, None).unwrap())),
+        agent_dir: leaked.to_path_buf(),
+        artifacts: Arc::new(Default::default()),
+        output_guard: None,
+        request_timeout: Duration::from_secs(3),
+        resources: Vec::new(),
+        resource_templates: templates,
+        connection: None,
+        request_origin: None,
+        ensure_fresh: None,
+    }
+}
+
+// resources.test.ts "lists a server's resource templates with their uriTemplate" (audit D-60).
+#[tokio::test]
+async fn the_template_tool_lists_uri_templates() {
+    use maho_ext_api::{AbortSignal, ToolCall, ToolContent};
+    let root = tempfile::tempdir().unwrap();
+    let leaked: &'static std::path::Path = Box::leak(root.into_path().into_boxed_path());
+    let server = template_server(
+        vec![json!({
+            "uriTemplate": "file:///{path}",
+            "name": "File",
+            "mimeType": "text/plain",
+            "description": "a file",
+        })],
+        leaked,
+    );
+    let tools = create_mcp_resource_tools(Arc::new(move || vec![server.clone()]));
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert!(names.contains(&"mcp_list_resource_templates"));
+    let list = (tools[0].execute)(ToolCall {
+        id: "t1",
+        params: json!({"server": "fx"}),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(&list.content[0], ToolContent::Text { text, .. } if text.contains("file:///{path}") && text.contains("File") && text.contains("(text/plain)"))
+    );
+    assert_eq!(list.details.unwrap()["tool"], "mcp_list_resource_templates");
+}
+
+// resources.test.ts "registers no template tool when no server lists templates".
+#[test]
+fn no_template_tool_is_registered_without_templates() {
+    let root = tempfile::tempdir().unwrap();
+    let leaked: &'static std::path::Path = Box::leak(root.into_path().into_boxed_path());
+    let server = template_server(Vec::new(), leaked);
+    let tools = create_mcp_resource_tools(Arc::new(move || vec![server.clone()]));
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool.name == "mcp_list_resource_templates")
+    );
+    assert!(tools.iter().any(|tool| tool.name == "mcp_read_resource"));
 }

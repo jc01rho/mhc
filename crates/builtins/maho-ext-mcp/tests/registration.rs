@@ -243,6 +243,7 @@ fn seed_cache(
             fetched_at: chrono::Utc::now().timestamp_millis() as f64,
             tools: vec![json!({"name":"tool_1","inputSchema":{"type":"object"}})],
             resources: vec![],
+            resource_templates: Vec::new(),
             prompts: vec![],
             instructions: None,
         },
@@ -682,6 +683,7 @@ async fn cached_service_registration_connects_on_first_call_and_reads_current_cl
         fetched_at: 0.0,
         tools: vec![json!({"name":"tool_1","inputSchema":{"type":"object"}})],
         resources: vec![],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     });

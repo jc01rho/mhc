@@ -98,6 +98,7 @@ fn catalog_cache_round_trips_the_modern_flag_and_modern_only_fields() {
         fetched_at: 1.0,
         tools: vec![tool.clone()],
         resources: vec![],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     };
@@ -880,6 +881,7 @@ fn seed_cached_catalog(agent_dir: &Path, name: &str) {
             fetched_at: chrono::Utc::now().timestamp_millis() as f64,
             tools: vec![json!({"name": "tool_1", "inputSchema": {"type": "object"}})],
             resources: vec![],
+            resource_templates: Vec::new(),
             prompts: vec![],
             instructions: Some("cached instructions".into()),
         },
