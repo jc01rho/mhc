@@ -12,9 +12,11 @@ use crate::lsp::process::KillSignal;
 use crate::lsp::process::SpawnOptions;
 use crate::lsp::process::SpawnedProcess;
 use crate::lsp::process::spawn_process;
+use crate::lsp::server_requests::client_settings_value;
+use crate::lsp::server_requests::register_server_request_handlers;
+use crate::lsp::server_requests::workspace_folders_for;
 use crate::lsp::transport_protocol::DiagnosticsParams;
 use crate::lsp::transport_protocol::create_lsp_spawn_env;
-use crate::lsp::transport_protocol::parse_configuration_items;
 use crate::lsp::transport_protocol::parse_diagnostics_params;
 use crate::lsp::types::ResolvedServer;
 use crate::lsp::workspace_mutation_controller::WorkspaceApplyEditResponse;
@@ -230,20 +232,7 @@ impl LspClientTransport {
             }
             Ok(())
         });
-        connection.on_request("workspace/configuration", |params| async move {
-            let items: Vec<Value> = parse_configuration_items(&params)
-                .into_iter()
-                .map(|item| match item.section.as_deref() {
-                    Some("json") => json!({ "validate": { "enable": true } }),
-                    _ => json!({}),
-                })
-                .collect();
-            Ok(Value::Array(items))
-        });
-        connection.on_request("client/registerCapability", |_| async { Ok(Value::Null) });
-        connection.on_request("window/workDoneProgress/create", |_| async {
-            Ok(Value::Null)
-        });
+        register_server_request_handlers(&connection, &self.root);
         if let Some(handler) = lock(&self.workspace_apply_edit_handler).clone() {
             connection.on_request("workspace/applyEdit", move |params| {
                 let response = handler(params);
@@ -416,7 +405,7 @@ impl LspClientTransport {
             "processId": std::process::id(),
             "rootUri": root_uri,
             "rootPath": self.root,
-            "workspaceFolders": [{ "uri": root_uri, "name": "workspace" }],
+            "workspaceFolders": workspace_folders_for(&self.root),
             "capabilities": {
                 "textDocument": {
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
@@ -472,7 +461,7 @@ impl LspClientTransport {
             .await?;
         self.send_notification(
             "workspace/didChangeConfiguration",
-            Some(json!({ "settings": { "json": { "validate": { "enable": true } } } })),
+            Some(json!({ "settings": client_settings_value() })),
         )
         .await
     }

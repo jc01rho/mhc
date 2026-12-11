@@ -23,6 +23,8 @@ pub mod manager_reaping;
 pub mod post_edit_not_installed;
 #[path = "server_installation_latest.rs"]
 pub mod server_installation_latest;
+#[path = "server_requests.rs"]
+pub mod server_requests;
 #[path = "server_resolution_local_binary.rs"]
 pub mod server_resolution_local_binary;
 #[cfg(unix)]

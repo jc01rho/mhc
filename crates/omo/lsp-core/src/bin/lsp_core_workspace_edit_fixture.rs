@@ -24,6 +24,7 @@ enum PendingRequest {
     PublishDeliveryBarrier,
     Unscoped,
     Rename(Arc<Mutex<RenameContext>>),
+    ServerRequest(String),
 }
 
 struct Server {
@@ -123,6 +124,12 @@ impl Server {
         });
     }
 
+    fn send_server_request(&self, method: &str, params: &Value) {
+        let id = self.next_request_id(PendingRequest::ServerRequest(method.to_string()));
+        self.record(json!({ "type": "serverRequest", "method": method, "id": id }));
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+    }
+
     fn send_publish_delivery_barrier(&self) {
         let id = self.next_request_id(PendingRequest::PublishDeliveryBarrier);
         self.record(
@@ -177,8 +184,18 @@ impl Server {
         let Some(pending) = lock(&self.state).pending.remove(&id_key(&message["id"])) else {
             return;
         };
+        if let PendingRequest::ServerRequest(method) = &pending {
+            self.record(json!({
+                "type": "clientResponse",
+                "method": method,
+                "result": message.get("result").cloned().unwrap_or(Value::Null),
+                "error": message.get("error").cloned().unwrap_or(Value::Null),
+            }));
+            return;
+        }
         let method = match pending {
             PendingRequest::PublishDeliveryBarrier => "workspace/configuration",
+            PendingRequest::ServerRequest(_) => unreachable!("handled above"),
             PendingRequest::Unscoped | PendingRequest::Rename(_) => "workspace/applyEdit",
         };
         self.record(json!({
@@ -332,6 +349,20 @@ impl Server {
         }));
         match method {
             "initialized" => {
+                if let Some(requests) = self
+                    .scenario
+                    .get("serverRequestsOnInitialized")
+                    .and_then(Value::as_array)
+                {
+                    for request in requests {
+                        let method = request
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let params = request.get("params").cloned().unwrap_or(Value::Null);
+                        self.send_server_request(method, &params);
+                    }
+                }
                 if let Some(edit) = self
                     .scenario
                     .get("unscopedApplyEdit")
