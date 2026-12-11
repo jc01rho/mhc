@@ -33,6 +33,11 @@ pub fn rule_already_corrected(entries: &[Value], rule: &str) -> bool {
         {
             return false;
         }
+        if entry.get("type").and_then(Value::as_str) == Some("message")
+            && entry.pointer("/message/role").and_then(Value::as_str) == Some("toolResult")
+        {
+            return false;
+        }
         if nudged_rules(entry)
             .iter()
             .any(|nudged| nudged.as_str() == Some(rule))

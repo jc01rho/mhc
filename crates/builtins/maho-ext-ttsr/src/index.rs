@@ -302,6 +302,19 @@ fn handle(
                     _ => None,
                 })
                 .collect::<String>();
+            if assistant.stop_reason == maho_ai::types::StopReason::Aborted
+                || assistant.stop_reason == maho_ai::types::StopReason::Error
+            {
+                return Ok(EventResult::None);
+            }
+            if assistant
+                .content
+                .iter()
+                .any(|block| matches!(block, maho_ai::types::ContentBlock::ToolCall(_)))
+            {
+                state.repetitive_turns.note_tool_work();
+                return Ok(EventResult::None);
+            }
             let text = (!text.is_empty()).then_some(text);
             if state.repetitive_turns.armed() {
                 state.repetitive_turns.commit_armed_turn(text.as_deref());
