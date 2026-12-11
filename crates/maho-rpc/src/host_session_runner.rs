@@ -288,7 +288,7 @@ async fn run_host_session_request_once(
         agent_dir: Some(agent_dir.clone()),
         ..Default::default()
     });
-    match client.start_public().await {
+    match client.start().await {
         Ok(()) => {}
         Err(RpcClientError::Transport(error))
             if matches!(

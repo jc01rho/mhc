@@ -13,7 +13,7 @@ async fn windows_host_session_list_authenticates_and_returns_session_rows() {
     let key_path = socket_transport::socket_secret_path(endpoint).unwrap();
     let secret = socket_transport::create_socket_secret(std::path::Path::new(&key_path)).unwrap();
     let address =
-        socket_transport::resolve_socket_transport_address(endpoint, "win32", Some(&secret))
+        socket_transport::resolve_socket_transport_address(endpoint, "win32", Some(&secret[..]))
             .unwrap();
     let mut pipe = win32_pipe::create_first_instance(&address).unwrap();
     let (finish, finished) = tokio::sync::oneshot::channel();

@@ -3267,11 +3267,15 @@ pub(crate) mod test_support {
     pub(crate) fn session() -> super::AgentSession {
         super::new_session_tests::session()
     }
-    pub(crate) use super::new_session_tests::{held_session_file, plant_foreign_holder};
+    #[cfg(unix)]
+    pub(crate) use super::new_session_tests::held_session_file;
+    #[cfg(unix)]
+    pub(crate) use crate::session_held::test_support::plant_foreign_holder;
 }
 #[cfg(test)]
 mod new_session_tests {
     use super::*;
+    #[cfg(unix)]
     use crate::session_held::test_support::plant_foreign_holder;
     use std::sync::Arc;
 

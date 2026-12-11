@@ -3795,7 +3795,7 @@ impl HostCore {
                                 entry
                                     .runtime
                                     .as_ref()
-                                    .map(|runtime| runtime.session().session_file()),
+                                    .and_then(|runtime| runtime.session().session_file()),
                                 entry
                                     .runtime
                                     .as_ref()
