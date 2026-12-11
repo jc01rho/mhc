@@ -7379,7 +7379,7 @@ mod handoff_tests {
         let path = held_session_file(temp.path())
             .to_string_lossy()
             .into_owned();
-        let mut holder = plant_foreign_holder(&path, "held").await;
+        let holder = plant_foreign_holder(&path, "held").await;
         let script = format!(
             r#"while IFS= read -r line; do
   r=$(printf '%s' "$line" | sed -n 's/.*"request":\([0-9]*\).*/\1/p')
@@ -7414,8 +7414,6 @@ done"#
             .to_string();
         core.handle(Some("c"), &open).await.unwrap();
         let opened = reply_to(&mut client, "o").await;
-        let _ = holder.kill();
-        let _ = holder.wait();
         assert_ne!(
             opened["errorCode"],
             crate::session_held::RPC_ERROR_SESSION_HELD,
@@ -8714,7 +8712,7 @@ mod tests {
         use crate::connection_handler::test_support::{held_session_file, plant_foreign_holder};
         let (core, _, directory) = test_core();
         let path = held_session_file(directory.path());
-        let mut holder = plant_foreign_holder(&path.to_string_lossy(), "held").await;
+        let holder = plant_foreign_holder(&path.to_string_lossy(), "held").await;
         let command: crate::rpc_types::RpcCommand = serde_json::from_value(serde_json::json!({
             "type":"open_session",
             "cwd":directory.path().to_string_lossy(),
@@ -8725,14 +8723,12 @@ mod tests {
             .open_session_inner(None, &command.body, None)
             .await
             .err();
-        let _ = holder.kill();
-        let _ = holder.wait();
         let refusal = refusal.expect("a held path is refused");
         assert_eq!(
             refusal.code.as_deref(),
             Some(crate::session_held::RPC_ERROR_SESSION_HELD)
         );
-        assert_eq!(refusal.data.unwrap()["holders"][0]["pid"], holder.id());
+        assert_eq!(refusal.data.unwrap()["holders"][0]["pid"], holder.pid());
         assert!(core.registry.lock().await.list_sessions(true).is_empty());
     }
 

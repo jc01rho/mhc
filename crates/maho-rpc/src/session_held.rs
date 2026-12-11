@@ -192,6 +192,19 @@ pub fn holders_detail(holders: &[SessionHolder]) -> serde_json::Value {
 #[cfg(test)]
 pub(crate) mod test_support {
     use maho_core::schedule::runner_lease::ProcessProbes;
+    /// A live foreign holder process, killed and reaped on drop so a failed assertion orphans nothing.
+    pub(crate) struct ForeignHolder(std::process::Child);
+    impl ForeignHolder {
+        pub(crate) fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+    impl Drop for ForeignHolder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     /// Write a lease for live process `pid` that the production holder read can verify: it names the
     /// boot time and process start the native probes read, so the read proves the holder, not guesses.
     pub(crate) async fn plant_holder_lease(session_path: &str, session_id: &str, pid: u32) {
@@ -226,16 +239,16 @@ pub(crate) mod test_support {
     pub(crate) async fn plant_foreign_holder(
         session_path: &str,
         session_id: &str,
-    ) -> std::process::Child {
+    ) -> ForeignHolder {
         #[cfg(unix)]
         let child = std::process::Command::new("sleep").arg("300").spawn();
         #[cfg(windows)]
         let child = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 300"])
             .spawn();
-        let child = child.expect("spawn a foreign holder process");
-        plant_holder_lease(session_path, session_id, child.id()).await;
-        child
+        let holder = ForeignHolder(child.expect("spawn a foreign holder process"));
+        plant_holder_lease(session_path, session_id, holder.pid()).await;
+        holder
     }
 }
 #[cfg(test)]
