@@ -64,7 +64,7 @@ pub struct RunBackgroundStopOutcome {
 #[derive(Default)]
 struct Registered {
     next_id: u64,
-    by_turn: BTreeMap<String, Vec<(u64, RunBackgroundJob)>>,
+    by_turn: BTreeMap<String, Vec<(u64, RunBackgroundJob, bool)>>,
 }
 
 fn lock(registered: &Mutex<Registered>) -> MutexGuard<'_, Registered> {
@@ -76,7 +76,7 @@ fn drop_job(registered: &Mutex<Registered>, turn_id: &str, id: u64) {
     let Some(jobs) = registered.by_turn.get_mut(turn_id) else {
         return;
     };
-    jobs.retain(|(job_id, _)| *job_id != id);
+    jobs.retain(|(job_id, _, _)| *job_id != id);
     if jobs.is_empty() {
         registered.by_turn.remove(turn_id);
     }
@@ -99,7 +99,7 @@ impl RunBackgroundJobs {
                 .by_turn
                 .entry(turn_id.to_owned())
                 .or_default()
-                .push((id, job));
+                .push((id, job, false));
             id
         };
         let registered = Arc::clone(&self.registered);
@@ -107,26 +107,49 @@ impl RunBackgroundJobs {
         Box::new(move || drop_job(&registered, &turn_id, id))
     }
 
-    /// Stops the jobs `turn_id` started, in start order, and forgets them. A job whose stop fails is named with the
-    /// reason and does not keep the others from stopping.
+    /// Stops the jobs `turn_id` started, in start order, and forgets the ones that stopped. A job whose stop
+    /// fails stays registered (not stopping) so a later stop retries only it; a job still settling is skipped.
     pub async fn stop(&self, turn_id: &str) -> RunBackgroundStopOutcome {
-        let jobs = lock(&self.registered)
-            .by_turn
-            .remove(turn_id)
-            .unwrap_or_default();
+        let jobs: Vec<(u64, RunBackgroundJob)> = {
+            let mut registered = lock(&self.registered);
+            let Some(entries) = registered.by_turn.get_mut(turn_id) else {
+                return RunBackgroundStopOutcome::default();
+            };
+            let mut picked = Vec::new();
+            for (id, job, stopping) in entries.iter_mut() {
+                if !*stopping {
+                    *stopping = true;
+                    picked.push((*id, job.clone()));
+                }
+            }
+            picked
+        };
         let mut outcome = RunBackgroundStopOutcome::default();
-        for (_, job) in jobs {
+        for (entry_id, job) in jobs {
             let named = StoppedRunBackgroundJob {
                 kind: job.kind,
                 id: job.id.clone(),
                 description: job.description.clone(),
             };
             match (job.stop)(turn_id.to_owned()).await {
-                Ok(()) => outcome.stopped.push(named),
-                Err(failure) => outcome.failed.push(FailedRunBackgroundJob {
-                    job: named,
-                    reason: failure.message,
-                }),
+                Ok(()) => {
+                    drop_job(&self.registered, turn_id, entry_id);
+                    outcome.stopped.push(named);
+                }
+                Err(failure) => {
+                    let mut registered = lock(&self.registered);
+                    if let Some(entries) = registered.by_turn.get_mut(turn_id) {
+                        for (id, _, stopping) in entries.iter_mut() {
+                            if *id == entry_id {
+                                *stopping = false;
+                            }
+                        }
+                    }
+                    outcome.failed.push(FailedRunBackgroundJob {
+                        job: named,
+                        reason: failure.message,
+                    });
+                }
             }
         }
         outcome
@@ -244,6 +267,87 @@ mod tests {
                 }]
             })
         );
+    }
+
+    #[test]
+    fn a_failed_stop_is_retained_and_retried_without_double_stopping() {
+        let jobs = RunBackgroundJobs::default();
+        let gate = Arc::new(Mutex::new(
+            Vec::<tokio::sync::oneshot::Sender<Result<(), ExtensionFailure>>>,
+        ));
+        let attempts = Arc::new(Mutex::new(0u32));
+        let make = |id: &str, fail_first: bool| {
+            let gate = Arc::clone(&gate);
+            let attempts = Arc::clone(&attempts);
+            let job_id = id.to_owned();
+            RunBackgroundJob {
+                kind: RunBackgroundJobKind::Bash,
+                id: id.to_owned(),
+                description: Some(format!("{id} description")),
+                stop: Arc::new(move |turn_id: String| {
+                    let gate = Arc::clone(&gate);
+                    let attempts = Arc::clone(&attempts);
+                    let job_id = job_id.clone();
+                    boxed(async move {
+                        let first_try = {
+                            let mut n = attempts.lock().unwrap();
+                            *n += 1;
+                            *n == 1
+                        };
+                        if fail_first && first_try {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            gate.lock().unwrap().push(tx);
+                            let _ = turn_id;
+                            let _ = job_id;
+                            rx.await
+                                .unwrap_or_else(|_| Err(ExtensionFailure::new("dropped")))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }),
+            }
+        };
+        let _retry = jobs.register("7", make("retry", true));
+        let _done = jobs.register("7", make("done", false));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let leader = jobs.clone();
+        runtime.block_on(async move {
+            let pending = tokio::spawn(async move { leader.stop("7").await });
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            let concurrent = jobs.stop("7").await;
+            assert_eq!(concurrent, RunBackgroundStopOutcome::default());
+            let sender = gate.lock().unwrap().pop().expect("pending stop");
+            sender
+                .send(Err(ExtensionFailure::new("still running")))
+                .expect("release");
+            let first = pending.await.expect("leader");
+            assert_eq!(
+                first
+                    .stopped
+                    .iter()
+                    .map(|job| job.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["done"]
+            );
+            assert_eq!(first.failed.len(), 1);
+            assert_eq!(first.failed[0].reason, "still running");
+            let retry = jobs.stop("7").await;
+            assert_eq!(
+                retry
+                    .stopped
+                    .iter()
+                    .map(|job| job.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["retry"]
+            );
+            assert!(retry.failed.is_empty());
+            assert_eq!(jobs.stop("7").await, RunBackgroundStopOutcome::default());
+        });
     }
 
     #[test]
