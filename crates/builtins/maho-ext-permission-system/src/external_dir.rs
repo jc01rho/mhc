@@ -246,6 +246,21 @@ pub fn extract_external_paths(command: &str, cwd: &Path, home: &Path) -> Vec<Str
         .filter(|token| is_external_path(token, cwd, home))
         .collect()
 }
+fn is_network_url(token: &str) -> bool {
+    let Some((scheme, _)) = token.split_once("://") else {
+        return false;
+    };
+    scheme.len() >= 2
+        && scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        && !scheme.eq_ignore_ascii_case("file")
+}
+
 /// Path-like shell tokens (external or not), plus bare credential file names.
 pub fn extract_command_paths(command: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -308,6 +323,9 @@ pub fn extract_command_paths(command: &str) -> Vec<String> {
                 || token.starts_with("..\\")
                 || token.contains('/')
                 || token.contains('\\');
+            if is_network_url(&token) {
+                return None;
+            }
             let credential_name = index > 0 && (token == "auth.json" || token == "auth.json.lock");
             if index == 0 && !pathlike {
                 return None;
@@ -334,8 +352,22 @@ pub fn extract_command_paths(command: &str) -> Vec<String> {
 }
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
     use super::*;
+
+    #[test]
+    fn network_urls_are_not_command_paths_but_file_urls_stay() {
+        assert!(extract_command_paths("curl -sS https://host.example/a/b").is_empty());
+        assert!(extract_command_paths("git clone ssh://git.example/org/repo").is_empty());
+        assert_eq!(
+            extract_command_paths("curl -o /tmp/out https://host.example/a/b"),
+            vec!["/tmp/out"]
+        );
+        assert!(
+            extract_command_paths("open file:///var/data/report.txt")
+                .iter()
+                .any(|path| path.contains("/var/data/report.txt"))
+        );
+    }
 
     #[cfg(windows)]
     #[test]
