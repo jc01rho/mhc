@@ -52,6 +52,10 @@ pub enum RefreshError {
     Exchange(String),
     #[error("Credential store operation failed: {0}")]
     Store(String),
+    /// senpi#3407: the stored credential now names a different account than the one being refreshed;
+    /// adopting its tokens on identity alone would link two sign-ins. Fails closed before any exchange.
+    #[error("OAuth credential for {0} changed account during refresh")]
+    AccountChanged(String),
     #[error("{0}")]
     Aborted(String),
 }
@@ -319,6 +323,79 @@ fn refresh_slot_name(credential: &OAuthCredential, slot_name: Option<&str>) -> S
         .map_or_else(|| DEFAULT_SLOT_NAME.to_owned(), |slot| slot.name)
 }
 
+/// Whether two OAuth credentials name the same sign-in (senpi#3407). A provider identity names a
+/// person, not a grant: the legacy Codex route and Sign in with ChatGPT, and SIWC registrations with
+/// different client IDs, hold separate grants for one person, so a route change is always a different
+/// account and SIWC compares its registration, never the identity. `Unknown` means only a hash binding
+/// or token continuity can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthAccountComparison {
+    Same,
+    Changed,
+    Unknown,
+}
+
+const SIWC_REGISTRATION_FIELDS: [&str; 3] = ["issuer", "subject", "clientId"];
+
+fn recorded_field(credential: &OAuthCredential, field: &str) -> bool {
+    credential
+        .get_extra_str(field)
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+/// The port of senpi `compareOAuthAccounts` (oauth-refresh-continuity.ts).
+pub fn compare_oauth_accounts(
+    original: &OAuthCredential,
+    current: &OAuthCredential,
+    account_identity: Option<&(dyn Fn(&str) -> Option<String> + Send + Sync)>,
+) -> OAuthAccountComparison {
+    let original_route = original.get_extra_str("route").unwrap_or("codex");
+    let current_route = current.get_extra_str("route").unwrap_or("codex");
+    if original_route != current_route {
+        return OAuthAccountComparison::Changed;
+    }
+    if current_route == "siwc" {
+        if !SIWC_REGISTRATION_FIELDS
+            .iter()
+            .all(|field| recorded_field(original, field) && recorded_field(current, field))
+        {
+            return OAuthAccountComparison::Unknown;
+        }
+        return if SIWC_REGISTRATION_FIELDS
+            .iter()
+            .all(|field| original.get_extra_str(field) == current.get_extra_str(field))
+        {
+            OAuthAccountComparison::Same
+        } else {
+            OAuthAccountComparison::Changed
+        };
+    }
+    let Some(identity) = account_identity else {
+        return OAuthAccountComparison::Unknown;
+    };
+    match (identity(&original.access), identity(&current.access)) {
+        (Some(a), Some(b)) if a == b => OAuthAccountComparison::Same,
+        (Some(_), Some(_)) => OAuthAccountComparison::Changed,
+        _ => OAuthAccountComparison::Unknown,
+    }
+}
+
+/// Fail closed when the stored credential is a different sign-in than the one being refreshed, even
+/// when the provider identity matches (senpi#3407).
+fn assert_account_continuity(
+    provider_id: &str,
+    original: &OAuthCredential,
+    current: &OAuthCredential,
+    account_identity: Option<&(dyn Fn(&str) -> Option<String> + Send + Sync)>,
+) -> Result<(), RefreshError> {
+    if compare_oauth_accounts(original, current, account_identity)
+        == OAuthAccountComparison::Changed
+    {
+        return Err(RefreshError::AccountChanged(provider_id.to_owned()));
+    }
+    Ok(())
+}
+
 async fn serialize_exchange(
     request: &OAuthRefreshRequest,
     signal: AbortSignal,
@@ -357,6 +434,15 @@ async fn serialize_exchange(
                                     Some(current_identity);
                                 return Ok(None);
                             }
+                            // senpi#3407: never adopt another sign-in on provider identity alone.
+                            if slot_name.is_none() {
+                                assert_account_continuity(
+                                    &provider_id,
+                                    &request.stale,
+                                    current,
+                                    Some(&|access| oauth.account_identity(access)),
+                                )?;
+                            }
                         }
                         exchange_and_store(
                             &credentials,
@@ -366,6 +452,7 @@ async fn serialize_exchange(
                             &is_stale,
                             &lock_signal,
                             latest,
+                            &request.stale.clone(),
                         )
                         .await
                     })
@@ -408,6 +495,7 @@ async fn exchange_and_store(
     is_stale: &Arc<dyn Fn(&OAuthCredential) -> bool + Send + Sync>,
     signal: &AbortSignal,
     latest: Option<Credential>,
+    stale: &OAuthCredential,
 ) -> Result<Option<Credential>, RefreshError> {
     let current = match refresh_view(latest.as_ref(), slot_name) {
         Some(current) => current,
@@ -434,6 +522,7 @@ async fn exchange_and_store(
             .map_err(|reason| RefreshError::Aborted(reason.to_string()))?;
     }
     let discarded = Arc::new(AtomicBool::new(false));
+    let account_changed = Arc::new(AtomicBool::new(false));
     let stored = credentials
         .modify(
             provider_id,
@@ -442,14 +531,27 @@ async fn exchange_and_store(
                 let current_refresh = current.refresh.clone();
                 let refreshed_credential = Credential::OAuth(refreshed.clone());
                 let discarded = discarded.clone();
+                let account_changed = account_changed.clone();
+                let stale_for_compare = stale.clone();
+                let identity_fn = move |access: &str| oauth.account_identity(access);
                 let signal = signal.clone();
                 move |stored: Option<Credential>| {
                     Box::pin(async move {
                         let slot = refresh_view(stored.as_ref(), slot_name.as_deref());
+                        // senpi#3407: a concurrent replacement that changed account is never adopted.
+                        let changed_account = slot_name.is_none()
+                            && slot.as_ref().is_some_and(|slot| {
+                                compare_oauth_accounts(&stale_for_compare, slot, Some(&identity_fn))
+                                    == OAuthAccountComparison::Changed
+                            });
                         if slot.is_none_or(|slot| slot.refresh != current_refresh)
+                            || changed_account
                             || (can_revoke && signal.aborted())
                         {
                             discarded.store(true, Ordering::Relaxed);
+                            if changed_account {
+                                account_changed.store(true, Ordering::Relaxed);
+                            }
                             return Ok(None);
                         }
                         let Some(stored) = stored else {
@@ -470,6 +572,9 @@ async fn exchange_and_store(
         )
         .await
         .map_err(|e| RefreshError::Store(e.to_string()))?;
+    if account_changed.load(Ordering::Relaxed) {
+        return Err(RefreshError::AccountChanged(provider_id.to_owned()));
+    }
     let view = refresh_view(stored.as_ref(), slot_name);
     if discarded.load(Ordering::Relaxed)
         && can_revoke
@@ -708,6 +813,61 @@ mod tests {
             signal: AbortController::new().signal(),
             owning: true,
         }
+    }
+
+    fn oauth_with_extra(
+        access: &str,
+        refresh: &str,
+        extra: &[(&str, serde_json::Value)],
+    ) -> OAuthCredential {
+        let mut credential = OAuthCredential::new(access, refresh, 0.0);
+        for (key, value) in extra {
+            credential = credential.with_extra(key, value.clone());
+        }
+        credential
+    }
+
+    #[test]
+    fn compare_oauth_accounts_never_adopts_another_sign_in_on_identity_alone() {
+        // senpi#3407: route change and SIWC registration change are a different account even with one identity.
+        let identity = |access: &str| Some(access.to_owned());
+        let legacy = oauth_with_extra("a", "r", &[]);
+        let siwc = oauth_with_extra(
+            "a",
+            "r",
+            &[
+                ("route", serde_json::json!("siwc")),
+                ("issuer", serde_json::json!("issuer")),
+                ("subject", serde_json::json!("member")),
+                ("clientId", serde_json::json!("client-a")),
+            ],
+        );
+        assert_eq!(
+            compare_oauth_accounts(&legacy, &siwc, Some(&identity)),
+            OAuthAccountComparison::Changed
+        );
+        let other_client = oauth_with_extra(
+            "a",
+            "r",
+            &[
+                ("route", serde_json::json!("siwc")),
+                ("issuer", serde_json::json!("issuer")),
+                ("subject", serde_json::json!("member")),
+                ("clientId", serde_json::json!("client-b")),
+            ],
+        );
+        assert_eq!(
+            compare_oauth_accounts(&siwc, &other_client, Some(&identity)),
+            OAuthAccountComparison::Changed
+        );
+        assert_eq!(
+            compare_oauth_accounts(&siwc, &siwc, Some(&identity)),
+            OAuthAccountComparison::Same
+        );
+        assert_eq!(
+            compare_oauth_accounts(&legacy, &legacy, Some(&identity)),
+            OAuthAccountComparison::Same
+        );
     }
 
     #[tokio::test]
