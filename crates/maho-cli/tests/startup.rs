@@ -180,11 +180,39 @@ fn empty_print_run_fails_at_the_binary_level() {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .current_dir(home.path())
         .args(["-p", "--no-extensions", "--offline"])
+        // 빈 non-TTY stdin을 명시해 CI 러너가 물려주는 stdin에 기대지 않는다.
+        .stdin(std::process::Stdio::null())
         .output()
         .expect("run empty print");
     assert!(!output.status.success(), "empty print must fail");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Print mode requires a prompt"), "{stderr}");
+    // usage 오류는 모델 설정보다 먼저 남는다.
+    assert!(!stderr.contains("No models available"), "{stderr}");
+}
+#[test]
+fn nonempty_piped_stdin_counts_as_a_print_prompt() {
+    // #3521: 내용 있는 파이프 stdin은 프롬프트다. 모델이 없는 임시 HOME이라 실패는 하지만
+    // usage 오류가 아니라 모델 단계까지 간다.
+    use std::io::Write;
+    let home = tempfile::tempdir().expect("isolated home");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["-p", "--no-extensions", "--offline"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn print");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"Reply with OK.\n").expect("write prompt");
+    drop(stdin);
+    let output = child.wait_with_output().expect("process exits");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Print mode requires a prompt"), "{stderr}");
 }
 #[test]
 fn auto_title_preserves_context_and_session_override_precedence() {

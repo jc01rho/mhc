@@ -93,13 +93,40 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     super::setup::register_builtin_apis();
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
-    // senpi main.ts (#3521): print/json 빈 실행은 세션을 만들기 전에 usage 오류다. stdin·@file만으로
-    // 프롬프트가 생길 수 있어 stdin을 읽는 경우(파이프·`-` 강제)는 여기서 걸지 않고, 실제 실행 지점에서 본다.
-    let stdin_may_supply_prompt = parsed.read_stdin || !stdin_tty;
-    if !stdin_may_supply_prompt
+    // senpi main.ts (#3521): print/json은 stdin을 모델·세션 생성 전에 읽고, stdin·positional·@file 어디에도
+    // 프롬프트가 없으면 어떤 provider 설정보다 먼저 usage 오류로 끝낸다. TTY stdin은 read_piped_stdin이
+    // 곧바로 None을 돌려주므로 같은 판정을 탄다. `--print-prompt-sizes`는 턴을 열지 않아 프롬프트가 필요 없다.
+    let prompt_run = matches!(mode, AppMode::Print | AppMode::Json) && !parsed.print_prompt_sizes;
+    let early_stdin = if prompt_run {
+        // senpi main.ts `readPipedStdin`: skip a silent pipe after the grace window when a prompt
+        // argument was given, unless `-` forces the read.
+        let stdin_options = super::piped_stdin_options::piped_stdin_options(&parsed);
+        let mut on_skip = || super::piped_stdin_options::write_skip_hint(&mut std::io::stderr());
+        let stdin = crate::utils::piped_stdin::read_piped_stdin(
+            &mut tokio::io::stdin(),
+            crate::utils::piped_stdin::ReadPipedStdinOptions {
+                is_tty: stdin_tty,
+                has_prompt_argument: stdin_options.has_prompt_argument,
+                force_read: stdin_options.force_read,
+                grace: std::time::Duration::from_millis(
+                    crate::utils::piped_stdin::PIPED_STDIN_GRACE_MS,
+                ),
+                is_regular_file: crate::utils::piped_stdin::stdin_is_regular_file(),
+                on_skip: Some(&mut on_skip),
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        maho_core::timings::time("readPipedStdin", maho_core::timings::TimingLabel::Main);
+        stdin
+    } else {
+        None
+    };
+    if prompt_run
+        && parsed.file_args.is_empty()
         && let Some(error) = startup::print_mode_empty_prompt_error(
             mode,
-            startup::has_nonempty_prompt(None, &parsed.messages),
+            startup::has_nonempty_prompt(early_stdin.as_deref(), &parsed.messages),
         )
     {
         return Err(error);
@@ -1086,32 +1113,12 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                         ..Default::default()
                     })
                     .await;
-                // senpi main.ts `readPipedStdin`: skip a silent pipe after the grace window when a prompt
-                // argument was given, unless `-` forces the read.
-                let stdin_options = super::piped_stdin_options::piped_stdin_options(&parsed);
-                let mut on_skip =
-                    || super::piped_stdin_options::write_skip_hint(&mut std::io::stderr());
-                let stdin = crate::utils::piped_stdin::read_piped_stdin(
-                    &mut tokio::io::stdin(),
-                    crate::utils::piped_stdin::ReadPipedStdinOptions {
-                        is_tty: stdin_tty,
-                        has_prompt_argument: stdin_options.has_prompt_argument,
-                        force_read: stdin_options.force_read,
-                        grace: std::time::Duration::from_millis(
-                            crate::utils::piped_stdin::PIPED_STDIN_GRACE_MS,
-                        ),
-                        is_regular_file: crate::utils::piped_stdin::stdin_is_regular_file(),
-                        on_skip: Some(&mut on_skip),
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-                maho_core::timings::time("readPipedStdin", maho_core::timings::TimingLabel::Main);
+                // stdin은 모델·세션 생성 전에 이미 읽었다(run 진입부 early_stdin, senpi#3521).
                 let initial = startup::prepare_initial_message(
                     &mut parsed,
                     &cwd,
                     session.with_settings_manager(|settings| settings.get_image_auto_resize()),
-                    stdin.as_deref(),
+                    early_stdin.as_deref(),
                 )
                 .await?;
                 maho_core::timings::time(
