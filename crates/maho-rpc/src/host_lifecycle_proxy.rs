@@ -586,4 +586,64 @@ mod tests {
         let mut lines = tokio::io::BufReader::new(stream).lines();
         assert!(lines.next_line().await.is_err());
     }
+
+    /// senpi#7425 (rpc-stopping-proxy.test.ts "occupancy of a refused connection"): a client whose hop to the host
+    /// cannot be opened can never reach the host, so it does not count toward the supervisor's idle occupancy; a
+    /// client whose hop works does, for as long as it stays connected.
+    #[tokio::test]
+    async fn a_client_the_host_cannot_be_reached_for_is_not_occupancy() {
+        use tokio::io::AsyncReadExt as _;
+        for host_listens in [false, true] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let internal_path = temp.path().join("i.sock");
+            let public_path = temp.path().join("p.sock");
+            let internal = host_listens
+                .then(|| tokio::net::UnixListener::bind(&internal_path).expect("internal"));
+            let (_drain_tx, draining) = tokio::sync::watch::channel(false);
+            let (connections_tx, mut connections) = tokio::sync::watch::channel(0usize);
+            let proxy = tokio::spawn(run_public_proxy(
+                listen(&public_path.to_string_lossy()).expect("public"),
+                PublicProxyOptions {
+                    internal_socket: internal_path.clone(),
+                    internal_key: None,
+                    public_endpoint: None,
+                    require_token: false,
+                    admission: Arc::new(HostAdmission::new(Map::new())),
+                },
+                draining,
+                connections_tx,
+            ));
+            let mut client = tokio::net::UnixStream::connect(&public_path)
+                .await
+                .expect("connect");
+            client
+                .write_all(b"{\"id\":\"open-1\",\"type\":\"open_session\",\"cwd\":\"/\"}\n")
+                .await
+                .expect("write");
+            let bound = std::time::Duration::from_secs(30);
+            if let Some(internal) = internal {
+                // The hop reached the host: the client holds the supervisor while it stays connected.
+                let (_hop, _) = tokio::time::timeout(bound, internal.accept())
+                    .await
+                    .expect("hop opened")
+                    .expect("accept");
+                tokio::time::timeout(bound, connections.wait_for(|count| *count == 1))
+                    .await
+                    .expect("counted")
+                    .expect("proxy alive");
+            } else {
+                // The proxy ends the refused client; it leaves the count while this side still holds its socket.
+                let mut rest = Vec::new();
+                tokio::time::timeout(bound, client.read_to_end(&mut rest))
+                    .await
+                    .expect("refused client ended")
+                    .expect("read");
+                tokio::time::timeout(bound, connections.wait_for(|count| *count == 0))
+                    .await
+                    .expect("not counted")
+                    .expect("proxy alive");
+            }
+            proxy.abort();
+        }
+    }
 }
