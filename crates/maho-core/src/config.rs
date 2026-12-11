@@ -233,6 +233,38 @@ pub fn get_trust_path() -> String {
     join(&get_agent_dir(), "trust.json")
 }
 
+/// senpi `ensureAgentDir` (#6560): agent dir와 없는 조상을 top-down으로 만들고, 새로 만든 것만
+/// 0700으로 chmod한다. 이미 있는 디렉터리는 건드리지 않는다(느슨한 디렉터리를 조용히 조이지 않음).
+/// Windows에서는 mode를 적용하지 않는다.
+pub fn ensure_agent_dir(agent_dir: &str) -> std::io::Result<()> {
+    let path = Path::new(agent_dir);
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut current: Option<&Path> = Some(path);
+    while let Some(dir) = current {
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(dir.to_path_buf());
+                current = dir.parent();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    for dir in missing.iter().rev() {
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn get_debug_log_path() -> String {
     join(&get_agent_dir(), &format!("{}-debug.log", app_name()))
 }
@@ -403,6 +435,40 @@ mod tests {
         assert_eq!(
             resolved,
             home.join(config_dir_name()).join("agent").to_string_lossy()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_agent_dir_creates_missing_ancestors_0700_and_keeps_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join("config").join("agent");
+        ensure_agent_dir(agent.to_str().expect("utf8")).expect("ensure");
+        for dir in [tmp.path().join("config"), agent.clone()] {
+            assert_eq!(
+                std::fs::metadata(&dir)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "{}",
+                dir.display()
+            );
+        }
+        // 이미 있는 디렉터리는 다시 모드하지 않는다.
+        let loose = tmp.path().join("loose");
+        std::fs::create_dir(&loose).expect("mkdir");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ensure_agent_dir(loose.to_str().expect("utf8")).expect("ensure existing");
+        assert_eq!(
+            std::fs::metadata(&loose)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
         );
     }
 

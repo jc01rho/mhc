@@ -769,6 +769,10 @@ fn run() -> Result<(), String> {
         return Err("facts read-only bootstrap broker requires Unix sockets".into());
     }
     if parsed.help {
+        // senpi #6560: help는 main의 agent-dir 가드보다 먼저 답하므로, 리소스 로딩이 agent dir 아래에
+        // 쓰기 전에 0700으로 만든다.
+        maho_core::config::ensure_agent_dir(&maho_core::config::get_agent_dir())
+            .map_err(|error| error.to_string())?;
         // senpi cli.ts `tryPrintHelpWithoutEngine` + main.ts:1043-1058: answer plain help from the
         // cached extension flags, else load the extensions for their flags and refill the cache.
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
