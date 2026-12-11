@@ -21,7 +21,7 @@ pub fn resolve_app_mode(parsed: &Args, stdin_is_tty: bool, stdout_is_tty: bool) 
 pub fn print_mode_empty_prompt_error(mode: AppMode, has_prompt: bool) -> Option<String> {
     if matches!(mode, AppMode::Print | AppMode::Json) && !has_prompt {
         Some(format!(
-            "Error: Print mode requires a prompt. Use \"{}\" --help\" for usage.",
+            "Error: Print mode requires a prompt. Use \"{0} --help\" for usage.",
             maho_core::config::app_command()
         ))
     } else {

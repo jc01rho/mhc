@@ -93,6 +93,17 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     super::setup::register_builtin_apis();
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
+    // senpi main.ts (#3521): print/json 빈 실행은 세션을 만들기 전에 usage 오류다. stdin·@file만으로
+    // 프롬프트가 생길 수 있어 stdin을 읽는 경우(파이프·`-` 강제)는 여기서 걸지 않고, 실제 실행 지점에서 본다.
+    let stdin_may_supply_prompt = parsed.read_stdin || !stdin_tty;
+    if !stdin_may_supply_prompt
+        && let Some(error) = startup::print_mode_empty_prompt_error(
+            mode,
+            startup::has_nonempty_prompt(None, &parsed.messages),
+        )
+    {
+        return Err(error);
+    }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let cwd_text = cwd.to_string_lossy();
     let agent_dir = maho_core::config::get_agent_dir();
