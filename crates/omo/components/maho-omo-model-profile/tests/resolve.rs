@@ -21,6 +21,7 @@ const SOL_56: &str = "chatgpt-subscription/gpt-5.6-sol";
 const SOL_56_COPILOT: &str = "github-copilot/gpt-5.6-sol";
 const SOL_61: &str = "chatgpt-subscription/gpt-6.1-sol";
 const ASTRA: &str = "chatgpt-subscription/gpt-6-astra";
+const ASTRA_62: &str = "chatgpt-subscription/gpt-6.2-astra";
 
 fn resolve(
     active: &str,
@@ -450,18 +451,29 @@ fn lets_a_users_bare_model_id_which_names_no_provider_match_a_gateway() {
 
 #[test]
 fn keeps_the_chatgpt_subscription_ahead_of_the_openai_api_lane_for_geeky_heavy_astra() {
-    let result = resolve("geeky-heavy", &["openai/gpt-6-astra", ASTRA], None);
+    let result = resolve("geeky-heavy", &["openai/gpt-6.2-astra", ASTRA_62], None);
     let resolved = resolved(&result);
     assert_eq!(resolved.provider, "chatgpt-subscription");
-    assert_eq!(resolved.model_id, "gpt-6-astra");
+    assert_eq!(resolved.model_id, "gpt-6.2-astra");
     assert_eq!(resolved.reasoning, Some("high"));
 }
 
 #[test]
+fn never_serves_geeky_heavy_from_gpt_6_astra() {
+    // omo a081fe1547 (#14155): the GPT-6 Astra rung is gone; only GPT-6.2 Astra serves geeky-heavy.
+    let result = resolve(
+        "geeky-heavy",
+        &[ASTRA, "openai/gpt-6-astra", SOL_FAST],
+        None,
+    );
+    assert!(matches!(result, ModelProfileResolution::Unavailable { .. }));
+}
+
+#[test]
 fn resolves_geeky_heavy_to_astra_high() {
-    let result = resolve("geeky-heavy", &[ASTRA, SOL_FAST], None);
+    let result = resolve("geeky-heavy", &[ASTRA_62, SOL_FAST], None);
     let resolved = resolved(&result);
-    assert_eq!(resolved.model_id, "gpt-6-astra");
+    assert_eq!(resolved.model_id, "gpt-6.2-astra");
     assert_eq!(resolved.reasoning, Some("high"));
 }
 
@@ -725,11 +737,11 @@ fn carries_the_obsessive_caution_onto_the_resolved_profile_and_an_overlay_inheri
 }
 
 #[test]
-fn resolves_geeky_normal_to_gpt_6_astra_medium_when_the_subscription_serves_it_beside_the_sol_tiers()
- {
+fn resolves_geeky_normal_past_gpt_6_astra_to_the_sol_tier_when_both_are_served() {
+    // omo a081fe1547 (#14155): GPT-6 Astra is no longer a rung; the Sol tier serves instead.
     let result = resolve("geeky-normal", &[ASTRA, SOL_61, SOL_56], None);
     let resolved = resolved(&result);
     assert_eq!(resolved.provider, "chatgpt-subscription");
-    assert_eq!(resolved.model_id, "gpt-6-astra");
+    assert_eq!(resolved.model_id, "gpt-6.1-sol");
     assert_eq!(resolved.reasoning, Some("medium"));
 }
