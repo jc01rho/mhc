@@ -68,7 +68,8 @@ pub enum OpportunisticGcOutcome {
 }
 
 struct NamedEndpoint {
-    socket: String,
+    /// `None`: a directory nothing names, judged as a husk (senpi#7564).
+    socket: Option<String>,
     dir: PathBuf,
     name: String,
 }
@@ -127,6 +128,7 @@ pub async fn gc_host_endpoints_opportunistically(
         .await
         .map_err(std::io::Error::other)??;
     }
+    crate::host_gc::sweep_husk_leftovers(&options.agent_dir);
     let candidates = gc_candidates(options);
     let present: HashSet<&str> = candidates
         .iter()
@@ -164,8 +166,22 @@ pub async fn gc_host_endpoints_opportunistically(
         }
         examined += 1;
         cursor = Some(endpoint.name.clone());
-        // senpi host-gc-pass.ts: `gcEndpoint(socket, dir, { staleEngine: {} })`.
-        match gc_endpoint(&endpoint.socket, &endpoint.dir, Some(&Default::default())).await {
+        // senpi host-gc-pass.ts: `gcEndpoint(socket, dir, { staleEngine: {} })`, or `reapHusk(dir)` for a directory
+        // nothing names (senpi#7564).
+        let judged = match &endpoint.socket {
+            Some(socket) => gc_endpoint(socket, &endpoint.dir, Some(&Default::default())).await,
+            None => crate::host_gc_husk::reap_husk(&endpoint.dir).map(|removed| {
+                if removed {
+                    Judged::Removed {
+                        reason: "identity_unknown_expired",
+                        skipped: Vec::new(),
+                    }
+                } else {
+                    Judged::Kept("unknown_identity")
+                }
+            }),
+        };
+        match judged {
             Ok(Judged::Removed { .. }) => {
                 removed += 1;
                 skip.remove(&endpoint.name);
@@ -251,10 +267,12 @@ fn gc_candidates(options: &OpportunisticGcOptions) -> Vec<NamedEndpoint> {
     crate::host_endpoints::list_host_endpoints(&options.agent_dir)
         .into_iter()
         .filter_map(|endpoint| {
-            let socket = endpoint.socket?;
+            let socket = endpoint.socket;
             let name = endpoint.dir.file_name()?.to_string_lossy().into_owned();
             if Some(&name) == target_name.as_ref()
-                || crate::host_endpoint_names::same_endpoint(&socket, &options.exclude, platform())
+                || socket.as_deref().is_some_and(|socket| {
+                    crate::host_endpoint_names::same_endpoint(socket, &options.exclude, platform())
+                })
             {
                 return None;
             }
