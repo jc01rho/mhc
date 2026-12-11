@@ -1,6 +1,6 @@
 use crate::renderer_text::excerpt_renderer_text;
 use crate::renderer_text::optional_renderer_text;
-use crate::state::ResolvedModelRecord;
+use crate::state::{EffectiveModelRecord, ResolvedModelRecord};
 
 // One status row must survive next to a spinner, elapsed clock and the terminal edge, so the human
 // label is bounded here rather than at each call site.
@@ -19,6 +19,8 @@ pub struct StatusTargetInput<'a> {
     pub category: Option<&'a str>,
     pub agent_type: Option<&'a str>,
     pub resolved_model: Option<&'a ResolvedModelRecord>,
+    /// The model the task actually runs on (a fallback hop included); wins over the spawn plan (#10705).
+    pub effective_model: Option<&'a EffectiveModelRecord>,
     // Raw model string used when no resolved model metadata exists (live/legacy tasks).
     pub model: Option<&'a str>,
     pub fallback_count: Option<u64>,
@@ -76,8 +78,7 @@ pub fn format_target_identity(category: Option<&str>, agent_type: Option<&str>) 
 // is the only useful signal left.
 pub fn format_target_with_model(input: &StatusTargetInput<'_>) -> Option<String> {
     let identity = format_target_identity(input.category, input.agent_type);
-    let model =
-        format_status_model(input.resolved_model).or_else(|| optional_renderer_text(input.model));
+    let model = format_task_model(input);
     match (identity, model) {
         (Some(identity), Some(model)) => Some(format!("{identity}({model})")),
         (Some(identity), None) => Some(identity),
@@ -223,16 +224,48 @@ pub(crate) fn js_number_text(value: f64) -> String {
 }
 
 fn format_status_model(resolved: Option<&ResolvedModelRecord>) -> Option<String> {
-    let resolved = resolved?;
-    let provider = optional_renderer_text(Some(&resolved.provider))?;
-    let model_id = optional_renderer_text(Some(&resolved.model_id))?;
-    let effort = optional_renderer_text(resolved.reasoning.as_deref())
-        .or_else(|| optional_renderer_text(resolved.reasoning_effort.as_deref()))
-        .or_else(|| optional_renderer_text(resolved.variant.as_deref()));
+    format_model_fields(
+        resolved.map(|model| (&model.provider, &model.model_id)),
+        resolved.and_then(|model| {
+            model
+                .reasoning
+                .as_deref()
+                .or(model.reasoning_effort.as_deref())
+                .or(model.variant.as_deref())
+        }),
+    )
+}
+
+fn format_effective_model(effective: Option<&EffectiveModelRecord>) -> Option<String> {
+    format_model_fields(
+        effective.map(|model| (&model.provider, &model.model_id)),
+        effective.and_then(|model| {
+            model
+                .reasoning
+                .as_deref()
+                .or(model.reasoning_effort.as_deref())
+                .or(model.variant.as_deref())
+        }),
+    )
+}
+
+fn format_model_fields(model: Option<(&str, &str)>, effort: Option<&str>) -> Option<String> {
+    let (provider, model_id) = model?;
+    let provider = optional_renderer_text(Some(provider))?;
+    let model_id = optional_renderer_text(Some(model_id))?;
+    let effort = effort.and_then(|effort| optional_renderer_text(Some(effort)));
     Some(match effort {
         Some(effort) => format!("{provider}/{model_id}:{effort}"),
         None => format!("{provider}/{model_id}"),
     })
+}
+
+/// WHICH model the task runs on (`<provider>/<model>:<effort>`): the live route from the child's model events (a
+/// fallback hop included) wins over the spawn plan, and the raw model string is the last resort (#10705).
+pub fn format_task_model(input: &StatusTargetInput<'_>) -> Option<String> {
+    format_effective_model(input.effective_model)
+        .or_else(|| format_status_model(input.resolved_model))
+        .or_else(|| optional_renderer_text(input.model))
 }
 
 #[cfg(test)]
