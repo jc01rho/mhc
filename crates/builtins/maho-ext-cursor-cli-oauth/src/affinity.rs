@@ -176,6 +176,7 @@ mod tests {
     fn blocked_error_formats_numeric_timestamp() {
         let error = AllCursorAccountsBlockedError {
             soonest_unblock_at: Some(4000.0),
+            accounts: Vec::new(),
         };
         let mut output = String::new();
         assert!(std::fmt::write(&mut output, format_args!("{error}")).is_ok());

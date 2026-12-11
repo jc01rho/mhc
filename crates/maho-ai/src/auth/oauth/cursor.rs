@@ -1198,15 +1198,13 @@ mod tests {
             )
             .await
             .unwrap_err();
-        let anyhow_error = anyhow::Error::new(error);
+        let anyhow_error = anyhow::Error::new(error.clone());
         let reauth = anyhow_error
             .downcast_ref::<OAuthReauthorizationRequiredError>()
             .expect("reauth required");
         assert_eq!(reauth.code, "invalid_grant");
         assert_eq!(
-            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(
-                anyhow_error.as_ref()
-            ),
+            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(&error),
             crate::utils::oauth_refresh_error::OAuthRefreshFailureClass::Permanent
         );
     }
@@ -1223,16 +1221,14 @@ mod tests {
             )
             .await
             .unwrap_err();
-        let anyhow_error = anyhow::Error::new(error);
+        let anyhow_error = anyhow::Error::new(error.clone());
         assert!(
             anyhow_error
                 .downcast_ref::<crate::utils::oauth_refresh_error::OAuthTokenEndpointError>()
                 .is_some()
         );
         assert_eq!(
-            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(
-                anyhow_error.as_ref()
-            ),
+            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(&error),
             crate::utils::oauth_refresh_error::OAuthRefreshFailureClass::Transient
         );
     }
@@ -1248,16 +1244,14 @@ mod tests {
             )
             .await
             .unwrap_err();
-        let anyhow_error = anyhow::Error::new(error);
+        let anyhow_error = anyhow::Error::new(error.clone());
         assert!(
             anyhow_error
                 .downcast_ref::<OAuthReauthorizationRequiredError>()
                 .is_some()
         );
         assert_eq!(
-            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(
-                anyhow_error.as_ref()
-            ),
+            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(&error),
             crate::utils::oauth_refresh_error::OAuthRefreshFailureClass::Permanent
         );
         assert!(transport.requests().is_empty(), "no request may be sent");

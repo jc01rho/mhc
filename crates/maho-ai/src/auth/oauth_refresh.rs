@@ -921,7 +921,7 @@ mod tests {
         extra: &[(&str, serde_json::Value)],
     ) -> OAuthCredential {
         let mut credential = OAuthCredential::new(access, refresh, 0.0);
-        for (key, value) in extra {
+        for &(key, ref value) in extra {
             credential = credential.with_extra(key, value.clone());
         }
         credential
