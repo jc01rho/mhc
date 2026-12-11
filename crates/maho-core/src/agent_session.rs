@@ -1208,6 +1208,8 @@ pub struct AgentSessionInner {
     retry_random: Arc<dyn Fn() -> f64 + Send + Sync>,
     fallback_validation_warnings: Vec<String>,
     agent_subscription: Mutex<Option<maho_agent::agent::AgentSubscription>>,
+    agent_run_continuations: Arc<crate::agent_run_continuation::AgentRunContinuations>,
+    transport_silence_subscription: Mutex<Option<maho_agent::agent::AgentSubscription>>,
     prompt_admission: tokio::sync::Mutex<()>,
     nested_tool_queue: tokio::sync::Mutex<()>,
     reload_admission: tokio::sync::Mutex<()>,
@@ -4881,6 +4883,10 @@ impl AgentSession {
                 retry_random: config.retry_random.unwrap_or_else(|| Arc::new(rand_unit)),
                 fallback_validation_warnings,
                 agent_subscription: Mutex::new(None),
+                agent_run_continuations: Arc::new(
+                    crate::agent_run_continuation::AgentRunContinuations::new(),
+                ),
+                transport_silence_subscription: Mutex::new(None),
                 prompt_admission: tokio::sync::Mutex::new(()),
                 nested_tool_queue: tokio::sync::Mutex::new(()),
                 reload_admission: tokio::sync::Mutex::new(()),
@@ -5162,6 +5168,7 @@ impl AgentSession {
 
     async fn process_agent_event_inner(&self, mut event: maho_agent::types::AgentEvent) {
         use maho_agent::types::AgentEvent;
+        self.agent_run_continuations.observe(&event);
         let mut recovery = self.observe_recovery(&event);
         let _persistence = if let AgentEvent::MessageEnd { message } = &event {
             let id = uuid::Uuid::new_v4();
@@ -8821,19 +8828,23 @@ impl AgentSession {
     /// many waits were released.
     pub async fn release_held_extension_handlers(&self) -> usize {
         let scope = self.handler_turn_scope.load(Ordering::SeqCst);
-        self.extension_runner
+        let handlers = self
+            .extension_runner
             .lock()
             .await
             .as_ref()
-            .map_or(0, |runner| runner.release_held_handlers(scope))
+            .map_or(0, |runner| runner.release_held_handlers(scope));
+        handlers + self.agent.release_held_listeners()
     }
 
     /// senpi `releaseHeldExtensionHandlers` for a caller that cannot await: the bound runner snapshot
     /// shares its held-wait registry with the installed runner.
     fn release_held_extension_handlers_now(&self) -> usize {
         let scope = self.handler_turn_scope.load(Ordering::SeqCst);
-        self.extension_runner_snapshot()
-            .map_or(0, |runner| runner.release_held_handlers(scope))
+        let handlers = self
+            .extension_runner_snapshot()
+            .map_or(0, |runner| runner.release_held_handlers(scope));
+        handlers + self.agent.release_held_listeners()
     }
 
     /// senpi `_waitForIdleAfterAbort`: an abort (Esc, or the turn deadline) the run does not honour within
@@ -8987,6 +8998,9 @@ impl AgentSession {
                 .join_open_boundary(maho_ext_api::AbortSource::User)
                 .is_some()
         {
+            if !self.agent.signal().is_some_and(|signal| signal.aborted()) {
+                self.agent.abort(None);
+            }
             return None;
         }
         if in_flight.is_some() {
@@ -18918,7 +18932,29 @@ impl AgentSession {
 
     async fn emit_agent_settled(&self) {
         if self.is_streaming() {
-            self.agent.wait_for_idle().await;
+            let timeout_ms = self
+                .agent
+                .listener_settlement_timeout_ms()
+                .saturating_add(1_000);
+            let options = crate::agent_run_continuation::SettlementWaitOptions::new(timeout_ms)
+                .with_signal_opt(self.agent.signal());
+            match self
+                .agent_run_continuations
+                .idle_or_continued_bounded(None, self.agent.wait_for_idle(), &options)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {}
+                Err(error) => {
+                    if error.reason() == crate::agent_run_continuation::SettlementInterrupt::Timeout
+                    {
+                        eprintln!("Agent settlement deadline reached; releasing run-owned waits");
+                    }
+                    self.agent.abort(error.abort_reason());
+                    self.release_held_extension_handlers_now();
+                    self.agent.wait_for_idle().await;
+                }
+            }
         }
         if !self.agent_run_active.load(Ordering::SeqCst) {
             self.state().abort_provenance.close_agent_end_boundary();

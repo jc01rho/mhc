@@ -31,7 +31,7 @@ pub use agent::{
     Agent, AgentContinuationOptions, AgentContinueError, AgentListener, AgentOptions,
     AgentPromptInput, AgentSubscription, PartialAgentState, PrepareNextTurnWithContext,
     PrepareNextTurnWithoutContext, ShouldStopAfterTurnWithSignal, agent_event_sink,
-    empty_failure_usage,
+    agent_event_type_name, empty_failure_usage,
 };
 pub use agent_loop::{
     AgentEventSink, agent_loop, agent_loop_continue, build_provider_context, run_agent_loop,
@@ -48,7 +48,10 @@ pub use empty_assistant_recovery::with_empty_assistant_recovery;
 pub use internal_events::{
     InternalAgentChannel, OrderedAgentRecord, create_internal_agent_channel,
 };
-pub use local_failure::{LocalFailure, LocalFailurePort, is_local_failure, local_failure_port};
+pub use local_failure::{
+    LocalFailure, LocalFailurePort, is_local_failure, local_failure_port,
+    mark_local_failure_message,
+};
 pub use proxy::{
     ProxyAssistantMessageEvent, ProxySerializableStreamOptions, ProxyStreamOptions, stream_proxy,
 };

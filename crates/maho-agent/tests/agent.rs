@@ -471,3 +471,145 @@ async fn parked_follow_up_from_error_ended_run_joins_next_prompt_first_turn_even
         ]
     );
 }
+
+fn agent_with_listener_timeout(timeout_ms: u64) -> Agent {
+    Agent::new(AgentOptions {
+        stream_fn: Some(unused_stream_fn()),
+        listener_timeout_ms: Some(timeout_ms),
+        ..AgentOptions::default()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_subscriber_settles_as_a_local_failure_and_accepts_another_prompt() {
+    let agent = agent_with_listener_timeout(100);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let ends = Arc::new(AtomicUsize::new(0));
+    let ends_seen = Arc::clone(&ends);
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let ends_seen = Arc::clone(&ends_seen);
+        let entered_tx = Arc::clone(&entered_tx);
+        let release_rx = Arc::clone(&release_rx);
+        Box::pin(async move {
+            if !matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. })
+                || ends_seen.fetch_add(1, Ordering::SeqCst) > 0
+            {
+                return;
+            }
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let rx = release_rx.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+        })
+    }));
+    let prompt_agent = agent.clone();
+    let first = tokio::spawn(async move {
+        prompt_agent.prompt(AgentPromptInput::text("first")).await;
+    });
+    let _ = entered_rx.await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .expect("timed-out subscriber must settle the run")
+        .expect("prompt task");
+    let last = agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("assistant message");
+    assert_eq!(last.stop_reason, StopReason::Error);
+    assert_eq!(
+        last.failure_source,
+        Some(maho_ai::types::AssistantFailureSource::Local)
+    );
+    assert!(agent.state().is_streaming == false);
+    let _ = release_tx.send(());
+    agent.prompt(AgentPromptInput::text("second")).await;
+    assert!(ends.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abort_releases_a_held_subscriber_without_waiting_for_its_deadline() {
+    let agent = agent_with_listener_timeout(60_000);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let entered_tx = Arc::clone(&entered_tx);
+        let release_rx = Arc::clone(&release_rx);
+        Box::pin(async move {
+            if !matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. }) {
+                return;
+            }
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let rx = release_rx.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+        })
+    }));
+    let prompt_agent = agent.clone();
+    let prompt = tokio::spawn(async move {
+        prompt_agent.prompt(AgentPromptInput::text("first")).await;
+    });
+    let _ = entered_rx.await;
+    agent.abort(None);
+    tokio::time::timeout(std::time::Duration::from_secs(5), prompt)
+        .await
+        .expect("abort releases the held subscriber")
+        .expect("prompt task");
+    let _ = release_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_order_is_preserved_for_a_slow_subscriber_inside_its_budget() {
+    let agent = agent_with_listener_timeout(5_000);
+    let order: Arc<std::sync::Mutex<Vec<&'static str>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let first_order = Arc::clone(&order);
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let first_order = Arc::clone(&first_order);
+        let release_rx = Arc::clone(&release_rx);
+        Box::pin(async move {
+            if !matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. }) {
+                return;
+            }
+            let rx = release_rx.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            first_order.lock().unwrap().push("first");
+        })
+    }));
+    let second_order = Arc::clone(&order);
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let second_order = Arc::clone(&second_order);
+        Box::pin(async move {
+            if matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. }) {
+                second_order.lock().unwrap().push("second");
+            }
+        })
+    }));
+    let prompt_agent = agent.clone();
+    let prompt = tokio::spawn(async move {
+        prompt_agent.prompt(AgentPromptInput::text("first")).await;
+    });
+    let _ = release_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), prompt)
+        .await
+        .expect("slow subscriber inside its budget completes")
+        .expect("prompt task");
+    assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
+}

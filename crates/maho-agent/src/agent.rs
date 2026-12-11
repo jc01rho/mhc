@@ -4,7 +4,7 @@
 //! mutates its own fields from concurrent callbacks, so this port keeps the same shape with an
 //! `Arc<AgentInner>` and interior mutability: `Agent` is a cheap clone of that handle.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -190,6 +190,8 @@ pub struct AgentOptions {
     pub transport: Option<Transport>,
     pub timeout_ms: Option<u64>,
     pub stream_start_timeout_ms: Option<u64>,
+    /// Maximum time to await each raw subscriber; defaults to 60 seconds (senpi#4054).
+    pub listener_timeout_ms: Option<u64>,
     pub max_retry_delay_ms: Option<u64>,
     pub tool_execution: Option<ToolExecutionMode>,
     pub removed_tool_hints: Option<BTreeMap<String, String>>,
@@ -338,6 +340,10 @@ struct ActiveRun {
     completion: tokio::sync::watch::Sender<bool>,
     abort_controller: AbortController,
     suppress_queued_message_drain: bool,
+    listener_waits: Arc<Mutex<HashSet<u64>>>,
+    next_wait_id: AtomicU64,
+    retired_listeners: Arc<Mutex<HashSet<u64>>>,
+    listener_failure: Arc<Mutex<Option<String>>>,
 }
 
 struct RunGuard<'a> {
@@ -405,6 +411,7 @@ struct AgentSettings {
     transport: Option<Transport>,
     timeout_ms: Option<u64>,
     stream_start_timeout_ms: Option<u64>,
+    listener_timeout_ms: u64,
     max_retry_delay_ms: Option<u64>,
     tool_execution: ToolExecutionMode,
     removed_tool_hints: BTreeMap<String, String>,
@@ -430,6 +437,11 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(options: AgentOptions) -> Self {
+        let listener_timeout_ms = options.listener_timeout_ms.unwrap_or(60_000);
+        assert!(
+            listener_timeout_ms > 0,
+            "listener_timeout_ms must be positive and finite"
+        );
         let initial_state = options.initial_state.clone().unwrap_or_default();
         let mut state = AgentState::new(
             initial_state.system_prompt.clone().unwrap_or_default(),
@@ -469,6 +481,7 @@ impl Agent {
             transport: options.transport,
             timeout_ms: options.timeout_ms,
             stream_start_timeout_ms: options.stream_start_timeout_ms,
+            listener_timeout_ms,
             max_retry_delay_ms: options.max_retry_delay_ms,
             tool_execution: options
                 .tool_execution
@@ -502,9 +515,10 @@ impl Agent {
 
     /// Subscribe to agent lifecycle events.
     ///
-    /// Listener promises are awaited in subscription order and are included in
-    /// the current run's settlement. Listeners also receive the active abort
-    /// signal for the current run.
+    /// Listener promises are awaited in subscription order, within
+    /// `listener_timeout_ms`, and are included in settlement. Abort releases
+    /// outstanding waits; listeners receive the run's abort signal and must
+    /// stop their own asynchronous work (senpi#4054).
     ///
     /// `agent_end` is the final emitted event for a run, but the agent does not
     /// become idle until all awaited listeners for that event have settled.
@@ -767,6 +781,50 @@ impl Agent {
         if let Some(run) = lock(&self.inner.active_run).as_ref() {
             run.abort_controller.abort(reason);
         }
+    }
+
+    /// Maximum time to await each raw subscriber (senpi#4054).
+    pub fn listener_timeout_ms(&self) -> u64 {
+        lock(&self.inner.settings).listener_timeout_ms
+    }
+
+    /// Release observer waits owned by the current run without retiring their subscriptions (senpi#4054).
+    pub fn release_held_listeners(&self) -> usize {
+        let (waits, retired) = {
+            let active = lock(&self.inner.active_run);
+            let Some(run) = active.as_ref() else {
+                return 0;
+            };
+            let waits: Vec<u64> = lock(&run.listener_waits).iter().copied().collect();
+            let retired: Vec<u64> = waits
+                .iter()
+                .filter_map(|id| {
+                    lock(&self.inner.listeners)
+                        .entries
+                        .iter()
+                        .find(|(entry, _)| entry == id)
+                        .map(|(entry, _)| *entry)
+                })
+                .collect();
+            (waits, retired)
+        };
+        if let Some(run) = lock(&self.inner.active_run).as_ref() {
+            let mut set = lock(&run.listener_waits);
+            for id in &waits {
+                set.remove(id);
+            }
+            let mut retired_set = lock(&run.retired_listeners);
+            for id in retired {
+                retired_set.insert(id);
+            }
+        }
+        waits.len()
+    }
+
+    /// An independent settlement guard must allow each ordered subscriber its own budget (senpi#4054).
+    pub fn listener_settlement_timeout_ms(&self) -> u64 {
+        let count = lock(&self.inner.listeners).entries.len() as u64;
+        self.listener_timeout_ms().saturating_mul(count.max(1))
     }
 
     /// Keep queued steering and follow-up messages for an external owner after
@@ -1342,6 +1400,10 @@ impl Agent {
                 completion,
                 abort_controller: abort_controller.clone(),
                 suppress_queued_message_drain: false,
+                listener_waits: Arc::new(Mutex::new(HashSet::new())),
+                next_wait_id: AtomicU64::new(0),
+                retired_listeners: Arc::new(Mutex::new(HashSet::new())),
+                listener_failure: Arc::new(Mutex::new(None)),
             });
         }
         let mut guard = RunGuard {
@@ -1359,6 +1421,22 @@ impl Agent {
         }
 
         crate::heap_future::heap_future(|| executor(Some(abort_controller.signal()))).await;
+
+        if let Some(failure) = lock(&self.inner.active_run)
+            .as_ref()
+            .and_then(|run| lock(&run.listener_failure).clone())
+        {
+            let config = self.create_loop_config(PromptRunOptions::default());
+            crate::agent_loop::emit_run_failure(
+                &config,
+                failure,
+                true,
+                &agent_event_sink(self.clone()),
+            )
+            .await;
+            guard.finished = true;
+            return Ok(());
+        }
 
         // A provider-returned terminal error/abort has no safe implicit owner for
         // queued work. Park it until an external retry/compaction owner continues,
@@ -1521,21 +1599,100 @@ impl Agent {
         ) {
             internal.await;
         }
-        let listeners: Vec<AgentListener> = lock(&self.inner.listeners)
+        let listeners: Vec<(u64, AgentListener)> = lock(&self.inner.listeners)
             .entries
             .iter()
-            .map(|(_, listener)| listener.clone())
+            .map(|(id, listener)| (*id, listener.clone()))
             .collect();
         let last = listeners.len().saturating_sub(1);
-        let mut owned = Some(event);
-        for (index, listener) in listeners.iter().enumerate() {
+        let mut owned = Some(event.clone());
+        for (index, (listener_id, listener)) in listeners.iter().enumerate() {
             let next = if index == last {
                 owned.take()
             } else {
                 owned.clone()
             };
             if let Some(next) = next {
-                listener(next, signal.clone()).await;
+                self.await_listener(*listener_id, listener, next, signal.clone())
+                    .await;
+            }
+        }
+    }
+
+    async fn await_listener(
+        &self,
+        listener_id: u64,
+        listener: &AgentListener,
+        event: AgentEvent,
+        signal: AbortSignal,
+    ) {
+        let run = {
+            let active = lock(&self.inner.active_run);
+            let Some(run) = active.as_ref() else {
+                return;
+            };
+            if lock(&run.retired_listeners).contains(&listener_id) {
+                return;
+            }
+            (
+                run.listener_waits.clone(),
+                run.retired_listeners.clone(),
+                run.listener_failure.clone(),
+                run.abort_controller.clone(),
+            )
+        };
+        let (waits, retired, failure_slot, controller) = run;
+        let wait_id = {
+            let active = lock(&self.inner.active_run);
+            active
+                .as_ref()
+                .map(|run| run.next_wait_id.fetch_add(1, Ordering::SeqCst))
+                .unwrap_or(listener_id)
+        };
+        lock(&waits).insert(wait_id);
+        let listener_fut = listener(event.clone(), signal.clone());
+        let timeout_ms = self.listener_timeout_ms();
+        let outcome = tokio::select! {
+            biased;
+            _ = listener_fut => 0u8,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => 1u8,
+            _ = signal.cancelled() => 2u8,
+        };
+        let was_held = lock(&waits).remove(&wait_id);
+        if !was_held {
+            return;
+        }
+        match outcome {
+            0 => {}
+            2 => {
+                lock(&retired).insert(listener_id);
+            }
+            _ => {
+                lock(&retired).insert(listener_id);
+                let name = format!("subscriber #{}", listener_id + 1);
+                let message = format!(
+                    "Agent subscriber {} timed out during {} after {}ms",
+                    name,
+                    agent_event_type_name(&event),
+                    timeout_ms
+                );
+                crate::local_failure::mark_local_failure_message(&message);
+                eprintln!(
+                    "Agent subscriber timeout listener={} event={} timeoutMs={}",
+                    name,
+                    agent_event_type_name(&event),
+                    timeout_ms
+                );
+                {
+                    let mut slot = lock(&failure_slot);
+                    if slot.is_none() {
+                        *slot = Some(message.clone());
+                    }
+                }
+                controller.abort(Some(maho_ai::utils::abort::AbortReason::new(
+                    "LocalFailure",
+                    message,
+                )));
             }
         }
     }
@@ -1931,5 +2088,21 @@ mod queue_ownership_tests {
         assert!(!(give_back.restorable)());
         assert!(!(give_back.restore)());
         assert!(!agent.has_queued_messages());
+    }
+}
+
+/// The TS `event.type` discriminant for an agent lifecycle event.
+pub fn agent_event_type_name(event: &AgentEvent) -> &'static str {
+    match event {
+        AgentEvent::AgentStart => "agent_start",
+        AgentEvent::AgentEnd { .. } => "agent_end",
+        AgentEvent::TurnStart => "turn_start",
+        AgentEvent::TurnEnd { .. } => "turn_end",
+        AgentEvent::MessageStart { .. } => "message_start",
+        AgentEvent::MessageUpdate { .. } => "message_update",
+        AgentEvent::MessageEnd { .. } => "message_end",
+        AgentEvent::ToolExecutionStart { .. } => "tool_execution_start",
+        AgentEvent::ToolExecutionUpdate { .. } => "tool_execution_update",
+        AgentEvent::ToolExecutionEnd { .. } => "tool_execution_end",
     }
 }
