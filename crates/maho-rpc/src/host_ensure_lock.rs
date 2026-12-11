@@ -15,10 +15,14 @@ use std::time::Duration;
 const LOCK_BUSY_WAIT_MS: u64 = 100;
 
 /// This OS user's id: the lock directory is one per user. Windows has no uid here and keeps `0`.
+///
+/// It is the EFFECTIVE uid, not the real uid: a directory this process creates is owned by its effective uid, so the
+/// name and the ownership proof must both follow geteuid. Under sudo (euid != ruid) the real uid would refuse the very
+/// directory this process just made.
 fn current_uid() -> u32 {
     #[cfg(unix)]
     {
-        rustix::process::getuid().as_raw()
+        rustix::process::geteuid().as_raw()
     }
     #[cfg(not(unix))]
     {
@@ -79,21 +83,33 @@ fn lock_dir_unsafe(directory: &Path) -> std::io::Error {
 /// ever used or changed (senpi#7872). A loose mode is tightened through the same handle. Anything else is refused with
 /// [`HOST_LOCK_DIR_UNSAFE`] instead of an unexplained start failure.
 fn prepare_host_lock_directory_in(base: &Path) -> std::io::Result<PathBuf> {
-    let directory = host_lock_directory(base, current_uid());
+    prepare_host_lock_directory_for(base, current_uid())
+}
+
+fn prepare_host_lock_directory_for(base: &Path, uid: u32) -> std::io::Result<PathBuf> {
+    let directory = host_lock_directory(base, uid);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-        std::fs::DirBuilder::new()
+        // Whatever this left at the predictable name is judged next, through a no-follow handle: a directory this run
+        // made is accepted, and anything else - a regular file, a FIFO, a dangling symlink, another user's directory -
+        // is refused with the same code instead of an unexplained start failure. The create's own error is therefore
+        // not propagated: AlreadyExists for an existing directory is the ordinary case, and every other failure still
+        // leaves the name to the proof below.
+        match std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&directory)?;
+            .create(&directory)
+        {
+            Ok(()) | Err(_) => {}
+        }
         let handle = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(&directory)
             .map_err(|_| lock_dir_unsafe(&directory))?;
         let metadata = handle.metadata()?;
-        if !metadata.is_dir() || metadata.uid() != current_uid() {
+        if !metadata.is_dir() || metadata.uid() != uid {
             return Err(lock_dir_unsafe(&directory));
         }
         if metadata.mode() & 0o077 != 0 {
@@ -219,6 +235,67 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(std::fs::read_dir(&elsewhere).expect("list").count(), 0);
+    }
+
+    // senpi#7872: whatever non-directory sits at the name - a regular file, a FIFO, a dangling symlink - is refused
+    // with the same code, and nothing is written through it.
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_non_directory_planted_at_the_lock_directory_is_refused() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let directory = host_lock_directory(base.path(), current_uid());
+        std::fs::write(&directory, "planted").expect("plant file");
+
+        let refused = prepare_host_lock_directory_in(base.path()).expect_err("refused");
+
+        assert!(refused.to_string().starts_with(HOST_LOCK_DIR_UNSAFE));
+        assert_eq!(
+            std::fs::read_to_string(&directory).expect("read"),
+            "planted"
+        );
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let directory = host_lock_directory(base.path(), current_uid());
+        let fifo = std::path::PathBuf::from(directory.clone());
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("c path");
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0); // SAFETY: c_path is a live CString.
+        let refused = prepare_host_lock_directory_in(base.path()).expect_err("refused");
+        assert!(refused.to_string().starts_with(HOST_LOCK_DIR_UNSAFE));
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let directory = host_lock_directory(base.path(), current_uid());
+        std::os::unix::fs::symlink(base.path().join("nowhere"), &directory).expect("symlink");
+        let refused = prepare_host_lock_directory_in(base.path()).expect_err("refused");
+        assert!(refused.to_string().starts_with(HOST_LOCK_DIR_UNSAFE));
+        assert!(!base.path().join("nowhere").exists());
+    }
+
+    // senpi#6738/#7872: the directory is named for, and its ownership is judged against, the EFFECTIVE uid - a
+    // directory created by a process whose euid differs from its ruid (sudo) is owned by the euid, and must be
+    // accepted, while the ruid's own directory (a different name) is a different user's.
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_directory_follows_the_effective_uid() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert_eq!(current_uid(), rustix::process::geteuid().as_raw());
+        let base = tempfile::tempdir().expect("tempdir");
+        let effective = rustix::process::geteuid().as_raw();
+        let real = rustix::process::getuid().as_raw();
+        let created = prepare_host_lock_directory_for(base.path(), effective).expect("prepared");
+        assert_eq!(created, host_lock_directory(base.path(), effective));
+        let metadata = std::fs::metadata(&created).expect("stat");
+        assert_eq!(metadata.uid(), effective);
+        assert_eq!(metadata.mode() & 0o777, 0o700);
+        if real != effective {
+            // The ruid's directory, created by a real-uid process, is not this effective user's directory. (It also
+            // has this test process's euid as its owner here, so planting is via chown, unavailable unprivileged:
+            // the name difference is what separates them.)
+            assert_ne!(
+                prepare_host_lock_directory_for(base.path(), real).expect("ruid dir"),
+                created
+            );
+        }
     }
 
     #[tokio::test]

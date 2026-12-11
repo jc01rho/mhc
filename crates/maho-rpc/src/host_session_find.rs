@@ -222,7 +222,16 @@ pub async fn session_files_carrying(
     agent_dir: &Path,
     durable_session_id: &str,
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    files_carrying(agent_dir, durable_session_id, FIND_SESSION_FILE_LIMIT)
+    files_carrying_within(agent_dir, durable_session_id, FIND_SESSION_FILE_LIMIT).await
+}
+
+/// [`session_files_carrying`] with the file bound given: the bound a lookup answers `TooMany` past.
+pub async fn session_files_carrying_within(
+    agent_dir: &Path,
+    durable_session_id: &str,
+    limit: usize,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    files_carrying(agent_dir, durable_session_id, limit)
         .await
         .map_err(TooMany::detail)
 }

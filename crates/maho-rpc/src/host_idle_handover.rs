@@ -343,6 +343,8 @@ impl HostIdleHandover {
         self.log(&line);
     }
     /// Nothing was handed over and nothing was held by the switch, so the host only admits work again (senpi#7427).
+    /// The wait task that called this is ending: its slot is cleared so the next `begin` starts from an empty slot
+    /// rather than replacing (and aborting) a finished handle - either way no stale task outlives a new operation.
     fn abandon(&self, limit_ms: u64) {
         let line = {
             let mut guard = lock(&self.inner.operation);
@@ -363,6 +365,10 @@ impl HostIdleHandover {
             )
         };
         self.log(&line);
+        // This task is the slot's owner and is about to return; taking the slot here leaves the next `begin` to
+        // install its own task. Aborting the handle of the task that is calling this is a no-op in effect (it is
+        // already finishing), so the slot is simply cleared.
+        drop(lock(&self.inner.timer).take());
     }
     fn stop_timer(&self) {
         if let Some(task) = lock(&self.inner.timer).take() {
@@ -570,7 +576,8 @@ mod tests {
         assert!(host.admits("prompt") && host.admits("wake"));
         assert!(!performed.load(Ordering::SeqCst));
 
-        // An abandoned handover leaves room for another operation, taken as a new pending one.
+        // An abandoned handover leaves room for another operation, taken as a new pending one - and the second
+        // operation gets its own deadline: left untimed it would stay pending past the limit forever.
         let HandoverAnswer::Operation(again) = host.begin(request("op-7427-again", "new")).await
         else {
             panic!("refused")
@@ -579,6 +586,19 @@ mod tests {
             (again.operation_id.as_str(), again.state),
             ("op-7427-again", HandoverState::Pending)
         );
+        assert!(!host.admits("prompt"));
+        tokio::time::advance(Duration::from_millis(IDLE_HANDOVER_WAIT_LIMIT_MS)).await;
+        settle().await;
+        let view = host.view().expect("operation");
+        assert_eq!(view.operation_id, "op-7427-again");
+        assert_eq!(view.state, HandoverState::Blocked);
+        assert!(
+            view.reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("idle_wait_expired"))
+        );
+        assert!(host.admits("prompt") && host.admits("wake"));
+        assert!(!performed.load(Ordering::SeqCst));
         host.dispose();
     }
 }

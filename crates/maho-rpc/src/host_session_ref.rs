@@ -1,6 +1,6 @@
 //! Resolving a session reference against a host (senpi `rpc/host-session-ref.ts`). Routing handles last one
 //! host epoch; a durable id or path is kept across parking and handoff, and is resolved anew every time.
-use crate::host_session_find::session_files_carrying;
+use crate::host_session_find::{FIND_SESSION_FILE_LIMIT, session_files_carrying_within};
 use crate::session_path_key::canonical_session_path;
 use maho_core::session_manager::SessionManager;
 use serde_json::Value;
@@ -81,27 +81,43 @@ pub async fn resolve_session_ref(
 
 /// A durable id names ONE session only when every live row and every transcript carrying it is the same
 /// file: two transcripts with one id are refused rather than resolved to whichever is listed first.
+///
+/// The transcripts are `find_session`'s own lookup (senpi#6973, senpi#7136 there): files NAMED for the id first, and
+/// every other header only when none of them carries it. So a transcript under a caller-chosen name that duplicates a
+/// named file's id is not a second candidate - the named file is the one the host itself created for that id, and a
+/// stray copy under another name does not make the reference ambiguous. Two NAMED files with one id still do.
 async fn resolve_durable_id(
     id: &str,
     rows: &[Value],
     agent_dir: &Path,
 ) -> Option<ResolvedSessionRef> {
+    resolve_durable_id_within(id, rows, agent_dir, FIND_SESSION_FILE_LIMIT).await
+}
+
+/// [`resolve_durable_id`] with the lookup bound given (tests pass a small one instead of the file limit).
+pub(crate) async fn resolve_durable_id_within(
+    id: &str,
+    rows: &[Value],
+    agent_dir: &Path,
+    limit: usize,
+) -> Option<ResolvedSessionRef> {
     let live_rows: Vec<&Value> = rows
         .iter()
         .filter(|row| field(row, "durableSessionId") == Some(id))
         .collect();
-    // find_session's own lookup (senpi#6973): the same folders, the session root included, and the same file bound.
-    let transcripts: Vec<Transcript> = match session_files_carrying(agent_dir, id).await {
-        Ok(found) => found
-            .into_iter()
-            .map(|(file, cwd)| Transcript {
-                path: file.to_string_lossy().into_owned(),
-                cwd,
-                id: id.to_owned(),
-            })
-            .collect(),
-        Err(detail) => return Some(ResolvedSessionRef::TooMany(detail)),
-    };
+    // find_session's own lookup (senpi#6973): the same folders, the session root included, and this bound.
+    let transcripts: Vec<Transcript> =
+        match session_files_carrying_within(agent_dir, id, limit).await {
+            Ok(found) => found
+                .into_iter()
+                .map(|(file, cwd)| Transcript {
+                    path: file.to_string_lossy().into_owned(),
+                    cwd,
+                    id: id.to_owned(),
+                })
+                .collect(),
+            Err(detail) => return Some(ResolvedSessionRef::TooMany(detail)),
+        };
     let mut files = BTreeSet::new();
     for row in &live_rows {
         files.insert(match field(row, "sessionPath") {
@@ -280,5 +296,56 @@ mod tests {
         };
         candidates.sort();
         assert_eq!(candidates, files);
+    }
+
+    // senpi#7136 (through senpi#6973): a file the host named for the id answers first, so a copy under a
+    // caller-chosen name carrying the same id is not a second candidate and does not make the reference ambiguous.
+    #[tokio::test]
+    async fn a_named_file_answers_over_a_renamed_copy_with_the_same_id() {
+        let agent_dir = tempfile::tempdir().expect("tempdir");
+        let named = write_session(&agent_dir.path().join("sessions"), ID);
+        let stray_dir = agent_dir.path().join("sessions").join("--b--");
+        std::fs::create_dir_all(&stray_dir).expect("session folder");
+        let stray = stray_dir.join("chosen-name.jsonl");
+        let header = json!({"type":"session","version":3,"id":ID,"cwd":stray_dir});
+        std::fs::write(&stray, format!("{header}\n")).expect("session file");
+
+        assert_eq!(
+            resolve_session_ref(&[], ID, agent_dir.path()).await,
+            ResolvedSessionRef::Parked {
+                session_path: named.to_string_lossy().into_owned(),
+                cwd: agent_dir
+                    .path()
+                    .join("sessions")
+                    .to_string_lossy()
+                    .into_owned(),
+                durable_session_id: ID.to_owned(),
+            }
+        );
+    }
+
+    // More session files than one durable-id lookup walks (`find_session_too_many`, senpi#6973's bound) refuses
+    // instead of resolving from a partial walk, and the bound is what decides it (the lookup is run with a small
+    // bound instead of `FIND_SESSION_FILE_LIMIT` files).
+    #[tokio::test]
+    async fn more_files_than_the_bound_refuse_find_session_too_many() {
+        let agent_dir = tempfile::tempdir().expect("tempdir");
+        let dir = agent_dir.path().join("sessions").join("--crowd--");
+        write_session(&dir, ID);
+        for index in 0..3 {
+            std::fs::write(dir.join(format!("filler-{index}.jsonl")), "").expect("filler");
+        }
+
+        assert!(matches!(
+            resolve_durable_id_within(ID, &[], agent_dir.path(), 3).await,
+            Some(ResolvedSessionRef::TooMany(detail)) if detail.contains("more than 3 session files")
+        ));
+        assert!(matches!(
+            resolve_durable_id_within(ID, &[], agent_dir.path(), 4).await,
+            Some(ResolvedSessionRef::Parked {
+                durable_session_id: _,
+                ..
+            })
+        ));
     }
 }

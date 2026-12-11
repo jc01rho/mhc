@@ -328,6 +328,21 @@ fn ok(payload: Value) -> HostOutcome {
     }
 }
 
+/// The `find_session_too_many` refusal `act` answers when a durable-id lookup walks more session files than its
+/// bound allows: the host's own folder held too many files to answer from, and nothing was opened.
+fn too_many_refusal(socket: &str, reference: &str, detail: &str) -> HostOutcome {
+    refusal(
+        false,
+        None,
+        body(vec![
+            ("reason", "find_session_too_many".into()),
+            ("ref", reference.into()),
+            ("detail", detail.into()),
+            ("socket", socket.into()),
+        ]),
+    )
+}
+
 async fn act(
     client: &RpcClient,
     request: &HostSessionRequest,
@@ -340,16 +355,7 @@ async fn act(
         let rows = client.list_sessions(ListSessionsOptions::default()).await?;
         let reopen = match resolve_session_ref(&rows, reference, &request.target.agent_dir).await {
             ResolvedSessionRef::TooMany(detail) => {
-                return Ok(refusal(
-                    false,
-                    None,
-                    body(vec![
-                        ("reason", "find_session_too_many".into()),
-                        ("ref", reference.into()),
-                        ("detail", detail.into()),
-                        ("socket", socket.into()),
-                    ]),
-                ));
+                return Ok(too_many_refusal(socket, reference, &detail));
             }
             ResolvedSessionRef::Unknown => {
                 return Ok(refusal(
@@ -1053,6 +1059,51 @@ mod tests {
 
     fn reference(id: &str) -> SessionRef {
         id.into()
+    }
+
+    // The `find_session_too_many` refusal: a host with more session files than one durable-id lookup walks answers
+    // the reference `TooMany`, and `act` maps it to a `find_session_too_many` refusal before any session is opened.
+    // The bound is the lookup's, run here with a small one instead of `FIND_SESSION_FILE_LIMIT` files. (The
+    // production runner reaches this through `resolve_session_ref`, whose own bound is the shared constant; this
+    // pins the mapping and the resolver's `TooMany` together.)
+    #[tokio::test]
+    async fn more_files_than_the_bound_refuse_find_session_too_many() {
+        let rig = Rig::new(|_| {});
+        let agent_dir = rig.target.agent_dir.clone();
+        let durable = "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9e5";
+        let sessions = agent_dir.join("sessions").join("--crowd--");
+        std::fs::create_dir_all(&sessions).expect("session folder");
+        let header = json!({"type":"session","version":3,"id":durable,"cwd":sessions});
+        std::fs::write(
+            sessions.join(format!("2026-11-11T00-00-00-000Z_{durable}.jsonl")),
+            format!("{header}\n"),
+        )
+        .expect("session file");
+        for index in 0..3 {
+            std::fs::write(sessions.join(format!("filler-{index}.jsonl")), "").expect("filler");
+        }
+
+        // The resolver answers TooMany past the bound, and Parked within it.
+        let too_many =
+            crate::host_session_ref::resolve_durable_id_within(durable, &[], &agent_dir, 3).await;
+        assert!(matches!(
+            too_many,
+            Some(ResolvedSessionRef::TooMany(detail)) if detail.contains("more than 3 session files")
+        ));
+        let within =
+            crate::host_session_ref::resolve_durable_id_within(durable, &[], &agent_dir, 4).await;
+        assert!(matches!(within, Some(ResolvedSessionRef::Parked { .. })));
+
+        // ...and `act` maps that same TooMany onto the `find_session_too_many` refusal, opening nothing.
+        let outcome = crate::host_session_runner::too_many_refusal(
+            &rig.target.socket,
+            durable,
+            "This device keeps more than 3 session files, so a lookup by durable id was not run. Open the session by its path instead.",
+        );
+        assert_eq!(outcome.exit_code, HOST_EXIT_REFUSED);
+        assert_eq!(outcome.payload["reason"], "find_session_too_many");
+        assert_eq!(outcome.payload["ref"], durable);
+        assert!(rig.seen("open_session").is_empty());
     }
 
     #[tokio::test]
