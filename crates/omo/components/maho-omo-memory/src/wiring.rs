@@ -1033,10 +1033,11 @@ impl MemoryWiring {
     }
     /// Drops the session's bound context so later settles resolve nothing (pin `wiring-runtime.ts:51-52`).
     pub fn unbind(&mut self, session: &str) {
-        let identity = self
-            .runtime
-            .resolve_context(session)
-            .map(|context| context.identity.clone());
+        let bound = self.runtime.resolve_context(session).cloned();
+        if let Some(context) = &bound {
+            self.runtime.journal_wiring_for(context).release(session);
+        }
+        let identity = bound.map(|context| context.identity);
         if let Some(identity) = identity
             && let Some(facts) = self.runtime.existing_facts_wiring(&identity)
         {
