@@ -217,11 +217,11 @@ mod tests {
         let runtime = FakeRuntime::default();
         runtime.emit("already shown\n");
         let _ = peek(&runtime, "bash-1", None, false);
-        let read = first_text(&peek(&runtime, "bash-1", Some("needle"), false));
-        assert!(read.contains("(no unread output to filter"));
+        let read_result = peek(&runtime, "bash-1", Some("needle"), false);
+        assert!(first_text(&read_result).contains("(no unread output to filter"));
         runtime.emit("other\n");
-        let unmatched = first_text(&peek(&runtime, "bash-1", Some("needle"), false));
-        assert!(unmatched.contains("(no new output lines matched the filter)"));
+        let unmatched_result = peek(&runtime, "bash-1", Some("needle"), false);
+        assert!(first_text(&unmatched_result).contains("(no new output lines matched the filter)"));
     }
     #[test]
     fn peek_applies_the_filter_regex() {

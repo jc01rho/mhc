@@ -12,6 +12,7 @@ pub struct FinishMoveOptions<'a> {
     pub guard: Option<super::session_lock::MoveGuard<'a>>,
 }
 /// `held_this_move`: the session file holds an entry for this move of its own session (only a held file is cleaned up).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FinishOutcome {
     pub held_this_move: bool,
 }

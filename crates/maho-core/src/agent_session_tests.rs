@@ -619,7 +619,7 @@ async fn nested_ids_stay_unique_after_the_caller_record_is_taken() {
         test_tool("echo"),
     );
     session.set_active_tools_by_name(vec!["echo".to_owned()]);
-    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    let signal = maho_ext_api::AbortSignal::default();
     let first = session
         .execute_nested_tool_call("call", "echo", serde_json::json!({}), signal.clone())
         .await
