@@ -1441,6 +1441,13 @@ impl HostCore {
     /// park record the next generation reopens from.
     async fn end_session(&self, session_id: &str, reason: &str) {
         let parking = reason == HANDOFF_PARKED_REASON;
+        // senpi#7580: a memory-only session a handoff ends has nothing a successor could reopen; the controller opens
+        // a new one.
+        let reason = if parking && self.session_memory_only(session_id).await {
+            crate::session_persistence::NOT_PERSISTED_REASON
+        } else {
+            reason
+        };
         if let Some(workers) = &self.workers {
             let record = workers
                 .with_entry(session_id, |entry| {
@@ -2706,6 +2713,33 @@ impl HostCore {
                     );
                     return Ok(());
                 }
+                // senpi#7580: a memory-only session is never switched to or imported into a file.
+                let command_type = value["type"].as_str().unwrap_or_default();
+                if crate::session_persistence::persists_session(command_type)
+                    && self.session_memory_only(&session_id).await
+                {
+                    self.respond(
+                        connection,
+                        &crate::rpc_types::RpcResponse {
+                            id: command.id.clone(),
+                            record_type: crate::rpc_types::ResponseRecordType::Response,
+                            command: command_type.into(),
+                            session_id: Some(session_id),
+                            result: crate::rpc_types::RpcResponseResult::Error {
+                                error: format!(
+                                    "{}: this session was opened with persistence \"none\" and cannot switch to or import a session file",
+                                    crate::session_persistence::RPC_ERROR_SESSION_NOT_PERSISTED
+                                ),
+                                error_code: Some(
+                                    crate::session_persistence::RPC_ERROR_SESSION_NOT_PERSISTED
+                                        .to_owned(),
+                                ),
+                                error_data: None,
+                            },
+                        },
+                    );
+                    return Ok(());
+                }
                 // senpi#7580: a session opened with no tools can never run a process, by its model or by a client.
                 if matches!(command.body, crate::rpc_types::RpcCommandBody::Bash { .. })
                     && self.session_tools_disabled(&session_id).await
@@ -2986,6 +3020,7 @@ impl HostCore {
             spawned_by,
             env,
             persona,
+            persistence,
         } = body
         else {
             return Err(OpenRefusal::plain(
@@ -3090,6 +3125,14 @@ impl HostCore {
         }
         // senpi#7570: a malformed persona is refused, never ignored.
         if let Some(reason) = crate::session_persona::session_persona_error(persona.as_ref()) {
+            return Err(invalid(reason));
+        }
+        // senpi#7580: a memory-only session names no file and does not outlive its connections.
+        if let Some(reason) = crate::session_persistence::ephemeral_open_error(
+            persistence.as_ref(),
+            session_path.is_some(),
+            *retain_on_disconnect,
+        ) {
             return Err(invalid(reason));
         }
         if let Some(reason) =
@@ -3201,6 +3244,7 @@ impl HostCore {
             spawned_by: serde_json::from_value(spawned_by.clone()).ok(),
             session_start_reason: None,
             persona: crate::session_persona::parse_session_persona(persona.as_ref()),
+            memory_only: crate::session_persistence::is_memory_only(persistence.as_ref()),
             speculative: false,
         };
         // senpi `dispatchSessionBinding`: a reopen of a path or durable id another process still
@@ -3280,6 +3324,20 @@ impl HostCore {
             crate::host_handover_parked::clear_handover_parked_session(dir, path).await;
         }
         opened
+    }
+    /// Whether the session was opened with `persistence: "none"` (senpi#7580).
+    async fn session_memory_only(&self, session_id: &str) -> bool {
+        match &self.workers {
+            Some(workers) => workers
+                .with_entry(session_id, |entry| entry.profile.memory_only)
+                .unwrap_or(false),
+            None => self
+                .registry
+                .lock()
+                .await
+                .get(session_id)
+                .is_some_and(|entry| entry.profile.memory_only),
+        }
     }
     /// Whether the session's own persona chose no tools (senpi#7580 `sessionToolsDisabled`).
     async fn session_tools_disabled(&self, session_id: &str) -> bool {
@@ -3535,6 +3593,7 @@ impl HostCore {
             spawned_by,
             env,
             persona,
+            persistence,
         } = &command.body
         else {
             return Err(OpenRefusal::plain(
@@ -3554,6 +3613,8 @@ impl HostCore {
             || retry_fallback.is_some()
             // A parked session was built without the caller's persona; it is never handed out as one (senpi#7570).
             || persona.is_some()
+            // Claiming a park persists it; a memory-only session is always built fresh (senpi#7580).
+            || persistence.is_some()
         {
             return miss();
         }
@@ -8661,6 +8722,119 @@ mod tests {
             codes[1].1,
             serde_json::json!(crate::session_persona::RPC_ERROR_TOOLS_DISABLED)
         );
+    }
+    // senpi#7580: an unknown persistence, or none with a sessionPath or retain_on_disconnect, is an invalid launch
+    // profile; the host advertises session_persistence_none and session_tools_none_enforced.
+    #[tokio::test]
+    async fn persistence_none_is_validated_and_advertised() {
+        let (core, _client, _directory) = test_core();
+        for (open, needle) in [
+            (
+                serde_json::json!({"type":"open_session","persistence":"bogus"}),
+                "persistence",
+            ),
+            (
+                serde_json::json!({"type":"open_session","persistence":7}),
+                "persistence",
+            ),
+            (
+                serde_json::json!({"type":"open_session","persistence":"none","sessionPath":"/tmp/x.jsonl"}),
+                "sessionPath",
+            ),
+            (
+                serde_json::json!({"type":"open_session","persistence":"none","retain_on_disconnect":true}),
+                "retain_on_disconnect",
+            ),
+        ] {
+            let command: crate::rpc_types::RpcCommand = serde_json::from_value(open).unwrap();
+            let refusal = core
+                .open_session_inner(None, &command.body, None)
+                .await
+                .unwrap_err();
+            assert!(
+                refusal
+                    .message
+                    .starts_with(crate::rpc_types::RPC_ERROR_INVALID_LAUNCH_PROFILE)
+                    && refusal.message.contains(needle),
+                "{}",
+                refusal.message
+            );
+        }
+        assert!(core.list_rows(true).await.is_empty());
+        let capabilities = crate::host_capabilities::multi_session_host_capabilities(
+            false,
+            crate::host_capabilities::ToolRuntimeKind::InProcess,
+            &[],
+            false,
+        );
+        for capability in [
+            crate::session_persistence::SESSION_PERSISTENCE_NONE_CAPABILITY,
+            crate::session_persona::SESSION_TOOLS_NONE_ENFORCED_CAPABILITY,
+            crate::session_persona::SESSION_PERSONA_CAPABILITY,
+            crate::session_persona::SESSION_PERSONA_DURABLE_CAPABILITY,
+        ] {
+            assert!(capabilities.iter().any(|named| named == capability));
+        }
+    }
+    // senpi#7580: a memory-only session's row says `persistence: "none"` (a persisted one's has no such key) and a
+    // switch_session on it is refused `session_not_persisted`.
+    #[tokio::test]
+    async fn a_memory_only_session_is_listed_as_such_and_never_switched_to_a_file() {
+        use tokio::io::AsyncBufReadExt;
+        let (core, client_read, directory) = test_core();
+        let mut handles = Vec::new();
+        for memory_only in [true, false] {
+            let mut profile = crate::session_registry::RpcSessionLaunchProfile {
+                memory_only,
+                ..Default::default()
+            };
+            profile.runtime.cwd = directory.path().to_string_lossy().into_owned();
+            let admission = core
+                .registry
+                .lock()
+                .await
+                .admit_open(profile, false, 0.0)
+                .unwrap();
+            let crate::session_registry::OpenAdmission::Create(handle) = admission else {
+                panic!("a new session should be admitted");
+            };
+            handles.push(handle);
+        }
+        let rows = core.list_rows(true).await;
+        let row = |handle: &str| {
+            rows.iter()
+                .find(|row| row["sessionId"] == handle)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(row(&handles[0])["persistence"], "none");
+        assert!(row(&handles[1]).get("persistence").is_none());
+        core.handle(
+            None,
+            &serde_json::json!({"id":"sw","type":"switch_session","sessionId":handles[0],"sessionPath":"/tmp/other.jsonl"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let mut lines = tokio::io::BufReader::new(client_read);
+        loop {
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                lines.read_line(&mut line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if record["id"] == "sw" {
+                assert_eq!(
+                    record["errorCode"],
+                    crate::session_persistence::RPC_ERROR_SESSION_NOT_PERSISTED
+                );
+                break;
+            }
+        }
     }
     // senpi#7570: a malformed `open_session.persona` is refused as an invalid launch profile, never ignored.
     #[tokio::test]
