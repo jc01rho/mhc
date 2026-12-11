@@ -3233,9 +3233,16 @@ impl HostCore {
             }
             _ => None,
         };
-        let opened = self
+        let mut opened = self
             .open_admitted(connection, profile, retain, overlay, attach_only)
             .await;
+        // senpi#7974 `replyOpen`: the reply names the session's durable id beside its routing id.
+        if let Ok(data) = opened.as_mut() {
+            let handle = data["sessionId"].as_str().map(str::to_owned);
+            if let Some(id) = self.opened_durable_session_id(handle.as_deref()).await {
+                data["durableSessionId"] = id.into();
+            }
+        }
         if opened.is_err()
             && let Some(path) = forked.as_deref()
         {
@@ -3249,6 +3256,21 @@ impl HostCore {
             crate::host_handover_parked::clear_handover_parked_session(dir, path).await;
         }
         opened
+    }
+    /// The durable id (the session file's header id) of an opened handle, from either runtime's registry.
+    async fn opened_durable_session_id(&self, handle: Option<&str>) -> Option<String> {
+        let handle = handle?;
+        match &self.workers {
+            Some(workers) => workers
+                .with_entry(handle, |entry| entry.durable_session_id.clone())
+                .flatten(),
+            None => self
+                .registry
+                .lock()
+                .await
+                .get(handle)
+                .and_then(|entry| entry.durable_session_id.clone()),
+        }
     }
     /// The new session file an `open_session { forkFrom }` opens (omo #13031): the source's entries copied under a new
     /// header (senpi `SessionManager.forkFrom`, as its `session-move/copy.ts` writes a copy) into the folder this host
@@ -6784,6 +6806,26 @@ mod handoff_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+    // senpi#7974 (omo#13600): open_session's reply names the session's durable id, the one its state and file carry.
+    #[tokio::test]
+    async fn open_session_reply_names_the_durable_session_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":cwd}).to_string(),
+        )
+        .await
+        .unwrap();
+        let reply = reply_to(&mut client, "o").await;
+        assert_eq!(reply["success"], true);
+        let data = &reply["data"];
+        assert!(data["durableSessionId"].is_string());
+        assert_eq!(data["durableSessionId"], data["state"]["sessionId"]);
+        assert_ne!(data["durableSessionId"], data["sessionId"]);
     }
     // senpi session-router-routing.ts `unload_session`: the router answers through `unloadSession`; a session with
     // no file yet is refused (nothing to reopen it by) and stays open.
