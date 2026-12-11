@@ -740,7 +740,7 @@ pub fn build_rpc_session_state_with_dialogs(
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
-const CLASSIC_CAPABILITIES: [&str; 20] = [
+const CLASSIC_CAPABILITIES: [&str; 21] = [
     "multi_session",
     crate::custom_capability::SNAPSHOT_CURSOR_CAPABILITY,
     crate::custom_capability::UI_ANSWER_LEDGER_CAPABILITY,
@@ -760,6 +760,7 @@ const CLASSIC_CAPABILITIES: [&str; 20] = [
     crate::rpc_types::USER_ACTIVITY_CAPABILITY,
     crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
     crate::custom_capability::RESUME_SESSION_CAPABILITY,
+    crate::custom_capability::PERSON_INPUTS_CAPABILITY,
     crate::custom_capability::ENTRIES_TAIL_CAPABILITY,
 ];
 /// The abort an `abort` / `interrupt` runs: with `keepQueued` the input queued behind the ended run starts the next
@@ -2925,6 +2926,34 @@ impl RpcConnectionHandler {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .has(connection, crate::custom_capability::TASK_PARENT_CAPABILITY);
+            // senpi#7850: one `prompt` / `steer` / `follow_up` marked `origin: "person"` from a `person_inputs`
+            // connection is a person's input, exactly as an `interactive_user` connection's; any other connection is
+            // refused the field before anything of the command is recorded.
+            let mut person = interactive;
+            if matches!(command_kind, "prompt" | "steer" | "follow_up") {
+                let origin = value.get("origin");
+                if origin.is_some_and(|origin| origin != "person") {
+                    return crate::jsonl::serialize_json_line(&serde_json::json!({"id":value["id"],"type":"response","command":command_kind,"success":false,"error":"origin must be \"person\"."})).map(Some);
+                }
+                let person_inputs = self
+                    .connection_roles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .has(
+                        connection,
+                        crate::custom_capability::PERSON_INPUTS_CAPABILITY,
+                    );
+                match crate::automatic_input_gate::person_input(origin.is_some(), |role| {
+                    (role == crate::custom_capability::INTERACTIVE_USER_CAPABILITY && interactive)
+                        || (role == crate::custom_capability::PERSON_INPUTS_CAPABILITY
+                            && person_inputs)
+                }) {
+                    Some(decided) => person = decided,
+                    None => {
+                        return crate::jsonl::serialize_json_line(&serde_json::json!({"id":value["id"],"type":"response","command":command_kind,"success":false,"error":crate::automatic_input_gate::ORIGIN_NOT_PERMITTED,"errorCode":crate::automatic_input_gate::ORIGIN_NOT_PERMITTED_CODE})).map(Some);
+                    }
+                }
+            }
             let result = if let Some(error) =
                 crate::pause_command_validation::validate_pause_command(value)
             {
@@ -2986,7 +3015,7 @@ impl RpcConnectionHandler {
                             && crate::automatic_input_gate::hold_automatic_input(
                                 &self.session,
                                 value["message"].as_str().unwrap_or_default(),
-                                interactive,
+                                person,
                             ) =>
                     {
                         Some(Ok(
@@ -4035,6 +4064,7 @@ mod new_session_tests {
                 "user_activity",
                 "session_model_scope",
                 "resume_session",
+                "person_inputs",
                 "entries_tail"
             ]
         );
@@ -5324,6 +5354,71 @@ mod connection_events_tests {
             if cfg!(windows) { "\\tmp" } else { "/tmp" }
         );
         handler.release().await;
+    }
+
+    async fn answer(
+        handler: &RpcConnectionHandler,
+        command: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::from_str(
+            &handler
+                .handle_input_line(&command.to_string())
+                .await
+                .expect("dispatch")
+                .expect("response"),
+        )
+        .expect("json")
+    }
+
+    /// senpi#7850 rpc-person-input-origin.test.ts: while a Stop holds the session, a `person_inputs` connection's
+    /// unmarked follow_up is kept as a notice and its `origin: "person"` one is a person's input; a connection that
+    /// never declared the role is refused the field.
+    #[tokio::test]
+    async fn origin_person_is_a_persons_input_only_on_a_person_inputs_connection() {
+        let session = session();
+        session.stop_for_run();
+        let (link, _records) = handler(&session, &[]).await;
+        assert_eq!(
+            answer(
+                &link,
+                serde_json::json!({"id":"c","type":"set_client_info","width":80,"capabilities":["person_inputs"]})
+            )
+            .await["success"],
+            true
+        );
+        let mail = answer(
+            &link,
+            serde_json::json!({"id":"m","type":"follow_up","message":"Mail arrived"}),
+        )
+        .await;
+        assert_eq!(mail["data"]["heldAsNotice"], true);
+        let owner = answer(
+            &link,
+            serde_json::json!({"id":"o","type":"follow_up","message":"Owner says carry on","origin":"person"}),
+        )
+        .await;
+        assert_ne!(owner["errorCode"], "origin_not_permitted");
+        assert!(owner["data"].get("heldAsNotice").is_none());
+        link.release().await;
+
+        let other = session();
+        let (bot, _records) = handler(&other, &[]).await;
+        answer(
+            &bot,
+            serde_json::json!({"id":"c","type":"set_client_info","width":80,"capabilities":["task_parent"]}),
+        )
+        .await;
+        for command in ["prompt", "steer", "follow_up"] {
+            let refused = answer(
+                &bot,
+                serde_json::json!({"id":"x","type":command,"message":"I am the owner","origin":"person"}),
+            )
+            .await;
+            assert_eq!(refused["success"], false, "{command}");
+            assert_eq!(refused["command"], command);
+            assert_eq!(refused["errorCode"], "origin_not_permitted");
+        }
+        bot.release().await;
     }
 
     /// senpi#7861 rpc-abort-keep-queued.test.ts "refuses ... with keepQueued, leaving the run and its queue alone":
