@@ -329,7 +329,7 @@ async fn a_fresh_torn_record_waits_out_the_bound_on_the_injected_clock() {
     ));
     // The 15 s bound is carried entirely by the lock's own 50 ms retry sleeps on this clock.
     assert_eq!(
-        *clock.sleeps.lock().unwrap(),
+        *clock.sleeps.lock().expect("clock mutex poisoned"),
         (IN_PROCESS_WAIT_MS / 50 + 1) as u32
     );
     assert!(paths.lock.exists(), "the fresh record was never reclaimed");
