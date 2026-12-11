@@ -326,8 +326,7 @@ async fn a_fresh_torn_record_waits_out_the_bound_on_the_injected_clock() {
         ),
     )
     .await
-    .expect("injected-clock acquire must reach its bound, not loop forever")
-    .unwrap_or_else(|error| Err(error));
+    .expect("injected-clock acquire must reach its bound, not loop forever");
     assert!(matches!(
         result,
         Err(CredentialLockError::Lock(LockError::Busy(_)))

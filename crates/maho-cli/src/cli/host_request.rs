@@ -348,10 +348,10 @@ pub async fn run(
     // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build asks
     // the host's conditional idle handover for the installed build. The host keeps serving, so
     // the run's exit code does not change.
-    if let Some(handover_request) = stale_handover_request(parsed, socket, agent_dir, &outcome) {
-        if let Err(error) = run_host_request_with(handover_request, request_options(parsed)).await {
-            eprintln!("host handover for the stale host could not be asked: {error}");
-        }
+    if let Some(handover_request) = stale_handover_request(parsed, socket, agent_dir, &outcome)
+        && let Err(error) = run_host_request_with(handover_request, request_options(parsed)).await
+    {
+        eprintln!("host handover for the stale host could not be asked: {error}");
     }
     Ok(outcome)
 }
@@ -452,6 +452,7 @@ fn stale_handover_terms(payload: &serde_json::Value) -> Option<StaleHandover> {
 #[cfg(test)]
 mod stale_handover_request_tests {
     use super::*;
+    use crate::cli::host_command::parse_host_args;
 
     fn ensure_parsed(policy: &str) -> ParsedHostArgs {
         let mut parsed = parse_host_args(&["ensure".to_owned()]).expect("ensure args");
@@ -513,7 +514,7 @@ mod stale_handover_request_tests {
                         .any(|arg| arg == "/agent/rpc/rpc.sock")
                 );
             }
-            other => panic!("expected Handoff, got {other:?}"),
+            _ => panic!("expected a Handoff request"),
         }
     }
 
@@ -631,7 +632,7 @@ mod stale_handover_tests {
                 serde_json::json!({"warning": generation}),
             );
             let mut payload = payload;
-            payload["generation"] = generation;
+            payload["generation"] = generation.clone();
             assert!(stale_handover_terms(&payload).is_none(), "{generation}");
         }
     }

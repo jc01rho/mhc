@@ -4,7 +4,7 @@
 //! counts and states only, never a token, an account name or a profile field.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -290,6 +290,8 @@ pub fn anthropic_subscription_lines(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn dir_with(auth: Option<&str>, settings: Option<&str>) -> (tempfile::TempDir, PathBuf) {

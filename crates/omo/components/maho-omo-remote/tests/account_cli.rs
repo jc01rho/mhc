@@ -1034,18 +1034,23 @@ async fn session_failure_with_a_journal_deadline_reports_uncertain_with_the_dead
     // journal deadline into the uncertain payload; previously only the {} branch was covered.
     let dir = tempfile::tempdir().expect("tempdir");
     let deadline_ms = NOW_MS + 42_000;
-    let mut stored = credential("dev_a", -60_000, "rt-first");
-    stored.refresh_state = Some("uncertain".to_owned());
-    stored.refresh_attempt = Some(json!({ "deadline": deadline_ms }));
-    let store = MemoryStore::new(Some(stored));
+    // An expired credential with no journal yet: `token` journals it uncertain and refreshes.
+    let store = MemoryStore::new(Some(credential("dev_a", -60_000, "rt-first")));
     let mut h = Harness::new(
         Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
         dir.path(),
         &dir.path().join("pins"),
     );
-    // Any refresh refusal routes through session_failure, which re-reads the journal.
-    h.deps.refresh_token = Arc::new(|_, _| {
-        Box::pin(async {
+    // The refresh fails after another process recorded its renewal journal (with a deadline);
+    // session_failure re-reads the store and reports that pending deadline as uncertain.
+    let journal_store = Arc::clone(&store);
+    h.deps.refresh_token = Arc::new(move |_, _| {
+        let journal_store = Arc::clone(&journal_store);
+        Box::pin(async move {
+            if let Some(mut current) = lock(&journal_store.value).clone() {
+                current.refresh_attempt = Some(json!({ "deadline": deadline_ms }));
+                *lock(&journal_store.value) = Some(current);
+            }
             RefreshOutcome::Refused {
                 status: 401,
                 code: "unknown_refusal".into(),
