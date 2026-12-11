@@ -34,6 +34,7 @@ fn evaluate_with(
     external: Option<&ExternalPathMatcher<'_>>,
 ) -> Rule {
     evaluate_last_match(permission, patterns, rulesets, external).unwrap_or_else(|| Rule {
+        preset: false,
         action: Action::Ask,
         permission: permission.into(),
         pattern: "*".into(),

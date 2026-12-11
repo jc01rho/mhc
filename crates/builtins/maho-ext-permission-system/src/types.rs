@@ -13,6 +13,14 @@ pub struct Rule {
     pub permission: String,
     pub pattern: String,
     pub action: Action,
+    /// True only for a rule produced by a preset builder (senpi `isPresetRule`, a `WeakSet` of rule objects);
+    /// provenance, not value identity, so a user's identical rule is never a preset rule.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preset: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 pub type Ruleset = Vec<Rule>;
 #[derive(Clone, Debug, Serialize, Deserialize)]

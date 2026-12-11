@@ -49,6 +49,7 @@ fn text(path: &Path) -> String {
 }
 fn rule(pattern: &str, action: Action) -> Rule {
     Rule {
+        preset: false,
         permission: "external_directory".into(),
         pattern: pattern.into(),
         action,

@@ -2,32 +2,13 @@ use crate::{
     types::{Action, PermissionConfig, PermissionPresetName, PermissionValue, Rule, Ruleset},
     wildcard,
 };
-use std::{
-    collections::{BTreeSet, HashSet},
-    path::PathBuf,
-    sync::{Mutex, OnceLock},
-};
-/// Rule identities (`permission`, `pattern`, `action`) produced by [`rules_for_preset`]-family builders,
-/// mirroring senpi's `WeakSet` of preset rule objects: a user's identical-valued rule is never preset-owned
-/// unless it was built by a preset builder (senpi#6918).
-fn preset_rule_identities() -> &'static Mutex<HashSet<(String, String, Action)>> {
-    static IDENTITIES: OnceLock<Mutex<HashSet<(String, String, Action)>>> = OnceLock::new();
-    IDENTITIES.get_or_init(|| Mutex::new(HashSet::new()))
-}
-fn mark_preset_rules(rules: &Ruleset) {
-    let mut identities = preset_rule_identities()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for rule in rules {
-        identities.insert((rule.permission.clone(), rule.pattern.clone(), rule.action));
-    }
-}
+use std::{collections::BTreeSet, path::PathBuf};
+
+pub const EDIT_TOOLS: [&str; 4] = ["edit", "write", "apply_patch", "multiedit"];
+
 /// True only for a rule produced by a preset builder, never for a user's identical rule (senpi `isPresetRule`).
 pub fn is_preset_rule(rule: &Rule) -> bool {
-    preset_rule_identities()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&(rule.permission.clone(), rule.pattern.clone(), rule.action))
+    rule.preset
 }
 
 pub const EDIT_TOOLS: [&str; 4] = ["edit", "write", "apply_patch", "multiedit"];
@@ -55,6 +36,7 @@ pub fn from_config(config: &PermissionConfig, home: &str) -> Result<Ruleset, ser
     for (permission, value) in config {
         match value {
             PermissionValue::Action(action) => rules.push(Rule {
+                preset: false,
                 permission: permission.clone(),
                 pattern: "*".into(),
                 action: *action,
@@ -62,6 +44,7 @@ pub fn from_config(config: &PermissionConfig, home: &str) -> Result<Ruleset, ser
             PermissionValue::Patterns(patterns) => {
                 for (pattern, action) in patterns {
                     rules.push(Rule {
+                        preset: false,
                         permission: permission.clone(),
                         pattern: expand(pattern, home),
                         action: serde_json::from_value(action.clone())?,
@@ -90,12 +73,11 @@ pub fn rules_for_preset(preset: PermissionPresetName) -> Ruleset {
     rules_for_preset_in(preset, &PresetContext::default())
 }
 pub fn rules_for_preset_in(preset: PermissionPresetName, context: &PresetContext) -> Ruleset {
-    let rules = rules_for_preset_built(preset, context);
-    mark_preset_rules(&rules);
-    rules
+    rules_for_preset_built(preset, context)
 }
 fn rules_for_preset_built(preset: PermissionPresetName, context: &PresetContext) -> Ruleset {
     let rule = |permission: &str, action| Rule {
+        preset: true,
         permission: permission.into(),
         pattern: "*".into(),
         action,
@@ -107,6 +89,7 @@ fn rules_for_preset_built(preset: PermissionPresetName, context: &PresetContext)
         PermissionPresetName::Auto => vec![rule("*", Action::Ask), credential],
         PermissionPresetName::Guarded => {
             let owned = |dir: String| Rule {
+                preset: true,
                 permission: "external_directory".into(),
                 pattern: format!("{dir}/*"),
                 action: Action::Allow,

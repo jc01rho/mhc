@@ -111,6 +111,7 @@ fn auto_preset_loads_as_blanket_ask() {
 fn cli_overrides() {
     let root = tempfile::tempdir().expect("dir");
     let cli = vec![Rule {
+        preset: false,
         permission: "bash".into(),
         pattern: "rm *".into(),
         action: Action::Deny,
@@ -136,6 +137,7 @@ fn cli_overrides() {
 fn scope_precedence() {
     let root = tempfile::tempdir().expect("dir");
     let cli = vec![Rule {
+        preset: false,
         permission: "bash".into(),
         pattern: "rm *".into(),
         action: Action::Deny,

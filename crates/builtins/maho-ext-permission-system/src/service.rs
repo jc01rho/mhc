@@ -142,6 +142,7 @@ impl PermissionService {
             return Decision {
                 action: Action::Deny,
                 rules: vec![Rule {
+                    preset: false,
                     permission: permission.into(),
                     pattern: "*".into(),
                     action: Action::Deny,
@@ -270,6 +271,7 @@ impl PermissionService {
                 (Some(preset_decided), None) => vec![preset_decided],
                 (None, Some(user_decided)) => vec![user_decided],
                 (None, None) => vec![Rule {
+                    preset: false,
                     permission: permission.into(),
                     pattern: "*".into(),
                     action: Action::Ask,
@@ -356,6 +358,7 @@ impl PermissionService {
             .static_ruleset
             .iter()
             .map(|rule| Rule {
+                preset: false,
                 permission: rule.permission.clone(),
                 pattern: rule.pattern.to_lowercase(),
                 action: rule.action,
@@ -479,6 +482,7 @@ impl PermissionService {
             Reply::Always => {
                 for pattern in input.always.as_ref().unwrap_or(&entry.info.always) {
                     self.approved.borrow_mut().push(Rule {
+                        preset: false,
                         permission: entry.info.permission.clone(),
                         pattern: pattern.clone(),
                         action: Action::Allow,

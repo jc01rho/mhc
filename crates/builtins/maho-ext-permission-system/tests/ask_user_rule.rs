@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 fn user_ask_rule() -> Rule {
     Rule {
+        preset: false,
         permission: "thread_close".into(),
         pattern: "*".into(),
         action: Action::Ask,
@@ -140,6 +141,32 @@ fn dispatch_preset_blanket_ask_is_approved() {
     );
 }
 #[test]
+fn a_user_rule_with_a_preset_rules_value_still_prompts() {
+    // A settings rule identical in value to the workspace blanket ask is still a user's rule (senpi#6918):
+    // provenance decides, so autoApproveAsk must not approve it.
+    let mut rules = rules_for_preset(PermissionPresetName::Workspace);
+    rules.push(Rule {
+        preset: false,
+        permission: "*".into(),
+        pattern: "*".into(),
+        action: Action::Ask,
+    });
+    let action = decide_action(
+        rules,
+        Some(ActivePermissionPreset {
+            name: PermissionPresetName::Workspace,
+            layer: PermissionPresetLayer::Global,
+        }),
+        "thread_close",
+        "t-1",
+        &DecisionOptions {
+            auto_approve_ask: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(action, Action::Ask);
+}
+#[test]
 fn later_preset_layer_does_not_silence_user_ask() {
     let mut rules = vec![user_ask_rule()];
     rules.extend(rules_for_preset(PermissionPresetName::FullAccess));
@@ -162,6 +189,7 @@ fn later_preset_layer_does_not_silence_user_ask() {
 fn later_deny_beats_user_ask() {
     let mut rules = vec![user_ask_rule()];
     rules.push(Rule {
+        preset: false,
         permission: "thread_close".into(),
         pattern: "*".into(),
         action: Action::Deny,
