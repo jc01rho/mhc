@@ -75,7 +75,7 @@ pub fn close_not_live(thread_id: &str, device: Option<&str>) -> Value {
     ok_json(&ThreadCloseOk {
         thread: thread_id.to_owned(),
         closed: false,
-        reason: ThreadCloseReason::NotLive,
+        reason: ThreadCloseReason::AlreadyClosed,
         dropped_deliveries: Vec::new(),
         device: device.map(str::to_owned),
         graceful: None,
@@ -134,7 +134,7 @@ pub async fn close_thread_with_options(
         reason: if closed {
             ThreadCloseReason::Closed
         } else {
-            ThreadCloseReason::NotLive
+            ThreadCloseReason::AlreadyClosed
         },
         dropped_deliveries: answer.dropped_deliveries,
         device,

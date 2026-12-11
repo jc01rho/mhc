@@ -357,11 +357,11 @@ pub struct ThreadInterruptOk {
 #[serde(rename_all = "snake_case")]
 pub enum ThreadCloseReason {
     Closed,
-    NotLive,
+    AlreadyClosed,
 }
 
-/// `closed` is whether this call shut the session down; `reason` is always set: `closed` when it did, `not_live` when
-/// nothing live held it. `dropped_deliveries` is always set: the deliveries the close handed back unread (their
+/// `closed` is whether this call shut the session down; `reason` is always set: `closed` when it did,
+/// `already_closed` when nothing live held it (FAP name, #16509). `dropped_deliveries` is always set: the deliveries the close handed back unread (their
 /// senders redeliver them), empty when none (omo #14234).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadCloseOk {
@@ -528,14 +528,14 @@ mod tests {
         let closed = ThreadCloseOk {
             thread: "t-1".into(),
             closed: false,
-            reason: ThreadCloseReason::NotLive,
+            reason: ThreadCloseReason::AlreadyClosed,
             dropped_deliveries: Vec::new(),
             device: None,
             graceful: None,
         };
         assert_eq!(
             serde_json::to_value(&closed).unwrap_or_default(),
-            serde_json::json!({ "thread": "t-1", "closed": false, "reason": "not_live", "dropped_deliveries": [] })
+            serde_json::json!({ "thread": "t-1", "closed": false, "reason": "already_closed", "dropped_deliveries": [] })
         );
     }
 
