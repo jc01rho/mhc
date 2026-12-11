@@ -63,7 +63,6 @@ struct SilenceState {
     disposed: bool,
     notice_handle: Option<tokio::task::AbortHandle>,
     expiry_handle: Option<tokio::task::AbortHandle>,
-    timeout_ms: Option<u64>,
     on_expire: Arc<dyn Fn(StreamTransportSilentError) + Send + Sync>,
     on_status: Option<Arc<dyn Fn(TransportSilenceStatus) + Send + Sync>>,
 }
@@ -83,7 +82,6 @@ impl TransportSilenceWatch {
             disposed: false,
             notice_handle: None,
             expiry_handle: None,
-            timeout_ms,
             on_expire: Arc::new(on_expire),
             on_status,
         }));
@@ -327,10 +325,11 @@ impl TransportSilenceWatch {
             }
             (guard.wait_shown, guard.on_status.clone())
         };
-        if was_shown {
-            if let Some(listener) = listener {
+        match (was_shown, listener) {
+            (true, Some(listener)) => {
                 listener(TransportSilenceStatus { silent_since: None });
             }
+            _ => {}
         }
     }
 }

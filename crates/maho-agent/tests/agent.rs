@@ -743,12 +743,12 @@ async fn a_silent_keep_alive_route_ends_with_a_retryable_stall() {
         .expect("assistant message");
     assert_eq!(last.stop_reason, StopReason::Error);
     assert_ne!(last.failure_source, Some(AssistantFailureSource::Local));
-    let message = last.error_message.unwrap_or_default();
+    let mut provider_message = last.clone();
+    let message = provider_message.error_message.take().unwrap_or_default();
     assert!(
         message.starts_with("Provider transport went silent and timed out after 80ms"),
         "unexpected error: {message}"
     );
-    let mut provider_message = last.clone();
     provider_message.stop_reason = StopReason::Error;
     assert!(maho_ai::utils::retry::is_provider_stream_stall_error(
         &provider_message
