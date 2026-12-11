@@ -69,7 +69,7 @@ pub enum OpenAIReauthorizationError {
 
 #[derive(Debug, thiserror::Error)]
 #[error("ChatGPT consent declined")]
-pub struct OpenAIConsentDeclinedError;
+pub(crate) struct OpenAIConsentDeclinedError;
 
 #[derive(Debug, thiserror::Error)]
 #[error("ChatGPT plan usage is not enabled. Enable ChatGPT plan usage or use an API key.")]
