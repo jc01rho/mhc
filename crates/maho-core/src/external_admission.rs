@@ -317,6 +317,14 @@ impl ExternalAdmission {
             }
         }
     }
+    /// Restores a queued delivery's pending lane after an unhandled offer took it out of the queue (senpi#3786).
+    pub fn restore_queued_lane(&self, delivery_id: &str, lane: &str) {
+        let mut l = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        l.pending.insert(delivery_id.to_owned(), lane.to_owned());
+    }
     pub fn list(&self) -> Value {
         self.release_restored();
         let l = self

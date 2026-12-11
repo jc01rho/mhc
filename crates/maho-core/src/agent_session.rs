@@ -6094,6 +6094,8 @@ impl AgentSession {
                 let _ = self.with_work_obligations(|registry| registry.cancel(&ticket));
             }
         } else if self.external_admission.holds_queued(&delivery_id) {
+            self.external_admission
+                .restore_queued_lane(&delivery_id, lane);
             let running =
                 self.agent_run_active.load(Ordering::SeqCst) || self.state().prompt_start_pending;
             if lane == "steer" && running {

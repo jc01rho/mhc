@@ -389,7 +389,9 @@ pub(crate) async fn start_question(
                     Some(response) => response,
                     None => return false,
                 };
-                if response.resolved_by != Some(maho_ext_api::QuestionResolvedBy::TypedMessage) {
+                if response.resolved_by != Some(maho_ext_api::QuestionResolvedBy::TypedMessage)
+                    || answer_terminal.borrow().is_some()
+                {
                     return false;
                 }
                 if let Some(images) = images.filter(|images| !images.is_empty()) {
