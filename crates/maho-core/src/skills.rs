@@ -1215,7 +1215,7 @@ mod tests {
     fn a_malformed_scalar_skill_file_is_a_parse_error_with_a_repair_hint() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_skill(
-            &dir.path().to_path_buf(),
+            dir.path(),
             "SKILL.md",
             "---\nname: invalid-scalar\ndescription: Does a thing: with a colon\n---\nbody\n",
         );
