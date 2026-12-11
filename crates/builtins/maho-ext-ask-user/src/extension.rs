@@ -38,6 +38,11 @@ impl Extension for AskUser {
                 let state = state.clone(); let sender = sender.clone();
                 Box::pin(async move {
                     if kind == EventKind::SessionStart {
+                        let session_id = ctx.session_manager.session_id().to_owned();
+                        let _ = register_blocking_question_reader(
+                            &session_id,
+                            Arc::new(move || crate::registry::has_blocking_question(&session_id)),
+                        );
                         *state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = AskUserState::default();
                         let owner = QuestionOwner { sender: sender.clone(), context: ctx.clone(), state: state.clone() };
                         for entry in get_pending_questions(ctx.session_manager.session_id()) {
@@ -70,6 +75,32 @@ impl Extension for AskUser {
                 })
             }));
         }
+        // While a blocking question waits, a submitted message is its answer, on every surface (senpi#3774).
+        // Commands, `!` input and extension messages keep their own routing.
+        api.on(
+            EventKind::Input,
+            Arc::new(|event, ctx| {
+                Box::pin(async move {
+                    if let ExtensionEvent::Input(input) = &event {
+                        if input.source == InputSource::Extension
+                            || input.text.trim_start().starts_with('/')
+                            || input.text.trim_start().starts_with('!')
+                        {
+                            return Ok(EventResult::Input(InputEventResult::Continue));
+                        }
+                        let session = ctx.session_manager.session_id().to_owned();
+                        if let Some(entry) = get_pending_questions(&session)
+                            .into_iter()
+                            .find(|entry| entry.request.wait_for_answer)
+                            && (entry.answer_with_message)(&input.text, input.images.clone())
+                        {
+                            return Ok(EventResult::Input(InputEventResult::Handled));
+                        }
+                    }
+                    Ok(EventResult::Input(InputEventResult::Continue))
+                })
+            }),
+        );
         let reset = state.clone();
         api.on(
             EventKind::AgentEnd,

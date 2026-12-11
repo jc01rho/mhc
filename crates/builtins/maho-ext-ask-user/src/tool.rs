@@ -64,12 +64,18 @@ fn result(
     } else {
         format_result_text(response, &request.questions)
     };
+    let mut content = vec![ContentBlock::Text(TextContent {
+        text,
+        audience: None,
+        text_signature: None,
+    })];
+    content.extend(
+        crate::typed_message::take_typed_message_images(response)
+            .into_iter()
+            .map(ContentBlock::Image),
+    );
     AgentToolResult {
-        content: vec![ContentBlock::Text(TextContent {
-            text,
-            audience: None,
-            text_signature: None,
-        })],
+        content,
         details: format_result_details(variant, response, &request.questions),
         structured_content: None,
         usage: None,
@@ -340,12 +346,16 @@ pub(crate) async fn start_question(
     ));
     let cancelled = terminal.clone();
     let pending = timer.clone();
+    let answer_pending = timer.clone();
+    let answer_timer = timer.clone();
+    let answer_terminal = terminal.clone();
     let cancel = cancel_signal.clone();
     let deadline = timer.clone();
     let attachment = attached.subscribe();
     // senpi rebinds `notify` to each new owner's ctx; the first ctx's UI is kept only while detached.
     let loss_owner = owner.subscribe();
     let loss_ui = ctx.ui.clone();
+    let request_for_answer = request.clone();
     register_pending_question(
         &session,
         Arc::new(PendingQuestionEntry {
@@ -355,6 +365,47 @@ pub(crate) async fn start_question(
             attached,
             publication: publication.clone(),
             deadline_at_ms: Arc::new(move || deadline.absolute_deadline_at_ms()),
+            answer_with_message: Arc::new(move |text, images| {
+                if !request_for_answer.wait_for_answer {
+                    return false;
+                }
+                let has_images = images.as_ref().is_some_and(|images| !images.is_empty());
+                let comment = {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        trimmed.to_owned()
+                    } else if has_images {
+                        crate::typed_message::IMAGE_ONLY_ANSWER.to_owned()
+                    } else {
+                        return false;
+                    }
+                };
+                let draft = answer_timer.initial_draft();
+                let mut response = match answer_pending.submit_with_resolved_by(
+                    draft.answers.clone().unwrap_or_default(),
+                    Some(comment),
+                    maho_ext_api::QuestionResolvedBy::TypedMessage,
+                ) {
+                    Some(response) => response,
+                    None => return false,
+                };
+                if response.resolved_by != Some(maho_ext_api::QuestionResolvedBy::TypedMessage) {
+                    return false;
+                }
+                if let Some(images) = images.filter(|images| !images.is_empty()) {
+                    crate::typed_message::store_typed_message_images(&response, images);
+                }
+                response.comment = Some(comment.clone());
+                answer_terminal.send_if_modified(|value| {
+                    if value.is_some() {
+                        false
+                    } else {
+                        *value = Some(response.clone());
+                        true
+                    }
+                });
+                true
+            }),
             cancel: Arc::new(move |origin, message, report_detached_loss| {
                 let lost = report_detached_loss && !*attachment.borrow();
                 let mut response = pending.cancel(if lost {

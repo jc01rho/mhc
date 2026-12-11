@@ -2019,6 +2019,7 @@ pub enum QuestionResolvedBy {
     LocalUi,
     RpcConnection,
     ControlEndpoint,
+    TypedMessage,
 }
 
 impl QuestionResolvedBy {
@@ -2027,6 +2028,7 @@ impl QuestionResolvedBy {
             Self::LocalUi => "local_ui",
             Self::RpcConnection => "rpc_connection",
             Self::ControlEndpoint => "control_endpoint",
+            Self::TypedMessage => "typed_message",
         }
     }
 }
@@ -2137,6 +2139,7 @@ pub trait ExtensionUiActions: Send + Sync {
         &'a self,
         title: &'a str,
         prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
     ) -> ExtensionFuture<'a, Option<String>>;
     fn add_autocomplete_provider(&self, factory: AutocompleteProviderFactory);
     fn set_editor_component(&self, factory: Option<EditorFactory>);
@@ -2392,8 +2395,18 @@ pub trait ExtensionUi: Send + Sync {
         title: &'a str,
         prefill: Option<&'a str>,
     ) -> ExtensionFuture<'a, Option<String>> {
+        self.editor_with_opts(title, prefill, ExtensionUiDialogOptions::default())
+    }
+    /// The editor dialog with its dialog options (signal, timeout, tool call identity), mirroring senpi
+    /// `editor(title, prefill, opts)`; an aborted or timed-out dialog settles with `None`.
+    fn editor_with_opts<'a>(
+        &'a self,
+        title: &'a str,
+        prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
+    ) -> ExtensionFuture<'a, Option<String>> {
         match self.actions() {
-            Some(actions) => actions.editor(title, prefill),
+            Some(actions) => actions.editor(title, prefill, opts),
             None => Box::pin(async { Err(ExtensionFailure::new("Editor is not available")) }),
         }
     }
@@ -3031,6 +3044,10 @@ pub enum InputSource {
     Interactive,
     Rpc,
     Extension,
+    /// A message another sender delivered through external admission while the agent waited on a blocking
+    /// question; it reaches `input` handlers only for interception (`handled`), and a `transform` result is
+    /// ignored for it (senpi#3786).
+    SessionControl,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamingBehavior {
