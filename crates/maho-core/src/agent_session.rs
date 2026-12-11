@@ -6060,7 +6060,10 @@ impl AgentSession {
             Some(id) => id,
             None => return,
         };
-        let maho_agent::harness::messages::CustomMessageContent::Text(content) = &custom.content
+        let maho_agent::types::CustomAgentMessage::Custom(inner) = custom else {
+            return;
+        };
+        let maho_agent::harness::messages::CustomMessageContent::Text(content) = &inner.content
         else {
             return;
         };

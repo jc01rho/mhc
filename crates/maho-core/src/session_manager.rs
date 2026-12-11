@@ -2462,6 +2462,7 @@ impl SessionManager {
                 maho_ext_api::InputSource::Interactive => "interactive",
                 maho_ext_api::InputSource::Rpc => "rpc",
                 maho_ext_api::InputSource::Extension => "extension",
+                maho_ext_api::InputSource::SessionControl => "session_control",
             };
             entry.insert("inputSource".to_owned(), Value::from(name));
         }

@@ -367,8 +367,12 @@ fn report_unrestored(dir: &Path, why: &str) {
         dir.display()
     );
 }
-async fn restore_shims(runtime: KillGuardRuntime) {
-    let present = |path: &Path| async move { tokio::fs::try_exists(path).await.unwrap_or(false) };
+async fn restore_shims(runtime: &KillGuardRuntime) {
+    let present = |path: &Path| async move {
+        tokio::fs::try_exists(path.to_path_buf())
+            .await
+            .unwrap_or(false)
+    };
     if present(&runtime.dir.join(KILL_GUARD_SHIM_MARKER)).await && present(&runtime.bash_env).await
     {
         return;
@@ -477,9 +481,10 @@ fn with_shims_present(runtime: KillGuardRuntime) -> KillGuardRuntime {
     };
     if should_restore && let Ok(handle) = tokio::runtime::Handle::try_current() {
         let dir = runtime.dir.clone();
+        let restore_runtime = runtime.clone();
         handle.spawn(async move {
             let _guard = RestoringGuard(dir);
-            restore_shims(runtime).await;
+            restore_shims(&restore_runtime).await;
         });
     } else if should_restore {
         RESTORING
