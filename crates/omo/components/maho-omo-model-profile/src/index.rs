@@ -438,8 +438,9 @@ impl Extension for ModelProfileComponent {
     fn register(&self, api: &mut ExtensionApi) {
         let runtime = api.runtime.clone();
         let env = self.options.env.clone();
+        let load_env = env.clone();
         let load_config: LoadConfig = self.options.load_config.clone().unwrap_or_else(move || {
-            Arc::new(move |cwd: &Path| default_load_config(cwd, env.as_ref()))
+            Arc::new(move |cwd: &Path| default_load_config(cwd, load_env.as_ref()))
         });
         // The folder `model_profile` RPC (#13188): both verbs act on the session's folder and trust, bound at
         // session_start; before any session starts they answer `no_session`.
@@ -451,7 +452,7 @@ impl Extension for ModelProfileComponent {
             let get_env = env.clone();
             let _ = api.rpc_handle(
                 crate::project_model_profile_rpc::PROJECT_MODEL_PROFILE_GET,
-                Arc::new(move |request| {
+                Arc::new(move |_request| {
                     let session = get_session
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
