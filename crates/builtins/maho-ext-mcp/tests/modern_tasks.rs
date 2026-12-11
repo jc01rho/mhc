@@ -1113,7 +1113,6 @@ async fn the_cap_interrupts_pending_task_consent_without_leaking_its_timers() {
 
 /// Upstream: "routes task %s and displays status through the tool row"
 async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
-    let _frozen = freeze_time();
     let id = "synthetic-task";
     let working = json!({
         "taskId": id,
@@ -1179,15 +1178,14 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
         output_guard: None,
         request_origin: None,
     };
-    // senpi#4376 floors a 0 hint at 250ms; freeze_time blocks tokio auto-advance while the blocking
-    // loopback I/O runs, so advance the paused clock to the floored poll explicitly.
-    let pending = tokio::spawn(async move {
-        call_mcp_tool(&entry, json!({}), "fixture", &caller, Some(&on_update)).await
-    });
-    tokio::time::advance(std::time::Duration::from_millis(250)).await;
-    let result = within("the tool call", pending)
-        .await
-        .expect("the tool call task");
+    // senpi#4376 floors a 0 hint at 250ms. call_mcp_tool polls on the tokio-backed elapsed clock, which no test
+    // clock can drive, so this test runs on real time: the floored poll elapses by itself, with no ordering race
+    // between an explicit advance and the moment the poll's deadline is taken.
+    let result = within(
+        "the tool call",
+        call_mcp_tool(&entry, json!({}), "fixture", &caller, Some(&on_update)),
+    )
+    .await;
     if mode == "complete" {
         let result = result.expect("task completes");
         assert_eq!(result["content"], json!([{"type": "text", "text": "done"}]));
@@ -1241,12 +1239,12 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
     script.close();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn routes_task_complete_and_displays_status_through_the_tool_row() {
     routes_task_and_displays_status_through_the_tool_row("complete").await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn routes_task_abort_and_displays_status_through_the_tool_row() {
     routes_task_and_displays_status_through_the_tool_row("abort").await;
 }
