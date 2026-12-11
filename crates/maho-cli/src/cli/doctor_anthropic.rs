@@ -147,11 +147,11 @@ pub fn anthropic_subscription_lines(
         .and_then(Value::as_array)
         .map(|accounts| accounts.iter().filter_map(as_object).collect::<Vec<_>>())
         .unwrap_or_default();
-    let cli_slots: Vec<&&serde_json::Map<String, Value>> = stored
+    let cli_slots: Vec<&serde_json::Map<String, Value>> = stored
         .iter()
         .filter(|slot| slot.get("store").and_then(Value::as_str) == Some("claude-cli"))
         .collect();
-    let listed: Vec<&&serde_json::Map<String, Value>> = cli_slots
+    let listed: Vec<&serde_json::Map<String, Value>> = cli_slots
         .iter()
         .filter(|slot| {
             slot.get("name")
