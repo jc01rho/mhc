@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn a_multiline_initial_refresh_status_keeps_the_indent_on_every_line() {
         // Build directly with a multi-line initial status (as the constructor receives it).
-        let selector = ScopedModelsSelectorComponent::new(
+        let mut selector = ScopedModelsSelectorComponent::new(
             &test_theme(),
             Arc::new(maho_tui::keybindings::KeybindingsManager::new(
                 maho_core::keybindings::keybindings().clone(),

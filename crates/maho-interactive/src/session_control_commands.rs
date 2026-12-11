@@ -9,9 +9,13 @@
 //! answered `unsupported` as data; `get_protocol_info` lists the accepted ones in `commands`.
 use crate::session_control_attach::ControlAttachments;
 use crate::session_control_feed::ControlFeed;
-use crate::session_control_rpc_commands::{RpcCommandContext, TuiRpcAnswer, run_tui_rpc_command};
+use crate::session_control_rpc_commands::{
+    RpcCommandContext, TUI_RPC_COMMANDS, TuiRpcAnswer, run_tui_rpc_command,
+};
 use crate::session_control_server::{ControlCommand, ControlConnection, failure, success};
-use crate::session_control_session_commands::{TuiSessionControls, run_session_control_command};
+use crate::session_control_session_commands::{
+    SESSION_CONTROL_COMMANDS, TuiSessionControls, run_session_control_command,
+};
 use futures::future::BoxFuture;
 use maho_core::agent_session::AgentSession;
 use maho_ext_api::{
@@ -449,8 +453,6 @@ fn question_response(command: &ControlCommand, questions: &[Value]) -> QuestionP
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_control_rpc_commands::TUI_RPC_COMMANDS;
-    use crate::session_control_session_commands::SESSION_CONTROL_COMMANDS;
 
     const TUI_CONTROL_BASE_COMMANDS: [&str; 9] = [
         "get_protocol_info",
