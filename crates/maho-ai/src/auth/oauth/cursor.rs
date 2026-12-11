@@ -1191,13 +1191,15 @@ mod tests {
             json!({ "access_token": "", "shouldLogout": true }).to_string(),
         );
         let flow = flow(&transport);
-        let error = flow
-            .refresh(
-                &old_credential("old-refresh"),
-                &AbortController::new().signal(),
-            )
-            .await
-            .unwrap_err();
+        let error = refresh_cursor_credential(
+            &flow,
+            &old_credential("old-refresh"),
+            &AbortController::new().signal(),
+        )
+        .await
+        .unwrap_err();
+        // The anyhow boundary (as `OAuthAuth::refresh` returns) still downcasts to the typed error;
+        // classification reads the original `CursorOAuthError`, whose source chain carries it.
         let anyhow_error = anyhow::Error::new(error.clone());
         let reauth = anyhow_error
             .downcast_ref::<OAuthReauthorizationRequiredError>()
@@ -1214,13 +1216,13 @@ mod tests {
         let transport = Arc::new(FakeTransport::new(TEST_START_MS));
         transport.push_response(500, json!({ "error": "internal" }).to_string());
         let flow = flow(&transport);
-        let error = flow
-            .refresh(
-                &old_credential("old-refresh"),
-                &AbortController::new().signal(),
-            )
-            .await
-            .unwrap_err();
+        let error = refresh_cursor_credential(
+            &flow,
+            &old_credential("old-refresh"),
+            &AbortController::new().signal(),
+        )
+        .await
+        .unwrap_err();
         let anyhow_error = anyhow::Error::new(error.clone());
         assert!(
             anyhow_error
@@ -1237,13 +1239,13 @@ mod tests {
     async fn never_sends_a_dpop_bound_session_rt_token_through_the_plain_grant() {
         let transport = Arc::new(FakeTransport::new(TEST_START_MS));
         let flow = flow(&transport);
-        let error = flow
-            .refresh(
-                &old_credential("session_rt_dpop_bound"),
-                &AbortController::new().signal(),
-            )
-            .await
-            .unwrap_err();
+        let error = refresh_cursor_credential(
+            &flow,
+            &old_credential("session_rt_dpop_bound"),
+            &AbortController::new().signal(),
+        )
+        .await
+        .unwrap_err();
         let anyhow_error = anyhow::Error::new(error.clone());
         assert!(
             anyhow_error
