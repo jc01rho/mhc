@@ -796,6 +796,18 @@ mod hook_behaviour {
 }
 
 #[test]
+fn script_secret_lines_match_the_hook_table() {
+    let patterns = super::super::hook_secret_patterns();
+    let lines = super::super::secret_scan_lines(&patterns);
+    for line in lines.lines() {
+        assert!(
+            super::super::PRE_COMMIT_HOOK_SCRIPT.contains(line),
+            "script should embed: {line}"
+        );
+    }
+}
+
+#[test]
 fn hook_table_classes_match_scanner_order_plus_split() {
     let classes: Vec<&str> = super::super::hook_secret_patterns()
         .iter()

@@ -35,10 +35,9 @@ impl JournalResidency {
     fn evict_idle(&mut self, at: i64) {
         let mut evicted = Vec::new();
         for (session_id, entry) in &self.resident {
-            if at - entry.last_used_at < JOURNAL_IDLE_EVICTION_MS {
-                break;
+            if at - entry.last_used_at >= JOURNAL_IDLE_EVICTION_MS {
+                evicted.push(session_id.clone());
             }
-            evicted.push(session_id.clone());
         }
         for session_id in evicted {
             if let Some(entry) = self.resident.remove(&session_id) {
