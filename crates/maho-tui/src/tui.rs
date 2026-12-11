@@ -1028,6 +1028,28 @@ where
     }
 }
 
+/// Input that the terminal sends on its own rather than the user typing: mouse reports,
+/// OSC/DCS/APC replies, DEC private reports (`ESC[?...`) and window/cell-size reports
+/// (`ESC[...t`). senpi `isTerminalReport` (#2836 review).
+fn is_terminal_report(data: &str) -> bool {
+    if data.starts_with("\x1b[<")
+        || data.starts_with("\x1b[M")
+        || data.starts_with("\x1b]")
+        || data.starts_with("\x1bP")
+        || data.starts_with("\x1b_")
+        || data.starts_with("\x1b[?")
+    {
+        return true;
+    }
+    let Some(rest) = data.strip_prefix("\x1b[") else {
+        return false;
+    };
+    rest.ends_with('t')
+        && rest[..rest.len() - 1]
+            .split(';')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// Result a [`TuiInputListener`] returns to consume input or rewrite it before it reaches the
 /// focused component (senpi's `{ consume?: boolean; data?: string } | void`).
 #[derive(Debug, Clone, Default)]
@@ -2654,6 +2676,10 @@ impl TuiBase {
     /// diff cache so a stopped-then-restarted (or handed-off) renderer starts clean.
     pub fn reset_for_stop(&mut self) {
         let mut state = self.state.borrow_mut();
+        state.hold_scrollback_replay = false;
+        state.release_hold_on_input = false;
+        state.scrollback_stale = false;
+        state.scrollback_catchup_pending = false;
         state.previous_lines.clear();
         state.previous_raw_lines.clear();
         state.previous_kitty_image_ids.clear();
@@ -2702,18 +2728,20 @@ impl TuiBase {
     }
 
     /// senpi `handleTerminalInput`'s catch-up trigger: a key press means the user is at the bottom
-    /// again; mouse reports (wheel scrolling) do not count.
+    /// again. Terminal reports (mouse/wheel, OSC/DCS replies, DEC private reports, window and
+    /// cell-size reports) are not the user and must not trigger it.
     fn note_input_for_scrollback_hold(&mut self, data: &str) {
-        if !data.starts_with("\x1b[<") && !data.starts_with("\x1b[M") {
-            {
-                let mut state = self.state.borrow_mut();
-                if state.release_hold_on_input {
-                    state.release_hold_on_input = false;
-                    state.hold_scrollback_replay = false;
-                }
-            }
-            self.catch_up_scrollback();
+        if is_terminal_report(data) {
+            return;
         }
+        {
+            let mut state = self.state.borrow_mut();
+            if state.release_hold_on_input {
+                state.release_hold_on_input = false;
+                state.hold_scrollback_replay = false;
+            }
+        }
+        self.catch_up_scrollback();
     }
 
     /// Force the next render to repaint from a clean slate (senpi's `resetForcedRenderState`).
@@ -2722,6 +2750,7 @@ impl TuiBase {
     /// [`crate::tui_alt_screen::TuiAltScreen`], which consumes the flag before its next frame.
     pub fn reset_forced_render_state(&mut self) {
         let mut state = self.state.borrow_mut();
+        state.scrollback_catchup_pending = false;
         state.reset_render_state_pending = true;
         state.previous_lines.clear();
         state.previous_raw_lines.clear();
@@ -2754,9 +2783,11 @@ impl TuiBase {
         if self.consume_terminal_color_response(&data) {
             return None;
         }
+        if self.consume_terminal_color_scheme_report(&data) {
+            return None;
+        }
         self.note_input_for_scrollback_hold(&data);
-        if self.consume_terminal_color_scheme_report(&data)
-            || self.consume_kitty_graphics_probe_response(&data)
+        if self.consume_kitty_graphics_probe_response(&data)
             || self.consume_cell_size_response(&data)
         {
             return None;
@@ -3457,7 +3488,9 @@ impl TuiBase {
         }
         new_lines = std::mem::take(&mut normalized.lines);
 
-        if std::mem::take(&mut self.state.borrow_mut().scrollback_catchup_pending)
+        let scrollback_catchup_pending =
+            std::mem::take(&mut self.state.borrow_mut().scrollback_catchup_pending);
+        if scrollback_catchup_pending
             && !preserve_mux_scrollback
             && !width_changed
             && !height_changed
@@ -3473,6 +3506,11 @@ impl TuiBase {
                 hardware_cursor_row,
             );
             return;
+        }
+        // A resize frame takes its own path below; if that path does not rewrite the scrollback,
+        // the rows are still stale and the next key press catches up (#2836 review).
+        if scrollback_catchup_pending && !preserve_mux_scrollback {
+            self.state.borrow_mut().scrollback_stale = true;
         }
 
         let previous_lines_len = self.state.borrow().previous_lines.len();

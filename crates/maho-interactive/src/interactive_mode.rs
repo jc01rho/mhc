@@ -14784,10 +14784,9 @@ impl InteractiveMode {
             AgentEvent::AgentStart => {
                 self.provisional_working = false;
                 self.agent_idle = false;
-                // Catch up any rows a previous turn left stale, then keep a scrolled-up reader in
-                // place for this one (#2836).
+                // Keep a scrolled-up reader in place for this turn (#2836 review): no catch-up at
+                // agent_start — a turn nobody typed can start while the reader is still scrolled up.
                 self.with_mounted_renderer(|renderer| {
-                    renderer.base_mut().catch_up_scrollback();
                     renderer
                         .base_mut()
                         .set_scrollback_replay_hold(maho_tui::tui::ScrollbackReplayHold::On);

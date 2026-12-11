@@ -189,3 +189,56 @@ fn leaves_multiplexer_path_unchanged() {
         assert_eq!(terminal.scrollback_clears, 0);
     }
 }
+
+#[test]
+fn does_not_catch_up_on_terminal_reports() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut fixture = Fixture::new(false, &mut terminal);
+    fixture
+        .base
+        .set_scrollback_replay_hold(ScrollbackReplayHold::On);
+    for rows in 1..=30 {
+        fixture.stream(rows, &mut terminal);
+    }
+    fixture
+        .base
+        .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
+    for report in [
+        "\x1b[<65;10;5M",
+        "\x1b[?997;1n",
+        "\x1b[6;20;10t",
+        "\x1b]11;rgb:0000/0000/0000\x07",
+    ] {
+        fixture.base.handle_terminal_input(report, false);
+        fixture.base.do_render(&mut terminal);
+    }
+    assert_eq!(terminal.scrollback_clears, 0);
+}
+
+#[test]
+fn releases_hold_after_turn_so_later_updates_replay_again() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut fixture = Fixture::new(false, &mut terminal);
+    fixture
+        .base
+        .set_scrollback_replay_hold(ScrollbackReplayHold::On);
+    for rows in 1..=20 {
+        fixture.stream(rows, &mut terminal);
+    }
+    fixture
+        .base
+        .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
+    fixture.stream(21, &mut terminal);
+    assert_eq!(terminal.scrollback_clears, 0, "still held before any key");
+
+    fixture.base.handle_terminal_input("a", false);
+    fixture.base.do_render(&mut terminal);
+    assert_eq!(terminal.scrollback_clears, 1, "the key catches up once");
+    for rows in 22..=30 {
+        fixture.stream(rows, &mut terminal);
+    }
+    assert!(
+        terminal.scrollback_clears > 1,
+        "released: idle updates replay again"
+    );
+}
