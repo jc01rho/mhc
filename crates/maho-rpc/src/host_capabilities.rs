@@ -152,6 +152,7 @@ pub fn multi_session_host_capabilities(
         OPEN_SESSION_FORK_CAPABILITY,
         crate::rpc_types::STEER_WHEN_IDLE_CAPABILITY,
         "continue_from_leaf",
+        ABORT_KEEP_QUEUED_CAPABILITY,
         "eval_cells",
         "auth_key_verify",
         ACCOUNT_RESET_CAPABILITY,

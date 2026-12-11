@@ -27,6 +27,9 @@ pub const RETRY_FALLBACK_COMMAND_CAPABILITY: &str = "retry_fallback_command";
 pub const PROMPT_SURFACE_CHAT_CAPABILITY: &str = "prompt_surface_chat";
 pub const SESSION_HELD_CAPABILITY: &str = "session_held";
 /// Host supports explicit held-wake release; its command reply acknowledges admission.
+/// Host capability: `abort` / `interrupt` take `keepQueued: true`, so the input queued behind the ended run runs next
+/// (senpi#7861).
+pub const ABORT_KEEP_QUEUED_CAPABILITY: &str = "abort_keep_queued";
 pub const RESUME_SESSION_CAPABILITY: &str = "resume_session";
 /// Host honors `open_session.attended:false` instead of silently starting unattended work.
 pub const ATTENDED_CAPABILITY: &str = "attended";

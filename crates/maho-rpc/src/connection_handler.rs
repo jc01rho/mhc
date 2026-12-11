@@ -740,7 +740,7 @@ pub fn build_rpc_session_state_with_dialogs(
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
-const CLASSIC_CAPABILITIES: [&str; 19] = [
+const CLASSIC_CAPABILITIES: [&str; 20] = [
     "multi_session",
     crate::custom_capability::SNAPSHOT_CURSOR_CAPABILITY,
     crate::custom_capability::UI_ANSWER_LEDGER_CAPABILITY,
@@ -751,6 +751,7 @@ const CLASSIC_CAPABILITIES: [&str; 19] = [
     crate::effect_record::EFFECT_LEDGER_CAPABILITY,
     crate::rpc_types::STEER_WHEN_IDLE_CAPABILITY,
     "continue_from_leaf",
+    crate::custom_capability::ABORT_KEEP_QUEUED_CAPABILITY,
     "eval_cells",
     "auth_key_verify",
     crate::custom_capability::ACCOUNT_RESET_CAPABILITY,
@@ -761,6 +762,15 @@ const CLASSIC_CAPABILITIES: [&str; 19] = [
     crate::custom_capability::RESUME_SESSION_CAPABILITY,
     crate::custom_capability::ENTRIES_TAIL_CAPABILITY,
 ];
+/// The abort an `abort` / `interrupt` runs: with `keepQueued` the input queued behind the ended run starts the next
+/// turn (senpi#7861).
+fn abort_future(session: &AgentSession, keep_queued: bool) -> futures::future::BoxFuture<'_, ()> {
+    if keep_queued {
+        Box::pin(session.abort_keep_queued())
+    } else {
+        Box::pin(session.abort())
+    }
+}
 /// The leading capabilities of the classic `get_protocol_info` list that precede the negotiated ones.
 const CLASSIC_BASE_CAPABILITIES: usize = CLASSIC_CAPABILITIES.len();
 /// senpi connection-handler.ts `effectContext()`: the session, the connection that acts, and the routing handle.
@@ -1339,8 +1349,8 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::NewSession{parent_session}=>
             ("new_session",session.new_session(Some(maho_core::session_manager::NewSessionOptions{parent_session:parent_session.clone(),..Default::default()})).await.map(|changed|Some(serde_json::json!({"cancelled":!changed})))),
-        RpcCommandBody::Abort=>{
-            let mut abort=Box::pin(session.abort());
+        RpcCommandBody::Abort{keep_queued}=>{
+            let mut abort=abort_future(session,*keep_queued==Some(true));
             let completed=std::future::poll_fn(|context|std::task::Poll::Ready(abort.as_mut().poll(context).is_ready())).await;
             if !completed&&let Some(sink)=sink{
                 let mut record=serde_json::json!({"type":"response","command":"abort","success":true});
@@ -1454,8 +1464,9 @@ async fn handle_session_command_with_sink(
             if let Some(refusal)=session.continue_from_leaf_refusal(){return Some(coded_error(command,"continue_from_leaf",refusal.to_string(),refusal.code.as_str()));}
             ("continue_from_leaf",session.continue_from_leaf().await.map(|()|None))
         },
-        RpcCommandBody::Interrupt{turn_id,background,..}=>{
-            let outcome=crate::session_control_actions_data::interrupt_running_turn(session,turn_id.as_ref(),background.as_deref(),||session.abort()).await;
+        RpcCommandBody::Interrupt{turn_id,background,keep_queued,..}=>{
+            let keep=*keep_queued==Some(true);
+            let outcome=crate::session_control_actions_data::interrupt_running_turn(session,turn_id.as_ref(),background.as_deref(),||abort_future(session,keep)).await;
             ("interrupt",serde_json::to_value(outcome).map(Some).map_err(|error|error.to_string()))
         },
         // senpi: without `options.retryFallbackCommand` (this binding has no such launch option, and it does not
@@ -3002,6 +3013,25 @@ impl RpcConnectionHandler {
                 };
                 return crate::jsonl::serialize_json_line(&response).map(Some);
             }
+            // senpi#7861: `keepQueued` keeps the queue for the next turn - a Stop holds that turn and `clearQueue`
+            // empties the queue - so either combination is refused before anything is aborted.
+            if matches!(command_kind, "abort" | "interrupt") && value["keepQueued"] == true {
+                let reason = if value["intent"] == "stop" {
+                    Some("intent_stop")
+                } else if command_kind == "abort" && value["clearQueue"] == true {
+                    Some("clear_queue")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    let combined = if reason == "intent_stop" {
+                        "intent \"stop\""
+                    } else {
+                        "clearQueue"
+                    };
+                    return crate::jsonl::serialize_json_line(&serde_json::json!({"id":value["id"],"type":"response","command":command_kind,"success":false,"error":format!("keep_queued_conflict: keepQueued cannot be combined with {combined}"),"errorCode":"keep_queued_conflict","errorData":{"reason":reason}})).map(Some);
+                }
+            }
             if matches!(command_kind, "abort" | "interrupt") && value["intent"] == "stop" {
                 if !interactive {
                     return crate::jsonl::serialize_json_line(&serde_json::json!({"id":value["id"],"type":"response","command":command_kind,"success":false,"error":"stop_requires_interactive_client: declare interactive_user with set_client_info first"})).map(Some);
@@ -3996,6 +4026,7 @@ mod new_session_tests {
                 "effect_ledger",
                 "steer_when_idle",
                 "continue_from_leaf",
+                "abort_keep_queued",
                 "eval_cells",
                 "auth_key_verify",
                 "account_reset",
@@ -5292,6 +5323,48 @@ mod connection_events_tests {
             replaced[0]["cwd"],
             if cfg!(windows) { "\\tmp" } else { "/tmp" }
         );
+        handler.release().await;
+    }
+
+    /// senpi#7861 rpc-abort-keep-queued.test.ts "refuses ... with keepQueued, leaving the run and its queue alone":
+    /// `keepQueued` with a Stop or with `clearQueue` is refused `keep_queued_conflict` before anything is aborted.
+    #[tokio::test]
+    async fn keep_queued_with_a_stop_or_clear_queue_is_refused_before_anything_is_aborted() {
+        let session = session();
+        let (handler, _records) = handler(&session, &[]).await;
+        session
+            .follow_up("queued", None, Default::default())
+            .await
+            .expect("queued");
+        let queued = session.pending_message_count();
+        for (command, reason) in [
+            (
+                serde_json::json!({"id":"i","type":"interrupt","intent":"stop","keepQueued":true}),
+                "intent_stop",
+            ),
+            (
+                serde_json::json!({"id":"a","type":"abort","intent":"stop","keepQueued":true}),
+                "intent_stop",
+            ),
+            (
+                serde_json::json!({"id":"c","type":"abort","clearQueue":true,"keepQueued":true}),
+                "clear_queue",
+            ),
+        ] {
+            let response: serde_json::Value = serde_json::from_str(
+                &handler
+                    .handle_input_line(&command.to_string())
+                    .await
+                    .expect("dispatch")
+                    .expect("response"),
+            )
+            .expect("json");
+            assert_eq!(response["success"], false);
+            assert_eq!(response["command"], command["type"]);
+            assert_eq!(response["errorCode"], "keep_queued_conflict");
+            assert_eq!(response["errorData"]["reason"], reason);
+            assert_eq!(session.pending_message_count(), queued);
+        }
         handler.release().await;
     }
 

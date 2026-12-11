@@ -232,7 +232,12 @@ pub enum RpcCommandBody {
         data: Option<Value>,
         error: Option<String>,
     },
-    Abort,
+    /// senpi `{ type: "abort"; keepQueued? }`: `keep_queued` keeps the input queued behind the ended run for the next
+    /// turn (capability `abort_keep_queued`, senpi#7861).
+    Abort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_queued: Option<bool>,
+    },
     AbortCompaction,
     Reload,
     CheckReloadVeto,
@@ -380,6 +385,9 @@ pub enum RpcCommandBody {
         intent: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         background: Option<String>,
+        /// As on `abort`; refused with `intent: "stop"` (senpi#7861).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_queued: Option<bool>,
     },
     RequestSelfSettle,
     GetModelThinkingLevel {
