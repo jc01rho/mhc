@@ -125,18 +125,23 @@ pub fn run_group_guard(leader_pid: u32, env: &BTreeMap<String, String>) {
     }
 
     // SIGTERM/SIGINT are absorbed: containment arrives over the command pipe, and an
-    // interrupting signal must not strand the group (upstream `runGroupGuard`). The tokio
-    // signal registry leaves the default disposition in place until a handler is polled;
-    // registering one and polling it once installs the ignore-equivalent disposition
-    // without unsafe sigaction.
+    // interrupting signal must not strand the group (upstream `runGroupGuard`). Registering a
+    // tokio handler installs a handler-owned disposition from the first poll, so poll each
+    // once without blocking (std `Waker::noop`, the same non-blocking poll the crate's index
+    // uses for parked tasks).
     #[cfg(unix)]
     {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
         use tokio::signal::unix::{SignalKind, signal};
+        fn poll_signal(signal: &mut tokio::signal::unix::Signal) -> Poll<Option<()>> {
+            Pin::new(signal).poll_recv(&mut Context::from_waker(std::task::Waker::noop()))
+        }
         if let Ok(mut term) = signal(SignalKind::terminate()) {
-            let _received = term.try_recv();
+            let _polled = poll_signal(&mut term);
         }
         if let Ok(mut interrupt) = signal(SignalKind::interrupt()) {
-            let _received = interrupt.try_recv();
+            let _polled = poll_signal(&mut interrupt);
         }
     }
 

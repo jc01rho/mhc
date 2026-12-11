@@ -5,7 +5,7 @@ pub struct SupervisorChildExit {
     pub code: Option<f64>,
     pub signal: Option<String>,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum SupervisorRuntimePlatform {
     Posix,
     Win32,

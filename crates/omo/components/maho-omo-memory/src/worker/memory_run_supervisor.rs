@@ -526,7 +526,8 @@ pub async fn run_supervisor(
     let status_text = status_text?;
     // Await the group's EOF before releasing the slot (b0d3c14f7d): the bootstrap can be reaped
     // while its POSIX group survives.
-    if let Some(witness) = &witness {
+    let mut witness = witness;
+    if let Some(witness) = witness.as_mut() {
         witness.wait_for_eof().await?;
     }
     cancel_term.cancel();
@@ -582,7 +583,6 @@ struct ContainmentWitness {
 
 async fn start_containment_witness() -> Result<ContainmentWitness, String> {
     let mut reader = tokio::process::Command::new("/bin/cat")
-        .args([])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -599,11 +599,13 @@ async fn start_containment_witness() -> Result<ContainmentWitness, String> {
 }
 
 impl ContainmentWitness {
-    async fn wait_for_eof(&self) -> Result<(), String> {
+    async fn wait_for_eof(&mut self) -> Result<(), String> {
         // The reader exits cleanly only on EOF (every writer closed). A kill signal or a
         // nonzero code means the witness died without EOF; the slot proof then falls back to
         // the recorded posix group, so surface the failure loudly rather than freeing early.
-        let status = (&self.exit).await.map_err(|error| error.to_string())??;
+        let status = (&mut self.exit)
+            .await
+            .map_err(|error| error.to_string())??;
         if !status.success() {
             return Err(format!(
                 "containment witness exited without EOF: {}",
@@ -620,7 +622,8 @@ impl ContainmentWitness {
 /// `readRecordedChildExit`, 16cc79539c): run/attempt must match and the shapes must be sane.
 fn read_recorded_child_exit(run_dir: &Path, manifest: &RunLaunchManifest) -> Option<ChildExit> {
     let value: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(run_dir.join(CHILD_EXIT_FILENAME)).ok()?);
+        serde_json::from_str(&std::fs::read_to_string(run_dir.join(CHILD_EXIT_FILENAME)).ok()?)
+            .ok()?;
     let exit = read_recorded_child_exit_value(&value, manifest)?;
     Some(exit)
 }
