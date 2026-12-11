@@ -173,6 +173,12 @@ async fn read_host_status_in_key_root(
             crate::runtime_build_id::parse_runtime_build_id(&data["runtimeBuildId"])
         })
         .into();
+    // senpi#7086: the runtime root the ANSWERING host runs, and whether it was still on disk when it answered.
+    report["binaryPath"] = host
+        .as_ref()
+        .and_then(|host| host.install_path.clone())
+        .into();
+    report["installPresent"] = host.as_ref().and_then(|host| host.install_present).into();
     report["handover"] = host
         .as_ref()
         .and_then(|host| host.handover.clone())
@@ -344,6 +350,8 @@ mod tests {
         assert_eq!(report["reachable"], false);
         assert!(report["lifecycle"].is_null());
         assert!(report["runtimeBuildId"].is_null());
+        assert!(report["binaryPath"].is_null());
+        assert!(report["installPresent"].is_null());
         assert!(report["handover"].is_null());
         assert!(report["memory_pressure"].is_null());
         assert!(report["pid"].is_null());

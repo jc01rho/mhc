@@ -495,6 +495,9 @@ impl HostCore {
                 log: Some(Box::new(|line: &str| eprintln!("senpi rpc host: {line}"))),
             },
         );
+        handover.set_install_presence(Box::new(|| {
+            crate::host_install::current_host_install().map(|install| install.present)
+        }));
         let _ = self.handover.set(HostHandoverGate {
             handover,
             endpoint,
@@ -2072,6 +2075,10 @@ impl HostCore {
                         .map(String::as_str)
                         .or_else(|| gate.and_then(|gate| gate.runtime_build_id.as_deref())),
                     gate.and_then(|gate| gate.handover.view()).as_ref(),
+                );
+                crate::host_handover_wire::with_host_install(
+                    &mut data,
+                    crate::host_install::current_host_install().as_ref(),
                 );
                 self.success(
                     connection,
