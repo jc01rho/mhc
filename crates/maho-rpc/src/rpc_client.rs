@@ -1464,6 +1464,19 @@ impl RpcClient {
         )
         .await
     }
+    /// Every provider the session can sign in to, with its auth status; never a credential (senpi#7900).
+    pub async fn get_auth_providers(&self) -> RpcClientResult<Value> {
+        self.request_value(serde_json::json!({"type": "get_auth_providers"}), true)
+            .await
+    }
+    /// Signs `provider` out of the session's auth storage (senpi#7900).
+    pub async fn logout(&self, provider: &str) -> RpcClientResult<()> {
+        self.fire_and_forget(
+            serde_json::json!({"type": "logout", "provider": provider}),
+            true,
+        )
+        .await
+    }
     pub async fn get_provider_accounts(&self, provider: &str) -> RpcClientResult<Value> {
         self.request_value(
             serde_json::json!({"type": "get_provider_accounts", "provider": provider}),
