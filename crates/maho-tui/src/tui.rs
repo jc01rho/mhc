@@ -1030,14 +1030,14 @@ where
 
 /// Input that the terminal sends on its own rather than the user typing: mouse reports,
 /// OSC/DCS/APC replies, DEC private reports (`ESC[?...`) and window/cell-size reports
-/// (`ESC[...t`). senpi `isTerminalReport` (#2836 review).
+/// (`ESC[...t`). OSC/DCS/APC need a body after the introducer, so a legacy Alt+] /
+/// Alt+Shift+P / Alt+_ key press is still a key. senpi `isTerminalReport` (#2836 review).
 fn is_terminal_report(data: &str) -> bool {
-    if data.starts_with("\x1b[<")
-        || data.starts_with("\x1b[M")
-        || data.starts_with("\x1b]")
-        || data.starts_with("\x1bP")
-        || data.starts_with("\x1b_")
-        || data.starts_with("\x1b[?")
+    if data.starts_with("\x1b[<") || data.starts_with("\x1b[M") || data.starts_with("\x1b[?") {
+        return true;
+    }
+    if data.chars().count() > 2
+        && (data.starts_with("\x1b]") || data.starts_with("\x1bP") || data.starts_with("\x1b_"))
     {
         return true;
     }
@@ -2676,8 +2676,8 @@ impl TuiBase {
     /// diff cache so a stopped-then-restarted (or handed-off) renderer starts clean.
     pub fn reset_for_stop(&mut self) {
         let mut state = self.state.borrow_mut();
-        state.hold_scrollback_replay = false;
-        state.release_hold_on_input = false;
+        // The hold itself belongs to the turn; a stop()/start() handover for an external editor
+        // or a suspend mid-turn must not drop it (#2836 review).
         state.scrollback_stale = false;
         state.scrollback_catchup_pending = false;
         state.previous_lines.clear();

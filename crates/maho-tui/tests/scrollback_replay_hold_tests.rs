@@ -242,3 +242,45 @@ fn releases_hold_after_turn_so_later_updates_replay_again() {
         "released: idle updates replay again"
     );
 }
+
+#[test]
+fn keeps_hold_across_reset_for_stop_handover() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut fixture = Fixture::new(false, &mut terminal);
+    fixture
+        .base
+        .set_scrollback_replay_hold(ScrollbackReplayHold::On);
+    for rows in 1..=15 {
+        fixture.stream(rows, &mut terminal);
+    }
+    fixture.base.reset_for_stop();
+    fixture.base.prepare_start();
+    fixture.base.after_terminal_start(&mut terminal);
+    fixture.base.reset_forced_render_state();
+    fixture.base.do_render(&mut terminal);
+    let clears = terminal.scrollback_clears;
+    for rows in 16..=30 {
+        fixture.stream(rows, &mut terminal);
+    }
+    assert_eq!(terminal.scrollback_clears, clears);
+}
+
+#[test]
+fn counts_legacy_alt_bracket_keys_as_keys() {
+    for key in ["\x1b]", "\x1bP", "\x1b_"] {
+        let mut terminal = CountingTerminal::new(60, 12);
+        let mut fixture = Fixture::new(false, &mut terminal);
+        fixture
+            .base
+            .set_scrollback_replay_hold(ScrollbackReplayHold::On);
+        for rows in 1..=30 {
+            fixture.stream(rows, &mut terminal);
+        }
+        fixture
+            .base
+            .set_scrollback_replay_hold(ScrollbackReplayHold::UntilInput);
+        fixture.base.handle_terminal_input(key, false);
+        fixture.base.do_render(&mut terminal);
+        assert_eq!(terminal.scrollback_clears, 1, "catch-up on {key:?}");
+    }
+}
