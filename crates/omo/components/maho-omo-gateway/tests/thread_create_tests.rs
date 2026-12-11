@@ -877,7 +877,7 @@ fn a_prompt_not_yet_admitted_waits_for_its_start_and_answers_what_it_became() {
         json!({ "kind": "queued", "queue_position": 2 }),
     ));
     *fixture.surface.start_answer.lock().expect("start") = Ok(PromptStart::Started {
-        delivery: ThreadDelivery::Started {
+        delivery: ThreadDelivery::NewTurn {
             turn_id: "4".to_owned(),
         },
     });

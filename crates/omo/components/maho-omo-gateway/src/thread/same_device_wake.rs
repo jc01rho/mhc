@@ -113,7 +113,7 @@ impl SameDeviceWake {
             thread_id: thread_id.clone(),
             delivery_id: delivery_id.clone(),
             message_seq: *message_seq,
-            delivery: GatewayDeliveryDelivery::Queued {
+            delivery: GatewayDeliveryDelivery::FollowUp {
                 queue_position: *queue_position,
                 waiting_on: Some(DeliveryWait {
                     kind: "wake".to_owned(),

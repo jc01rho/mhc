@@ -60,9 +60,9 @@ where
         if admitted && matches!(kind, Some("started") | Some("steered")) {
             let turn_id = row.turn_epoch.unwrap_or(0).to_string();
             let delivery = if kind == Some("started") {
-                ThreadDelivery::Started { turn_id }
+                ThreadDelivery::NewTurn { turn_id }
             } else {
-                ThreadDelivery::Steered { turn_id }
+                ThreadDelivery::Steer { turn_id }
             };
             return Ok(PromptStart::Started { delivery });
         }
@@ -202,13 +202,13 @@ mod tests {
         for (kind, expected) in [
             (
                 "started",
-                ThreadDelivery::Started {
+                ThreadDelivery::NewTurn {
                     turn_id: "4".into(),
                 },
             ),
             (
                 "steered",
-                ThreadDelivery::Steered {
+                ThreadDelivery::Steer {
                     turn_id: "4".into(),
                 },
             ),

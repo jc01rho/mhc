@@ -115,20 +115,20 @@ pub fn result_from_row_with_wait(
     let promised = row.reserved_turn_epoch.map(|epoch| epoch.to_string());
     if matches!(row.state, DeliveryState::Admitted | DeliveryState::Applied) {
         if let Some(wait) = session_wait.or_else(|| admitted_wait(row)) {
-            return ok(GatewayDeliveryDelivery::Queued {
+            return ok(GatewayDeliveryDelivery::FollowUp {
                 queue_position: queue_position.max(1),
                 waiting_on: Some(wait),
                 turn_id: promised,
             });
         }
         return match row.admission_kind.as_deref() {
-            Some("started") => ok(GatewayDeliveryDelivery::Started {
+            Some("started") => ok(GatewayDeliveryDelivery::NewTurn {
                 turn_id: (row.turn_epoch.unwrap_or(0)).to_string(),
             }),
-            Some("steered") => ok(GatewayDeliveryDelivery::Steered {
+            Some("steered") => ok(GatewayDeliveryDelivery::Steer {
                 turn_id: (row.turn_epoch.unwrap_or(0)).to_string(),
             }),
-            _ => ok(GatewayDeliveryDelivery::Queued {
+            _ => ok(GatewayDeliveryDelivery::FollowUp {
                 queue_position: queue_position.max(1),
                 waiting_on: None,
                 turn_id: promised,
@@ -166,7 +166,7 @@ pub fn result_from_row_with_wait(
             turn_id: promised,
         });
     }
-    ok(GatewayDeliveryDelivery::Queued {
+    ok(GatewayDeliveryDelivery::FollowUp {
         queue_position: queue_position.max(1),
         waiting_on: session_wait,
         turn_id: promised,
@@ -290,7 +290,7 @@ mod tests {
             } => {
                 assert_eq!(
                     delivery,
-                    GatewayDeliveryDelivery::Started {
+                    GatewayDeliveryDelivery::NewTurn {
                         turn_id: "2".into()
                     }
                 );
@@ -331,7 +331,7 @@ mod tests {
             } => {
                 assert_eq!(
                     delivery,
-                    GatewayDeliveryDelivery::Steered {
+                    GatewayDeliveryDelivery::Steer {
                         turn_id: "7".into()
                     }
                 );
@@ -369,7 +369,7 @@ mod tests {
         match result_from_row(&held, 1, None, false, false) {
             GatewayDeliveryResult::Ok { delivery, .. } => assert_eq!(
                 delivery,
-                GatewayDeliveryDelivery::Queued {
+                GatewayDeliveryDelivery::FollowUp {
                     queue_position: 1,
                     waiting_on: Some(DeliveryWait {
                         kind: "hold".to_owned(),
@@ -389,7 +389,7 @@ mod tests {
         match result_from_row_with_wait(&started, 1, None, false, false, Some(wait.clone())) {
             GatewayDeliveryResult::Ok { delivery, .. } => assert_eq!(
                 delivery,
-                GatewayDeliveryDelivery::Queued {
+                GatewayDeliveryDelivery::FollowUp {
                     queue_position: 1,
                     waiting_on: Some(wait),
                     turn_id: None,
@@ -400,7 +400,7 @@ mod tests {
         assert!(matches!(
             result_from_row(&started, 1, None, false, false),
             GatewayDeliveryResult::Ok {
-                delivery: GatewayDeliveryDelivery::Started { .. },
+                delivery: GatewayDeliveryDelivery::NewTurn { .. },
                 ..
             }
         ));

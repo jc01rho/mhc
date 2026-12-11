@@ -541,15 +541,14 @@ pub struct DeliveryWait {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind")]
 pub enum GatewayDeliveryDelivery {
-    Started {
-        turn_id: String,
-    },
-    Steered {
-        turn_id: String,
-    },
-    Queued {
+    #[serde(rename = "new_turn")]
+    NewTurn { turn_id: String },
+    #[serde(rename = "steer")]
+    Steer { turn_id: String },
+    #[serde(rename = "follow_up")]
+    FollowUp {
         queue_position: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         waiting_on: Option<DeliveryWait>,

@@ -134,24 +134,37 @@ pub struct ThreadResultSummary {
     pub warnings: Option<Vec<ThreadToolFailure>>,
 }
 
+/// A send's delivery kind, in FAP's names (#16509): `steer` joined the running turn, `new_turn` started one,
+/// `follow_up` waits behind it, `queued_offline` waits for a wake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind")]
 pub enum ThreadDelivery {
-    Steered {
-        turn_id: String,
-    },
-    Started {
-        turn_id: String,
-    },
-    Queued {
+    #[serde(rename = "steer")]
+    Steer { turn_id: String },
+    #[serde(rename = "new_turn")]
+    NewTurn { turn_id: String },
+    #[serde(rename = "follow_up")]
+    FollowUp {
         queue_position: i64,
         /// What the receiver waits on while the delivery is queued (#13014).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         waiting_on: Option<DeliveryWait>,
+        /// A follow-up's own turn id, promised at enqueue (#15871).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
     },
-    QueuedOffline {
-        queue_position: i64,
-    },
+    #[serde(rename = "queued_offline")]
+    QueuedOffline { queue_position: i64 },
+}
+
+/// The receipt's delivery kind (FAP's names, #16509) for a turn the engine's admission answer proves: the engine
+/// and the store say `started` or `steered`, a receipt says `new_turn` or `steer`.
+pub fn turn_delivery_kind(admission: &str) -> Option<&'static str> {
+    match admission {
+        "started" => Some("new_turn"),
+        "steered" => Some("steer"),
+        _ => None,
+    }
 }
 
 /// What a send through the session gateway adds to a delivery result: the durable `delivery_id` and the lane the

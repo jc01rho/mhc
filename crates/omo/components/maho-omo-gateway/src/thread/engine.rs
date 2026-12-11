@@ -823,7 +823,7 @@ mod tests {
         match answer {
             GatewayDeliveryResult::Ok {
                 delivery:
-                    GatewayDeliveryDelivery::Queued {
+                    GatewayDeliveryDelivery::FollowUp {
                         queue_position: 1,
                         waiting_on: Some(wait),
                     },
