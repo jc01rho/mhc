@@ -555,6 +555,98 @@ impl HostCore {
             }
         }
     }
+    /// senpi `closeIdleDrainAdmission`: a conditional drain of THIS generation, settled synchronously and refused
+    /// while the host is busy or attached, with admission untouched. `begin_drain` then parks what settled.
+    async fn conditional_drain(
+        &self,
+        instance_id: &str,
+    ) -> crate::host_conditional_drain::ConditionalDrainDecision {
+        use crate::host_conditional_drain::{ConditionalDrainEvidence, close_idle_drain_admission};
+        let (rows, busy_lock) = match &self.workers {
+            Some(workers) => (workers.list_sessions(true), false),
+            None => match self.registry.try_lock() {
+                Ok(registry) => (registry.list_sessions(true), false),
+                Err(_) => (Vec::new(), true),
+            },
+        };
+        let mut evidence = ConditionalDrainEvidence {
+            draining: self.is_draining(),
+            busy: busy_lock
+                || self
+                    .sessionless_requests
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    > 0
+                || rows.iter().any(|row| row["status"] == "opening")
+                || self
+                    .handover_answering
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    > 0,
+            activity_readable: true,
+            settled: 0,
+            sessions: 0,
+            attached: false,
+            worker: false,
+        };
+        evidence.sessions = rows.len();
+        evidence.attached = rows
+            .iter()
+            .any(|row| row["attachments"].as_u64().is_some_and(|count| count > 0));
+        evidence.worker = rows.iter().any(|row| row["kind"] == "worker");
+        if self.workers.is_some() {
+            evidence.worker = true;
+        }
+        if self.workers.is_none() {
+            let mut readable = true;
+            let candidates = rows
+                .iter()
+                .filter_map(|row| row["sessionId"].as_str())
+                .map(|id| crate::session_drain::DrainCandidate {
+                    session_id: id,
+                    session_path: None,
+                    worker_handoff_busy: false,
+                    activity: match self.registry.try_lock() {
+                        Ok(registry) => registry
+                            .get(id)
+                            .and_then(|entry| entry.runtime.as_ref())
+                            .map(|runtime| Ok(runtime.session().activity_snapshot())),
+                        Err(_) => {
+                            readable = false;
+                            None
+                        }
+                    },
+                })
+                .collect::<Vec<_>>();
+            let in_flight = |id: &str| self.active_request_count(id) > 0;
+            let verdicts =
+                crate::session_drain::select_drain_verdicts(candidates, in_flight, |_, _| {
+                    readable = false;
+                });
+            evidence.activity_readable = readable;
+            evidence.settled = verdicts.park.len() + verdicts.gone.len();
+        } else {
+            evidence.settled = if evidence.worker {
+                0
+            } else {
+                evidence.sessions
+            };
+        }
+        let decision = close_idle_drain_admission(
+            instance_id,
+            &crate::protocol_identity::host_instance_id().to_owned(),
+            evidence,
+        );
+        if decision == crate::host_conditional_drain::ConditionalDrainDecision::Drained {
+            self.drain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .begin();
+            if let Some(parks) = self.parks.get() {
+                parks.stop().await;
+            }
+            let _ = self.drain_sweep().await;
+        }
+        decision
+    }
     /// Names the daemon directory the handoff-parked record lives under (senpi `handoverParkedDir`); the first
     /// call wins.
     pub fn set_handover_parked_dir(&self, dir: std::path::PathBuf) {
@@ -1745,6 +1837,23 @@ impl HostCore {
         // senpi `writer.handleMcpForm(parsed)`: private records bypass the gate, queues, snapshots and replay.
         if let Some(reply) = self.presenters.handle(&value, connection) {
             self.write_presenter_reply(connection, &reply);
+            return Ok(());
+        }
+        // senpi `closeIdleDrainAdmission`: a conditional drain of this generation, settled before any await on the
+        // verdict itself, so a busy or attached host refuses with its admission untouched (senpi#6819).
+        if value["type"] == crate::host_conditional_drain::DRAIN_IF_IDLE_COMMAND
+            && let Some(record) = value.as_object()
+        {
+            let instance_id = record
+                .get("instanceId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let decision = self.conditional_drain(instance_id).await;
+            let answer = crate::host_conditional_drain::conditional_drain_response(
+                record.get("id"),
+                decision,
+            );
+            self.respond_record(connection, "", answer);
             return Ok(());
         }
         // senpi `gate.intercept`: the conditional idle handover's own request, answered with `success: true`
@@ -5889,6 +5998,41 @@ mod handoff_tests {
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         drop(answering);
         waiting.await;
+    }
+    // senpi#6819: a conditional drain of this generation is judged by the host itself: an idle one drains, a generation
+    // it is not refuses unknown_owner, and a refused drain leaves admission untouched (nothing drains).
+    #[tokio::test]
+    async fn a_conditional_drain_judges_this_generation_itself() {
+        use tokio::io::AsyncBufReadExt;
+        let core = idle_core();
+        let (write, read) = tokio::io::duplex(1 << 16);
+        core.register_connection(
+            "c",
+            crate::socket_event_fanout::SocketEventSinkActor::new(
+                write,
+                crate::socket_event_fanout::DEFAULT_QUEUE_BYTES,
+                crate::socket_event_fanout::DEFAULT_STALL_MS,
+                std::sync::Arc::clone(&core.blocked),
+                |_| {},
+            ),
+        );
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let own = crate::protocol_identity::host_instance_id().to_owned();
+        let ask = |instance_id: &str| {
+            serde_json::json!({"type":"drain_if_idle","id":"d","instanceId":instance_id})
+                .to_string()
+        };
+        core.handle(Some("c"), &ask("someone-else")).await.unwrap();
+        let refused: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(refused["data"]["reason"], "unknown_owner");
+        assert!(!core.is_draining());
+        core.handle(Some("c"), &ask(&own)).await.unwrap();
+        let drained: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(drained["command"], "drain_if_idle");
+        assert_eq!(drained["data"]["action"], "drained");
+        assert!(core.is_draining());
     }
     #[tokio::test]
     async fn begin_handover_reaches_the_gate_and_a_foreign_agent_dir_is_refused() {

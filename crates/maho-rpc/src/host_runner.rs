@@ -38,6 +38,8 @@ pub enum HostRequest {
     Stop {
         target: HostTarget,
         drain: bool,
+        /// With `drain` and `instance_id`: the host refuses a busy or attached generation (senpi#6819).
+        if_idle: bool,
         force: bool,
         /// The registration the operator saw and authorized; a stop refuses with `stale_generation` before probing when it no longer matches.
         expected_generation: Option<HostStopGeneration>,
@@ -133,6 +135,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
         HostRequest::Stop {
             target,
             drain,
+            if_idle,
             force,
             expected_generation,
             instance_id,
@@ -143,6 +146,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
                 &target.agent_dir,
                 StopOptions {
                     drain,
+                    if_idle,
                     force,
                     expected_generation,
                     instance_id,
@@ -457,6 +461,7 @@ pub async fn stop_outcome(
 #[derive(Default)]
 pub struct StopOptions {
     pub drain: bool,
+    pub if_idle: bool,
     pub force: bool,
     pub expected_generation: Option<HostStopGeneration>,
     pub instance_id: Option<String>,
@@ -469,6 +474,7 @@ pub async fn stop_outcome_with(
 ) -> std::io::Result<HostOutcome> {
     let StopOptions {
         drain,
+        if_idle,
         force,
         expected_generation,
         instance_id,
@@ -486,6 +492,60 @@ pub async fn stop_outcome_with(
             ]),
         ));
     }
+    // A conditional drain has no client census: only the host can decide and close admission atomically
+    // (senpi#6819), so it is judged there, never from these reads.
+    if if_idle {
+        let outcome = crate::host_stop::stop_host_with(crate::host_stop::StopHostOptions {
+            socket: socket.into(),
+            agent_dir: Some(agent_dir.into()),
+            drain,
+            instance_id,
+            wait_ms,
+            if_idle,
+            timeout_ms: Some(HOST_PROBE_TIMEOUT_MS),
+            ..Default::default()
+        })
+        .await?;
+        let (action, reason, pid, instance, exited) = match outcome {
+            crate::host_stop::StopHostOutcome::Drain(
+                crate::host_stop_drain::DrainHostResult::Drained {
+                    pid,
+                    instance_id,
+                    exited,
+                },
+            ) => ("drained", None, Some(pid), instance_id, exited),
+            crate::host_stop::StopHostOutcome::Drain(
+                crate::host_stop_drain::DrainHostResult::Refuse { reason },
+            ) => ("refuse", Some(reason), None, None, None),
+            crate::host_stop::StopHostOutcome::Refuse { reason } => {
+                ("refuse", Some(reason), None, None, None)
+            }
+            crate::host_stop::StopHostOutcome::Stopped { .. } => {
+                ("refuse", Some("drain_unsupported"), None, None, None)
+            }
+        };
+        let mut payload = serde_json::json!({"action": action, "socket": socket});
+        if let Some(reason) = reason {
+            payload["reason"] = reason.into();
+        }
+        if let Some(pid) = pid {
+            payload["pid"] = pid.into();
+        }
+        if let Some(instance_id) = instance {
+            payload["instanceId"] = instance_id.into();
+        }
+        if let Some(exited) = exited {
+            payload["exited"] = exited.into();
+        }
+        return Ok(HostOutcome {
+            exit_code: if action == "refuse" {
+                HOST_EXIT_REFUSED
+            } else {
+                HOST_EXIT_OK
+            },
+            payload,
+        });
+    }
     let host = crate::host_probe::probe_protocol_info(socket, 10000).await;
     let sessions = crate::host_status::read_session_counts(socket, true).await;
     let reason = if !drain && !force && sessions.foreign_attached + sessions.foreign_retained > 0 {
@@ -497,6 +557,7 @@ pub async fn stop_outcome_with(
             drain,
             instance_id,
             wait_ms,
+            if_idle,
             force,
             timeout_ms: Some(HOST_PROBE_TIMEOUT_MS),
             expected_generation: if drain { None } else { expected_generation },

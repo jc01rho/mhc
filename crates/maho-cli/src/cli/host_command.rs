@@ -14,6 +14,8 @@ pub struct ParsedHostArgs {
     pub socket: Option<String>,
     pub include_workers: bool,
     pub drain: bool,
+    /// `stop --drain --instance <id> --if-idle`: the host refuses a busy or attached generation (senpi#6819).
+    pub if_idle: bool,
     pub force: bool,
     pub expected_generation: Option<maho_rpc::host_runner::HostStopGeneration>,
     /// `stop --drain`: the generation to drain, by instance id.
@@ -73,6 +75,7 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
         socket: None,
         include_workers: false,
         drain: false,
+        if_idle: false,
         force: false,
         expected_generation: None,
         instance_id: None,
@@ -122,6 +125,7 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
             "--all" if is_status => result.all = true,
             "--include-workers" => result.include_workers = true,
             "--drain" => result.drain = true,
+            "--if-idle" if is_stop => result.if_idle = true,
             "--force" => result.force = true,
             "--kind"
                 if is_shard && value.is_some_and(|value| matches!(value.as_str(), "p" | "i")) =>
@@ -172,7 +176,10 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
                 result.expected_generation = parsed;
                 index += 1;
             }
-            "--instance" if is_stop && value.is_some() => {
+            "--instance"
+                if is_stop
+                    && value.is_some_and(|value| !value.is_empty() && !value.starts_with("--")) =>
+            {
                 result.instance_id = value.cloned();
                 index += 1;
             }
@@ -197,6 +204,9 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
         return Err(format!(
             "Error: \"{app} host stop\" takes --instance and --wait-ms only with --drain."
         ));
+    }
+    if result.if_idle && (!result.drain || result.instance_id.is_none()) {
+        return Err("Error: --if-idle requires --drain and --instance <id>.".to_owned());
     }
     if result.expected_generation.is_some() && result.drain {
         return Err("Error: --expected-generation is for a hard stop, not --drain.".to_owned());
@@ -238,7 +248,7 @@ const USAGE: &str = "usage: {app} host <ensure|status|stop|handoff|shard-path|gc
 
   ensure   [--launch-spec <file>] [--policy upgrade|fallback|never] [--socket <path>]
   status   [--include-workers] [--all] [--socket <path>]   (--all: every endpoint, ignores --socket)
-  stop     [--drain [--instance <id>] [--wait-ms <n>]] [--force] [--expected-generation <json>] [--socket <path>]
+  stop     [--drain [--instance <id>] [--wait-ms <n>] [--if-idle]] [--force]   (--if-idle requires --drain and --instance; busy or attached generations refuse) [--expected-generation <json>] [--socket <path>]
   handoff  [--launch-spec <file>] [--socket <path>]
   shard-path  --kind <p|i> --owner <id> [--root <dir>] [--json]   (no host contact)
   gc       [--agent-dir <dir>]
