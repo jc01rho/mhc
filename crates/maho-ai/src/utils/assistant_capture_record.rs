@@ -30,7 +30,7 @@ pub fn event_partial_usage(event: &AssistantMessageEvent) -> Option<Usage> {
 }
 
 /// The pushed event's partial usage when `T` is an assistant event (senpi#8230); `None` otherwise.
-pub fn event_partial_usage_for_push<T>(event: &T) -> Option<Usage> {
+pub fn event_partial_usage_for_push<T: 'static>(event: &T) -> Option<Usage> {
     (event as &dyn std::any::Any)
         .downcast_ref::<AssistantMessageEvent>()
         .map(|event| event_message(event).usage)
