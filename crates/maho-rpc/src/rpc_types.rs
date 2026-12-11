@@ -608,6 +608,9 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         attended: Option<Value>,
+        /// Explicitly reopen the retired identity (senpi#7577, capability `session_retirement`): ordinary opens of a
+        /// retired session are refused `session_retired`; only this admits it, and the marker is consumed on success.
+        reopen_retired: Option<bool>,
         /// Where this session's replies render: `terminal`, `app` or `chat` (validated at the router).
         #[serde(skip_serializing_if = "Option::is_none")]
         prompt_surface: Option<Value>,
@@ -796,7 +799,12 @@ pub enum RpcCommandBody {
     RecordUserActivity {
         kind: UserActivityKind,
     },
-    CloseSession,
+    CloseSession {
+        /// Also retire the session when this close is its final one (senpi#7577): a plain close still reopens from
+        /// its file. Requires `session_retirement`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retire: Option<bool>,
+    },
     ListSessions {
         #[serde(rename = "include_workers", skip_serializing_if = "Option::is_none")]
         include_workers: Option<bool>,

@@ -2234,7 +2234,23 @@ impl HostCore {
                 );
             }
             crate::rpc_types::RpcCommandBody::ListSessions { include_workers } => {
-                let mut sessions = self.list_rows(include_workers.unwrap_or(false)).await;
+                let mut sessions = match self
+                    .list_rows_with_retirement(include_workers.unwrap_or(false))
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(fault) => {
+                        self.refuse(
+                            connection,
+                            command.id.clone(),
+                            "list_sessions",
+                            fault.code(),
+                            fault.detail(),
+                            None,
+                        );
+                        return Ok(());
+                    }
+                };
                 let kernels =
                     maho_core::memory_report::kernel_registry_read::read_codemode_kernel_rows();
                 let generation =
@@ -2519,7 +2535,8 @@ impl HostCore {
                 self.set_session_context(connection, command.id.clone(), session_id, patch)
                     .await;
             }
-            crate::rpc_types::RpcCommandBody::CloseSession => {
+            crate::rpc_types::RpcCommandBody::CloseSession { retire } => {
+                let retire = retire.unwrap_or(false);
                 let Some(session_id) = command.session_id.clone().or(self.only_session().await)
                 else {
                     self.error(
@@ -2532,8 +2549,14 @@ impl HostCore {
                     return Ok(());
                 };
                 if let Some(workers) = self.workers.clone() {
-                    self.close_worker_session(&workers, connection, command.id.clone(), session_id)
-                        .await;
+                    self.close_worker_session(
+                        &workers,
+                        connection,
+                        command.id.clone(),
+                        session_id,
+                        retire,
+                    )
+                    .await;
                     return Ok(());
                 }
                 let admitted = {
@@ -2581,6 +2604,33 @@ impl HostCore {
                                 Some(session_id),
                             );
                             return Ok(());
+                        }
+                        // senpi#7577: only an explicit `retire: true` retires, and only when this close is the
+                        // session's final one; a plain close still reopens from its file with a plain open. A
+                        // session with no transcript file has nothing to retire and closes as usual.
+                        if retire {
+                            let path = {
+                                let registry = self.registry.lock().await;
+                                registry.get(&session_id).and_then(|entry| {
+                                    entry
+                                        .runtime
+                                        .as_ref()
+                                        .and_then(|runtime| runtime.session().session_file())
+                                })
+                            };
+                            if let Some(path) = path
+                                && let Err(error) = self.record_retirement(&path).await
+                            {
+                                eprintln!("senpi rpc host: retiring a session failed: {error}");
+                                self.error(
+                                    connection,
+                                    command.id.clone(),
+                                    "close_session",
+                                    "retirement_failed",
+                                    Some(session_id),
+                                );
+                                return Ok(());
+                            }
                         }
                         if let Some(dir) = self.handover_parked_dir.get() {
                             let paths = {
@@ -2814,6 +2864,31 @@ impl HostCore {
             None => self.registry.lock().await.list_sessions(include_workers),
         }
     }
+    /// Resident `list_sessions` rows report a live mark (senpi#7577): `retirement: { retiredAt, reason }`. A fault
+    /// refuses the whole listing with its typed code, never a row read as unmarked.
+    async fn list_rows_with_retirement(
+        &self,
+        include_workers: bool,
+    ) -> Result<Vec<serde_json::Value>, maho_core::session_retirement::RetirementFault> {
+        let mut rows = self.list_rows(include_workers).await;
+        for row in &mut rows {
+            let (id, path) = (
+                row["durableSessionId"].as_str().map(str::to_owned),
+                row["sessionPath"].as_str().map(str::to_owned),
+            );
+            let (Some(id), Some(_path)) = (id, path) else {
+                continue;
+            };
+            if let Some(retirement) = maho_core::session_retirement::read_session_retirement(
+                &self.options.agent_dir,
+                &id,
+            )? {
+                row["retirement"] =
+                    serde_json::to_value(retirement).unwrap_or_else(|_| serde_json::json!(null));
+            }
+        }
+        Ok(rows)
+    }
     async fn has_session(&self, handle: &str) -> bool {
         match &self.workers {
             Some(workers) => workers.worker(handle).is_some(),
@@ -2955,6 +3030,7 @@ impl HostCore {
             auto_title,
             durable_session_id,
             attended,
+            reopen_retired,
             prompt_surface,
             browser_engine,
             retry_fallback,
@@ -3046,6 +3122,29 @@ impl HostCore {
         {
             return Err(invalid(reason.to_owned()));
         }
+        // senpi#7577: a retired session is not restored - ordinary opens (including by-reference reads) refuse
+        // it `session_retired`, an unreadable store refuses restore and explicit reopen alike, and only an
+        // explicit `reopenRetired: true` admits it (the marker is consumed once the open succeeds, below).
+        // Admission runs where the durable identity is known; a fresh open has no identity yet but may not claim
+        // a working store when the store itself is broken.
+        let explicit_reopen = reopen_retired == &Some(true);
+        let mut retirement = match maho_core::session_retirement::RetirementAdmission::admit(
+            Some(&self.options.agent_dir),
+            session_path.as_deref(),
+            durable_session_id.as_deref(),
+            explicit_reopen,
+        )
+        .await
+        {
+            Ok(admission) => admission,
+            Err(fault) => {
+                return Err(OpenRefusal::with_data(
+                    fault.code().to_owned(),
+                    fault.code().to_owned(),
+                    fault.detail(),
+                ));
+            }
+        };
         if provider.is_some() != model_id.is_some() {
             return Err(invalid(
                 "provider and modelId must be given together".to_owned(),
@@ -3236,6 +3335,20 @@ impl HostCore {
         let opened = self
             .open_admitted(connection, profile, retain, overlay, attach_only)
             .await;
+        // senpi `open`: the marker is consumed only at the successful reply; a failed open rolls it back.
+        if opened.is_ok()
+            && let Some(admission) = retirement.as_mut()
+        {
+            admission.consume().map_err(|fault| {
+                OpenRefusal::with_data(
+                    fault.code().to_owned(),
+                    fault.code().to_owned(),
+                    fault.detail(),
+                )
+            })?;
+        } else if let Some(admission) = retirement.take() {
+            let _rolled_back = admission.rollback();
+        }
         if opened.is_err()
             && let Some(path) = forked.as_deref()
         {
@@ -4059,6 +4172,18 @@ impl HostCore {
         .await;
         Ok(data)
     }
+    /// Records a session's retirement (senpi#7577 `close_session { retire: true }`): from the transcript's durable
+    /// header alone, under the identity's own lock, so no host restores it again.
+    async fn record_retirement(&self, session_path: &str) -> Result<(), String> {
+        maho_core::session_retirement::retire_session(
+            &self.options.agent_dir,
+            Some(session_path),
+            maho_core::session_retirement::RetirementReason::Requested,
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// `close_session` on the worker runtime: only the LAST attachment ends the worker, whose actual
     /// exit releases its reservations (senpi `WorkerSessionRegistry.beginClose` + `closeMarked`).
     async fn close_worker_session(
@@ -4067,6 +4192,7 @@ impl HostCore {
         connection: Option<&str>,
         id: Option<String>,
         session_id: String,
+        retire: bool,
     ) {
         if !self
             .attachments
@@ -4108,6 +4234,25 @@ impl HostCore {
                 .await;
             self.success(connection, id, "close_session", None, Some(session_id));
             return;
+        }
+        // senpi#7577: only an explicit `retire: true` retires, and only when this close is the session's final
+        // one (`claim.finalizer` above); a plain close still reopens from its file with a plain open. A session
+        // with no transcript file has nothing to retire and closes as usual.
+        if retire {
+            let path = workers.with_entry(&session_id, |entry| entry.session_path.clone());
+            if let Some(Some(path)) = path
+                && let Err(error) = self.record_retirement(&path).await
+            {
+                self.error(
+                    connection,
+                    id,
+                    "close_session",
+                    "retirement_failed",
+                    Some(session_id),
+                );
+                eprintln!("senpi rpc host: retiring a session failed: {error}");
+                return;
+            }
         }
         if let Some(dir) = self.handover_parked_dir.get() {
             let paths = workers
@@ -8239,6 +8384,7 @@ async fn run_socket_host(
                 should_reopen: Some(&still_serving),
                 paths: Some(paths),
                 on_progress: Some(&on_progress),
+                agent_dir: Some(core.options.agent_dir.clone()),
             };
             crate::host_handover_reopen::reopen_handover_parked_sessions(
                 &store,

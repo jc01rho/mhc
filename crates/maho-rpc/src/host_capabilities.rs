@@ -136,6 +136,9 @@ pub fn multi_session_host_capabilities(
         "session_lifecycle",
         "expected_host_instance",
         ATTACH_SESSION_CAPABILITY,
+        // `close_session { retire: true }` records retirement; `open_session { reopenRetired: true }` reopens one
+        // (senpi#7577).
+        "session_retirement",
         // `session_replaced` names the replaced session too (senpi#6505).
         "session_replaced_origin",
         RELEASE_ATTACHMENT_CAPABILITY,
