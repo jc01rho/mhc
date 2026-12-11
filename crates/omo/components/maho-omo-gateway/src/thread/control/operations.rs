@@ -262,17 +262,10 @@ pub(crate) async fn restore_model_state_value(
     None
 }
 
-/// `thread_archive` for a thread no engine holds: its session file cannot be changed now.
-pub fn archive_not_live(thread_id: &str, archived: bool) -> Value {
-    error_json(thread_tool_failure(
-        "not_resumable",
-        format!(
-            "Thread {thread_id} has no engine holding it, so its session file cannot be {} now.",
-            if archived { "archived" } else { "unarchived" }
-        ),
-        "Open it with thread_create (tool.thread_create({ thread }) in an eval cell), then retry.",
-        None,
-    ))
+/// `thread_archive` for a thread no engine holds: the shared refusal every other control answers with
+/// (#13438), not an archive-specific one.
+pub fn archive_not_live(_thread_id: &str, _archived: bool) -> Value {
+    error_json(not_live())
 }
 
 /// `thread_archive`: sets the archived flag in the thread's session file and nothing else; the session keeps running.
