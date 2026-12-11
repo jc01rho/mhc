@@ -66,7 +66,14 @@ impl DesktopFacade {
         let res = (self.root.scope.call)("capabilities", json!({}))
             .await
             .map_err(DesktopRunError::Engine)?;
-        expect_result("capabilities", res).map_err(DesktopRunError::Engine)
+        let value = senpi_desktop_service::parse::to_capabilities(&res);
+        value.ok_or_else(|| {
+            DesktopRunError::Engine(senpi_desktop_service::rpc_client::DesktopError::Service(
+                senpi_desktop_service::rpc_client::DesktopServiceError::internal(
+                    "desktop engine sent a malformed capabilities result".to_string(),
+                ),
+            ))
+        })
     }
 
     pub async fn displays(&self) -> Result<Vec<DesktopDisplay>, DesktopRunError> {

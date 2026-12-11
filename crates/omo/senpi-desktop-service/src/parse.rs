@@ -50,6 +50,26 @@ fn with_cursor_overlay(value: &Value) -> Value {
     value
 }
 
+/// The handed-out capabilities (omo e31061d420, e4eeae0d81): `cursorOverlay` defaults to `false`, and an
+/// `interventionWatch` string this host does not know reads as the `"unknown"` sentinel, so the type
+/// never claims a state the engine did not send. The permission preflight keeps the shape-checked form.
+pub fn to_capabilities(value: &Value) -> Option<DesktopCapabilities> {
+    if !is_desktop_capabilities(value) {
+        return None;
+    }
+    let mut shaped = with_cursor_overlay(value);
+    if let Some(watch) = shaped.get("interventionWatch").cloned()
+        && let Some(watch) = watch.as_str()
+        && !matches!(watch, "on" | "off" | "not_started")
+    {
+        shaped.as_object_mut()?.insert(
+            "interventionWatch".to_owned(),
+            Value::from(UNKNOWN_AUDIT_VALUE),
+        );
+    }
+    serde_json::from_value::<DesktopCapabilities>(shaped).ok()
+}
+
 pub fn is_desktop_capabilities(value: &Value) -> bool {
     // Optional so this host still opens an engine from before or after their release (macOS
     // shared-screen parity); checked here as well because the core struct may not carry them.
@@ -59,12 +79,10 @@ pub fn is_desktop_capabilities(value: &Value) -> bool {
         && serde_json::from_value::<DesktopCapabilities>(with_cursor_overlay(value)).is_ok()
 }
 
-/// A shape-checked `capabilities` payload; an omitted `cursorOverlay` reads as `false`.
+/// A shape-checked `capabilities` payload, narrowed for hand-out: an omitted `cursorOverlay`
+/// reads as `false` and an unknown `interventionWatch` state reads as `"unknown"`.
 pub fn parse_capabilities(value: &Value) -> Option<DesktopCapabilities> {
-    if !is_desktop_capabilities(value) {
-        return None;
-    }
-    serde_json::from_value::<DesktopCapabilities>(with_cursor_overlay(value)).ok()
+    to_capabilities(value)
 }
 
 /// An `audit` payload, or `None` when it is malformed. An action or code this host does not know
