@@ -51,19 +51,19 @@ impl WindowsProcessTable for PowerShellTable {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|error| error.to_string())?;
+        // Drain stdout on its own thread while the child runs: a listing larger than the pipe
+        // buffer would otherwise block the child on write and never reach try_wait.
+        let mut pipe = child.stdout.take().expect("piped stdout");
+        let reader = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut stdout = String::new();
+            let read = pipe.read_to_string(&mut stdout);
+            (read, stdout)
+        });
         let deadline = Instant::now() + LISTING_TIMEOUT;
-        loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_status)) => {
-                    let mut stdout = String::new();
-                    if let Some(mut pipe) = child.stdout.take() {
-                        use std::io::Read;
-                        if let Err(error) = pipe.read_to_string(&mut stdout) {
-                            return Err(format!("process listing read failed: {error}"));
-                        }
-                    }
-                    return Ok(stdout);
-                }
+                Ok(Some(status)) => break status,
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         if let Err(error) = child.kill() {
@@ -72,13 +72,35 @@ impl WindowsProcessTable for PowerShellTable {
                         if let Err(error) = child.wait() {
                             return Err(format!("process listing reap failed: {error}"));
                         }
+                        let _ = reader.join();
                         return Err("process listing timed out".to_string());
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = reader.join();
+                    return Err(error.to_string());
+                }
             }
+        };
+        let (read, stdout) = reader.join().unwrap_or_else(|_| {
+            (
+                Err(std::io::Error::other("listing reader panicked")),
+                String::new(),
+            )
+        });
+        read.map_err(|error| format!("process listing read failed: {error}"))?;
+        // Only a successful listing is trusted: a failed PowerShell run yields no rows to plan on.
+        if !status.success() {
+            return Err(format!(
+                "process listing failed with status {}",
+                status
+                    .code()
+                    .map_or_else(|| "?".to_owned(), |code| code.to_string())
+            ));
         }
+        Ok(stdout)
     }
 }
 
@@ -140,8 +162,10 @@ fn plan_tree_kill_args(
     root_started_at: Option<u64>,
     force: bool,
 ) -> Vec<String> {
+    // An empty listing proves nothing about the root (it may be gone, or the listing failed):
+    // signal nothing rather than force-killing a possibly recycled PID unchecked.
     if rows.is_empty() {
-        return vec!["/F".to_string(), "/PID".to_string(), root_pid.to_string()];
+        return Vec::new();
     }
     let by_pid: BTreeMap<u32, &ProcessRow> = rows.iter().map(|row| (row.pid, row)).collect();
     let root_exists = by_pid.contains_key(&root_pid);
@@ -255,6 +279,20 @@ mod tests {
         assert_eq!(
             forced,
             vec!["/F", "/PID", &ROOT.to_string(), "/PID", "5001"]
+        );
+    }
+
+    #[test]
+    fn empty_listing_signals_nothing_for_either_pass() {
+        assert!(
+            windows_taskkill_args_with(ROOT, false, &Rows(""), 9999, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            windows_taskkill_args_with(ROOT, true, &Rows(""), 9999, None)
+                .unwrap()
+                .is_empty()
         );
     }
 
