@@ -1122,7 +1122,8 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
         "createdAt": "2026-07-28T00:00:00Z",
         "lastUpdatedAt": "2026-07-28T00:00:00Z",
         "ttlMs": Value::Null,
-        "pollIntervalMs": 0,
+        // senpi#4376: the 250ms client floor applies to a 0 hint, so this fixture polls at the floor.
+        "pollIntervalMs": 250,
     });
     let mut handle = working.clone();
     handle["resultType"] = json!("task");
