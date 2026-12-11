@@ -3745,10 +3745,10 @@ impl TuiBase {
                                 false,
                             );
                         }
-                    } else if self.state.borrow().hold_scrollback_replay
-                        && self.render_held_repaint(
+                    } else if self.state.borrow().hold_scrollback_replay {
+                        match self.render_held_repaint(
                             terminal,
-                            new_lines,
+                            &new_lines,
                             raw_lines,
                             cursor_pos,
                             width,
@@ -3756,9 +3756,23 @@ impl TuiBase {
                             prev_viewport_top,
                             hardware_cursor_row,
                             first_changed,
-                        )
-                    {
-                        // Held: rows above the old viewport stay stale until the catch-up replay.
+                        ) {
+                            Ok(()) => {
+                                // Held: rows above the old viewport stay stale until the catch-up replay.
+                            }
+                            Err((new_lines, raw_lines)) => {
+                                self.render_scrollback_replay(
+                                    terminal,
+                                    new_lines,
+                                    raw_lines,
+                                    cursor_pos,
+                                    width,
+                                    height,
+                                    prev_viewport_top,
+                                    hardware_cursor_row,
+                                );
+                            }
+                        }
                     } else {
                         self.render_scrollback_replay(
                             terminal,
@@ -3801,10 +3815,10 @@ impl TuiBase {
                                 false,
                             );
                         }
-                    } else if self.state.borrow().hold_scrollback_replay
-                        && self.render_held_repaint(
+                    } else if self.state.borrow().hold_scrollback_replay {
+                        match self.render_held_repaint(
                             terminal,
-                            new_lines,
+                            &new_lines,
                             raw_lines,
                             cursor_pos,
                             width,
@@ -3812,9 +3826,23 @@ impl TuiBase {
                             prev_viewport_top,
                             hardware_cursor_row,
                             first_changed,
-                        )
-                    {
-                        // Held: rows above the old viewport stay stale until the catch-up replay.
+                        ) {
+                            Ok(()) => {
+                                // Held: rows above the old viewport stay stale until the catch-up replay.
+                            }
+                            Err((new_lines, raw_lines)) => {
+                                self.render_scrollback_replay(
+                                    terminal,
+                                    new_lines,
+                                    raw_lines,
+                                    cursor_pos,
+                                    width,
+                                    height,
+                                    prev_viewport_top,
+                                    hardware_cursor_row,
+                                );
+                            }
+                        }
                     } else {
                         self.render_scrollback_replay(
                             terminal,
@@ -3844,10 +3872,10 @@ impl TuiBase {
             }
 
             // Held: a visible-row diff would overwrite rows that moved up across the viewport top
-            // (senpi#3669).
-            {
+            // (senpi#3669). Compute the decision and end the state borrow before the &mut self call.
+            let held_moved_above = {
                 let state = self.state.borrow();
-                if state.hold_scrollback_replay
+                state.hold_scrollback_replay
                     && !preserve_mux_scrollback
                     && moved_above_viewport(
                         &state.previous_lines,
@@ -3855,19 +3883,25 @@ impl TuiBase {
                         prev_viewport_top,
                         height,
                     ) > 0
-                    && self.render_held_repaint(
-                        terminal,
-                        new_lines,
-                        raw_lines,
-                        cursor_pos,
-                        width,
-                        height,
-                        prev_viewport_top,
-                        hardware_cursor_row,
-                        first_changed,
-                    )
-                {
-                    return;
+            };
+            if held_moved_above {
+                match self.render_held_repaint(
+                    terminal,
+                    &new_lines,
+                    raw_lines,
+                    cursor_pos,
+                    width,
+                    height,
+                    prev_viewport_top,
+                    hardware_cursor_row,
+                    first_changed,
+                ) {
+                    Ok(()) => return,
+                    Err((returned_new, returned_raw)) => {
+                        // Image row involved: restore the frame and continue to the diff.
+                        new_lines = returned_new;
+                        raw_lines = returned_raw;
+                    }
                 }
             }
 
@@ -4152,7 +4186,7 @@ impl TuiBase {
     fn render_held_repaint(
         &mut self,
         terminal: &mut dyn Terminal,
-        new_lines: Vec<String>,
+        new_lines: &[String],
         raw_lines: Vec<String>,
         cursor_pos: Option<(usize, usize)>,
         width: usize,
@@ -4160,21 +4194,21 @@ impl TuiBase {
         prev_viewport_top: usize,
         hardware_cursor_row: usize,
         first_changed: usize,
-    ) -> bool {
+    ) -> Result<(), (Vec<String>, Vec<String>)> {
         let (shift, moved_up) = {
             let state = self.state.borrow();
             let shift = inserted_above_viewport(
                 &state.previous_lines,
-                &new_lines,
+                new_lines,
                 prev_viewport_top,
                 height,
-                (new_lines.len() as isize - state.previous_lines.len() as isize),
+                new_lines.len() as isize - state.previous_lines.len() as isize,
                 first_changed,
             );
             let moved_up = if shift > 0 {
                 0
             } else {
-                moved_above_viewport(&state.previous_lines, &new_lines, prev_viewport_top, height)
+                moved_above_viewport(&state.previous_lines, new_lines, prev_viewport_top, height)
             };
             (shift, moved_up)
         };
@@ -4192,7 +4226,7 @@ impl TuiBase {
         if rows.iter().any(|line| is_image_line(line))
             || previous_visible.iter().any(|line| is_image_line(line))
         {
-            return false;
+            return Err((new_lines.to_vec(), raw_lines));
         }
 
         let mut buffer = FRAME_BEGIN.to_string();
@@ -4213,19 +4247,19 @@ impl TuiBase {
         buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), last_row);
         write_bounded(terminal, &buffer);
 
-        let kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
+        let kitty_image_ids = Self::collect_kitty_image_ids(new_lines);
         let mut state = self.state.borrow_mut();
         state.scrollback_stale = true;
         state.cursor_row = new_lines.len().saturating_sub(1);
         state.max_lines_rendered = new_lines.len();
         state.previous_viewport_top = (last_row + 1).saturating_sub(height);
-        state.previous_lines = new_lines;
+        state.previous_lines = new_lines.to_vec();
         Self::store_previous_raw_lines(&mut state, raw_lines);
         state.previous_kitty_image_ids = kitty_image_ids;
         state.previous_width = width as i64;
         state.previous_height = height as i64;
         state.placement_epoch += 1;
-        true
+        Ok(())
     }
 
     /// senpi's `renderMuxViewportRepaint`: repaint only the visible rows (no `2J`/`3J`) so a

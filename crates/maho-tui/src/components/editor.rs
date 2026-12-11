@@ -2780,7 +2780,10 @@ impl Editor {
                 line.get(..self.state.cursor_col.min(line.len()))
                     .unwrap_or("")
             });
-        before.chars().next_back().is_some_and(is_whitespace_char)
+        before
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_whitespace_char(&c.to_string()))
             && !self.is_in_slash_command_context(before)
     }
 

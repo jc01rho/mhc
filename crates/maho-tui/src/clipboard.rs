@@ -11,35 +11,49 @@ pub trait ClipboardTty {
     fn close(&mut self);
 }
 
-/// Delivery options mirroring senpi's `ClipboardOsc52Options`.
-#[derive(Default)]
-pub struct ClipboardOsc52Options {
+/// Delivery options mirroring senpi's `ClipboardOsc52Options`. The closures may borrow for the
+/// duration of one `write_clipboard_osc52` call; they are never stored beyond it.
+pub struct ClipboardOsc52Options<'a> {
     /// Fallback writer for stdout (senpi's `write`); defaults to `process_stdio::stdout_write`.
-    pub write: Option<Box<dyn FnMut(&str)>>,
+    pub write: Option<Box<dyn FnMut(&str) + 'a>>,
     /// Factory for the controlling-tty handle; defaults to opening `/dev/tty` on non-Windows.
-    pub open_tty: Option<Box<dyn FnMut() -> std::io::Result<Box<dyn ClipboardTty>>>>,
+    pub open_tty: Option<Box<dyn FnMut() -> std::io::Result<Box<dyn ClipboardTty>> + 'a>>,
     /// Node platform name (`win32` skips the tty entirely); defaults to `native_platform::node_platform`.
     pub platform: Option<String>,
     /// Environment consulted for `TMUX`; defaults to `process_env::var("TMUX")`.
     pub tmux: Option<bool>,
 }
 
+impl<'a> Default for ClipboardOsc52Options<'a> {
+    fn default() -> Self {
+        Self {
+            write: None,
+            open_tty: None,
+            platform: None,
+            tmux: None,
+        }
+    }
+}
+
 #[cfg(unix)]
 struct DevTty {
-    file: std::fs::File,
+    file: Option<std::fs::File>,
 }
 
 #[cfg(unix)]
 impl ClipboardTty for DevTty {
     fn write(&mut self, data: &str) -> std::io::Result<()> {
-        self.file.write_all(data.as_bytes())
+        match &mut self.file {
+            Some(file) => file.write_all(data.as_bytes()),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "controlling tty already closed",
+            )),
+        }
     }
 
     fn close(&mut self) {
-        drop(std::mem::replace(
-            &mut self.file,
-            std::fs::File::from(std::io::sink()),
-        ));
+        self.file = None;
     }
 }
 
@@ -61,14 +75,14 @@ fn open_dev_tty() -> std::io::Result<Box<dyn ClipboardTty>> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .write(true)
-        .custom_flags(rustix::fs::OFlags::CLOEXEC.bits())
+        .custom_flags(rustix::fs::OFlags::CLOEXEC.bits() as i32)
         .open("/dev/tty")?;
-    Ok(Box::new(DevTty { file }))
+    Ok(Box::new(DevTty { file: Some(file) }))
 }
 
 /// Deliver one OSC 52 frame: tmux-wrapped when `TMUX` is set, written to `/dev/tty` on non-Windows
 /// (opened and closed per call, finally-close), otherwise through the caller's stdout route.
-pub fn write_clipboard_osc52(text: &str, mut options: ClipboardOsc52Options) {
+pub fn write_clipboard_osc52(text: &str, mut options: ClipboardOsc52Options<'_>) {
     let sequence = format!("\x1b]52;c;{}\x07", encode_base64(text.as_bytes()));
     let in_tmux = options
         .tmux

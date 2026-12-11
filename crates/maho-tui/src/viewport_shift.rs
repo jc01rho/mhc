@@ -38,13 +38,13 @@ fn upward_repeat_lengths(lines: &[String], end: usize, length: usize) -> Vec<usi
 /// they repeat with that period, which one Z-array pass over them answers for every shift up to
 /// `max_shift`. The search runs once per frame, and only when a shift passes the rows it skips
 /// and none of them moved.
-pub fn shifted_block_check(
-    previous_lines: &[String],
-    new_lines: &[String],
+pub fn shifted_block_check<'a>(
+    previous_lines: &'a [String],
+    new_lines: &'a [String],
     prev_viewport_top: usize,
     first_changed: usize,
     max_shift: usize,
-) -> impl Fn(usize) -> bool + '_ {
+) -> impl Fn(usize) -> bool + 'a {
     let mut unchanged_above: Option<(isize, usize, Vec<usize>)> = None;
     move |shift: usize| -> bool {
         if shift == 0 || shift > prev_viewport_top {

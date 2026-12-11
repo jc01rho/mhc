@@ -2620,7 +2620,7 @@ impl TuiAltScreen {
         crate::clipboard::write_clipboard_osc52(
             &text,
             crate::clipboard::ClipboardOsc52Options {
-                write: Some(Box::new(move |data: &str| terminal.write(data))),
+                write: Some(Box::new(|data: &str| terminal.write(data))),
                 open_tty: opened_tty.map(|tty| {
                     let mut held = Some(tty);
                     Box::new(move || match held.take() {
