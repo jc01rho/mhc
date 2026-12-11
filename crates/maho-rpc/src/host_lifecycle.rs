@@ -200,7 +200,11 @@ pub async fn run_socket_proxy(
             changed=draining.changed()=>{if changed.is_err()||*draining.borrow(){break;}},
             result=clients.join_next(),if !clients.is_empty()=>{let _=result;connections.send_replace(clients.len());},
             accepted=listener.accept()=>{
-                let(mut client,_)=accepted?;
+                // The listener ends with this loop: a failed accept outside a drain is a listener lost (senpi#7354).
+                let(mut client,_)=accepted.inspect_err(|error|{
+                    let address=listener.local_addr().ok().and_then(|address|address.as_pathname().map(|path|path.display().to_string())).unwrap_or_default();
+                    crate::host_listener_log::log_listener_loss(&address,Some(error),*draining.borrow());
+                })?;
                 if *draining.borrow(){break;}
                 let path=internal_socket.clone();let public=public_secret.clone();let internal=internal_secret.clone();
                 clients.spawn(async move{

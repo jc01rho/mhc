@@ -118,6 +118,7 @@ pub mod host_lifecycle_stall_wait;
 pub mod host_lifecycle_ticker;
 pub mod host_lifetime_binding;
 pub mod host_lifetime_reader;
+pub mod host_listener_log;
 pub mod host_memory_sampler;
 pub mod host_observe_request;
 pub mod host_occupancy_watch;

@@ -79,6 +79,11 @@ pub async fn run_public_proxy(
     connections: tokio::sync::watch::Sender<usize>,
 ) -> std::io::Result<()> {
     let mut clients = tokio::task::JoinSet::new();
+    let address = listener
+        .local_addr()
+        .ok()
+        .and_then(|address| address.as_pathname().map(|path| path.display().to_string()))
+        .unwrap_or_default();
     loop {
         if *draining.borrow() {
             break;
@@ -88,7 +93,10 @@ pub async fn run_public_proxy(
             changed = draining.changed() => { if changed.is_err() || *draining.borrow() { break; } },
             result = clients.join_next(), if !clients.is_empty() => { let _ = result; connections.send_replace(clients.len()); },
             accepted = listener.accept() => {
-                let (client, _) = accepted?;
+                // The listener ends with this loop: a failed accept outside a drain is a listener lost (senpi#7354).
+                let (client, _) = accepted.inspect_err(|error| {
+                    crate::host_listener_log::log_listener_loss(&address, Some(error), *draining.borrow());
+                })?;
                 if *draining.borrow() { break; }
                 clients.spawn(proxy_public_client(client, options.clone()));
                 connections.send_replace(clients.len());

@@ -8344,7 +8344,8 @@ async fn run_socket_host(
             },
             code=shutdown_signal.recv()=>{if let Some(cleanup)=SIGNAL_CLEANUP.get(){cleanup();}signal_code=Some(code);break;},
             accepted=listener.accept()=>{
-                let socket=accepted?;
+                // The listener ends with this loop: a failed accept is a listener lost outside shutdown (senpi#7354).
+                let socket=accepted.inspect_err(|error|crate::host_listener_log::log_listener_loss(&path,Some(error),false))?;
                 if draining{drop(socket);continue;}
                 // The sealed hop authenticates before the host registers a connection: one that reached the listener
                 // before the drain began still gets the announcement, then a clean close (senpi `deliverLate`).
