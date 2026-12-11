@@ -259,6 +259,10 @@ pub struct ThreadReadOk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub source: ThreadReadSource,
+    /// The approval mode the live session runs in (FAP's preset in use, #15931), for a thread on this device; absent
+    /// on a file read, a read of another device's thread, or when the engine says none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_preset: Option<String>,
     /// Set on the JSONL fallback for a thread whose endpoint is dead: the file may lag the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_incomplete: Option<bool>,

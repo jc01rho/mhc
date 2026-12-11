@@ -346,6 +346,7 @@ fn read_degraded(
         truncated: slice.truncated,
         next_cursor: slice.next_cursor,
         source: slice.source,
+        permission_preset: None,
         source_incomplete: Some(slice.source_incomplete),
         error_note,
         device: None,
@@ -373,6 +374,12 @@ pub async fn read_thread(
         Err(failure) => return Ok(error_json(*failure)),
     };
     let (thread_id, device) = control_identity(control.as_ref());
+    // FAP (#15931): a read reports the preset a live thread on this device runs in, read from the engine's own
+    // `get_state`; a read never fails for it — a leg that cannot say, or a state read that fails, leaves it out.
+    let permission_preset = match control.get_permission_preset().await {
+        Ok(preset) => preset,
+        Err(_) => None,
+    };
     Ok(ok_json(&ThreadReadOk {
         link: thread_link(&thread_id, control.title()),
         thread: thread_id,
@@ -380,6 +387,7 @@ pub async fn read_thread(
         truncated: slice.truncated,
         next_cursor: slice.next_cursor,
         source: slice.source,
+        permission_preset,
         source_incomplete: None,
         error_note: None,
         device,
