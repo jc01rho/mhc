@@ -824,7 +824,7 @@ fn probe_session_header(file_path: &str) -> HeaderProbe {
     }
 }
 
-fn read_session_header(file_path: &str) -> Option<Value> {
+pub fn read_session_header(file_path: &str) -> Option<Value> {
     match probe_session_header(file_path) {
         HeaderProbe::Found(header) => return Some(header),
         HeaderProbe::Invalid => return None,
@@ -868,7 +868,15 @@ pub fn find_most_recent_session(session_dir: &str, cwd: Option<&str>) -> Option<
         if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
             continue;
         }
-        let path_string = path.to_string_lossy().into_owned();
+        let modified = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        if let Some(modified) = modified {
+            candidates.push((modified, path.to_string_lossy().into_owned()));
+        }
+    }
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    for (_, path_string) in candidates {
         let Some(Some(header)) = header_candidate_file(&path_string) else {
             continue;
         };
@@ -882,15 +890,9 @@ pub fn find_most_recent_session(session_dir: &str, cwd: Option<&str>) -> Option<
                 continue;
             }
         }
-        let modified = std::fs::metadata(&path)
-            .and_then(|metadata| metadata.modified())
-            .ok();
-        if let Some(modified) = modified {
-            candidates.push((modified, path_string));
-        }
+        return Some(path_string);
     }
-    candidates.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    candidates.into_iter().next().map(|(_, path)| path)
+    None
 }
 
 fn header_candidate_file(path: &str) -> Option<Option<Value>> {
@@ -1573,13 +1575,25 @@ impl SessionManager {
         let filter_cwd =
             session_dir.is_some() && dir != get_default_session_dir_path(cwd, &get_agent_dir());
         match find_most_recent_session(&dir, filter_cwd.then_some(cwd)) {
-            Some(path) => {
-                let mut manager = Self::build(cwd, &dir, true);
-                manager.set_session_file(&path, None)?;
-                Ok(manager)
-            }
+            Some(path) => Self::continue_recent_file(cwd, session_dir, &path),
             None => Ok(Self::create(cwd, Some(&dir), None)),
         }
+    }
+
+    /// Opens an already-resolved recent session file with continue_recent launch-cwd semantics,
+    /// avoiding a duplicate directory scan when the caller already located the path.
+    pub fn continue_recent_file(
+        cwd: &str,
+        session_dir: Option<&str>,
+        path: &str,
+    ) -> Result<Self, String> {
+        let dir = match session_dir {
+            Some(session_dir) => normalize_path(session_dir, &PathInputOptions::default()),
+            None => get_default_session_dir(cwd),
+        };
+        let mut manager = Self::build(cwd, &dir, true);
+        manager.set_session_file(path, None)?;
+        Ok(manager)
     }
 
     pub fn in_memory(
@@ -3495,6 +3509,17 @@ impl SessionManager {
 
     /// senpi `getBranch()` with no argument: the path to the current leaf. A null leaf (after
     /// `reset_leaf`) is empty rather than the path of the last-appended entry.
+    /// Visits every entry on the current branch in root-to-leaf order without materializing
+    /// spilled string payloads.
+    pub fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
+        let Some(leaf_id) = self.leaf_id.as_deref() else {
+            return;
+        };
+        for entry in self.resident_path_refs(Some(leaf_id)) {
+            visit(entry);
+        }
+    }
+
     pub fn current_branch(&self) -> Vec<Value> {
         match self.leaf_id.as_deref() {
             Some(id) => self.branch(Some(id)),

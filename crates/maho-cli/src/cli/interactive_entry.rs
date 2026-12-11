@@ -1019,16 +1019,17 @@ async fn resolve_interactive_startup_theme(
     // `--no-themes` limits discovery to the explicit CLI theme paths (resource-loader.ts:758-760).
     let mut theme_paths: Vec<PathBuf> = Vec::new();
     if !parsed.no_themes {
-        let mut settings = startup_theme_settings_manager(session);
-        let manager = maho_core::package_manager::DefaultPackageManager::new(
-            maho_core::package_manager::PackageManagerOptions {
-                cwd: &cwd,
-                agent_dir: &agent_dir,
-                settings_manager: &mut settings,
-            },
-        );
-        match manager.resolve(None).await {
-            Ok(paths) => theme_paths.extend(
+        let settings = startup_theme_settings_manager(session);
+        match maho_core::resource_loader::resolve_package_paths_memoized(
+            &cwd,
+            &agent_dir,
+            &settings,
+            &[],
+            false,
+        )
+        .await
+        {
+            Ok((paths, _)) => theme_paths.extend(
                 paths
                     .themes
                     .into_iter()

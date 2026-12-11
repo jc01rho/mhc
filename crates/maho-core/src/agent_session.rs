@@ -1837,6 +1837,37 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             },
         )
     }
+    fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
+        if let Some(inner) = self.session.upgrade() {
+            AgentSession { inner }
+                .with_session_manager(|manager| manager.visit_branch_unmaterialized(visit));
+        }
+    }
+    fn get_context_agent_messages(&self) -> Option<Vec<maho_agent::types::AgentMessage>> {
+        self.session
+            .upgrade()
+            .map(|inner| AgentSession { inner }.messages())
+    }
+    fn get_branch_tail(
+        &self,
+        min_entries: usize,
+        satisfied: &mut dyn FnMut(&Value) -> bool,
+    ) -> (usize, Vec<maho_ext_api::SessionEntry>) {
+        self.session.with_session_manager(|manager| {
+            let (len, tail) = manager.current_branch_tail(min_entries, satisfied);
+            (
+                len,
+                tail.into_iter().map(session_entry_from_value).collect(),
+            )
+        })
+    }
+    fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
+        self.session
+            .with_session_manager(|manager| manager.visit_branch_unmaterialized(visit));
+    }
+    fn get_context_agent_messages(&self) -> Option<Vec<maho_agent::types::AgentMessage>> {
+        Some(self.session.messages())
+    }
     fn get_leaf_id(&self) -> Option<String> {
         self.session.upgrade().and_then(|inner| {
             AgentSession { inner }
@@ -12950,9 +12981,13 @@ impl AgentSession {
         path: &str,
         cwd_override: Option<&str>,
     ) -> Result<bool, SessionSwitchFailure> {
-        let entries = crate::session_manager::load_entries_from_file(path);
-        if entries
-            .first()
+        let header = crate::session_manager::read_session_header(path).or_else(|| {
+            crate::session_manager::load_entries_from_file(path)
+                .into_iter()
+                .next()
+        });
+        if header
+            .as_ref()
             .and_then(|entry| entry.get("type"))
             .and_then(Value::as_str)
             != Some("session")
@@ -16425,6 +16460,16 @@ impl AgentSession {
     /// senpi `whenToolChildClosed`: settles once `dispose` has stopped the tool child, swept what it launched, and
     /// closed its in-process offload jobs. Ready at once while the session has not been disposed.
     pub async fn when_tool_child_closed(&self) {
+        let closed = lock(&self.tool_child_closed).clone();
+        if let Some(closed) = closed {
+            closed.await;
+        }
+    }
+
+    /// Awaits any background tool-child and in-process dispatcher close started by dispose,
+    /// so bounded quit teardown can finish child shutdown within its budget instead of leaving it to
+    /// the post-session blocking grace.
+    pub async fn wait_for_tool_child_closed(&self) {
         let closed = lock(&self.tool_child_closed).clone();
         if let Some(closed) = closed {
             closed.await;
