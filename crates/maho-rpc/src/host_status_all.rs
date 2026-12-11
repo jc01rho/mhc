@@ -10,6 +10,7 @@ use crate::host_endpoints::{
     EndpointKind, HostEndpointEntry, endpoint_probe_timeout_ms, judge_endpoint_liveness,
     list_host_endpoints,
 };
+use crate::host_status::{HostSessionCounts, generation_status_rows, probe_host_status};
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -70,16 +71,9 @@ async fn endpoint_status(
     let (mut report, answered, listing) = match &endpoint.socket {
         Some(socket) => {
             let timeout = endpoint_probe_timeout_ms(endpoint.endpoint_kind, timeout_ms);
-            let probe = crate::host_status::probe_host_status(
-                socket,
-                agent_dir,
-                include_workers,
-                false,
-                timeout,
-            )
-            .await?;
-            let listing = crate::host_status_rows::parse_session_rows(&probe.listing);
-            (probe.report, probe.answered, listing)
+            let probe =
+                probe_host_status(socket, agent_dir, include_workers, false, timeout).await?;
+            (probe.report, probe.answered, probe.listing)
         }
         None => {
             let generations = crate::host_generations::read_generation_rows_with(
@@ -102,7 +96,7 @@ async fn endpoint_status(
                 .filter(|record| crate::host_crash_record::is_host_crash(record))
                 .count();
             (
-                json!({"reachable":false,"lifecycle":null,"socket":null,"pid":null,"processStartTime":null,"instanceId":null,"generation":null,"engineVersion":null,"capabilities":[],"launchProfile":null,"runtimeBuildId":null,"handover":null,"sessions":{"total":0,"interactive":0,"worker":0,"retained":0,"foreign_attached":0,"foreign_retained":0},"zombies":null,"rss_mb":null,"host_rss_mb":null,"host_footprint_mb":null,"open_fds":null,"memory_pressure":null,"env_keys":[],"generations":generations,"pointer":pointer,"crashes":crashes,"shard":null,"session_rows":[],"claims_live":claims_live,"claims":[]}),
+                json!({"reachable":false,"lifecycle":null,"socket":null,"pid":null,"processStartTime":null,"instanceId":null,"generation":null,"engineVersion":null,"capabilities":[],"launchProfile":null,"runtimeBuildId":null,"handover":null,"sessions":HostSessionCounts::default(),"zombies":null,"rss_mb":null,"host_rss_mb":null,"host_footprint_mb":null,"open_fds":null,"memory_pressure":null,"env_keys":[],"generations":generation_status_rows(&generations),"pointer":pointer,"crashes":crashes,"shard":null,"session_rows":[],"claims_live":claims_live,"claims":[]}),
                 None,
                 Vec::new(),
             )
@@ -188,6 +182,17 @@ mod tests {
             (nameless["identity"].clone(), nameless["reachable"].clone()),
             (json!("unknown"), json!(false))
         );
+        for field in [
+            "lifecycle",
+            "runtimeBuildId",
+            "handover",
+            "crashes",
+            "shard",
+            "session_rows",
+            "claims",
+        ] {
+            assert!(nameless.get(field).is_some(), "{field}");
+        }
         assert_eq!(nameless["claims_live"], 0);
         assert_eq!(nameless["session_rows"], json!([]));
         assert_eq!(nameless["claims"], json!([]));
