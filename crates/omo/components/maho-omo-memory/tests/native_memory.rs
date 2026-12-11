@@ -463,25 +463,37 @@ async fn native_faux_nudge_persists_accepted_input_provenance() {
             sessions: sessions.clone(),
         }),
     });
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), session.run_native())
+    // Upstream drops the nudge accounting on session_shutdown (#8168), and canonical
+    // teardown emits it; observe the accepted-turns provenance while the session is live,
+    // before close() drives shutdown.
+    let session = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.run_native_handle(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    session
+        .agent_session()
+        .prompt(
+            "accepted input",
+            maho_core::agent_session::PromptOptions::default(),
+        )
         .await
-        .unwrap()
         .unwrap();
+    session.agent_session().wait_for_idle().await;
+    let entries = session.entries();
     let sessions = sessions.lock().unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(
         wiring.lock().unwrap().provenance(&sessions[0]).unwrap()["userTurns"],
         1
     );
-    assert!(
-        result["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["customType"]
-                == maho_omo_memory::nudge_wiring::ACCEPTED_TURNS_ENTRY_TYPE
-                && entry["data"]["priorUserTurns"] == 1)
-    );
+    assert!(entries.iter().any(|entry| entry["customType"]
+        == maho_omo_memory::nudge_wiring::ACCEPTED_TURNS_ENTRY_TYPE
+        && entry["data"]["priorUserTurns"] == 1));
+    drop(sessions);
+    session.close().await;
 }
 
 #[tokio::test]
