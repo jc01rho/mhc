@@ -299,6 +299,34 @@ pub fn endpoint_outcome_failure(
     relay_outcome_failure(outcome, device)
 }
 
+/// The reason a device service names beside a grant refusal while it installs or still verifies its own update:
+/// it takes no new command until the update settles, then serves again with no grant changed. The device answered
+/// and nothing was dispatched there, so it is a wait with a delay like a busy device's (#14938), never a grant to
+/// audit.
+pub const DEVICE_UPDATING: &str = "draining";
+
+const BUSY_DEVICE_NEXT_ACTION: &str = "Retry after details.retry_after_ms under the same idempotency_key, or give up on that device for now: nothing was sent, so a retry delivers once.";
+
+/// The undispatched refusals a send's retry under the same key is a fresh send (#15004): the device service's own
+/// refusals of a send before any engine there took it. A busy device answers `overloaded` (#14938).
+pub const ROUTE_UNLISTED: &str = "route_unlisted";
+
+/// Whether a send's failure means nothing was dispatched on the other device, so retrying under the same key
+/// delivers once instead of replaying the refusal.
+pub fn undispatched(failure: &ThreadToolFailure) -> bool {
+    matches!(
+        failure.code.as_str(),
+        "overloaded" | "host_unavailable" | "not_resumable"
+    ) && failure
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|reason| {
+            reason == ROUTE_UNLISTED || reason == "host_not_answering" || reason == DEVICE_UPDATING
+        })
+}
+
 /// Maps a [`RemoteCommandOutcome`] failure (`Refused` / `Uncertain`) into a [`ThreadToolFailure`], escaping any
 /// free-form reason text from the other device (#13304, `thread/remote/outcome.ts` `outcomeFailure`).
 pub fn relay_outcome_failure(
@@ -344,6 +372,24 @@ pub fn relay_outcome_failure(
     }
     if let Some(cause) = engine_not_ready(outcome) {
         return Box::new(not_ready_failure(device, cause));
+    }
+    if raw_reason == "capability_missing"
+        && matches!(outcome, RemoteCommandOutcome::Refused { detail, .. } if detail.as_deref() == Some(DEVICE_UPDATING))
+    {
+        return Box::new(thread_tool_failure(
+            "overloaded",
+            format!(
+                "Device {device} is updating its device service and takes no new command until the update settles ({DEVICE_UPDATING}). This call changed nothing there."
+            ),
+            BUSY_DEVICE_NEXT_ACTION,
+            Some(json!({
+                "device": device,
+                "reason": DEVICE_UPDATING,
+                "state": "updating",
+                "effect": "none",
+                "retry_after_ms": 30_000,
+            })),
+        ));
     }
     match raw_reason {
         "capability_missing" => Box::new(thread_tool_failure(
@@ -887,6 +933,48 @@ mod tests {
             relay_outcome_failure(&gone, "b").code.as_str(),
             "not_resumable"
         );
+    }
+
+    fn updating_outcome() -> RemoteCommandOutcome {
+        RemoteCommandOutcome::Refused {
+            reason: "capability_missing".to_owned(),
+            detail: Some(DEVICE_UPDATING.to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_grant_refusal_naming_draining_is_overloaded_never_scope_denied() {
+        let failure = relay_outcome_failure(&updating_outcome(), "b");
+        assert_eq!(failure.code.as_str(), "overloaded");
+        assert_eq!(
+            failure.details.expect("details"),
+            json!({
+                "device": "b",
+                "reason": "draining",
+                "state": "updating",
+                "effect": "none",
+                "retry_after_ms": 30_000,
+            })
+        );
+        assert!(undispatched(&failure));
+    }
+
+    #[test]
+    fn a_real_grant_refusal_stays_scope_denied() {
+        for detail in [None, Some("not_carried"), Some("remote_commands_off")] {
+            let refused = capability_missing(detail);
+            let failure = relay_outcome_failure(&refused, "b");
+            // engine_capability_missing stays unsupported-adjacent; the grant refusal itself is scope_denied.
+            let grant = RemoteCommandOutcome::Refused {
+                reason: "capability_missing".to_owned(),
+                detail: detail.map(str::to_owned),
+            };
+            assert_eq!(
+                relay_outcome_failure(&grant, "b").code.as_str(),
+                "scope_denied"
+            );
+            let _ = failure;
+        }
     }
 
     fn capability_missing(detail: Option<&str>) -> RemoteCommandOutcome {
