@@ -1,4 +1,5 @@
-//! Port of senpi mcp/modern/tool-schema.ts: modern tool schemas are raw JSON Schema 2020-12.
+//! Port of senpi mcp/modern/tool-schema.ts: modern tool schemas are raw JSON Schema (2020-12 by default; 2019-09,
+//! draft-07 and draft-06 when declared).
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +34,15 @@ impl McpToolSchemaError {
     }
 }
 
-const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
+/// `$schema` URIs (without a trailing `#`) of the supported dialects; an absent `$schema` means 2020-12. One
+/// engine validates all four: it reads both the draft-07 (`dependencies`, array `items`/`additionalItems`) and the
+/// 2019-09/2020-12 (`dependentRequired`, `dependentSchemas`, `prefixItems`) keywords.
+const DIALECTS: [&str; 4] = [
+    "https://json-schema.org/draft/2020-12/schema",
+    "https://json-schema.org/draft/2019-09/schema",
+    "http://json-schema.org/draft-07/schema",
+    "http://json-schema.org/draft-06/schema",
+];
 const TYPE_NAMES: [&str; 7] = [
     "array", "boolean", "integer", "null", "number", "object", "string",
 ];
@@ -66,13 +75,13 @@ impl ModernSchemaValidator {
 pub fn compile_modern_schema(schema: &Value) -> Result<ModernSchemaValidator, McpToolSchemaError> {
     check_bounds(schema)?;
     if let Some(declared) = schema.get("$schema")
-        && !declared
-            .as_str()
-            .is_some_and(|declared| declared == DIALECT || declared == format!("{DIALECT}#"))
+        && !declared.as_str().is_some_and(|declared| {
+            DIALECTS.contains(&declared.strip_suffix('#').unwrap_or(declared))
+        })
     {
         return Err(McpToolSchemaError::new(
             SchemaErrorCode::UnsupportedDialect,
-            "Modern MCP supports JSON Schema 2020-12.",
+            "Modern MCP supports JSON Schema 2020-12, 2019-09, draft-07 and draft-06.",
         ));
     }
     if schema.get("$async").is_some() {
@@ -168,12 +177,11 @@ const SCHEMA_MAPS: [&str; 5] = [
     "dependentSchemas",
 ];
 const SCHEMA_LISTS: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
-const SCHEMA_VALUES: [&str; 11] = [
+const SCHEMA_VALUES: [&str; 10] = [
     "not",
     "if",
     "then",
     "else",
-    "items",
     "contains",
     "additionalProperties",
     "propertyNames",
@@ -237,6 +245,28 @@ fn well_formed(root: &Value, schema: &Value) -> bool {
             if !list.iter().all(|child| well_formed(root, child)) {
                 return false;
             }
+        }
+    }
+    // draft-07/06 `items` may be a tuple of schemas; 2020-12 `items` is one schema.
+    if let Some(items) = entries.get("items") {
+        let valid = match items {
+            Value::Array(list) => list.iter().all(|child| well_formed(root, child)),
+            other => well_formed(root, other),
+        };
+        if !valid {
+            return false;
+        }
+    }
+    // draft-07/06 `dependencies` maps a property to required names or to a schema.
+    if let Some(dependencies) = entries.get("dependencies") {
+        let Some(dependencies) = dependencies.as_object() else {
+            return false;
+        };
+        if !dependencies.values().all(|dependency| match dependency {
+            Value::Array(names) => names.iter().all(Value::is_string),
+            other => well_formed(root, other),
+        }) {
+            return false;
         }
     }
     SCHEMA_VALUES
