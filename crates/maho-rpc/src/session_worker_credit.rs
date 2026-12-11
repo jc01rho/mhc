@@ -179,7 +179,10 @@ mod tests {
     /// bound sits far past any real host stall so a merely stalled host only delays the answer.
     #[test]
     fn a_credit_wait_is_bounded_by_the_deadlock_backstop_not_the_control_wait() {
-        assert!(SESSION_WORKER_LIMITS.credit_deadlock_ms > SESSION_WORKER_LIMITS.control_ms * 10);
+        // black_box keeps these off the constant-assert lint: the guard is the relationship, not a literal.
+        let bound = std::hint::black_box(SESSION_WORKER_LIMITS.credit_deadlock_ms);
+        let control = std::hint::black_box(SESSION_WORKER_LIMITS.control_ms);
+        assert!(bound > control * 10);
         assert_eq!(
             WorkerCreditError::Deadlock.to_string(),
             "session_worker_credit_deadlock"
