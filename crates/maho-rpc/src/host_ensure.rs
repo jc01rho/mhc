@@ -1116,6 +1116,7 @@ mod tests {
                 reason: "owner_stop".into(),
                 signal: "SIGTERM".into(),
                 at: stopped_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                immediate: false,
             },
             |_| {},
         );

@@ -70,6 +70,8 @@ pub struct StopHostOptions {
     pub wait_ms: Option<u64>,
     /// Terminate even when the host still reports open sessions.
     pub force: bool,
+    /// An owner's stop: the supervisor skips the stall wait for its child (senpi#7811). Not with `drain`.
+    pub immediate: bool,
     pub timeout_ms: Option<u64>,
     /// Refuse unless the host answers both reads: a caller that judged it idle must not stop it unseen.
     pub require_answer: bool,
@@ -316,6 +318,7 @@ async fn stop_host_locked(options: StopHostOptions) -> std::io::Result<StopHostO
                 reason: "operator_stop".into(),
                 signal: "SIGTERM".into(),
                 at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                immediate: options.immediate,
             },
             |line| crate::host_supervisor_log::write_stderr_line(&line),
         );

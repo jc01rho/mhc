@@ -39,6 +39,8 @@ pub enum HostRequest {
         target: HostTarget,
         drain: bool,
         force: bool,
+        /// An owner's stop: no stall wait for the host child (senpi#7811).
+        immediate: bool,
         /// The registration the operator saw and authorized; a stop refuses with `stale_generation` before probing when it no longer matches.
         expected_generation: Option<HostStopGeneration>,
         /// With `drain`: the generation to drain, by instance id (senpi#3653).
@@ -134,6 +136,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
             target,
             drain,
             force,
+            immediate,
             expected_generation,
             instance_id,
             wait_ms,
@@ -144,6 +147,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
                 StopOptions {
                     drain,
                     force,
+                    immediate,
                     expected_generation,
                     instance_id,
                     wait_ms,
@@ -473,6 +477,7 @@ pub async fn stop_outcome(
 pub struct StopOptions {
     pub drain: bool,
     pub force: bool,
+    pub immediate: bool,
     pub expected_generation: Option<HostStopGeneration>,
     pub instance_id: Option<String>,
     pub wait_ms: Option<u64>,
@@ -485,6 +490,7 @@ pub async fn stop_outcome_with(
     let StopOptions {
         drain,
         force,
+        immediate,
         expected_generation,
         instance_id,
         wait_ms,
@@ -513,6 +519,7 @@ pub async fn stop_outcome_with(
             instance_id,
             wait_ms,
             force,
+            immediate,
             timeout_ms: Some(HOST_PROBE_TIMEOUT_MS),
             expected_generation: if drain { None } else { expected_generation },
             ..Default::default()
