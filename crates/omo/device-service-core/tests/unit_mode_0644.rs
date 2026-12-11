@@ -75,6 +75,7 @@ fn launch() -> SessionHostLaunch {
         mhc_bin: "/opt/mhc/bin/mhc".into(),
         agent_dir: "/home/me/.omo/agent".into(),
         path: Some("/usr/local/bin:/usr/bin".into()),
+        ..UnitLaunchOptions::default()
     })
     .expect("checked launch")
 }
@@ -215,6 +216,7 @@ fn units_quote_specifiers_and_read_back() {
         mhc_bin: "/opt/my %h $HOME \"mhc\"/mhc".into(),
         agent_dir: "/home/me/agent 100%".into(),
         path: None,
+        ..UnitLaunchOptions::default()
     })
     .expect("checked");
     let unit = systemd_session_host_unit(&launch);
@@ -259,6 +261,7 @@ fn a_launch_refuses_control_characters_and_relative_paths() {
                 mhc_bin: mhc_bin.into(),
                 agent_dir: agent_dir.into(),
                 path: None,
+                ..UnitLaunchOptions::default()
             })
             .is_err(),
             "{mhc_bin:?} {agent_dir:?}"
@@ -309,4 +312,121 @@ fn an_installed_unit_reads_back_every_argument() {
         read_installed_session_host_unit("<key>ProgramArguments</key><array></array>", true),
         None
     );
+}
+
+// omo#13781 (baa5012f4a, c9598c6c5d): a compiled caller writing the unit for an npm launcher must not
+// pair its own executable with omo.js; the launcher runs under a JS runtime instead.
+#[test]
+fn an_npm_launcher_runs_under_a_js_runtime_from_a_compiled_caller() {
+    let base = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        find_runtime: Some(Arc::new(|name: &str| Some(format!("/runtime/{name}")))),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&base).expect("launch");
+    assert_eq!(
+        launch.argv(),
+        ["/runtime/bun", "/npm/bin/omo.js", "host", "ensure"]
+    );
+    let preferred_node = UnitLaunchOptions {
+        preferred_runtime: Some("node".into()),
+        ..base.clone()
+    };
+    let launch = SessionHostLaunch::session_host(&preferred_node).expect("launch");
+    assert_eq!(launch.argv()[0], "/runtime/node");
+    let node_only = UnitLaunchOptions {
+        find_runtime: Some(Arc::new(|name: &str| {
+            if name == "node" {
+                Some("/usr/bin/node".to_owned())
+            } else {
+                None
+            }
+        })),
+        ..base
+    };
+    let launch = SessionHostLaunch::session_host(&node_only).expect("launch");
+    assert_eq!(launch.argv()[0], "/usr/bin/node");
+}
+
+#[test]
+fn a_relative_finder_result_falls_through_to_the_next_candidate() {
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        find_runtime: Some(Arc::new(|name: &str| {
+            if name == "bun" {
+                Some("relative/bun".to_owned())
+            } else {
+                Some("/usr/bin/node".to_owned())
+            }
+        })),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&options).expect("launch via node fallback");
+    assert_eq!(launch.argv()[0], "/usr/bin/node");
+}
+
+#[test]
+fn an_empty_exec_path_skips_the_current_candidate_and_uses_path() {
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: String::new(),
+        find_runtime: Some(Arc::new(|name: &str| Some(format!("/runtime/{name}")))),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&options).expect("launch");
+    assert_eq!(launch.argv()[0], "/runtime/bun");
+}
+
+#[test]
+fn a_directory_named_like_a_runtime_on_path_is_not_returned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("bun")).expect("bun directory");
+    let node = dir.path().join("node");
+    std::fs::write(&node, "").expect("node stub");
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        path: Some(dir.path().to_string_lossy().into_owned()),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&options).expect("launch via node file");
+    assert_eq!(launch.argv()[0], node.to_string_lossy());
+}
+
+#[test]
+fn an_npm_launcher_refuses_without_any_js_runtime() {
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        find_runtime: Some(Arc::new(|_: &str| None)),
+        ..UnitLaunchOptions::default()
+    };
+    assert!(SessionHostLaunch::session_host(&options).is_err());
+}
+
+#[test]
+fn an_npm_launcher_finds_its_runtime_on_the_unit_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (name, mode) in [("bun", 0o644), ("node", 0o755)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "").expect("runtime stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("mode");
+    }
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        path: Some(format!("/missing:{}", dir.path().display())),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&options).expect("launch");
+    assert_eq!(launch.argv()[0], dir.path().join("node").to_string_lossy());
 }
