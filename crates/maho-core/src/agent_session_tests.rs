@@ -610,6 +610,30 @@ async fn nested_execute_tool_records_real_calls_and_persists_parent_result() {
 }
 
 #[tokio::test]
+async fn nested_ids_stay_unique_after_the_caller_record_is_taken() {
+    let assistant = maho_ai::providers::faux::faux_assistant_message("idle", Default::default());
+    let session = retry_session(vec![assistant], 0);
+    session.register_tool_definition(
+        test_definition("echo"),
+        empty_source_info(),
+        test_tool("echo"),
+    );
+    session.set_active_tools_by_name(vec!["echo".to_owned()]);
+    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    let first = session
+        .execute_nested_tool_call("call", "echo", serde_json::json!({}), signal.clone())
+        .await
+        .expect("first nested");
+    assert_eq!(first.tool_call.id, "call/1");
+    let late = session
+        .execute_nested_tool_call("call", "echo", serde_json::json!({}), signal)
+        .await
+        .expect("late nested");
+    assert_eq!(late.tool_call.id, "call/2");
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn native_provider_tool_calls_dispatch_call_and_result_hooks() {
     let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
     assistant.stop_reason = StopReason::ToolUse;
