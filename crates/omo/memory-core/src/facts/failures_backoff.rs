@@ -155,10 +155,10 @@ fn truncate_to_bytes(value: &str, max_bytes: usize) -> String {
 
 /// Whether reaching [`PARK_AT_STREAK`] parks the record.
 ///
-/// DIVERGENCE(omo, upstream mhc 2401b7c21): an unavailable model (a provider outage, an exhausted
-/// account pool) and a child that never answers are the failures waiting does fix, however long they
-/// last. Parking them would drop the conversation's facts for good after a few hours of outage, so
-/// they keep backing off at the longest step instead.
+/// mhc-only (upstream mhc 2401b7c21; omo parks every reason at the streak): an unavailable model (a
+/// provider outage, an exhausted account pool) and a child that never answers are the failures waiting
+/// does fix, however long they last. Parking them would drop the conversation's facts for good after a
+/// few hours of outage, so they keep backing off at the longest step instead.
 fn parks_on_streak(reason: FactsFailureReason) -> bool {
     !matches!(
         reason,
