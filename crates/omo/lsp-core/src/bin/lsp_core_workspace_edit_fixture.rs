@@ -13,6 +13,8 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::Duration;
 
+type ReleasedDiagnosticResponse = Box<dyn FnOnce(&Server) + Send>;
+
 struct RenameContext {
     rename_request_id: Value,
     step: Value,
@@ -40,7 +42,7 @@ struct State {
     rename_index: usize,
     diagnostic_index: usize,
     pending: HashMap<String, PendingRequest>,
-    released_diagnostic_responses: Vec<Box<dyn FnOnce(&Server) + Send>>,
+    released_diagnostic_responses: Vec<ReleasedDiagnosticResponse>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

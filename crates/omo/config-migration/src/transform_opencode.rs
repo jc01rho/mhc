@@ -134,7 +134,7 @@ fn transform_legacy_keys(
         config.insert("sisyphus_agent".into(), omo_agent);
     }
     config.shift_remove("lsp");
-    let mut dropped_lsp = value.contains_key("lsp");
+    let dropped_lsp = value.contains_key("lsp");
     let hashline = match config.get_mut("experimental") {
         Some(Value::Object(experimental)) => experimental
             .shift_remove("hashline_edit")
