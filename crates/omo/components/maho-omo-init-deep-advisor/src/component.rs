@@ -15,13 +15,21 @@ pub fn process_start_time() -> f64 {
 }
 pub fn advisor_preflight(
     has_ui: bool,
+    session_kind: maho_ext_api::SessionKind,
     disabled: bool,
     cwd: &Path,
     onboarding_state_dir: &Path,
     marker_mtime: Option<f64>,
     process_start: f64,
 ) -> std::io::Result<Option<AdvisorPreflight>> {
-    if !has_ui || disabled || !git_is_repo(cwd) {
+    // Only an interactive session can show and answer the advisor (omo
+    // 4f19d188d4, onboarding #2197 rule): background/RPC worker sessions
+    // fail closed here even before any git spawn happens in the caller.
+    if !has_ui
+        || session_kind != maho_ext_api::SessionKind::Interactive
+        || disabled
+        || !git_is_repo(cwd)
+    {
         return Ok(None);
     }
     let root = run(cwd, &["rev-parse", "--show-toplevel"])?;
@@ -57,7 +65,7 @@ impl InitDeepAdvisorComponent {
 }
 impl maho_ext_api::Extension for InitDeepAdvisorComponent {
     fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
-        use maho_ext_api::{EventKind, EventResult, ExtensionEvent, FlagValue, SessionReason};
+        use maho_ext_api::{EventKind, EventResult, ExtensionEvent, FlagValue};
         let state_dir = self.state_dir.clone();
         let skills = self.skills_root.clone();
         let marker = std::sync::Arc::clone(&self.marker_mtime);
@@ -66,12 +74,35 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
         let profile = api.profile.clone();
         let events = api.events.clone();
         let registered = api.registered.clone();
-        api.on(
-            EventKind::SessionStart,
+        // First real prompt, not session_start (omo 4f19d188d4): every RPC
+        // open_session reports session_start/startup with hasUI, so greeting
+        // there ran git + a possible unseen dialog for background host
+        // sessions. Arming on the first `trigger == "prompt"`, non-preview
+        // turn of an interactive session means a session that opens and
+        // closes without a prompt never runs advisor work, and previews or
+        // extension/delivery turns never consume the one attempt.
+        let attempted: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let session_kind = profile.session_kind;
+        api.on_with_options(
+            EventKind::BeforeAgentStart,
             std::sync::Arc::new(move |event, ctx| {
-                if let ExtensionEvent::SessionStart(event) = event
-                    && event.reason == SessionReason::Startup
-                {
+                let is_first_real_prompt = matches!(event, ExtensionEvent::BeforeAgentStart(started) if started.trigger == "prompt" && !started.preview);
+                let session_key = {
+                    let id = ctx.session_manager.session_id();
+                    if id.is_empty() {
+                        ctx.cwd.to_string_lossy().into_owned()
+                    } else {
+                        id.to_owned()
+                    }
+                };
+                let should_run = is_first_real_prompt && {
+                    let mut seen = attempted
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    seen.insert(session_key)
+                };
+                if should_run {
                     let deferred = ctx.defer_macrotask.clone();
                     let ctx = ctx.clone();
                     let runtime = runtime.clone();
@@ -84,6 +115,7 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                     let run = move || {
                         let preflight = advisor_preflight(
                             ctx.has_ui,
+                            session_kind,
                             runtime.get_flag("omo-senpi-init-deep-advisor-disabled")
                                 == Some(FlagValue::Boolean(true)),
                             &ctx.cwd,
@@ -154,6 +186,10 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                 }
                 Box::pin(async { Ok(EventResult::None) })
             }),
+            maho_ext_api::ExtensionHandlerOptions {
+                preview_safe: true,
+                mutates_messages: None,
+            },
         );
     }
 }
@@ -175,9 +211,17 @@ mod tests {
     fn non_ui_gate_preserves_state() {
         let (t, _) = crate::git_helpers::tests::repo();
         assert!(
-            advisor_preflight(false, false, t.path(), t.path(), Some(1.0), 2.0)
-                .unwrap()
-                .is_none()
+            advisor_preflight(
+                false,
+                maho_ext_api::SessionKind::Interactive,
+                false,
+                t.path(),
+                t.path(),
+                Some(1.0),
+                2.0
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(!t.path().join("init-deep-advisor-state").exists());
     }
@@ -185,19 +229,53 @@ mod tests {
     fn disabled_gate_preserves_state() {
         let (t, _) = crate::git_helpers::tests::repo();
         assert!(
-            advisor_preflight(true, true, t.path(), t.path(), Some(1.0), 2.0)
-                .unwrap()
-                .is_none()
+            advisor_preflight(
+                true,
+                maho_ext_api::SessionKind::Interactive,
+                true,
+                t.path(),
+                t.path(),
+                Some(1.0),
+                2.0
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(!t.path().join("init-deep-advisor-state").exists());
+    }
+    #[test]
+    fn worker_session_kind_suppresses_even_with_ui() {
+        // omo 4f19d188d4: only interactive sessions may show the advisor.
+        let (t, _) = crate::git_helpers::tests::repo();
+        assert!(
+            advisor_preflight(
+                true,
+                maho_ext_api::SessionKind::Worker,
+                false,
+                t.path(),
+                t.path(),
+                Some(1.0),
+                2.0
+            )
+            .unwrap()
+            .is_none()
+        );
     }
     #[test]
     fn missing_onboarding_marker_suppresses() {
         let (t, _) = crate::git_helpers::tests::repo();
         assert!(
-            advisor_preflight(true, false, t.path(), t.path(), None, 2.0)
-                .unwrap()
-                .is_none()
+            advisor_preflight(
+                true,
+                maho_ext_api::SessionKind::Interactive,
+                false,
+                t.path(),
+                t.path(),
+                None,
+                2.0
+            )
+            .unwrap()
+            .is_none()
         );
     }
     #[test]
@@ -208,14 +286,30 @@ mod tests {
         let root = std::path::PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
         for marker in [Some(2.0), Some(3.0)] {
             assert!(
-                advisor_preflight(true, false, &root, &root, marker, 2.0)
-                    .unwrap()
-                    .is_none()
+                advisor_preflight(
+                    true,
+                    maho_ext_api::SessionKind::Interactive,
+                    false,
+                    &root,
+                    &root,
+                    marker,
+                    2.0
+                )
+                .unwrap()
+                .is_none()
             );
         }
-        let p = advisor_preflight(true, false, &root, &root, Some(1.0), 2.0)
-            .unwrap()
-            .unwrap();
+        let p = advisor_preflight(
+            true,
+            maho_ext_api::SessionKind::Interactive,
+            false,
+            &root,
+            &root,
+            Some(1.0),
+            2.0,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(p.root, root);
         assert_eq!(p.state_dir, root.join("init-deep-advisor-state"));
     }
@@ -223,9 +317,17 @@ mod tests {
     fn nonrepo_skips() {
         let t = tempfile::tempdir().unwrap();
         assert!(
-            advisor_preflight(true, false, t.path(), t.path(), Some(1.0), 2.0)
-                .unwrap()
-                .is_none()
+            advisor_preflight(
+                true,
+                maho_ext_api::SessionKind::Interactive,
+                false,
+                t.path(),
+                t.path(),
+                Some(1.0),
+                2.0
+            )
+            .unwrap()
+            .is_none()
         );
     }
 }

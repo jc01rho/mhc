@@ -20,15 +20,15 @@ impl Extension for DeferredAdvisor {
         let handlers = api
             .registered
             .handlers
-            .remove(&EventKind::SessionStart)
+            .remove(&EventKind::BeforeAgentStart)
             .expect("startup handler");
         api.registered
             .handler_options
-            .remove(&EventKind::SessionStart);
+            .remove(&EventKind::BeforeAgentStart);
         for original in handlers {
             let preflights = Arc::clone(&self.preflights);
             api.on(
-                EventKind::SessionStart,
+                EventKind::BeforeAgentStart,
                 Arc::new(move |event, ctx| {
                     let original = Arc::clone(&original);
                     let preflights = Arc::clone(&preflights);
@@ -89,7 +89,7 @@ impl<T: Extension> Extension for ObservedComponent<T> {
     fn register(&self, api: &mut ExtensionApi) {
         self.component.register(api);
         for kind in [
-            EventKind::SessionStart,
+            EventKind::BeforeAgentStart,
             EventKind::TurnEnd,
             EventKind::SessionShutdown,
         ] {
@@ -166,4 +166,194 @@ async fn faux_component_runs_real_session_startup_and_turn() {
             .next()
             .is_none()
     );
+}
+
+/// omo 4f19d188d4: advisor arms on the first real prompt only.
+#[tokio::test]
+async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_prompt() {
+    use maho_ext_api::{
+        BeforeAgentStartEvent, BuildSystemPromptOptions, CustomUiOptions, ExtensionContext,
+        ExtensionMode, ExtensionSessionProfile, ExtensionUi, ExtensionWidgetOptions, Model,
+        ModelRegistry, NotificationType, SessionEntry, SessionKind, SessionManager, Theme,
+        ToolSessionManager, UiFuture,
+    };
+    struct TestSession;
+    impl ToolSessionManager for TestSession {
+        fn session_id(&self) -> &str {
+            "session"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl SessionManager for TestSession {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+    struct TestRegistry;
+    impl ModelRegistry for TestRegistry {
+        fn get_all(&self) -> Vec<Model> {
+            Vec::new()
+        }
+        fn get_available(&self) -> Vec<Model> {
+            Vec::new()
+        }
+        fn find(&self, _: &str, _: &str) -> Option<Model> {
+            None
+        }
+        fn has_configured_auth(&self, _: &Model) -> bool {
+            false
+        }
+        fn get_api_key_for_provider<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> ExtensionFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+    }
+    struct TestUi;
+    impl ExtensionUi for TestUi {
+        fn select<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn input<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn notify(&self, _: &str, _: NotificationType) {}
+        fn set_status(&self, _: &str, _: Option<&str>) {}
+        fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+        fn set_header(&self, _: Option<ComponentFactory>) {}
+        fn set_footer(&self, _: Option<ComponentFactory>) {}
+        fn set_title(&self, _: &str) {}
+        fn paste_to_editor(&self, _: &str) {}
+        fn set_editor_text(&self, _: &str) -> String {
+            String::new()
+        }
+        fn custom(
+            &self,
+            _: ComponentFactory,
+            _: CustomUiOptions,
+        ) -> ExtensionFuture<'_, JsonValue> {
+            Box::pin(async { Err("UI not available".into()) })
+        }
+        fn theme(&self) -> Theme {
+            Theme::default()
+        }
+    }
+    use maho_ext_api::{ComponentFactory, ExtensionUiDialogOptions, WidgetContent};
+
+    let state = tempfile::tempdir().expect("state");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let counting = InitDeepAdvisorComponent {
+        state_dir: state.path().into(),
+        skills_root: state.path().join("skills"),
+        process_start: 2.0,
+        marker_mtime: Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }),
+    };
+    let mut api = ExtensionApi::new(
+        maho_ext_api::LoadedExtension::new("advisor", "/fixture".into(), SourceInfo::default()),
+        ExtensionSessionProfile {
+            session_kind: SessionKind::Interactive,
+            ..Default::default()
+        },
+        maho_ext_api::EventBus::default(),
+        maho_ext_api::ExtensionRuntime::default(),
+    );
+    counting.register(&mut api);
+    assert!(
+        !api.registered
+            .handlers
+            .contains_key(&EventKind::SessionStart),
+        "session_start must never arm the advisor"
+    );
+    let handlers = api.registered.handlers[&EventKind::BeforeAgentStart].clone();
+    assert!(
+        api.registered.handler_options[&EventKind::BeforeAgentStart][0].preview_safe,
+        "arming hook must be preview-safe"
+    );
+    let ctx = ExtensionContext {
+        ui: Arc::new(TestUi),
+        mode: ExtensionMode::Tui,
+        has_ui: false,
+        cwd: state.path().into(),
+        agent_dir: state.path().into(),
+        session_manager: Arc::new(TestSession),
+        model_registry: Arc::new(TestRegistry),
+        model: None,
+        thinking_level: None,
+        service_tier: None,
+        effective_service_tier: None,
+        scoped_models: Vec::new(),
+        goal_store_file: None,
+        loaded_extension_paths: Vec::new(),
+        signal: None,
+        steering_signal: None,
+        is_idle_fn: Arc::new(|| true),
+        wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+        is_project_trusted_fn: Arc::new(|| true),
+        is_compacting_fn: Arc::new(|| false),
+        get_system_prompt_fn: Arc::new(|| "base".into()),
+        get_system_prompt_options_fn: Arc::new(|| BuildSystemPromptOptions::default()),
+        registered_mcp_servers: Vec::new(),
+        update_tool_hook_status: None,
+        idle_coordinator: None,
+        logger: None,
+        defer_macrotask: None,
+        compaction_signal: Default::default(),
+    };
+    let mk = |trigger: &str, preview: bool| {
+        ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+            prompt: "Fix the failing test".into(),
+            trigger: trigger.into(),
+            preview,
+            images: None,
+            system_prompt: "base".into(),
+            system_prompt_options: BuildSystemPromptOptions::default(),
+        })
+    };
+    // Preview and non-prompt triggers never arm (marker untouched synchronously).
+    for (trigger, preview) in [("prompt", true), ("extension", false), ("delivery", false)] {
+        let mut event = mk(trigger, preview);
+        let result = handlers[0](&mut event, &ctx).await.expect("handler");
+        assert!(matches!(result, EventResult::None));
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // First real prompt still arms afterwards (preview consumed nothing).
+    let mut event = mk("prompt", false);
+    let _ = handlers[0](&mut event, &ctx).await.expect("handler");
+    let mut event = mk("prompt", false);
+    let result = handlers[0](&mut event, &ctx).await.expect("handler");
+    assert!(matches!(result, EventResult::None));
 }
