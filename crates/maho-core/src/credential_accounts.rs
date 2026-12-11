@@ -66,6 +66,8 @@ pub struct CredentialAccountSummary {
     /// Epoch ms when the block lifts (the re-probe time for `AuthError`); absent for `Disabled`.
     pub blocked_until: Option<u64>,
     pub pinned: bool,
+    /// Epoch ms of the account's last request the pool saw succeed; absent when none is recorded (senpi#4092).
+    pub last_success_at: Option<u64>,
     /// Usage limits binding one model (family) while the account serves the rest (senpi#2555).
     pub blocked_models: Vec<CredentialAccountBlockedModel>,
     /// A slot of the other kind than the stored credential: kept, never used, cannot be pinned (senpi#3486).
@@ -446,6 +448,7 @@ pub async fn summarize_credential_accounts(
                 blocked_reason: block.blocked_reason,
                 blocked_until: block.blocked_until,
                 pinned: pinned.as_deref() == Some(name.as_str()),
+                last_success_at: applicable.and_then(|state| state.last_success_at),
                 blocked_models: blocked_models(registration, now),
                 unused: !usable.contains(&name),
                 route,
@@ -478,6 +481,7 @@ pub async fn summarize_credential_accounts(
             blocked_reason: block.blocked_reason,
             blocked_until: block.blocked_until,
             pinned: pinned.as_deref() == Some(slot.name.as_str()),
+            last_success_at: applicable.and_then(|state| state.last_success_at),
             blocked_models: Vec::new(),
             unused: false,
             route: None,
@@ -1564,6 +1568,71 @@ mod tests {
         assert!(accounts[1].blocked);
         let stored = store.get("openai").expect("credential");
         assert!(stored["accounts"][1].get("blockedUntil").is_none());
+    }
+
+    // senpi credential-accounts.test.ts (#4092): an account reports its last success and the listing names the
+    // soonest unblock.
+    #[tokio::test]
+    async fn an_account_reports_its_last_success_and_the_listing_names_the_soonest_unblock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut store = storage(&tmp);
+        let repo = repository(&tmp);
+        seed_pool(&mut store, "openai");
+        let last_success_at = 1_700_000_000_000_u64;
+        for (name, key, block_reason, blocked_until) in [
+            (
+                "default",
+                "key-default",
+                BlockReason::AuthError,
+                NOW_FAR_FUTURE + 60_000,
+            ),
+            ("work", "key-work", BlockReason::RateLimit, NOW_FAR_FUTURE),
+        ] {
+            let revision = repo
+                .stored_credential_revision(
+                    "openai",
+                    name,
+                    &CredentialMaterial {
+                        key: Some(key.to_owned()),
+                        ..CredentialMaterial::default()
+                    },
+                )
+                .await
+                .expect("revision");
+            repo.mutate_slot_state("openai", "stored", name, |_| {
+                Some(CredentialSlotState {
+                    state_version: 0,
+                    blocked_until: Some(blocked_until),
+                    block_reason: Some(block_reason),
+                    failure_count: Some(1),
+                    last_success_at: (name == "default").then_some(last_success_at),
+                    credential_revision: Some(revision),
+                    lease: None,
+                })
+            })
+            .await
+            .expect("mutate");
+        }
+
+        let listing = crate::credential_account_order::list_credential_accounts(
+            &store,
+            "openai",
+            &env_none(),
+            &repo,
+            1_000,
+        )
+        .await
+        .expect("listing");
+
+        assert_eq!(
+            listing
+                .accounts
+                .iter()
+                .map(|account| (account.name.as_str(), account.last_success_at))
+                .collect::<Vec<_>>(),
+            [("default", Some(last_success_at)), ("work", None)]
+        );
+        assert_eq!(listing.soonest_unblock_at, Some(NOW_FAR_FUTURE));
     }
 
     #[tokio::test]

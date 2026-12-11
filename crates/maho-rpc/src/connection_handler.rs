@@ -562,6 +562,9 @@ fn credential_account_json(
     if account.unused {
         value["unused"] = true.into();
     }
+    if let Some(at) = account.last_success_at {
+        value["lastSuccessAt"] = at.into();
+    }
     value
 }
 /// The wire shape of one remembered model entry: the model plus its remembered thinking
@@ -1603,7 +1606,12 @@ async fn handle_session_command_with_sink(
             // senpi `listCredentialAccounts`: every summary field the account carries, plus whether a user order applies.
             let repository=maho_core::credential_pool::state_store::CredentialSlotRepository::new(&maho_core::credential_pool::state_store::credential_pool_state_path(&session.agent_dir()));
             let result=maho_core::credential_account_order::list_credential_accounts(&session.model_registry().auth_storage,provider,&|key|std::env::var(key).ok(),&repository,maho_ai::utils::diagnostics::now_ms().max(0) as u64).await
-                .map(|listing|Some(serde_json::json!({"accounts":listing.accounts.into_iter().map(credential_account_json).collect::<Vec<_>>(),"ordered":listing.ordered})));
+                .map(|listing|{
+                    let mut data=serde_json::json!({"accounts":listing.accounts.into_iter().map(credential_account_json).collect::<Vec<_>>(),"ordered":listing.ordered});
+                    // senpi#4092: when the pool next gets a blocked account back, absent when no listed account has one.
+                    if let Some(at)=listing.soonest_unblock_at{data["soonestUnblockAt"]=at.into();}
+                    Some(data)
+                });
             ("get_provider_accounts",result)
         },
         RpcCommandBody::AccountPin{provider,name}=>{
@@ -4686,6 +4694,7 @@ mod new_session_tests {
                 blocked_reason,
                 blocked_until,
                 pinned: false,
+                last_success_at: None,
                 blocked_models: Vec::new(),
                 unused: false,
                 route: None,
@@ -4704,6 +4713,13 @@ mod new_session_tests {
         assert_eq!(
             credential_account_json(account(None, None)),
             serde_json::json!({"name":"work","source":"login","blocked":false,"pinned":false})
+        );
+        // senpi#4092: the last success the pool saw rides the summary when one is recorded.
+        let mut served = account(None, None);
+        served.last_success_at = Some(1_700_000_000_000);
+        assert_eq!(
+            credential_account_json(served)["lastSuccessAt"],
+            serde_json::json!(1_700_000_000_000_u64)
         );
     }
     #[tokio::test]
