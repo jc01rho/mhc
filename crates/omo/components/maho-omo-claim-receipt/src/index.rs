@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use maho_omo_start_work_continuation::agent_end_eligibility::read_agent_end_outcome;
 
 use crate::r#match::ClaimVerdict;
-use crate::runtime::evaluate_answer_with;
 use crate::verdict::{
     GATE_FLAGS_TAG, NUDGE_MESSAGE_TYPE, VERDICT_ENTRY_TYPE, VerdictRecord, gate_flags_block,
     nudge_text,

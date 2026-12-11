@@ -229,9 +229,10 @@ impl FooterStatus {
     }
     fn publish(&mut self) {
         if let Some(runtime) = &self.runtime {
-            runtime
-                .ui
-                .set_status("ulw-loop", Some(footer_frame(self.now_ms)));
+            // `set_status` takes `Option<&str>` and consumes it synchronously;
+            // keep the owned frame alive in a local across the call.
+            let frame = footer_frame(self.now_ms);
+            runtime.ui.set_status("ulw-loop", Some(frame.as_str()));
             self.published = true;
         }
     }

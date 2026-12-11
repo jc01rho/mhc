@@ -203,6 +203,10 @@ impl MemoryFooterStatusLive {
     pub fn tick_session(&mut self, session: &str, ui: &mut dyn MemoryFooterUi) {
         self.live.tick_session(session, ui);
     }
+    /// Repaint at an explicit wall-clock instant (shared 90ms boundary driver).
+    pub fn tick_session_at(&mut self, session: &str, ui: &mut dyn MemoryFooterUi, now_ms: i64) {
+        self.live.tick_session_at(session, ui, now_ms);
+    }
     pub fn animating_sessions(&self) -> Vec<String> {
         self.live.animating_sessions()
     }

@@ -173,9 +173,9 @@ async fn faux_component_runs_real_session_startup_and_turn() {
 async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_prompt() {
     use maho_ext_api::{
         BeforeAgentStartEvent, BuildSystemPromptOptions, CustomUiOptions, ExtensionContext,
-        ExtensionMode, ExtensionSessionProfile, ExtensionUi, ExtensionWidgetOptions, Model,
-        ModelRegistry, NotificationType, SessionEntry, SessionKind, SessionManager, Theme,
-        ToolSessionManager, UiFuture,
+        ExtensionEvent, ExtensionFuture, ExtensionMode, ExtensionSessionProfile, ExtensionUi,
+        ExtensionWidgetOptions, JsonValue, Model, ModelRegistry, NotificationType, SessionEntry,
+        SessionKind, SessionManager, Theme, ToolSessionManager, UiFuture,
     };
     struct TestSession;
     impl ToolSessionManager for TestSession {
@@ -218,7 +218,7 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
             &'a self,
             _: &'a str,
         ) -> ExtensionFuture<'a, Option<String>> {
-            Box::pin(async { None })
+            Box::pin(async { Ok(None) })
         }
     }
     struct TestUi;
@@ -242,7 +242,7 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
         fn input<'a>(
             &'a self,
             _: &'a str,
-            _: &'a str,
+            _: Option<&'a str>,
             _: ExtensionUiDialogOptions,
         ) -> UiFuture<'a, Option<String>> {
             Box::pin(async { None })
@@ -254,7 +254,8 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
         fn set_footer(&self, _: Option<ComponentFactory>) {}
         fn set_title(&self, _: &str) {}
         fn paste_to_editor(&self, _: &str) {}
-        fn set_editor_text(&self, _: &str) -> String {
+        fn set_editor_text(&self, _: &str) {}
+        fn get_editor_text(&self) -> String {
             String::new()
         }
         fn custom(

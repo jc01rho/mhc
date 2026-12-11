@@ -8,9 +8,9 @@
 use crate::paths::{OmoConfigWatchTargetResolution, resolve_omo_config_watch_target_resolution};
 use crate::validate::{ConfigWatchValidation, OmoConfigValidator};
 use maho_ext_api::{
-    BusSubscription, ComponentLogger, ConfigWatchTargetKind, ConfigWatchTargetSpec,
-    ConfigWatchValidation as ApiConfigWatchValidation, EventBus, EventKind, EventResult, Extension,
-    ExtensionApi, JsonValue, RegisteredConfigWatch,
+    BeforeAgentStartEventResult, BusSubscription, ComponentLogger, ConfigWatchTargetKind,
+    ConfigWatchTargetSpec, ConfigWatchValidation as ApiConfigWatchValidation, EventBus, EventKind,
+    EventResult, Extension, ExtensionApi, ExtensionEvent, JsonValue, RegisteredConfigWatch,
 };
 use std::{
     path::PathBuf,
