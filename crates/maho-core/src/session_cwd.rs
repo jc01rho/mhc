@@ -725,11 +725,13 @@ mod tests {
         assert_eq!(parsed["forkedFromLeafId"], "leaf-1");
     }
 
+    #[cfg(unix)]
     struct Probes {
         ended: bool,
         boot_at_ms: u64,
     }
 
+    #[cfg(unix)]
     #[async_trait::async_trait]
     impl crate::schedule::runner_lease::ProcessProbes for Probes {
         fn own_identity(&self) -> crate::schedule::store::RunnerIdentity {
@@ -755,6 +757,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[async_trait::async_trait]
     impl crate::session_holder_records::SessionHolderProbes for Probes {
         async fn holder_ended(
@@ -765,6 +768,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn rebind_admits_when_generation_ended() {
         let dir = tempfile::tempdir().expect("tempdir");

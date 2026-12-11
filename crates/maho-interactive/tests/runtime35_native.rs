@@ -1943,6 +1943,7 @@ async fn resume_path_restores_exported_native_transcript() {
 /// and boot instant pass the same `NativeProbes`/`reclaim_lock_state` check production admission
 /// uses), read by `session_holder_pids` with no host mounted. `/resume` must refuse the switch and
 /// name the holder, never resume into the still-held transcript.
+#[cfg(unix)]
 #[tokio::test]
 async fn resume_of_a_session_held_by_a_live_process_is_cancelled_and_names_the_holder() {
     use maho_core::schedule::runner_lease::ProcessProbes;

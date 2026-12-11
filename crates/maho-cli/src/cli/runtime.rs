@@ -985,7 +985,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                     let probes =
                         maho_rpc::session_held::HostGenerationProbes::from_process_env(&native);
                     let holders = maho_core::foreign_session_holders::foreign_session_holders(
-                        Some(&session_file),
+                        Some(session_file.as_str()),
                         None,
                         &probes,
                     )
