@@ -1,4 +1,6 @@
-use super::sandbox_bwrap_probe::{SandboxUsability, probe_bwrap_usability};
+use super::sandbox_bwrap_probe::{
+    SandboxUsability, probe_bwrap_usability, probe_sandbox_exec_usability,
+};
 use super::sandbox_contracts::{SandboxError, SandboxPolicy, SandboxTransform};
 use std::{
     collections::BTreeMap,
@@ -17,15 +19,20 @@ pub struct PathSandboxInput<'a> {
     pub command: &'a str,
     pub env: &'a BTreeMap<String, String>,
     pub session_executable: Option<&'a Path>,
-    /// Verifies the resolved Linux executable can actually start a sandbox; `None` is the real
-    /// smoke probe, which only spawns when the resolved path exists on this machine.
+    /// Verifies the resolved executable (bwrap on Linux, sandbox-exec on macOS) can actually start a
+    /// sandbox; `None` is the real smoke probe, which only spawns when the resolved path exists on
+    /// this machine.
     pub probe: Option<&'a dyn Fn(&str) -> SandboxUsability>,
 }
-fn default_probe(executable: &str) -> SandboxUsability {
+fn default_probe(platform: &str, executable: &str) -> SandboxUsability {
     if !Path::new(executable).exists() {
         return SandboxUsability::Usable;
     }
-    probe_bwrap_usability(executable)
+    if platform == "darwin" {
+        probe_sandbox_exec_usability(executable)
+    } else {
+        probe_bwrap_usability(executable)
+    }
 }
 fn identity(warning: Option<String>) -> SandboxTransform {
     SandboxTransform {
@@ -92,17 +99,14 @@ pub fn build_path_sandbox_transform(
             ),
         );
     }
-    if input.platform == "linux" {
-        let usability = match input.probe {
-            Some(probe) => probe(&executable),
-            None => default_probe(&executable),
-        };
-        if let SandboxUsability::Unusable { reason } = usability {
-            let mut degraded =
-                unavailable(input, format!("bwrap cannot create a sandbox: {reason}"))?;
-            degraded.probe_degraded = true;
-            return Ok(degraded);
-        }
+    let usability = match input.probe {
+        Some(probe) => probe(&executable),
+        None => default_probe(input.platform, &executable),
+    };
+    if let SandboxUsability::Unusable { reason } = usability {
+        let mut degraded = unavailable(input, format!("{tool} cannot create a sandbox: {reason}"))?;
+        degraded.probe_degraded = true;
+        return Ok(degraded);
     }
     let writable_dirs = input
         .writable_dirs
@@ -343,6 +347,37 @@ mod tests {
             Some(SandboxError::Unavailable { ref reason, .. })
                 if reason.starts_with("bwrap cannot create a sandbox: smoke test timed out")
         ));
+    }
+    #[test]
+    fn an_unusable_sandbox_exec_degrades_auto_and_fails_required() {
+        let root = tempfile::tempdir().unwrap();
+        let env = BTreeMap::new();
+        let mut input = input(root.path(), &env);
+        input.platform = "darwin";
+        input.probe = Some(&timed_out);
+
+        let error =
+            build_path_sandbox_transform(&input, &|_| Some("/usr/bin/sandbox-exec".into())).err();
+
+        assert!(matches!(
+            error,
+            Some(SandboxError::Unavailable { ref reason, .. })
+                if reason.starts_with("sandbox-exec cannot create a sandbox: smoke test timed out")
+        ));
+
+        input.policy = SandboxPolicy::Auto;
+        let transform =
+            build_path_sandbox_transform(&input, &|_| Some("/usr/bin/sandbox-exec".into()))
+                .unwrap();
+
+        assert!(!transform.was_sandboxed);
+        assert!(transform.probe_degraded);
+        assert_eq!(
+            transform.warning.as_deref(),
+            Some(
+                "reflection sandbox unavailable on darwin: sandbox-exec cannot create a sandbox: smoke test timed out after 3000ms; running unsandboxed because policy is auto"
+            )
+        );
     }
 
     #[test]
