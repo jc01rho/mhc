@@ -88,6 +88,9 @@ pub fn parked_entry_from_profile(
             .or_else(|| profile.and_then(|profile| profile.retry_fallback.clone())),
         session_env: profile.and_then(|profile| profile.session_env.clone()),
         parked_by: None,
+        designated_answerer: profile
+            .and_then(|profile| profile.designated_answerer)
+            .filter(|designated| *designated),
     }
 }
 
@@ -144,6 +147,12 @@ pub fn parked_open_command(entry: &HandoverParkedEntry) -> Value {
     put("auto_title", entry.auto_title.map(|title| json!(title)));
     put("retryFallback", entry.retry_fallback.clone());
     put("env", entry.session_env.as_ref().map(|env| json!(env)));
+    put(
+        "designatedAnswerer",
+        entry
+            .designated_answerer
+            .map(|designated| json!(designated)),
+    );
     command.insert(
         "retain_on_disconnect".into(),
         json!(entry.retain_on_disconnect),

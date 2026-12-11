@@ -648,6 +648,9 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         env: Option<Value>,
+        /// senpi#7572: only this run's designated answerer resolves its prompts; the opener's reply carries its key.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        designated_answerer: Option<bool>,
     },
     ParkSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -791,6 +794,9 @@ pub enum RpcCommandBody {
     /// Live-only, identity-fenced attach to an open session (senpi `attach_session`); the session id travels in
     /// the routing envelope. Ids stay raw so a malformed one is refused with `session_identity_mismatch`.
     AttachSession {
+        /// The run's answer key from its `open_session` reply: the caller becomes the run's answerer (senpi#7572).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_key: Option<String>,
         #[serde(default)]
         durable_session_id: Value,
         #[serde(default, skip_serializing_if = "Value::is_null")]
