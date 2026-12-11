@@ -215,8 +215,12 @@ impl StartupLoadingIndicator {
             }
             state.paused = false;
             state.draw(true);
+            // Shared-boundary scheduling (omo f4f14bb344): after the grace
+            // window the next repaint lands on the next 90ms epoch boundary
+            // like every other spinner surface; the wait itself rides the
+            // monotonic Instant, so wall-clock steps cannot extend it.
             let delay = if state.grace_elapsed {
-                state.options.interval_ms.max(1)
+                delay_to_next_shared_frame(wall_now_ms()).max(1)
             } else {
                 state.options.grace_ms
             };
