@@ -13,6 +13,8 @@ pub struct ModelConfig {
     disabled_providers: HashSet<String>,
     error: Option<String>,
     warnings: Vec<String>,
+    /// The models.json text this config was read from; `None` when there was no file to read (senpi#7645).
+    source: Option<String>,
 }
 
 impl ModelConfig {
@@ -67,6 +69,7 @@ impl ModelConfig {
 
     fn parse_and_migrate(content: &str, path: &Path, allow_migration: bool) -> Self {
         let mut config = Self::parse(content, &path.to_string_lossy());
+        config.source = Some(content.to_owned());
         if config.error.is_some() || !allow_migration {
             return config;
         }
@@ -118,6 +121,12 @@ impl ModelConfig {
                 ..Self::default()
             },
         }
+    }
+
+    /// Whether both configs were read from the same models.json text, so reloading composes nothing new
+    /// (senpi `readsSameFileAs`, senpi#7645).
+    pub fn reads_same_file_as(&self, other: &Self) -> bool {
+        self.source == other.source
     }
 
     pub fn get_provider(&self, id: &str) -> Option<&ModelsJsonProvider> {
