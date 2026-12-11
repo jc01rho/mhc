@@ -23,11 +23,42 @@ const LOCK_RETRY_MS: u64 = 50;
 const LOCK_WAIT_TIMEOUT_MS: i64 = 15_000;
 const DEFAULT_STALE_AFTER_MS: i64 = 300_000;
 
+/// The time a lock wait is measured on and sleeps through; the real clock unless a caller injects one
+/// (account-core's custody and credential locks share this shape, omo 59a3b394a5).
+pub trait LockClock: Send + Sync {
+    fn now_ms(&self) -> i64;
+    fn sleep(&self, ms: u64);
+}
+
+struct RealLockClock;
+
+impl LockClock for RealLockClock {
+    fn now_ms(&self) -> i64 {
+        now_ms()
+    }
+
+    fn sleep(&self, ms: u64) {
+        thread::sleep(Duration::from_millis(ms));
+    }
+}
+
 /// `withLock` options.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct LockOptions {
     pub stale_after_ms: Option<i64>,
     pub owner_tag: Option<String>,
+    pub clock: Option<std::sync::Arc<dyn LockClock>>,
+}
+
+impl std::fmt::Debug for LockOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LockOptions")
+            .field("stale_after_ms", &self.stale_after_ms)
+            .field("owner_tag", &self.owner_tag)
+            .field("clock", &self.clock.is_some())
+            .finish()
+    }
 }
 
 impl LockOptions {
@@ -148,10 +179,15 @@ pub(super) fn is_pid_alive(_pid: i64) -> bool {
     true
 }
 
-fn acquire_lock(lock_path: &Path, owner_tag: &str, stale_after_ms: i64) -> Result<String> {
-    let started_at = now_ms();
+fn acquire_lock(
+    lock_path: &Path,
+    owner_tag: &str,
+    stale_after_ms: i64,
+    clock: &dyn LockClock,
+) -> Result<String> {
+    let started_at = clock.now_ms();
     loop {
-        if now_ms() - started_at > LOCK_WAIT_TIMEOUT_MS {
+        if clock.now_ms() - started_at > LOCK_WAIT_TIMEOUT_MS {
             return Err(TeamCoreError::LockTimeout(lock_path.display().to_string()));
         }
         let record = build_lock_record(owner_tag);
@@ -162,7 +198,7 @@ fn acquire_lock(lock_path: &Path, owner_tag: &str, stale_after_ms: i64) -> Resul
         {
             LockReclaimOutcome::Removed | LockReclaimOutcome::Absent => continue,
             LockReclaimOutcome::Changed | LockReclaimOutcome::Busy | LockReclaimOutcome::Stuck => {
-                thread::sleep(Duration::from_millis(LOCK_RETRY_MS))
+                clock.sleep(LOCK_RETRY_MS)
             }
         }
     }
@@ -180,7 +216,10 @@ pub fn with_lock<T>(
     let owner_tag = opts
         .and_then(|opts| opts.owner_tag.as_deref())
         .unwrap_or("owner");
-    let record = acquire_lock(lock_path, owner_tag, stale_after_ms)?;
+    let clock: std::sync::Arc<dyn LockClock> = opts
+        .and_then(|opts| opts.clock.clone())
+        .unwrap_or_else(|| std::sync::Arc::new(RealLockClock));
+    let record = acquire_lock(lock_path, owner_tag, stale_after_ms, clock.as_ref())?;
     let result = run();
     mark_lock_record_released(&record);
     remove_lock_record_if_unchanged(
@@ -396,5 +435,83 @@ mod threshold_tests {
 
         assert!(!path.exists());
         fs::remove_dir_all(directory).expect("remove temporary directory");
+    }
+}
+
+#[cfg(test)]
+mod lock_clock_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    /// A clock that advances only by the waiter's own retry sleeps (omo 59a3b394a5).
+    struct RetryClock {
+        now: AtomicI64,
+        sleeps: AtomicI64,
+    }
+
+    impl RetryClock {
+        fn new(start: i64) -> Self {
+            Self {
+                now: AtomicI64::new(start),
+                sleeps: AtomicI64::new(0),
+            }
+        }
+    }
+
+    impl LockClock for RetryClock {
+        fn now_ms(&self) -> i64 {
+            self.now.load(Ordering::SeqCst)
+        }
+
+        fn sleep(&self, ms: u64) {
+            self.sleeps.fetch_add(1, Ordering::SeqCst);
+            self.now.fetch_add(ms as i64, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn an_hour_old_torn_record_is_reclaimed_with_no_retry_sleep() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path().join("lock");
+        fs::write(&path, "").expect("torn lock");
+        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1, 0))
+            .expect("old mtime");
+        let clock = std::sync::Arc::new(RetryClock::new(now_ms()));
+        let sleeps = clock.clone();
+        with_lock(
+            &path,
+            || Ok("acquired"),
+            Some(&LockOptions {
+                stale_after_ms: Some(300_000),
+                clock: Some(clock),
+                ..LockOptions::default()
+            }),
+        )
+        .expect("reclaim torn lock");
+        assert_eq!(sleeps.sleeps.load(Ordering::SeqCst), 0);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_fresh_record_waits_out_the_whole_bound_on_the_injected_clock() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path().join("lock");
+        let holder = build_lock_record("holder");
+        fs::write(&path, &holder).expect("fresh lock");
+        let clock = std::sync::Arc::new(RetryClock::new(now_ms()));
+        let sleeps = clock.clone();
+        let result = with_lock(
+            &path,
+            || Ok("unreachable"),
+            Some(&LockOptions {
+                stale_after_ms: Some(300_000),
+                clock: Some(clock),
+                ..LockOptions::default()
+            }),
+        );
+        assert!(matches!(result, Err(TeamCoreError::LockTimeout(_))));
+        // 15_000 ms bound at 50 ms retries: the injected sleeps alone carry the wait past it.
+        assert_eq!(sleeps.sleeps.load(Ordering::SeqCst), 301);
+        assert_eq!(fs::read_to_string(&path).expect("holder survives"), holder);
     }
 }

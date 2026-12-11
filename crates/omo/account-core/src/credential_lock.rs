@@ -23,9 +23,10 @@ mod record;
 mod runtime;
 
 pub use lease::CredentialLockLease;
+pub use maho_team_core::team_state_store::locks::LockClock;
 pub use runtime::{
     credential_lock_scope, held_credential_lease, held_credential_lease_in, with_credential_lock,
-    with_credential_lock_in,
+    with_credential_lock_in, with_credential_lock_in_with_clock,
 };
 
 #[derive(Debug)]
@@ -88,6 +89,21 @@ impl<E: fmt::Display> fmt::Display for CredentialLockError<E> {
 }
 
 impl<E: std::error::Error + 'static> std::error::Error for CredentialLockError<E> {}
+
+/// The wait a credential-lock caller bounds its acquire by; the injected [`LockClock`] measures it.
+#[derive(Clone, Default)]
+pub struct CredentialLockWaitOptions {
+    /// The clock the acquire wait runs on; the real clock by default (omo 59a3b394a5).
+    pub clock: Option<std::sync::Arc<dyn LockClock>>,
+}
+
+impl std::fmt::Debug for CredentialLockWaitOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialLockWaitOptions")
+            .field("clock", &self.clock.is_some())
+            .finish()
+    }
+}
 
 /// A torn or dead-pid record older than this is stale; a live owner is never stale (#12989).
 pub const CREDENTIAL_LOCK_STALE_AFTER_MS: i64 = 60_000;

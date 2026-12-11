@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use account_core::credential_lock::{
-    CredentialLockError, LockError, credential_lock_paths_in, credential_lock_scope,
-    held_credential_lease_in, with_credential_lock_in,
+    CredentialLockError, CredentialLockWaitOptions, LockClock, LockError, credential_lock_paths_in,
+    credential_lock_scope, held_credential_lease_in, with_credential_lock_in,
+    with_credential_lock_in_with_clock,
 };
 use tokio::sync::oneshot;
 
@@ -261,6 +262,23 @@ async fn stuck_holder_times_out_without_poisoning_the_queue() {
         .unwrap();
 }
 
+/// A clock that advances only by the lock's own retry sleeps (omo 59a3b394a5).
+struct RetryClock {
+    now: Mutex<i64>,
+    sleeps: Mutex<u32>,
+}
+
+impl LockClock for RetryClock {
+    fn now_ms(&self) -> i64 {
+        *self.now.lock().unwrap()
+    }
+
+    fn sleep(&self, ms: u64) {
+        *self.sleeps.lock().unwrap() += 1;
+        *self.now.lock().unwrap() += ms as i64;
+    }
+}
+
 #[tokio::test]
 async fn old_torn_record_is_reclaimed_before_action() {
     let home = tempfile::tempdir().unwrap();
@@ -276,6 +294,43 @@ async fn old_torn_record_is_reclaimed_before_action() {
     .unwrap();
     assert_eq!(result, "entered");
     assert!(!paths.lock.exists());
+}
+
+#[tokio::test]
+async fn a_fresh_torn_record_waits_out_the_bound_on_the_injected_clock() {
+    use account_core::credential_lock::IN_PROCESS_WAIT_MS;
+
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().to_str().unwrap();
+    let paths = credential_lock_paths_in(API, home).unwrap();
+    std::fs::create_dir_all(&paths.directory).unwrap();
+    std::fs::write(&paths.lock, "").unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let clock = Arc::new(RetryClock {
+        now: Mutex::new(now_ms),
+        sleeps: Mutex::new(0),
+    });
+    let options = CredentialLockWaitOptions {
+        clock: Some(clock.clone()),
+    };
+    let result = with_credential_lock_in_with_clock(
+        API,
+        home,
+        "owner",
+        |_| async { Ok::<_, &'static str>("unreachable") },
+        &options,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(CredentialLockError::Lock(LockError::Busy(_)))
+    ));
+    // The 15 s bound is carried entirely by the lock's own 50 ms retry sleeps on this clock.
+    assert_eq!(
+        *clock.sleeps.lock().unwrap(),
+        (IN_PROCESS_WAIT_MS / 50 + 1) as u32
+    );
+    assert!(paths.lock.exists(), "the fresh record was never reclaimed");
 }
 
 #[tokio::test]
