@@ -1270,23 +1270,20 @@ async fn session_held_refusal_response(
         RpcCommandBody::SwitchSession { session_path, .. } => (Some(session_path.clone()), None),
         _ => (session.session_file(), Some(session.session_id())),
     };
-    let probes =
-        match maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
-            now_ms() as u64
-        })) {
-            Ok(probes) => probes,
-            // A host that cannot read process identity cannot write or read holder leases either, so
-            // there is no holder to protect; say so instead of skipping the guard silently.
-            Err(error) => {
-                eprintln!("session-held guard unavailable for {kind}: {error}");
-                return None;
-            }
-        };
+    let probes = match crate::session_held::native_probes() {
+        Ok(probes) => probes,
+        // A host that cannot read process identity cannot write or read holder leases either, so
+        // there is no holder to protect; say so instead of skipping the guard silently.
+        Err(error) => {
+            eprintln!("session-held guard unavailable for {kind}: {error}");
+            return None;
+        }
+    };
     let Err(holders) = crate::session_held::session_held_check(
         session_file.as_deref(),
         session_id.as_deref(),
         &probes,
-        &[],
+        crate::session_held::no_family,
     )
     .await
     else {
@@ -3234,6 +3231,11 @@ mod new_session_tests {
     use std::sync::Arc;
 
     pub(super) fn session() -> AgentSession {
+        session_with(maho_core::session_manager::SessionManager::in_memory(
+            "/tmp", None, None,
+        ))
+    }
+    fn session_with(session_manager: maho_core::session_manager::SessionManager) -> AgentSession {
         let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
             maho_core::model_runtime::CreateModelRuntimeOptions {
                 providers: Some(vec![]),
@@ -3248,9 +3250,7 @@ mod new_session_tests {
                 })),
                 ..Default::default()
             }),
-            session_manager: maho_core::session_manager::SessionManager::in_memory(
-                "/tmp", None, None,
-            ),
+            session_manager,
             settings_manager: maho_core::settings_manager::SettingsManager::from_storage(
                 Box::new(maho_core::settings_manager::InMemorySettingsStorage::default()),
                 false,
@@ -3610,52 +3610,7 @@ mod new_session_tests {
         );
     }
 
-    /// Plant a provable foreign holder: a real live process whose lease names its own pid and the
-    /// start time the production probe reads, so the holder read can verify it rather than guess.
-    #[cfg(unix)]
-    pub(crate) async fn plant_foreign_holder(
-        session_path: &str,
-        session_id: &str,
-    ) -> std::process::Child {
-        use maho_core::schedule::runner_lease::ProcessProbes;
-        let child = std::process::Command::new("sleep")
-            .arg("300")
-            .spawn()
-            .expect("holder process");
-        let pid = child.id();
-        let probes =
-            maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
-                chrono::Utc::now().timestamp_millis().max(0) as u64
-            }))
-            .expect("native probes");
-        let boot = probes.boot_at_ms();
-        let process_started_at_ms = probes
-            .process_start_ms(pid)
-            .await
-            .expect("start time")
-            .expect("a live child has a readable start time");
-        let directory = std::path::Path::new(session_path)
-            .parent()
-            .expect("parent")
-            .join("session-holders")
-            .join(maho_core::schedule::runner_lease::encode_session_id(
-                session_id,
-            ));
-        std::fs::create_dir_all(&directory).expect("holders dir");
-        std::fs::write(
-            directory.join(format!("{pid}.json")),
-            serde_json::json!({
-                "pid": pid,
-                "bootAtMs": boot,
-                "processStartedAtMs": process_started_at_ms,
-                "cwd": "/work",
-                "token": "t",
-            })
-            .to_string(),
-        )
-        .expect("lease");
-        child
-    }
+    use crate::session_held::test_support::plant_foreign_holder;
 
     #[cfg(unix)]
     pub(crate) fn held_session_file(dir: &std::path::Path) -> std::path::PathBuf {
@@ -3706,61 +3661,57 @@ mod new_session_tests {
         );
     }
 
-    /// The other half: a read is not a write to the session, so the guard must not refuse it.
+    /// T6, the other half: the guard sits on the session the command targets. With that session itself
+    /// held by a live foreign process, a read passes, while a write and a prompt are refused before
+    /// they reach the session. The routing handle differs from the durable id, as it does for every
+    /// host-routed command, so a guard keyed by the handle would find no lease and fail this test.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_read_is_not_refused_while_a_session_is_held() {
-        let session = session();
+    async fn commands_on_a_held_session_refuse_writes_and_prompts_but_not_reads() {
         let dir = tempfile::tempdir().expect("directory");
         let path = held_session_file(dir.path());
-        // Holders are resolved from the session's own file, so the session has to own that file
-        // first: a fixture that plants a holder elsewhere leaves this assertion unable to fail.
-        let switch: RpcCommand = serde_json::from_value(
-            serde_json::json!({"id":"switch","type":"switch_session","sessionPath":path.to_string_lossy()}),
-        )
-        .expect("command");
-        let switched = serde_json::to_value(
-            handle_session_command(&session, &switch)
-                .await
-                .expect("response"),
-        )
-        .expect("wire");
-        assert_eq!(
-            switched["success"],
-            serde_json::Value::Bool(true),
-            "{switched}"
+        let path = path.to_string_lossy().into_owned();
+        let session = session_with(
+            maho_core::session_manager::SessionManager::open(&path, None, Some("/tmp"), None)
+                .expect("open the held session"),
         );
-        let mut child = plant_foreign_holder(&path.to_string_lossy(), &session.session_id()).await;
-        let read: RpcCommand =
-            serde_json::from_value(serde_json::json!({"id":"snap","type":"get_snapshot"}))
-                .expect("command");
-        let read_response = serde_json::to_value(
-            handle_session_command(&session, &read)
-                .await
-                .expect("response"),
-        )
-        .expect("wire");
-        let write: RpcCommand =
-            serde_json::from_value(serde_json::json!({"id":"p","type":"prompt","message":"hi"}))
-                .expect("command");
-        let write_response = serde_json::to_value(
-            handle_session_command(&session, &write)
-                .await
-                .expect("response"),
-        )
-        .expect("wire");
+        assert_eq!(session.session_id(), "held");
+        let mut child = plant_foreign_holder(&path, "held").await;
+        let send = |body: serde_json::Value| {
+            let session = session.clone();
+            async move {
+                let command: RpcCommand = serde_json::from_value(body).expect("command");
+                serde_json::to_value(
+                    handle_session_command(&session, &command)
+                        .await
+                        .expect("response"),
+                )
+                .expect("wire")
+            }
+        };
+        let read =
+            send(serde_json::json!({"id":"snap","type":"get_snapshot","sessionId":"rpc-1"})).await;
+        assert_eq!(
+            read["success"], true,
+            "a read must pass the holder guard: {read}"
+        );
+        for body in [
+            serde_json::json!({"id":"name","type":"set_session_name","name":"n","sessionId":"rpc-1"}),
+            serde_json::json!({"id":"prompt","type":"prompt","message":"hi","sessionId":"rpc-1"}),
+        ] {
+            let response = send(body).await;
+            assert_eq!(
+                (response["success"].clone(), response["errorCode"].clone()),
+                (
+                    false.into(),
+                    crate::session_held::RPC_ERROR_SESSION_HELD.into()
+                ),
+                "{response}"
+            );
+            assert_eq!(response["errorData"]["holders"][0]["pid"], child.id());
+        }
         let _ = child.kill();
         let _ = child.wait();
-        assert_ne!(
-            read_response["errorCode"],
-            crate::session_held::RPC_ERROR_SESSION_HELD,
-            "{read_response}"
-        );
-        assert_eq!(
-            write_response["errorCode"],
-            crate::session_held::RPC_ERROR_SESSION_HELD,
-            "{write_response}"
-        );
     }
     #[tokio::test]
     async fn switch_to_a_session_whose_cwd_is_gone_carries_the_missing_cwd_error_data() {

@@ -814,6 +814,14 @@ impl HostCore {
     pub fn uses_worker_runtime(&self) -> bool {
         self.workers.is_some()
     }
+    /// Processes a held-session check counts as this host's own family (senpi `registry.holderPids`):
+    /// its session workers, or the processes registered to its daemon.
+    async fn holder_pids(&self) -> Vec<u32> {
+        match &self.workers {
+            Some(workers) => workers.holder_pids(),
+            None => self.registry.lock().await.holder_pids(),
+        }
+    }
     /// Sessions the host holds in whichever registry serves them.
     pub async fn session_count(&self) -> usize {
         match &self.workers {
@@ -3193,7 +3201,7 @@ impl HostCore {
                 session_path.as_deref(),
                 durable_session_id.as_deref(),
                 &probes,
-                &[],
+                || self.holder_pids(),
             )
             .await
         {

@@ -81,9 +81,14 @@ pub struct HostGenerationProbes<'a, P: ProcessProbes> {
 }
 impl<'a, P: ProcessProbes> HostGenerationProbes<'a, P> {
     pub fn from_process_env(inner: &'a P) -> Self {
+        // `vars()` panics on a non-UTF-8 value; such a variable cannot name a host generation anyway.
         Self {
             inner,
-            env: std::env::vars().collect(),
+            env: std::env::vars_os()
+                .filter_map(|(key, value)| {
+                    Some((key.into_string().ok()?, value.into_string().ok()?))
+                })
+                .collect(),
         }
     }
 }
@@ -119,16 +124,40 @@ impl<P: ProcessProbes> SessionHolderProbes for HostGenerationProbes<'_, P> {
 }
 /// Holders of `session_file` outside this host's own process family, or `Ok(())` when none: the foreign-holder
 /// read passes `holder_ended` so an unprovable lease whose host generation ended is reclaimed rather than reported.
-pub async fn session_held_check<P: ProcessProbes>(
+/// The process probes every held-session check reads, timed by the wall clock.
+pub fn native_probes()
+-> maho_core::schedule::Result<maho_core::schedule::native_probes::NativeProbes> {
+    maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+        chrono::Utc::now().timestamp_millis().max(0) as u64
+    }))
+}
+/// No process family beyond this one (a single-session process, or a check with no registry in reach).
+pub async fn no_family() -> Vec<u32> {
+    Vec::new()
+}
+/// Holders of `session_file` outside this host's own process family, or `Ok(())` when none: the foreign-holder
+/// read passes `holder_ended` so an unprovable lease whose host generation ended is reclaimed rather than reported.
+/// The family is resolved only once holders exist, after the lease read (senpi `resolveDaemonPids` is lazy), so a
+/// check with no lease pays nothing for it and a worker spawned before the read is counted.
+pub async fn session_held_check<P, F, Fut>(
     session_file: Option<&str>,
     session_id: Option<&str>,
     probes: &P,
-    daemon_pids: &[u32],
-) -> Result<(), Vec<SessionHolder>> {
+    daemon_pids: F,
+) -> Result<(), Vec<SessionHolder>>
+where
+    P: ProcessProbes,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Vec<u32>>,
+{
     let probes = HostGenerationProbes::from_process_env(probes);
     let holders = foreign_session_holders(session_file, session_id, &probes)
         .await
         .unwrap_or_default();
+    if holders.is_empty() {
+        return Ok(());
+    }
+    let daemon_pids = daemon_pids().await;
     let foreign: Vec<SessionHolder> = holders
         .into_iter()
         .filter(|holder| !daemon_pids.contains(&holder.pid))
@@ -158,6 +187,56 @@ pub fn holders_detail(holders: &[SessionHolder]) -> serde_json::Value {
         })
         .collect();
     serde_json::json!({"holders": holders})
+}
+/// Plants of provable session-holder leases, shared by the guard tests of every RPC boundary.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use maho_core::schedule::runner_lease::ProcessProbes;
+    /// Write a lease for live process `pid` that the production holder read can verify: it names the
+    /// boot time and process start the native probes read, so the read proves the holder, not guesses.
+    pub(crate) async fn plant_holder_lease(session_path: &str, session_id: &str, pid: u32) {
+        let probes = super::native_probes().expect("native probes");
+        let process_started_at_ms = probes
+            .process_start_ms(pid)
+            .await
+            .expect("start time")
+            .expect("a live process has a readable start time");
+        let directory = std::path::Path::new(session_path)
+            .parent()
+            .expect("parent")
+            .join("session-holders")
+            .join(maho_core::schedule::runner_lease::encode_session_id(
+                session_id,
+            ));
+        std::fs::create_dir_all(&directory).expect("holders dir");
+        std::fs::write(
+            directory.join(format!("{pid}.json")),
+            serde_json::json!({
+                "pid": pid,
+                "bootAtMs": probes.boot_at_ms(),
+                "processStartedAtMs": process_started_at_ms,
+                "cwd": "/work",
+                "token": "t",
+            })
+            .to_string(),
+        )
+        .expect("lease");
+    }
+    /// Plant a provable foreign holder: a real live process outside this one, holding the session.
+    pub(crate) async fn plant_foreign_holder(
+        session_path: &str,
+        session_id: &str,
+    ) -> std::process::Child {
+        #[cfg(unix)]
+        let child = std::process::Command::new("sleep").arg("300").spawn();
+        #[cfg(windows)]
+        let child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 300"])
+            .spawn();
+        let child = child.expect("spawn a foreign holder process");
+        plant_holder_lease(session_path, session_id, child.id()).await;
+        child
+    }
 }
 #[cfg(test)]
 mod tests {
