@@ -359,7 +359,9 @@ async fn modern_liveness_probe_asks_server_discover() {
 
 // health-busy-connection.test.ts "keeps a long call on a serial server alive when a second call arrives after the
 // ping window" (D-33): a request on the wire is the liveness evidence, so no probe is sent and nothing renews.
-#[tokio::test]
+// The clock is paused from the start: the stale window is advanced explicitly, and the long call's own 10 s budget
+// (on the same clock) cannot expire while it is gated — real time must not decide this test.
+#[tokio::test(start_paused = true)]
 async fn a_call_on_the_wire_keeps_a_busy_legacy_connection_without_a_probe() {
     let peer = Peer {
         hold_calls: true,
@@ -389,9 +391,7 @@ async fn a_call_on_the_wire_keeps_a_busy_legacy_connection_without_a_probe() {
     tokio::time::timeout(Duration::from_secs(5), call_seen)
         .await
         .expect("the long call reached the server");
-    tokio::time::pause();
     tokio::time::advance(Duration::from_millis(MCP_PING_STALE_MS + 1_000)).await;
-    tokio::time::resume();
     health.ensure_connection(&connection).await.unwrap();
     peer.gate.notify_one();
     tokio::time::timeout(Duration::from_secs(5), first)
