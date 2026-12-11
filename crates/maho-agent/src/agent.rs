@@ -1647,7 +1647,7 @@ impl Agent {
         event: AgentEvent,
         signal: AbortSignal,
     ) {
-        let run = {
+        let wait_id = {
             let active = lock(&self.inner.active_run);
             let Some(run) = active.as_ref() else {
                 return;
@@ -1655,6 +1655,15 @@ impl Agent {
             if lock(&run.retired_listeners).contains(&listener_id) {
                 return;
             }
+            let id = run.next_wait_id.fetch_add(1, Ordering::SeqCst);
+            lock(&run.listener_waits).insert(id);
+            id
+        };
+        let (waits, retired, failure_slot, controller) = {
+            let active = lock(&self.inner.active_run);
+            let Some(run) = active.as_ref() else {
+                return;
+            };
             (
                 run.listener_waits.clone(),
                 run.retired_listeners.clone(),
@@ -1662,15 +1671,6 @@ impl Agent {
                 run.abort_controller.clone(),
             )
         };
-        let (waits, retired, failure_slot, controller) = run;
-        let wait_id = {
-            let active = lock(&self.inner.active_run);
-            active
-                .as_ref()
-                .map(|run| run.next_wait_id.fetch_add(1, Ordering::SeqCst))
-                .unwrap_or(listener_id)
-        };
-        lock(&waits).insert(wait_id);
         let listener_fut = listener(event.clone(), signal.clone());
         let timeout_ms = self.listener_timeout_ms();
         let outcome = tokio::select! {
