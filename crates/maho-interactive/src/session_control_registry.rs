@@ -242,18 +242,6 @@ mod tests {
         root.join(format!("senpi-rpc-{}", digest.get(..8).unwrap_or(&digest)))
     }
 
-    /// Test-only TMPDIR override via the test-support lock. `std::env::set_var` is `unsafe` in edition
-    /// 2024 and this crate forbids unsafe code, so the write rides the support crate's single allow.
-    #[cfg(unix)]
-    fn set_tmpdir(
-        root: &Path,
-    ) -> (
-        test_support::TmpdirGuard,
-        std::sync::MutexGuard<'static, ()>,
-    ) {
-        test_support::set_tmpdir(root)
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_symlinked_fallback_root_is_refused_and_its_target_mode_is_kept() {
@@ -265,12 +253,9 @@ mod tests {
         let target = base.path().join("target");
         std::fs::create_dir(&target).expect("target");
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        std::os::unix::fs::symlink(&target, fallback_root_for(&root, &agent_dir)).expect("symlink");
-        // Test-only TMPDIR override, restored immediately below.
-        let (_guard, _env_lock) = set_tmpdir(&root);
-        let error =
-            resolve_tui_socket(&agent_dir, "instance").expect_err("planted symlink must refuse");
-        drop(_guard);
+        let fallback = fallback_root_for(&root, &agent_dir);
+        std::os::unix::fs::symlink(&target, &fallback).expect("symlink");
+        let error = ensure_owned_fallback_root(&fallback).expect_err("planted symlink must refuse");
         assert!(error.contains("alt_root_unsafe"), "{error}");
         let mode = std::fs::metadata(&target)
             .expect("stat")
@@ -290,11 +275,7 @@ mod tests {
         let shared = fallback_root_for(&root, &agent_dir);
         std::fs::create_dir(&shared).expect("shared");
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-        // Test-only TMPDIR override, restored immediately below.
-        let (_guard, _env_lock) = set_tmpdir(&root);
-        let error =
-            resolve_tui_socket(&agent_dir, "instance").expect_err("shared root must refuse");
-        drop(_guard);
+        let error = ensure_owned_fallback_root(&shared).expect_err("shared root must refuse");
         assert!(error.contains("alt_root_unsafe"), "{error}");
         let mode = std::fs::metadata(&shared)
             .expect("stat")
