@@ -1440,14 +1440,16 @@ impl HostCore {
     /// every attachment is drained because the shared session ends. Only a handoff park writes the
     /// park record the next generation reopens from.
     async fn end_session(&self, session_id: &str, reason: &str) {
-        let parking = reason == HANDOFF_PARKED_REASON;
-        // senpi#7580: a memory-only session a handoff ends has nothing a successor could reopen; the controller opens
-        // a new one.
-        let reason = if parking && self.session_memory_only(session_id).await {
+        // senpi#7580: a memory-only session a handoff ends has nothing a successor could reopen and no park record;
+        // the controller opens a new one.
+        let memory_only =
+            reason == HANDOFF_PARKED_REASON && self.session_memory_only(session_id).await;
+        let reason = if memory_only {
             crate::session_persistence::NOT_PERSISTED_REASON
         } else {
             reason
         };
+        let parking = reason == HANDOFF_PARKED_REASON;
         if let Some(workers) = &self.workers {
             let record = workers
                 .with_entry(session_id, |entry| {
@@ -3613,8 +3615,9 @@ impl HostCore {
             || retry_fallback.is_some()
             // A parked session was built without the caller's persona; it is never handed out as one (senpi#7570).
             || persona.is_some()
-            // Claiming a park persists it; a memory-only session is always built fresh (senpi#7580).
-            || persistence.is_some()
+            // Claiming a park persists it; a memory-only session is always built fresh (senpi#7580). An explicit
+            // `"file"` claims as before; any other value is refused by the ephemeral validation below.
+            || crate::session_persistence::is_memory_only(persistence.as_ref())
         {
             return miss();
         }
@@ -8723,6 +8726,111 @@ mod tests {
             serde_json::json!(crate::session_persona::RPC_ERROR_TOOLS_DISABLED)
         );
     }
+    // Review MEDIUM 1/2/4/5: a memory-only session opens end to end (in-memory manager, no file, `persistence`
+    // row), a handoff ends it with no park record, and its switch and import are refused `session_not_persisted`.
+    #[tokio::test]
+    async fn a_memory_only_open_session_never_persists_and_leaves_no_park() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let daemon_dir = temp.path().join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        core.set_handover_parked_dir(daemon_dir.clone());
+        let mut client = peer(&core, "c");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":cwd,"persistence":"none"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        assert_eq!(opened["success"], true);
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        assert!(
+            core.session_memory_only(&handle).await,
+            "the open built a memory-only profile"
+        );
+        assert!(
+            core.registry
+                .lock()
+                .await
+                .get(&handle)
+                .and_then(|entry| entry
+                    .runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.session().session_file()))
+                .is_none(),
+            "no file exists for it"
+        );
+        let rows = core.list_rows(true).await;
+        assert_eq!(
+            rows.iter()
+                .find(|row| row["sessionId"] == handle)
+                .and_then(|row| row.get("persistence")),
+            Some(&serde_json::json!("none"))
+        );
+        for (id, command) in [
+            (
+                "sw",
+                serde_json::json!({"id":"sw","type":"switch_session","sessionId":handle,"sessionPath":temp.path().join("other.jsonl")}),
+            ),
+            (
+                "im",
+                serde_json::json!({"id":"im","type":"import_jsonl","sessionId":handle,"inputPath":temp.path().join("other.jsonl")}),
+            ),
+        ] {
+            core.handle(Some("c"), &command.to_string()).await.unwrap();
+            let refused = reply_to(&mut client, id).await;
+            assert_eq!(
+                refused["errorCode"],
+                crate::session_persistence::RPC_ERROR_SESSION_NOT_PERSISTED,
+                "{command}"
+            );
+        }
+        core.park_session(&handle).await;
+        assert!(
+            crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir)
+                .await
+                .is_empty(),
+            "a memory-only session leaves no park record"
+        );
+        assert!(!core.has_session(&handle).await);
+    }
+
+    // Review MEDIUM 2: an explicit `"file"` claim takes the parked session; a bogus persistence is refused.
+    #[tokio::test]
+    async fn a_file_persistence_claim_takes_the_park_and_a_bogus_one_is_refused() {
+        let (core, _client, directory) = test_core();
+        let cwd = directory.path().to_string_lossy().into_owned();
+        core.park_speculative_session(Some(&cwd), None, None)
+            .await
+            .expect("a parked session");
+        let bogus: crate::rpc_types::RpcCommand = serde_json::from_value(
+            serde_json::json!({"id":"c","type":"claim_session","cwd":cwd,"persistence":"bogus"}),
+        )
+        .unwrap();
+        let refused = core
+            .claim_speculative_session(None, &bogus, &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .message
+                .starts_with(crate::rpc_types::RPC_ERROR_INVALID_LAUNCH_PROFILE)
+                && refused.message.contains("persistence")
+        );
+        let explicit: crate::rpc_types::RpcCommand = serde_json::from_value(
+            serde_json::json!({"id":"c","type":"claim_session","cwd":cwd,"persistence":"file"}),
+        )
+        .unwrap();
+        let claimed = core
+            .claim_speculative_session(None, &explicit, &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(claimed["sessionId"].is_string(), "{claimed}");
+    }
+
     // senpi#7580: an unknown persistence, or none with a sessionPath or retain_on_disconnect, is an invalid launch
     // profile; the host advertises session_persistence_none and session_tools_none_enforced.
     #[tokio::test]

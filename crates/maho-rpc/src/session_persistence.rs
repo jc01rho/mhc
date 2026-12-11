@@ -77,6 +77,8 @@ mod tests {
         assert!(!is_memory_only(Some(&json!("file"))));
         assert!(!is_memory_only(None));
         assert!(persists_session("switch_session"));
+        assert!(persists_session("import_jsonl"));
+        assert!(persists_session("import_session"));
         assert!(!persists_session("new_session"));
     }
 }

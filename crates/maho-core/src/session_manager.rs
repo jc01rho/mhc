@@ -3066,6 +3066,17 @@ impl SessionManager {
                 }
                 ControlFlow::Continue(())
             });
+            // The resident entries appended after the trim are `entries()`'s own tail: `file_entries` holds
+            // value-equal copies of the persisted prefix, then that tail.
+            if !found
+                && let Some(tail) = self
+                    .file_entries
+                    .get(self.trimmed_entry_count.saturating_sub(1) + 1..)
+            {
+                found = tail
+                    .iter()
+                    .any(|entry| entry_type(entry) != "session" && matches(entry));
+            }
             return found;
         }
         self.file_entries
@@ -5804,6 +5815,26 @@ mod tests {
             serde_json::to_string(&value).expect("json"),
             serde_json::to_string(&original).expect("json")
         );
+    }
+
+    // Review MEDIUM 3: on a trimmed mirror the flushed scan reads the persisted file AND the resident tail
+    // appended after the trim, which the file does not hold yet.
+    #[test]
+    fn any_entry_finds_an_assistant_message_in_the_resident_tail_of_a_trimmed_mirror() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(manager.mirror_trimmed);
+        assert!(!crate::session_holders::was_flushed(&manager));
+        manager.append_message(
+            json!({ "role": "assistant", "content": "tail", "provider": "p", "model": "m" }),
+        );
+        assert!(crate::session_holders::was_flushed(&manager));
     }
 
     #[test]
