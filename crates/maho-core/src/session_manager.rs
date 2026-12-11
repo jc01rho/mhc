@@ -3052,6 +3052,27 @@ impl SessionManager {
         }
     }
 
+    /// Whether any entry of `entries()` matches, read in order and stopped at the first match, never materializing
+    /// the history (senpi#7967): `matches` sees the resident form and must read only short identifying fields.
+    pub fn any_entry(&self, matches: &dyn Fn(&Value) -> bool) -> bool {
+        if self.mirror_trimmed
+            && let Some(session_file) = &self.session_file
+        {
+            let mut found = false;
+            visit_persisted_entries(session_file, &mut |entry| {
+                if entry_type(&entry) != "session" && matches(&entry) {
+                    found = true;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+            return found;
+        }
+        self.file_entries
+            .iter()
+            .any(|entry| entry_type(entry) != "session" && matches(entry))
+    }
+
     /// The entries of `entries()` whose `type` is one of `kinds`, in order. Bookkeeping readers
     /// (custom records, delivered notices) get them without materializing the rest of the history.
     pub fn entries_of_types(&self, kinds: &[&str]) -> Vec<Value> {
