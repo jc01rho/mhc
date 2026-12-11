@@ -1111,9 +1111,7 @@ async fn shell_tool_result_activates_the_footer_immediately()
     let statuses = ui.0.lock().expect("status");
     assert_eq!(
         statuses.first(),
-        Some(&Some(
-            maho_omo_ulw_loop::footer_status::ULW_LOOP_FOOTER_FRAMES[0].to_string()
-        ))
+        Some(&Some(maho_omo_ulw_loop::footer_status::footer_frame(0)))
     );
     Ok(())
 }

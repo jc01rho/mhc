@@ -34,7 +34,7 @@ async fn grace_then_interval_advances_frames() {
     let (mut indicator, writes) = fixture(true);
     let now = tokio::time::Instant::now();
     indicator.start();
-    indicator.advance(now + Duration::from_millis(280));
+    indicator.advance(now + Duration::from_millis(300));
     assert_eq!(writes.lock().unwrap().len(), 3);
     assert!(writes.lock().unwrap()[1].contains('B'));
     assert!(writes.lock().unwrap()[2].contains('C'));
@@ -156,4 +156,14 @@ async fn surface_writes_run_when_the_indicator_is_inert() {
     let (mut indicator, writes) = fixture(false);
     assert_eq!(indicator.during_surface_write(|| 7), 7);
     assert!(writes.lock().expect("writes").is_empty());
+}
+
+#[test]
+fn shared_profile_is_90ms_epoch_aligned() {
+    // omo abb79507f4/f4f14bb344: one 90ms profile; boundary waits a full frame.
+    assert_eq!(SHARED_SPINNER_FRAME_MS, 90);
+    assert_eq!(shared_spinner_frame(0), "⠋");
+    assert_eq!(shared_spinner_frame(100), "⠙");
+    assert_eq!(delay_to_next_shared_frame(0), 90);
+    assert_eq!(delay_to_next_shared_frame(100), 80);
 }

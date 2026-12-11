@@ -4,6 +4,34 @@ use std::{
     time::Duration,
 };
 use tokio::{task::JoinHandle, time::Instant};
+/// Shared braille profile (omo abb79507f4/#12901): 90ms frames from the
+/// Unix-epoch origin. Duplicated locally because this file also builds in
+/// the MIT profile without `maho-utils`; values must match
+/// `utils::loading_spinner_frame` / `delay_to_next_loading_spinner_frame`.
+pub const SHARED_SPINNER_FRAME_MS: u64 = 90;
+const SHARED_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub fn shared_spinner_frame(now_ms: i64) -> &'static str {
+    let frame = i64::try_from(SHARED_SPINNER_FRAME_MS).unwrap_or(90);
+    SHARED_FRAMES[(now_ms.div_euclid(frame) % 10) as usize]
+}
+
+pub fn delay_to_next_shared_frame(now_ms: i64) -> u64 {
+    let frame = i64::try_from(SHARED_SPINNER_FRAME_MS).unwrap_or(90);
+    let next = (now_ms.div_euclid(frame) + 1) * frame;
+    u64::try_from(next - now_ms).unwrap_or(0)
+}
+
+fn wall_now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(0)
+}
+
 pub struct StartupLoadingIndicatorOptions {
     pub writer: Arc<dyn Fn(&str) + Send + Sync>,
     pub is_tty: bool,
@@ -19,7 +47,7 @@ impl StartupLoadingIndicatorOptions {
             is_tty,
             label: "Loading".to_owned(),
             grace_ms: 120,
-            interval_ms: 80,
+            interval_ms: 90,
             frames: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
                 .chars()
                 .map(|frame| frame.to_string())
@@ -40,11 +68,28 @@ struct State {
 }
 impl State {
     fn draw(&mut self, hide_cursor: bool) {
-        let frame = self
-            .options
-            .frames
-            .get(self.frame)
-            .map_or("", String::as_str);
+        // Epoch-anchored phase (omo f4f14bb344): every surface repaints on the
+        // same 90ms boundaries, so the glyph is a function of wall time, not
+        // of how many ticks this indicator has seen. The monotonic `Instant`
+        // schedule still governs when frames fire, so a wall-clock step
+        // cannot shorten or extend the window (omo f892a2ae05).
+        // Custom frame sets keep their counter sequence; the shared braille
+        // set (10 frames) takes the epoch phase so surfaces align.
+        let frame = if self.options.frames.len() == SHARED_FRAMES.len() {
+            let phase = (wall_now_ms()
+                .div_euclid(i64::try_from(SHARED_SPINNER_FRAME_MS).unwrap_or(90))
+                % 10) as usize;
+            self.options
+                .frames
+                .get(phase)
+                .or_else(|| self.options.frames.get(self.frame))
+                .map_or("", String::as_str)
+        } else {
+            self.options
+                .frames
+                .get(self.frame)
+                .map_or("", String::as_str)
+        };
         let phase = self
             .phase
             .as_deref()

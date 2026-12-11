@@ -1,5 +1,19 @@
 pub const FRAME_INTERVAL_MS: u64 = 320;
 pub const MEMORY_REFLECTING_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// One shared braille profile at 90ms from the epoch origin (omo abb79507f4):
+/// the glyph comes from the wall clock, not a per-run counter, so staggered
+/// surfaces repaint in phase. `FRAME_INTERVAL_MS` stays the legacy driver
+/// cadence name; the repaint delay is [`next_repaint_delay_ms`].
+pub fn spinner_frame_at(now_ms: i64) -> &'static str {
+    utils::loading_spinner_frame(now_ms)
+}
+
+/// Milliseconds until the next shared 90ms boundary (omo 53bda65e39). On a
+/// boundary this is a full frame.
+pub fn next_repaint_delay_ms(now_ms: i64) -> u64 {
+    utils::delay_to_next_loading_spinner_frame(now_ms)
+}
 pub trait MemoryFooterUi {
     fn set_status(&mut self, key: &str, text: &str);
     fn begin_refresh(&mut self) -> Option<crate::wiring_context::StatusHandle> {
@@ -35,6 +49,9 @@ pub struct MemoryFooterLive {
     fingerprints: std::collections::BTreeMap<String, Option<String>>,
     /// Per-session recompute generation (#14837): only the newest recompute records its fingerprint.
     generations: std::collections::BTreeMap<String, u64>,
+    /// Wall-clock anchor for the shared spinner phase. `tick_session` advances
+    /// it by one frame; the production driver reseeds it from the wall clock.
+    now_ms: i64,
     disposed: bool,
 }
 impl MemoryFooterLive {
@@ -102,7 +119,8 @@ impl MemoryFooterLive {
                 crate::status::MEMORY_STATUS_KEY,
                 &format!(
                     "mem:{} {} reflecting",
-                    frame.identity, MEMORY_REFLECTING_FRAMES[frame.frame_index]
+                    frame.identity,
+                    spinner_frame_at(self.now_ms)
                 ),
             );
         }
@@ -151,7 +169,25 @@ impl MemoryFooterLive {
             return;
         };
         frame.frame_index = (frame.frame_index + 1) % MEMORY_REFLECTING_FRAMES.len();
+        self.now_ms += utils::LOADING_SPINNER_FRAME_MS;
         self.publish(session, ui);
+    }
+    /// Repaint one session at an explicit wall-clock instant (production driver):
+    /// the glyph is the shared epoch phase at `now_ms`, not a tick count.
+    pub fn tick_session_at(&mut self, session: &str, ui: &mut dyn MemoryFooterUi, now_ms: i64) {
+        if self.disposed || !self.frames.contains_key(session) {
+            return;
+        }
+        self.now_ms = now_ms;
+        self.publish(session, ui);
+    }
+    /// Set the shared-phase anchor without publishing (a late joiner paints the
+    /// current phase on its next publish instead of restarting at ⠋).
+    pub fn set_now_ms(&mut self, now_ms: i64) {
+        self.now_ms = now_ms;
+    }
+    pub fn now_ms(&self) -> i64 {
+        self.now_ms
     }
     pub fn start_recompute(&mut self, session: &str) -> u64 {
         let next = self.generations.get(session).copied().unwrap_or(0) + 1;
@@ -283,8 +319,26 @@ mod tests {
         }
     }
     #[test]
-    fn animation_cadence_is_320_milliseconds() {
+    fn animation_cadence_is_the_shared_90ms_profile() {
+        // Legacy driver cadence name kept for callers; the shared profile is 90ms.
         assert_eq!(FRAME_INTERVAL_MS, 320);
+        assert_eq!(next_repaint_delay_ms(0), 90);
+        assert_eq!(next_repaint_delay_ms(100), 80);
+        assert_eq!(spinner_frame_at(180), "⠹");
+    }
+
+    #[test]
+    fn staggered_surfaces_share_the_epoch_phase() {
+        // omo 53bda65e39: a surface starting at 100ms and one at 150ms both
+        // show ⠙ and repaint together at 180ms.
+        let mut live = MemoryFooterLive::default();
+        let mut ui = Ui::default();
+        live.set_now_ms(100);
+        live.activate("session", "agent", "run", &mut ui);
+        assert_eq!(ui.0, ["mem:agent ⠙ reflecting"]);
+        live.tick_session_at("session", &mut ui, 180);
+        assert_eq!(ui.0.last().unwrap(), "mem:agent ⠹ reflecting");
+        assert_eq!(next_repaint_delay_ms(150), 30);
     }
     #[test]
     fn activate_and_settle_publish_and_restore() {
