@@ -82,6 +82,8 @@ pub const RPC_ERROR_RELEASE_UNSUPPORTED: &str = "release_unsupported";
 pub const RPC_ERROR_RELEASE_FAILED: &str = "release_failed";
 /// A draining host parks every session itself; `release_session` and `open_session` are refused meanwhile.
 pub const RPC_ERROR_HOST_DRAINING: &str = "host_draining";
+/// A host-level command's handler failed unexpectedly; `errorData.detail` carries the cause (senpi#6545).
+pub const RPC_ERROR_INTERNAL: &str = "internal_error";
 /// Wire contract v1.1 identity-fenced attachment refusals (senpi `rpc-error-types.ts`).
 pub const RPC_ERROR_SESSION_IDENTITY_MISMATCH: &str = "session_identity_mismatch";
 pub const RPC_ERROR_SESSION_BUSY_LIFECYCLE: &str = "session_busy_lifecycle";
