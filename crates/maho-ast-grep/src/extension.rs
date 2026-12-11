@@ -1,16 +1,13 @@
 //! Declares the `ast_grep` stdio MCP server on the MCP client (`maho-ext-mcp`) when the
 //! `mhc-ast-grep` sibling sits beside the executable. A user or project `mcp.json` entry with the
-//! same name replaces it. On session start it also installs a pinned ast-grep in the background
-//! when none resolves ([`crate::provision`]).
+//! same name replaces it.
 
 use crate::server::PROJECT_CWD_ENV;
 use maho_ext_api::{
-    EventKind, EventResult, Extension, ExtensionApi, McpExposure, McpLifecycle,
-    McpServerDeclaration, McpTransport,
+    Extension, ExtensionApi, McpExposure, McpLifecycle, McpServerDeclaration, McpTransport,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// MCP server name the tools are exposed under (`mcp_ast_grep_<tool>`).
 pub const SERVER_NAME: &str = "ast_grep";
@@ -72,18 +69,6 @@ pub struct AstGrepExtension;
 
 impl Extension for AstGrepExtension {
     fn register(&self, api: &mut ExtensionApi) {
-        // Probing and any download run in the background so session start never waits on them.
-        api.on(
-            EventKind::SessionStart,
-            Arc::new(|_event, _ctx| {
-                Box::pin(async move {
-                    drop(crate::provision::spawn_once(
-                        crate::provision::Provisioner::from_env(),
-                    ));
-                    Ok(EventResult::None)
-                })
-            }),
-        );
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
