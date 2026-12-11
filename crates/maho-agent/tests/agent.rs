@@ -613,3 +613,91 @@ async fn subscription_order_is_preserved_for_a_slow_subscriber_inside_its_budget
         .expect("prompt task");
     assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn emitted_events_carry_the_usage_as_of_their_own_push() {
+    use maho_ai::types::{AssistantMessageEvent, Usage};
+    use maho_ai::utils::event_stream::AssistantMessageEventStream;
+
+    fn usage(input: u64, output: u64) -> Usage {
+        let mut value = Usage::default();
+        value.input = input;
+        value.output = output;
+        value.total_tokens = input + output;
+        value
+    }
+    for mode in ["replaced", "mutated"] {
+        let stream_fn: StreamFn = Arc::new(move |_model, _context, _options| {
+            let stream = AssistantMessageEventStream::assistant();
+            let mut output = assistant(vec![], StopReason::Stop);
+            output.usage = usage(0, 0);
+            stream.push(AssistantMessageEvent::Start {
+                partial: output.clone(),
+            });
+            output.content.push(text_block(""));
+            stream.push(AssistantMessageEvent::TextStart {
+                content_index: 0,
+                partial: output.clone(),
+            });
+            if let maho_ai::types::ContentBlock::Text(text) = &mut output.content[0] {
+                text.text = "hi".to_owned();
+            }
+            stream.push(AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "hi".to_owned(),
+                partial: output.clone(),
+            });
+            if mode == "replaced" {
+                output.usage = usage(1, 1);
+            } else {
+                let next = usage(1, 1);
+                output.usage.input = next.input;
+                output.usage.output = next.output;
+                output.usage.total_tokens = next.total_tokens;
+            }
+            stream.push(AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message: output,
+            });
+            stream
+        });
+        let agent = agent_with(stream_fn);
+        let seen: Arc<std::sync::Mutex<Vec<(String, u64)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_sink = Arc::clone(&seen);
+        agent.subscribe(Arc::new(move |event, _signal| {
+            let seen_sink = Arc::clone(&seen_sink);
+            Box::pin(async move {
+                let (kind, message) = match &event {
+                    maho_agent::types::AgentEvent::MessageStart { message, .. } => {
+                        ("message_start", message)
+                    }
+                    maho_agent::types::AgentEvent::MessageUpdate { message, .. } => {
+                        ("message_update", message)
+                    }
+                    maho_agent::types::AgentEvent::MessageEnd { message } => {
+                        ("message_end", message)
+                    }
+                    _ => return,
+                };
+                if let Some(assistant) = message.as_assistant() {
+                    seen_sink
+                        .lock()
+                        .unwrap()
+                        .push((kind.to_owned(), assistant.usage.total_tokens));
+                }
+            })
+        }));
+        agent.prompt(AgentPromptInput::text("go")).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("message_start".to_owned(), 0),
+                ("message_update".to_owned(), 0),
+                ("message_update".to_owned(), 0),
+                ("message_end".to_owned(), 2),
+            ],
+            "mode {mode}"
+        );
+    }
+}

@@ -18,6 +18,24 @@ pub fn freeze_capture<T: Clone>(value: &T) -> Arc<T> {
     Arc::new(value.clone())
 }
 
+/// The usage as it stood when its event was pushed (senpi#8230). `Usage` is `Copy`, so the frozen
+/// copy is the value itself; sharing it across pushes until it changes is the caller's job.
+pub fn frozen_usage(usage: &Usage) -> Usage {
+    *usage
+}
+
+/// The partial message's usage for an event, when the event carries one.
+pub fn event_partial_usage(event: &AssistantMessageEvent) -> Option<Usage> {
+    Some(event_message(event).usage)
+}
+
+/// The pushed event's partial usage when `T` is an assistant event (senpi#8230); `None` otherwise.
+pub fn event_partial_usage_for_push<T>(event: &T) -> Option<Usage> {
+    (event as &dyn std::any::Any)
+        .downcast_ref::<AssistantMessageEvent>()
+        .map(|event| event_message(event).usage)
+}
+
 /// Only declared public fields survive; provider scratch never enters a seed. The Rust content
 /// block types already hold only their declared public fields, so this is a copy.
 pub fn public_block(block: &ContentBlock) -> ContentBlock {

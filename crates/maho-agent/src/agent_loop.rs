@@ -69,6 +69,22 @@ fn assistant_event(message: &AssistantMessage) -> AgentMessage {
     AgentMessage::Llm(Message::Assistant(std::sync::Arc::new(message.clone())))
 }
 
+/// The partial as its event saw it: the provider keeps writing usage while subscribers run (senpi#8230).
+fn snapshot_at_push(event: &CapturedEvent, partial: &AssistantMessage) -> AssistantMessage {
+    match event.usage_at_push {
+        Some(usage) => AssistantMessage {
+            usage,
+            ..partial.clone()
+        },
+        None => partial.clone(),
+    }
+}
+
+/// `usageAtPush` for a captured carrier (senpi#8230).
+pub fn usage_at_push(event: &CapturedEvent) -> Option<Usage> {
+    event.usage_at_push
+}
+
 /// Start an agent loop with a new prompt message.
 /// The prompt is added to the context and events are emitted for it.
 pub fn agent_loop(
@@ -1188,7 +1204,7 @@ async fn stream_assistant_response(
                             carry_assistant_capture(
                                 &captured,
                                 AgentEvent::MessageStart {
-                                    message: assistant_event(partial),
+                                    message: assistant_event(&snapshot_at_push(&captured, partial)),
                                     streaming: Some(true),
                                 },
                                 None,
@@ -1552,6 +1568,7 @@ async fn emit_message_update(
     updated: AssistantMessage,
     event: &CapturedEvent,
 ) {
+    let updated = snapshot_at_push(event, &updated);
     let message = AgentMessage::Llm(Message::Assistant(std::sync::Arc::new(updated)));
     if let Some(last) = context.messages.last_mut() {
         *last = message.clone();
