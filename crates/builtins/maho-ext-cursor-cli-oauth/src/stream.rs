@@ -41,6 +41,28 @@ pub fn cursor_cli_diagnostic(
         ProviderDiagnostic, ProviderDiagnosticCategory, ProviderDiagnosticEvidence,
         sanitize_provider_diagnostic,
     };
+    // senpi#8286: name every account and the typed next step beside the pool code.
+    let listed: Vec<maho_ai::provider_diagnostic_account_pool::AccountPoolBlockedAccount> = blocked
+        .accounts
+        .iter()
+        .map(
+            |account| maho_ai::provider_diagnostic_account_pool::AccountPoolBlockedAccount {
+                name: account.name.clone(),
+                reason: account.reason.clone(),
+                blocked_until: account.until.map(|until| until as i64),
+            },
+        )
+        .collect();
+    let account_pool = maho_ai::provider_diagnostic_account_pool::account_pool_next_step(
+        &listed,
+        blocked.soonest_unblock_at.map(|until| until as i64),
+    )
+    .map(
+        |next_step| maho_ai::provider_diagnostic_account_pool::AccountPoolDiagnostic {
+            accounts: listed,
+            next_step,
+        },
+    );
     match blocked.soonest_unblock_at {
         None => sanitize_provider_diagnostic(&ProviderDiagnostic {
             category: ProviderDiagnosticCategory::Auth,
@@ -48,6 +70,7 @@ pub fn cursor_cli_diagnostic(
             code: Some("account_pool_auth_blocked".into()),
             evidence: ProviderDiagnosticEvidence::StructuredCode,
             resets_at: None,
+            account_pool,
         }),
         Some(until) => sanitize_provider_diagnostic(&ProviderDiagnostic {
             category: ProviderDiagnosticCategory::RateLimit,
@@ -55,6 +78,7 @@ pub fn cursor_cli_diagnostic(
             code: Some("account_pool_blocked".into()),
             evidence: ProviderDiagnosticEvidence::StructuredCode,
             resets_at: Some(until as i64),
+            account_pool,
         }),
     }
 }
@@ -639,6 +663,7 @@ mod tests {
     fn cursor_cli_diagnostic_classifies_auth_and_rate_limit_pool_refusals() {
         let auth = cursor_cli_diagnostic(&crate::affinity::AllCursorAccountsBlockedError {
             soonest_unblock_at: None,
+            accounts: Vec::new(),
         })
         .expect("auth diagnostic");
         assert_eq!(auth.code.as_deref(), Some("account_pool_auth_blocked"));

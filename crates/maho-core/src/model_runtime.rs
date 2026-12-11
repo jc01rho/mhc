@@ -2353,6 +2353,7 @@ impl ModelRuntime {
             code: Some(crate::provider_consent::CONSENT_REQUIRED_CODE.to_owned()),
             evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredCode,
             resets_at: None,
+            account_pool: None,
         });
         let stream = AssistantMessageEventStream::assistant();
         stream.push(maho_ai::types::AssistantMessageEvent::Error {

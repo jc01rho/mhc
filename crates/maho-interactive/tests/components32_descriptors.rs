@@ -39,6 +39,7 @@ fn kind_name(kind: DescriptorKind) -> &'static str {
         DescriptorKind::ProviderNativeSummary => "provider-native-summary",
         DescriptorKind::ProviderNativeBody => "provider-native-body",
         DescriptorKind::ErrorText => "error-text",
+        DescriptorKind::NoticeText => "notice-text",
         DescriptorKind::HandoffLine => "handoff-line",
         DescriptorKind::HandoffBody => "handoff-body",
     }

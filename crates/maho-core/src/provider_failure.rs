@@ -179,6 +179,7 @@ pub fn describe_provider_failure(
         http_status: diagnostic.and_then(|diagnostic| diagnostic.http_status),
         code: diagnostic.and_then(|diagnostic| diagnostic.code.clone()),
         resets_at,
+        account_pool: None,
         reason,
         action,
     }
@@ -245,6 +246,7 @@ mod tests {
             code: None,
             evidence: ProviderDiagnosticEvidence::StructuredStatus,
             resets_at,
+            account_pool: None,
         }
     }
 

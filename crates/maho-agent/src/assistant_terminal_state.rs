@@ -354,6 +354,7 @@ mod diagnostic_tests {
     fn diagnostic() -> ProviderDiagnostic {
         ProviderDiagnostic {
             resets_at: None,
+            account_pool: None,
             category: ProviderDiagnosticCategory::Quota,
             http_status: Some(429),
             code: Some("insufficient_quota".into()),

@@ -44,6 +44,16 @@ pub struct AllAccountsBlockedError {
     /// account must be rate-limited (account-wide or on the requested model), and an unknown block is not a rate
     /// limit. A billing deadline is a re-probe time, never the pool's reset.
     pub rate_limited_until: Option<f64>,
+    /// Every candidate's state, so the diagnostic names each account and its block (senpi#8286).
+    pub accounts: Vec<BlockedAccountState>,
+}
+
+/// One pool member when the pool refused: why it is out, and until when (absent: until a new login).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockedAccountState {
+    pub name: String,
+    pub reason: String,
+    pub until: Option<f64>,
 }
 impl std::fmt::Display for AllAccountsBlockedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -263,6 +273,17 @@ pub fn select_account(
                 .then_some("auth_error"),
             unavailable_account,
             rate_limited_until: pool_rate_limited_until(candidates, now, options.model),
+            accounts: candidates
+                .iter()
+                .map(|account| BlockedAccountState {
+                    name: account.name.clone(),
+                    reason: account
+                        .block_reason
+                        .clone()
+                        .unwrap_or_else(|| "blocked".into()),
+                    until: account.blocked_until,
+                })
+                .collect(),
         })
 }
 #[cfg(test)]

@@ -14,12 +14,51 @@ fn structured(
     code: &str,
     resets_at: Option<i64>,
 ) -> Option<ProviderDiagnostic> {
+    structured_with_pool(category, code, resets_at, None, None)
+}
+
+fn structured_with_pool(
+    category: Category,
+    code: &str,
+    resets_at: Option<i64>,
+    accounts: Option<&[crate::affinity::BlockedAccountState]>,
+    pool_resets_at: Option<i64>,
+) -> Option<ProviderDiagnostic> {
+    // senpi#8286: the pool detail names every account; a failed login is listed with no deadline.
+    let account_pool = accounts.and_then(|accounts| {
+        let listed: Vec<maho_ai::provider_diagnostic_account_pool::AccountPoolBlockedAccount> =
+            accounts
+                .iter()
+                .map(|account| {
+                    maho_ai::provider_diagnostic_account_pool::AccountPoolBlockedAccount {
+                        name: account.name.clone(),
+                        reason: account.reason.clone(),
+                        blocked_until: if account.reason == "auth_error" {
+                            None
+                        } else {
+                            account.until.map(|until| until as i64)
+                        },
+                    }
+                })
+                .collect();
+        let next_step = maho_ai::provider_diagnostic_account_pool::account_pool_next_step(
+            &listed,
+            pool_resets_at,
+        )?;
+        Some(
+            maho_ai::provider_diagnostic_account_pool::AccountPoolDiagnostic {
+                accounts: listed,
+                next_step,
+            },
+        )
+    });
     sanitize_provider_diagnostic(&ProviderDiagnostic {
         category,
         http_status: None,
         code: Some(code.to_owned()),
         evidence: Evidence::StructuredCode,
         resets_at,
+        account_pool,
     })
 }
 
@@ -40,13 +79,34 @@ pub fn pool_refusal_diagnostic(error: &anyhow::Error) -> Option<ProviderDiagnost
         return None;
     }
     if pool.block_reason == Some("auth_error") {
-        return structured(Category::Auth, "account_pool_auth_blocked", None);
+        return structured_with_pool(
+            Category::Auth,
+            "account_pool_auth_blocked",
+            None,
+            Some(&pool.accounts),
+            None,
+        );
     }
-    let resets_at = pool.rate_limited_until?;
-    structured(
+    if pool.rate_limited_until.is_none() {
+        // senpi#8286: nothing brings this pool back on its own; name the accounts and the one to
+        // unblock under `unknown`, never a limit, so a goal still does not park on it.
+        if pool.accounts.is_empty() {
+            return None;
+        }
+        return structured_with_pool(
+            Category::Unknown,
+            "account_pool_unavailable",
+            None,
+            Some(&pool.accounts),
+            None,
+        );
+    }
+    structured_with_pool(
         Category::RateLimit,
         "account_pool_blocked",
-        Some(resets_at as i64),
+        Some(pool.rate_limited_until.unwrap() as i64),
+        Some(&pool.accounts),
+        pool.rate_limited_until.map(|until| until as i64),
     )
 }
 
@@ -67,6 +127,7 @@ mod tests {
             unavailable_account: None,
             limited_model: None,
             rate_limited_until,
+            accounts: Vec::new(),
         }
     }
 

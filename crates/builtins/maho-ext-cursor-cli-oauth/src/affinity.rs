@@ -15,6 +15,16 @@ pub struct CursorAffinityOptions<'a> {
 #[derive(Debug, PartialEq)]
 pub struct AllCursorAccountsBlockedError {
     pub soonest_unblock_at: Option<f64>,
+    /// Every candidate's state, so the diagnostic names each account and its block (senpi#8286).
+    pub accounts: Vec<CursorBlockedAccountState>,
+}
+
+/// One pool member when the pool refused: why it is out, and until when (absent: until a new login).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorBlockedAccountState {
+    pub name: String,
+    pub reason: String,
+    pub until: Option<f64>,
 }
 impl std::fmt::Display for AllCursorAccountsBlockedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -140,6 +150,22 @@ pub fn select_account(
                 .filter_map(|a| a.blocked_until)
                 .filter(|until| *until > now)
                 .min_by(f64::total_cmp),
+            accounts: accounts
+                .iter()
+                .map(|account| CursorBlockedAccountState {
+                    name: account.name.clone(),
+                    reason: match account.block_reason {
+                        Some(BlockReason::AuthError) => "auth_error".into(),
+                        Some(BlockReason::RateLimit) => "rate_limit".into(),
+                        None => "blocked".into(),
+                    },
+                    until: if account.block_reason == Some(BlockReason::AuthError) {
+                        None
+                    } else {
+                        account.blocked_until
+                    },
+                })
+                .collect(),
         })
 }
 

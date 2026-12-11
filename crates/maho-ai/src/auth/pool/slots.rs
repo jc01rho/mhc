@@ -49,6 +49,7 @@ const OAUTH_ACCOUNT_FIELDS: &[&str] = &[
     "scopes",
     "planUsageEnabled",
     "signedOut",
+    "refreshContinuity",
 ];
 
 fn copy_oauth_account_fields(

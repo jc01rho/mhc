@@ -189,6 +189,7 @@ mod tests {
             unavailable_account: None,
             limited_model: Some("claude-opus-5".into()),
             rate_limited_until: None,
+            accounts: Vec::new(),
         };
         let text = with_account_auth_guidance_at(&anyhow::Error::new(blocked), None, 0.0);
         assert!(

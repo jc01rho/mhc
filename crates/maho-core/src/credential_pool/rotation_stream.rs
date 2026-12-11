@@ -511,6 +511,7 @@ fn with_pool_retry_at_event(
                 let diagnostic = match own {
                     Some(own) if limit => sanitize_provider_diagnostic(&ProviderDiagnostic {
                         resets_at: own.resets_at.or(resets_at),
+                        account_pool: None,
                         ..own.clone()
                     })
                     .or(Some(own)),
@@ -897,6 +898,7 @@ mod tests {
             code: None,
             evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredStatus,
             resets_at: None,
+            account_pool: None,
         };
         let diagnostic = diagnostic_of(with_pool_retry_at_event(
             error_event(Some(unclassified)),
