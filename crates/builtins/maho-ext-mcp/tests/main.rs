@@ -34,6 +34,8 @@ pub mod faux_session;
 pub mod health;
 #[path = "host_registry.rs"]
 pub mod host_registry;
+#[path = "http_retry.rs"]
+pub mod http_retry;
 #[path = "idle.rs"]
 pub mod idle;
 #[path = "index.rs"]

@@ -1356,8 +1356,10 @@ impl McpClient {
         if let Some(id) = session.read().await.as_ref() {
             request = request.header("mcp-session-id", id);
         }
-        request
-            .send()
+        // Transient failures before the server ran the request are resent here; a 401/403 is never retried, so
+        // the challenge handling of the caller still sees it.
+        let class = crate::http_retry::classify_mcp_request(None, value);
+        crate::http_retry::send_with_mcp_retry(request, Some(class))
             .await
             .map_err(|e| failure(&self.server, McpErrorKind::Connect, net_text(&e), "request"))
     }

@@ -211,7 +211,14 @@ impl ModernHttpTransport {
             for (name, value) in &headers {
                 builder = builder.header(name, value);
             }
-            let response = builder.send().await.map_err(|_| transport_failed())?;
+            // Transient failures before the server ran the request are resent; a 401/403 is never retried.
+            let class = crate::http_retry::classify_mcp_request(
+                headers.get("Mcp-Method").map(String::as_str),
+                &body,
+            );
+            let response = crate::http_retry::send_with_mcp_retry(builder, Some(class))
+                .await
+                .map_err(|_| transport_failed())?;
             let status = response.status().as_u16();
             if status == 401 || status == 403 {
                 let mut failure = McpError::new(
