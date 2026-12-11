@@ -1,0 +1,167 @@
+CONFLICT	45eea1344	crates/maho-cli,crates/maho-rpc,	feat(supervisor): correct running work and drive fleet sessions through the hub
+CONFLICT	bf8aa95ad	crates/maho-cli,docs,scripts,tools,	feat(release): sign and notarize macOS archives on a signing host
+CLEAN	21bd662f9	crates/builtins,	fix(maho-ext-terminal): sync the monitor-event task before the queued-spec drain in the lifecycle tests
+CONFLICT	16dea0e49	crates/extensions,	fix(maho-ext-pi-comment-checker): use a second-line marker that cannot occur in a temp path
+CONFLICT	a240b72ea	crates/maho-doctor,	fix(maho-doctor): let a report test give the project-resources answer instead of reading the machine
+CLEAN	8de0abbe7	crates/maho-lsp,	fix(maho-lsp): configure the fake server in the user config in its integration test
+CONFLICT	6acf8fe01	crates/maho-memory,	fix(maho-memory): hash a linked worktree's root and a symlinked project without a trailing separator
+CONFLICT	55de13d54	crates/builtins,crates/maho-cli,	fix(maho-ext-mcp): import only mcpServers from ~/.claude.json and find Claude files through the given env
+CONFLICT	1f5a6796c	crates/extensions,crates/maho-ast-grep,crates/maho-codemode,crates/maho-comment-checker,crates/maho-config,crates/maho-lsp,crates/maho-rpc,crates/maho-side-panel,	style: cargo fmt --all on the files the lane merges left unformatted
+CONFLICT	4ed11fb90	crates/maho-cli,	fix(maho-cli): satisfy clippy in host_runtime, setup and companion_plugin
+CONFLICT	7308497da	crates/maho-workflow,	fix(maho-workflow): compare with slice::from_ref instead of cloning in two assertions
+CONFLICT	15bc34bb8	crates/maho-context-files,	fix(maho-context-files): then_some for the eagerly built coverage-gap proposal
+CONFLICT	11bda98f8	crates/maho-gateway,	fix(maho-gateway): satisfy clippy in rules and threads and expect() the test mutex locks
+CONFLICT	185f3cc1a	crates/maho-ulw-loop,	fix(maho-ulw-loop): satisfy clippy in args, driver and gate
+CONFLICT	e0125f7a8	crates/maho-ultrawork,	fix(maho-ultrawork): drop an unused test import and a needless borrow
+CONFLICT	53240c359	crates/maho-task,	fix(maho-task): complete Endpoint in the control tests and drop two needless clones/derefs
+CONFLICT	7779fdc3c	crates/maho-model-select,	fix(maho-model-select): pass declared providers in the last resolve_profile test call
+CONFLICT	329bde528	crates/maho-onboarding,	fix(maho-onboarding): share is_project_dir with the tour desktop module and end a borrow early
+CONFLICT	b7e4dde99	crates/maho-browser,	fix(maho-browser): build ToolCall with the maho_ext_api AbortSignal in tests
+CONFLICT	824c54cbb	crates/maho-memory,	fix(maho-memory): pass the commit trailers through finish_write
+CONFLICT	fcce57a3a	crates/maho-skills,crates/maho-ulw-session,	fix(maho-skills): break the maho-task -> maho-skills -> maho-ulw-session dependency cycle
+CONFLICT	33c57dcfc	Cargo.lock,	chore(deps): record the merged lanes' crates and dependency edges in Cargo.lock
+CONFLICT	5c617d87d	docs,	docs(configuration): keep the memory command code spans on one line
+CONFLICT	238138bea	crates/maho-memory,	fix(maho-memory): keep notes the owner asked memory to forget out of the advisor
+CONFLICT	50210e331	crates/maho-cli,	fix(maho-cli): read the onboarding tour's memory identity through the engine view
+CONFLICT	e844afd9e	crates/maho-cli,crates/maho-memory,docs,	refactor(maho-memory): integrate the merged lanes into one mechanism each
+CONFLICT	54fdc32df	crates/maho-ulw-loop,	refactor(maho-ulw-loop): drop unused helpers and tighten lint-prone patterns
+CONFLICT	8a1d630ca	crates/maho-ulw-loop,	test(maho-ulw-loop): add unit tests for rules, args, gate, tree and handoff
+CONFLICT	174004720	crates/maho-cli,	test(maho-cli): run mhc ulw-loop through the shipped binary
+CLEAN	223b94dff	crates/maho-ulw-loop,	test(maho-ulw-loop): cover the ulw-loop CLI, gates, steering and prompt directives
+CONFLICT	d23292bbb	crates/maho-cli,	style(maho-cli): one extension per line in the order test
+CONFLICT	b4ca0a6e5	crates/maho-memory,	refactor(maho-memory): pass the lock file name by value
+CONFLICT	24029f402	crates/maho-cli,crates/maho-memory,	test(maho-cli): drive --omo-memory-mcp and --memory-hook through the built binary
+CONFLICT	377527f57	docs,	docs(configuration): document the reflect/dream scopes and the /memory view, doctor and unlock
+CLEAN	8b5ad0dd0	crates/maho-memory,	test(maho-memory): cover the agreement reply parser
+CONFLICT	0688d62d7	crates/maho-memory,	fix(maho-memory): track queued runs, expose the footer refresh and name /memfs tokens in the size advisory
+CONFLICT	0c9d0a18a	crates/maho-memory,	refactor(maho-memory): remove the unused SandboxPlan::sandboxed accessor
+CLEAN	d35d6c328	crates/maho-cli,	feat(maho-cli): dispatch mhc ulw-loop before metadata and extension loading
+CONFLICT	ec044acf0	crates/maho-ulw-loop,	feat(maho-ulw-loop): add the ulw-loop subcommands, handoff text, steering and CLI entry
+CONFLICT	a68f8642a	crates/maho-doctor,	test(maho-doctor): count the built-in categories in the category checks
+CONFLICT	d51ca86fa	crates/maho-task,crates/maho-workflow,	refactor(maho-task): integrate the merged lanes into one mechanism each
+CONFLICT	30d38579a	crates/maho-cli,crates/maho-context-files,crates/maho-model-select,crates/maho-skills,crates/maho-workflow,	style: rustfmt the files the lane merges left unformatted
+CONFLICT	cc74b2c18	crates/maho-memory,	feat(maho-memory): committed view, doctor and unlock under /memory
+CONFLICT	c01acb578	Cargo.lock,crates/maho-memory,	feat(maho-memory): footer status, reflection cards, reflect/dream scoping and repo skills
+CONFLICT	249a3a07e	crates/maho-memory,	fix(maho-memory): use a sandbox program only when it can start a sandbox
+CONFLICT	039671c6d	docs,	docs(cleanroom): record the wired advisor, save reminder, agreements writers and memory keys
+CONFLICT	8ac5d86b6	crates/maho-memory,	refactor(maho-memory): drop the test-only Advisor::hold accessor
+CONFLICT	d0cce2f1e	crates/maho-memory,	fix(maho-memory): rank the save reminder below repository reminders and skip history copies on input
+CONFLICT	248a3e380	crates/maho-memory,	feat(maho-memory): announce agreements the facts lane promoted to needs-human
+CONFLICT	54638e186	crates/maho-memory,	fix(maho-memory): keep the turn's wake allowance on a skipped wake and share the recall ledger
+CONFLICT	359a65425	crates/maho-cli,crates/maho-memory,	feat(maho-memory): serve the git memory store from --omo-memory-mcp
+CLEAN	92170a4f5	crates/maho-cli,crates/maho-memory,	feat(maho-memory): run the --memory-hook git hooks of memory repositories
+CONFLICT	1590d3bbe	Cargo.toml,crates/maho-ulw-loop,	feat(maho-ulw-loop): add ulw-loop store, domain rules, gate and driver foundations
+CONFLICT	cd193581c	crates/maho-cli,scripts,	feat(maho-cli): publish the native brand badge in the footer
+CONFLICT	e0b7da299	crates/maho-memory,docs,	feat(maho-memory): wire the mid-task advisor and the periodic save reminder
+CONFLICT	9ad86cd78	crates/maho-memory,	feat(maho-memory): extract standing agreements in the facts lane and add /agreements
+CONFLICT	2b87c852e	crates/maho-cli,crates/maho-memory,	feat(maho-memory): sandbox lane children and honour the reflection and identity keys
+CLEAN	8532036f4	crates/maho-interactive,	fix(maho-interactive): point the plan tip at /ulw-execute
+CLEAN	142bdb81c	crates/maho-cli,docs,	feat(maho-cli): accept legacy OmO kill switches and mount the ulw session hooks
+CONFLICT	1b778f5c3	crates/maho-ultrawork,	fix(maho-ultrawork): pass the passing receipt by reference
+CONFLICT	97f01604c	crates/maho-cli,crates/maho-gateway,crates/maho-task,docs,	feat(maho-gateway): restore the thread_* tools on the file-store gateway
+CONFLICT	ffd9750c2	crates/maho-cli,docs,	feat(maho-cli): mark task children for the keyword engine and make delegation selectable
+CLEAN	99b609c1b	crates/maho-config,docs,	feat(maho-config): accept exclude_models and flag runner keys that have no effect
+CONFLICT	1949e9b7d	crates/maho-isolation,crates/maho-task,crates/maho-team,crates/maho-workflow,	feat(maho-task): task parameters, fast-tier inheritance, model exclusions, category warning, usage hint, switch and RPC
+CLEAN	5a109c079	crates/maho-skills,	feat(maho-skills): point ulw plan/loop/research prose at the bundled skill files
+CONFLICT	81841579e	crates/maho-browser,crates/maho-cli,	feat(maho-browser): restore native computer use, browser bridge and app toolkits
+CONFLICT	d20ce90e5	Cargo.lock,crates/maho-cli,crates/maho-memory,crates/maho-onboarding,	feat(maho-onboarding): in-session onboarding tour, tools and omo.onboarding RPCs
+CLEAN	84eb7d51c	Cargo.toml,crates/maho-ulw-session,	feat(maho-ulw-session): continue open ulw-loop runs and ulw-execute plans
+CONFLICT	cf364873d	crates/maho-cli,crates/maho-doctor,crates/maho-interactive,crates/maho-memory,	feat(maho-memory): restore the memory slash commands
+CLEAN	0523f626a	crates/maho-lsp,	fix(maho-lsp): point the not-configured hint at the user config
+CONFLICT	ce314ae4a	crates/maho-lsp,	refactor(maho-lsp): name the dropped LSP tools from the shared schemas
+CONFLICT	15e41b856	crates/extensions,crates/maho-cli,crates/maho-comment-checker,crates/maho-config,docs,	feat(maho-comment-checker): restore the default post-edit comment checker with managed download
+CONFLICT	20c0d9418	crates/maho-cli,docs,	feat(maho-cli): enable Claude plugin hooks and record the Claude compat divergences
+CLEAN	18859c1be	crates/builtins,	feat(maho-ext-mcp): load Claude plugin MCP servers and import Claude configs by default
+CLEAN	57282754f	crates/maho-cli,crates/maho-core,crates/maho-skills,	feat(maho-skills): load Claude Code commands, plugin commands and skill roots
+CONFLICT	7955bec33	crates/maho-memory,docs,	feat(maho-memory): enforce session role policy and serve owner-memory requests
+CLEAN	52e285d46	crates/maho-workflow,	feat(maho-workflow): pause runs while the session is held
+CLEAN	69db37e4f	crates/maho-task,docs,	feat(maho-task): steer results, deliver once after restart, hold on session pause, promote at cache budget
+CLEAN	b05d29c38	crates/maho-workpool,	feat(maho-workpool): serve workpool eval handles
+CONFLICT	55be8b5e8	crates/maho-task,	feat(maho-task): serve eval agent handles and report task ids and run epochs
+CONFLICT	e4cc545b4	crates/maho-codemode,	test(maho-codemode): shorten new bridge test names to rustfmt width
+CONFLICT	16512ab89	crates/maho-cli,crates/maho-doctor,crates/maho-model-select,crates/maho-skills,	style: rustfmt lane l16 files
+CLEAN	467d4ece6	crates/maho-cli,crates/maho-context-files,	feat(maho-context-files): offer the shipped init-deep skill at session start
+CONFLICT	42843feda	crates/maho-side-panel,crates/maho-task,	feat(maho-task): record subagent spend and activity, render task messages and tools, detail /tasks rows
+CLEAN	927897162	crates/maho-config,	feat(maho-config): warn about unread OpenCode-edition files and unserved Devin lanes
+CONFLICT	d1684a631	crates/maho-skills,docs,tools,	feat(maho-skills): accept OMO_SENPI_SKILLS_ROOT as the oldest skills-root alias
+CLEAN	a52250103	crates/maho-interactive,crates/maho-task,crates/maho-team,crates/maho-workflow,crates/maho-workpool,	feat(maho-task): publish omo-task/omo-dag footer status and senpi-task/omo-dag wake sources
+CONFLICT	185ecee76	crates/maho-config,crates/maho-doctor,crates/maho-model-select,docs,	feat(maho-model-select): restore lane table, models.json provider fallback and session-log outcomes
+CLEAN	64664d876	crates/maho-task,crates/maho-team,	feat(maho-task): built-in subagents, built-in categories and legacy argument names
+CONFLICT	0bb43484d	crates/maho-ultrawork,	feat(maho-ultrawork): add turn-outcome gate, workflow switches and claim receipts
+CONFLICT	1bd18a554	crates/builtins,crates/maho-model-select,	feat(maho-model-select): delegation lanes for built-in agents and categories
+CLEAN	7c43b8b7c	crates/maho-core,	fix(maho-core): mask injected ulw workflow blocks and end negations at commas
+CLEAN	df7d11aba	crates/maho-ast-grep,	feat(maho-ast-grep): install a pinned ast-grep release when none resolves
+CONFLICT	34f2151c7	assets,docs,	docs(skills): name only the tools and flags mhc provides
+CONFLICT	93b775800	crates/maho-cli,crates/maho-model-select,	feat(maho-model-select): point the agent at the architect category after a refusal fallback
+CONFLICT	e0de6b333	crates/maho-cli,crates/maho-rpc,	feat(maho-cli): enforce session role policy (memory_write, effect_tools, tools_exclude)
+CLEAN	d7c068017	crates/maho-cli,crates/maho-memory,crates/maho-side-panel,	feat(maho-side-panel): wire usage and memory readers into the side panel
+CONFLICT	8f1d2a2cf	crates/maho-cli,docs,	feat(maho-cli): dispatch every help command and restore senpi-install and import-omo
+CONFLICT	1c5219336	crates/maho-lsp,	feat(maho-lsp): serve the LSP tools over MCP and honour the lsp-daemon alias
+CONFLICT	bd7e116de	crates/maho-codemode,	fix(maho-codemode): send canonical task argument names from agent() and output()
+CLEAN	3b2712323	crates/maho-skills,	feat(maho-skills): complete bare /<skill> names next to skill: rows
+CLEAN	38e50c3bf	crates/maho-lsp,	feat(maho-lsp): restore LSP switch flags, search exposure and hook status
+CLEAN	685445494	crates/maho-gateway,	feat(maho-gateway): inject external gateway rules per gateway.scopes
+CONFLICT	95e7938a2	crates/maho-cli,crates/maho-doctor,crates/maho-task,	feat(maho-doctor): check trust, credentials, task categories, ast-grep and package
+CLEAN	3276d06fa	crates/maho-config,crates/maho-skills,docs,	feat(maho-skills): restore git-master commit attribution
+CONFLICT	6a5b77206	crates/maho-codemode,	fix(maho-codemode): keep the JS kernel alive when a cell calls process.exit
+CLEAN	b1b9a1822	crates/maho-cli,	fix(maho-cli): redirect Python bytecode of shell children to the user cache
+CLEAN	dba2ac461	crates/maho-lsp,	fix(maho-lsp): ignore project-local server commands and read ~/.omo/lsp-client.json
+CLEAN	459704b3b	docs,	docs(cleanroom): specs for restoring the capabilities lost with the omo removal
+CONFLICT	2401b7c21	crates/maho-memory,docs,	fix(memory): keep backing off facts extractions while the model is unavailable
+CLEAN	663f0a511	crates/maho-cli,crates/maho-rpc,	feat(supervisor): send submit scope and checks, recommend options and secretary actions to the hub
+CONFLICT	28ec7ce09	crates/maho-ai,crates/maho-core,crates/maho-interactive,	fix(session): keep refusal recovery bounded, continuable and honest
+CONFLICT	468c3f573	crates/maho-ai,crates/maho-core,	fix(session): compact and retry a turn refused before any output
+CONFLICT	6a3f59f22	README.md,README.zh-CN.md,crates/maho-cli,crates/maho-interactive,docs,	feat(update): install newer releases in the background at startup (autoUpdate, default on)
+CONFLICT	12b0242a9	crates/maho-rpc,	fix(rpc): forget a refused open only once its close finalized
+CONFLICT	bf9a793cb	crates/maho-rpc,	fix(rpc): close a refused fresh open outright and test the open recheck
+CONFLICT	f0fe29184	crates/maho-rpc,	fix(rpc): close the session-held guard follow-ups
+CONFLICT	f69e1bd5d	crates/maho-rpc,	fix(rpc): run the holder guard before every early answer of the line entries
+CONFLICT	7eae72d2f	crates/maho-cli,crates/maho-core,crates/maho-interactive,crates/maho-rpc,	fix(rpc): guard prompts and routed commands, excuse the host's own workers
+CONFLICT	ab0215cd5	crates/maho-interactive,crates/maho-tui,docs,	fix(tui): let a drag select text while an ask question holds the mouse
+CONFLICT	5603ac89f	crates/maho-rpc,	fix(rpc): run the holder guard for every command that needs it
+CONFLICT	d11bf8e16	crates/maho-rpc,	test(rpc): prove the holder guard at the real command boundary
+CONFLICT	68b99d75b	crates/maho-interactive,	test(interactive): pin the cancelled-resume vocabulary
+CONFLICT	1ecac917d	crates/maho-cli,	test(cli): prove generation evidence and one shared refusal vocabulary
+CONFLICT	7ae25361c	crates/maho-rpc,	test(rpc): prove the holder guard refuses a held target
+CONFLICT	5120e730a	crates/maho-cli,	fix(cli,interactive): share one held-refusal vocabulary and remedy
+CONFLICT	0153cd13d	crates/maho-rpc,	fix(rpc): run the session-held guard at the command boundary
+CLEAN	b8f82bcb4	crates/maho-interactive,	fix(interactive): refuse a held in-TUI resume out loud
+CONFLICT	0f27a5fa4	crates/maho-cli,	fix(cli): give startup admission real generation-ended evidence
+CONFLICT	f8c254cf7	crates/maho-core,	fix(core): stop a stale move.lock from blocking admission
+CONFLICT	54189c52e	crates/maho-core,crates/maho-interactive,	fix(core,interactive): admit session moves on caller-supplied holder evidence
+CONFLICT	6f0b822c7	crates/builtins,crates/maho-cli,crates/maho-core,crates/maho-interactive,	fix(core): admit scheduled delivery on caller-supplied holder evidence
+CONFLICT	c69db2dfc	Cargo.lock,crates/maho-cli,crates/maho-memory,docs,	feat(memory): run the git-backed memory engine in the MIT build
+CONFLICT	1a2baa818	Cargo.lock,Cargo.toml,crates/builtins,crates/maho-cli,crates/maho-core,crates/maho-ext-api,crates/maho-ext-host,	feat(eni): port pi-eni as a builtin gated behind a hidden --eni flag
+CLEAN	df1c8f9e0	crates/maho-core,	fix(core): drop the never-pause line from the manual-continue notice
+CONFLICT	90dfbe3a3	crates/maho-ai,	fix(ai): drop another model's thinking before replaying history to Claude
+CONFLICT	cfa700561	Cargo.lock,crates/maho-cli,tools,	chore(qa): vendor the session2 gate harness and drop stale server, mini and indexmap leftovers
+CONFLICT	6df14c479	Cargo.lock,crates/maho-chord,crates/maho-cli,crates/maho-core,docs,tools,	refactor(cli): delete the unwired experimental mini/micro/coordinator cluster
+CONFLICT	0bfc10a1c	crates/maho-codemode,	style(codemode): bring the render test's assertions in line with rustfmt
+CONFLICT	00676bca0	Cargo.lock,crates/maho-skills,docs,	fix(skills): resolve a bare /name as its /skill:<name> skill
+CONFLICT	ab2e4b6e6	crates/maho-codemode,	fix(codemode): stop the eval call card's live ticker once a result exists
+CONFLICT	d682153fd	crates/builtins,crates/extensions,crates/maho-rpc,crates/maho-tools,	build(windows): clear the cfg-gated warnings a Windows build reports
+CONFLICT	9e9bfaa3a	Cargo.lock,crates/builtins,crates/maho-cli,crates/maho-core,crates/maho-interactive,crates/maho-side-panel,	fix(usage): render a cache-hit rate that rounds to 100 as <100%
+CONFLICT	32412d3e5	crates/maho-ai,	fix(ai): read cache_creation_tokens as cache writes on openai-completions
+CONFLICT	7a269bd8a	crates/maho-cli,docs,	docs(host): list the full host surface and record the ported rows
+CLEAN	3650b8bbf	crates/maho-task,	test(task): await the child's exec before cancelling it
+CLEAN	560310d73	crates/maho-rpc,	fix(host): classify a crashed child exit instead of reporting success
+CONFLICT	7cfb9b59c	crates/maho-core,	fix(title): settle the session title inside the run and budget for reasoning
+CONFLICT	ea9214d7b	AGENTS.md,CONTRIBUTING.md,README.en.md,README.md,README.zh-CN.md,assets,	docs(readme): make English default README, align MIT provenance, and refresh branding (#34)
+CONFLICT	5ad262450	Cargo.lock,Cargo.toml,crates/maho-cli,crates/maho-core,crates/maho-doctor,crates/maho-interactive,docs,	feat(doctor): add /doctor and share one report builder with mhc doctor
+CONFLICT	e2bf838fe	crates/vendor,	fix(pty): release the timeout thread when a session ends
+CONFLICT	bcb9effc1	crates/maho-config,	fix(config): accept memory.reflection.max_concurrent_runs, auto_identity, and project_scope
+CONFLICT	307bfdbe4	tools,	fix(release): stage legacy sibling aliases for pre-2026.12.03 mhc update
+CONFLICT	686612fa5	crates/maho-task,	test(task): make the child cancellation fixture portable
+CLEAN	7a685f8d5	crates/builtins,	test(anthropic-subscription): use the portable cat path
+CONFLICT	c41ef3096	crates/maho-rpc,	fix(rpc): report Windows host lifecycle through public admission
+CONFLICT	7ac76697a	crates/maho-cli,crates/maho-rpc,	fix(rpc): connect Windows host sessions over authenticated pipes
+CONFLICT	0d4045e33	crates/maho-cli,crates/maho-rpc,	fix(rpc): accept nested host session model selectors
+CONFLICT	9f410dda2	crates/maho-core,crates/maho-rpc,	fix(host): isolate stalled resource scans and stop the supervisor
+CONFLICT	7a9a03243	crates/maho-rpc,	fix(rpc): honor persistent hosts and authenticate session clients
+CONFLICT	1169f4681	crates/maho-cli,crates/maho-rpc,docs,	fix(host): align host and session CLI contracts with senpi 2026.11.23
+CONFLICT	054a54f30	crates/maho-cli,crates/maho-core,	test(session): cover retention warning forwarding, summary edge parity, and open header comment
+CONFLICT	0334568ff	crates/maho-cli,crates/maho-core,crates/maho-interactive,crates/maho-lsp,	fix(session): preserve ID lookup precedence, oversized header fallback, and retention warnings
+CONFLICT	5557e7f84	crates/builtins,crates/maho-cli,crates/maho-core,crates/maho-ext-api,crates/maho-ext-host,crates/maho-interactive,crates/maho-lsp,	perf(session): optimize session startup, resume, listing, and shutdown paths
+CONFLICT	973103fe7	.config,.github,AGENTS.md,CONTRIBUTING.md,Cargo.lock,Cargo.toml,LICENSE,LICENSES,README.en.md,README.md,about.toml,assets,crates/builtins,crates/desktop,crates/extensions,crates/maho-agent,crates/maho-agent-home,crates/maho-ai,crates/maho-browser,crates/maho-cli,crates/maho-codemode,crates/maho-config,crates/maho-context-files,crates/maho-core,crates/maho-ext-api,crates/maho-ext-host,crates/maho-feedback,crates/maho-format,crates/maho-gateway,crates/maho-git,crates/maho-interactive,crates/maho-isolation,crates/maho-lsp,crates/maho-machine-ops,crates/maho-mcp-builtins,crates/maho-memory,crates/maho-onboarding,crates/maho-rpc,crates/maho-server,crates/maho-skills,crates/maho-task,crates/maho-team,crates/maho-telemetry,crates/maho-tool-child,crates/maho-tools,crates/maho-tui,crates/maho-workflow,crates/maho-x-search,crates/omo,crates/vendor,deny-mit.toml,deny.toml,docs,install.ps1,install.sh,scripts,tools,	chore: finish MIT-only profile and land full code-review fixes
+CONFLICT	0fc92fda3	crates/maho-core,	fix(core): fall back to the host lock for targets the broker does not own
+CONFLICT	7c583dccc	crates/maho-interactive,	fix(interactive): reserve stable footer status row
