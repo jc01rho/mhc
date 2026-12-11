@@ -168,7 +168,6 @@ mod tests {
                     sink.borrow_mut().push(data.to_string())
                 })),
                 open_tty: Some(recording_tty(Rc::clone(&writes), Rc::clone(&closed), false)),
-                ..Default::default()
             };
             write_clipboard_osc52("hello", std::mem::take(&mut options));
             let expected = if tmux {
@@ -201,7 +200,6 @@ mod tests {
                             "no controlling tty",
                         ))
                     })),
-                    ..Default::default()
                 },
             );
             let expected = if tmux {
@@ -228,7 +226,6 @@ mod tests {
                     sink.borrow_mut().push(data.to_string())
                 })),
                 open_tty: Some(recording_tty(writes, Rc::clone(&closed), true)),
-                ..Default::default()
             },
         );
         assert_eq!(*closed.borrow(), 1);
@@ -248,7 +245,6 @@ mod tests {
                     sink.borrow_mut().push(data.to_string())
                 })),
                 open_tty: Some(Box::new(|| panic!("Windows must not open /dev/tty"))),
-                ..Default::default()
             },
         );
         assert_eq!(*stdout.borrow(), ["\x1b]52;c;aGVsbG8=\x07"]);

@@ -152,7 +152,7 @@ fn keeps_old_top_row_when_table_relayouts_above_viewport() {
     base.set_scrollback_replay_hold(ScrollbackReplayHold::On);
 
     let mut seen: Vec<String> = Vec::new();
-    let mut record_seen = |terminal: &CountingTerminal, seen: &mut Vec<String>| {
+    let record_seen = |terminal: &CountingTerminal, seen: &mut Vec<String>| {
         let mut vt =
             maho_test_support::vterm::VirtualTerminal::new(terminal.columns, terminal.rows);
         vt.write(&terminal.out);
@@ -265,7 +265,7 @@ fn does_not_reemit_unchanged_scrollback_rows_when_top_row_disappears() {
     let mut base = TuiBase::new();
     base.set_mux_detector(Box::new(|| false));
     let header = text("card header 0");
-    let spinner = text("spinner line");
+    let spinner: Rc<RefCell<dyn Component>> = text("spinner line");
     let body_rows: Vec<String> = std::iter::once("alpha row".to_string())
         .chain((0..10).map(|index| format!("live {index}")))
         .collect();
