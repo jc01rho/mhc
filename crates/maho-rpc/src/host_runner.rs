@@ -405,8 +405,50 @@ pub fn identity_payload(
             crate::host_protocol_info::HostLifecycle::Ready => "ready",
             crate::host_protocol_info::HostLifecycle::Stopping => "stopping",
         });
-    serde_json::json!({"socket":socket,"pid":pid,"lifecycle":lifecycle,"instanceId":host.and_then(|host|host.instance_id.as_ref()),"generation":host.and_then(|host|host.generation),"engineVersion":host.and_then(|host|host.engine_version.as_ref()),"engineOrdinal":host.and_then(|host|host.engine_ordinal),"capabilities":host.map_or(&[][..],|host|host.capabilities.as_slice()),"launchProfileId":host.and_then(|host|host.launch_profile.as_ref()).map(|profile|&profile.profile_id),"upgradeable":decision["upgradeable"]})
+    let mut payload = serde_json::json!({"socket":socket,"pid":pid,"lifecycle":lifecycle,"instanceId":host.and_then(|host|host.instance_id.as_ref()),"generation":host.and_then(|host|host.generation),"engineVersion":host.and_then(|host|host.engine_version.as_ref()),"engineOrdinal":host.and_then(|host|host.engine_ordinal),"capabilities":host.map_or(&[][..],|host|host.capabilities.as_slice()),"launchProfileId":host.and_then(|host|host.launch_profile.as_ref()).map(|profile|&profile.profile_id),"upgradeable":decision["upgradeable"]});
+    // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build names both
+    // builds, so the daemon layer can hand the idle stale host over to the installed build.
+    if let Some(host) = host {
+        payload["runtimeBuildId"] = host
+            .runtime_build_id
+            .clone()
+            .map(serde_json::Value::from)
+            .unwrap_or(serde_json::Value::Null);
+        payload["clientRuntimeBuildId"] = crate::runtime_build_id::client_runtime_build_id()
+            .map_or_else(|| serde_json::Value::Null, serde_json::Value::from);
+        payload["handover"] = host.handover.clone().unwrap_or(serde_json::Value::Null);
+    }
+    payload
 }
+/// A runtime build id as a line shows it: `sha256:` and the first 12 hex digits (omo b9a4f146d5).
+pub fn short_build(id: &str) -> String {
+    let trimmed = id.strip_prefix("sha256:").unwrap_or(id);
+    format!("sha256:{}", &trimmed[..trimmed.len().min(12)])
+}
+
+/// The stale-install detail of a busy host holding an idle handover to the installed build
+/// (`handover_pending` / `handover_switching` / `handover_blocked`), or `None`.
+pub fn stale_install_detail(handover: &serde_json::Value) -> Option<String> {
+    let target = handover
+        .get("targetRuntimeBuildId")
+        .or_else(|| handover.get("target_runtime_build_id"))?
+        .as_str()?;
+    match handover.get("state").and_then(serde_json::Value::as_str) {
+        Some("handover_pending") | Some("handover_switching") => Some(format!(
+            "stale install: hands over to {} when idle",
+            short_build(target)
+        )),
+        Some("handover_blocked") => Some(format!(
+            "stale install: handover blocked ({})",
+            handover
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+        )),
+        _ => None,
+    }
+}
+
 pub async fn status_outcome(
     socket: &str,
     agent_dir: &std::path::Path,
@@ -831,5 +873,45 @@ mod tests {
             outcome.payload["detail"],
             "immediate is for a hard stop, not drain"
         );
+    }
+}
+
+#[cfg(test)]
+mod stale_install_tests {
+    use super::*;
+
+    #[test]
+    fn a_pending_handover_reads_as_hands_over_when_idle() {
+        let handover = serde_json::json!({
+            "state": "handover_pending",
+            "targetRuntimeBuildId": format!("sha256:{}", "b".repeat(64)),
+        });
+        assert_eq!(
+            stale_install_detail(&handover).as_deref(),
+            Some("stale install: hands over to sha256:bbbbbbbbbbbb when idle")
+        );
+    }
+
+    #[test]
+    fn a_blocked_handover_names_its_reason() {
+        let handover = serde_json::json!({
+            "state": "handover_blocked",
+            "targetRuntimeBuildId": format!("sha256:{}", "b".repeat(64)),
+            "reason": "idle_wait_expired",
+        });
+        assert_eq!(
+            stale_install_detail(&handover).as_deref(),
+            Some("stale install: handover blocked (idle_wait_expired)")
+        );
+    }
+
+    #[test]
+    fn an_unrelated_handover_state_names_nothing() {
+        let handover = serde_json::json!({
+            "state": "handover_completed",
+            "targetRuntimeBuildId": format!("sha256:{}", "b".repeat(64)),
+        });
+        assert_eq!(stale_install_detail(&handover), None);
+        assert_eq!(stale_install_detail(&serde_json::json!({})), None);
     }
 }

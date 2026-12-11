@@ -342,9 +342,86 @@ pub async fn run(
     agent_dir: &Path,
 ) -> Result<HostOutcome, HostCommandError> {
     let request = build_host_request(parsed, socket, agent_dir)?;
-    run_host_request_with(request, request_options(parsed))
+    let outcome = run_host_request_with(request, request_options(parsed))
         .await
-        .map_err(|error| HostCommandError::Host(error.to_string()))
+        .map_err(|error| HostCommandError::Host(error.to_string()))?;
+    // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build asks
+    // the host's conditional idle handover for the installed build. The host keeps serving, so
+    // the run's exit code does not change.
+    if parsed.subcommand == HostSubcommand::Ensure
+        && outcome.exit_code == maho_rpc::host_runner::HOST_EXIT_OK
+        && parsed.policy != "never"
+        && let Some(stale) = stale_handover_terms(&outcome.payload)
+    {
+        let handover_request = HostRequest::Handoff {
+            target: host_target(socket, agent_dir),
+            options: Box::new(decoding_handoff_options(parsed, socket, agent_dir)),
+            env_keys: Vec::new(),
+            handover: Some(stale.terms),
+            client_runtime_build_id: stale.client_build,
+        };
+        let _ = run_host_request_with(handover_request, request_options(parsed)).await;
+    }
+    Ok(outcome)
+}
+
+fn decoding_handoff_options(
+    parsed: &ParsedHostArgs,
+    socket: &str,
+    agent_dir: &Path,
+) -> maho_rpc::host_handoff::HandoffOptions {
+    let spec = resolve_launch_spec(parsed.spec_path.as_deref()).unwrap_or_default();
+    let host_policy = maho_rpc::host_lifecycle::HostLifecyclePolicy {
+        cold_start: spec
+            .policy
+            .cold_start
+            .clone()
+            .unwrap_or_else(|| "transient".to_owned()),
+        idle_exit_ms: spec
+            .policy
+            .idle_exit_ms
+            .unwrap_or(DEFAULT_HOST_IDLE_EXIT_MS),
+    };
+    maho_rpc::host_handoff::HandoffOptions {
+        host_args: ensure_supervisor_args(socket, &agent_dir.to_string_lossy(), &spec.host_args),
+        policy: Some(host_policy),
+        env: daemon_env_overrides(&process_env(), &spec.env, platform())
+            .into_iter()
+            .collect(),
+        expected_runtime_build_id: None,
+        launch_profile_id: String::new(),
+        readiness_ms: DEFAULT_READINESS_MS,
+        launch: None,
+    }
+}
+
+struct StaleHandover {
+    terms: maho_rpc::host_handover_request::IdleHandoverTerms,
+    client_build: Option<String>,
+}
+
+/// The idle-handover terms an ensure outcome naming a stale host dictates, or `None` when the
+/// host already serves this build (or the outcome does not prove it).
+fn stale_handover_terms(payload: &serde_json::Value) -> Option<StaleHandover> {
+    if payload["action"].as_str() != Some("reuse") {
+        return None;
+    }
+    let host_build = payload["runtimeBuildId"].as_str()?;
+    let client_build = payload["clientRuntimeBuildId"].as_str()?;
+    if host_build == client_build {
+        return None;
+    }
+    let instance_id = payload["instanceId"].as_str()?;
+    let generation = payload["generation"].as_u64()?;
+    Some(StaleHandover {
+        terms: maho_rpc::host_handover_request::IdleHandoverTerms {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            if_instance_id: instance_id.to_owned(),
+            if_generation: generation,
+            target_runtime_build_id: client_build.to_owned(),
+        },
+        client_build: Some(client_build.to_owned()),
+    })
 }
 
 #[cfg(test)]

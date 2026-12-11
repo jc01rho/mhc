@@ -360,6 +360,7 @@ mod tests {
             memory_pressure: None,
             agent_dir: None,
             handover: None,
+            runtime_build_id: None,
         }
     }
     #[test]
