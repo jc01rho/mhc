@@ -23,7 +23,8 @@ async fn idle_escape_cancels_a_parked_monitor_wait_without_a_turn() {
     let ui = Arc::new(crate::test_context::Ui::default());
     let mut context = crate::test_context::context();
     context.ui = ui.clone();
-    crate::test_context::bind_session(&mut context);
+    // The actions hold a weak session: keep it alive for the whole test, or every ctx read is stale.
+    let _session = crate::test_context::bind_session(&mut context);
     // SessionStart registers the idle-Escape handler (senpi goal/index.ts session_start).
     runtime
         .event(
@@ -56,11 +57,14 @@ async fn idle_escape_cancels_a_parked_monitor_wait_without_a_turn() {
 
     assert!(crate::test_context::press_idle_escape(&ui));
 
-    // The wait is cancelled synchronously and the goal is blocked by the abort transition.
+    // The wait is cancelled synchronously; the abort transition runs on a spawned task.
     {
         let monitor = runtime.monitor.lock().unwrap();
         assert_eq!(monitor.scheduled_continuation(), None);
     }
+    tokio::time::timeout(std::time::Duration::from_secs(5), ui.noticed.notified())
+        .await
+        .expect("the abort transition reports its outcome");
     let stopped = crate::store::read_goal(&reference).unwrap().unwrap();
     assert_eq!(stopped.status, crate::types::GoalStatus::Blocked);
 }
@@ -70,7 +74,8 @@ async fn idle_escape_leaves_a_user_grace_wait_to_its_own_controls() {
     let ui = Arc::new(crate::test_context::Ui::default());
     let mut context = crate::test_context::context();
     context.ui = ui.clone();
-    crate::test_context::bind_session(&mut context);
+    // The actions hold a weak session: keep it alive for the whole test, or every ctx read is stale.
+    let _session = crate::test_context::bind_session(&mut context);
     let monitor = Arc::new(Mutex::new(
         crate::monitor_continuation::MonitorAwareGoalContinuation::default(),
     ));

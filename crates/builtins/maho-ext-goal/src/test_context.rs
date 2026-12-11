@@ -51,6 +51,8 @@ pub struct Ui {
     pub selection: std::sync::Mutex<Option<String>>,
     pub choices: std::sync::Mutex<Vec<Vec<String>>>,
     pub notices: std::sync::Mutex<Vec<String>>,
+    /// Signalled on every `notify` (a stored permit, so a notice before the wait is not lost).
+    pub noticed: tokio::sync::Notify,
 }
 impl ExtensionUi for Ui {
     fn select<'a>(
@@ -82,6 +84,7 @@ impl ExtensionUi for Ui {
     }
     fn notify(&self, message: &str, _: NotificationType) {
         self.notices.lock().unwrap().push(message.to_owned());
+        self.noticed.notify_one();
     }
     fn on_idle_escape(
         &self,
