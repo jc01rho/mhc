@@ -76,7 +76,7 @@ impl McpMrtrErrorCode {
             }
             Self::ServerError => "MCP server returned an error.",
             Self::ToolUnavailable => {
-                "The server no longer offers this tool; its catalog is being refreshed."
+                "The server no longer offers this tool; it is no longer available and its catalog is being refreshed."
             }
             Self::TaskTimeout => {
                 "Task exceeded SENPI_MCP_TASK_TIMEOUT_MS; cancellation was requested."
