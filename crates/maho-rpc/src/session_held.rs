@@ -227,6 +227,10 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Vec<u32>>,
 {
+    // No file, no lease to read (an in-memory session): nothing to probe for.
+    if session_file.is_none() {
+        return Ok(());
+    }
     let probes = HostGenerationProbes::from_process_env(probes);
     let holders = foreign_session_holders(session_file, session_id, &probes)
         .await

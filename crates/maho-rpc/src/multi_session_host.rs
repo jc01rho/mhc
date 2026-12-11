@@ -3983,9 +3983,15 @@ impl HostCore {
             )
             .await
             {
-                // Undo only this open: a fresh worker is torn down, an attachment to a live one is dropped.
-                if workers.mark_close(&handle, true).is_ok() && !attached {
-                    let _ = workers.close_marked(&handle).await;
+                // Undo only this open (senpi rolls back an attach with `releaseOwnedSession` and a fresh open with
+                // an unconditional close): a fresh worker is torn down even when the open asked to be retained.
+                if attached {
+                    self.release_owned_session(&handle).await;
+                } else {
+                    if workers.mark_close(&handle, false).is_ok() {
+                        let _ = workers.close_marked(&handle).await;
+                    }
+                    self.forget_session(&handle);
                 }
                 return Err(OpenRefusal::held(&refusal, identity.0.as_deref()));
             }
@@ -7448,15 +7454,16 @@ done"#
         );
     }
     /// A worker-runtime host whose worker is a stand-in shell loop for `path`: it answers prepare with the
-    /// path and commit with an idle snapshot of durable session "d", then stays up.
+    /// path and commit with an idle snapshot of durable session "d" (running the shell `on_commit` first),
+    /// then stays up.
     #[cfg(unix)]
-    fn stand_in_worker_core(path: &str) -> std::sync::Arc<HostCore> {
+    fn stand_in_worker_core(path: &str, on_commit: &str) -> std::sync::Arc<HostCore> {
         let script = format!(
             r#"while IFS= read -r line; do
   r=$(printf '%s' "$line" | sed -n 's/.*"request":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"type":"prepare"'*) printf '{{"type":"prepared","request":%s,"sessionPath":"{path}"}}\n' "$r" ;;
-    *'"type":"commit"'*) printf '{{"type":"ready","request":%s,"snapshot":{{"state":{{"sessionId":"d"}},"sessionPath":"{path}","liveSessionPaths":["{path}"],"busy":false,"streaming":false}}}}\n' "$r" ;;
+    *'"type":"commit"'*) {on_commit} printf '{{"type":"ready","request":%s,"snapshot":{{"state":{{"sessionId":"d"}},"sessionPath":"{path}","liveSessionPaths":["{path}"],"busy":false,"streaming":false}}}}\n' "$r" ;;
     *'"request":'*) printf '{{"type":"result","request":%s}}\n' "$r" ;;
   esac
 done"#
@@ -7486,7 +7493,7 @@ done"#
     async fn a_worker_reattach_to_a_sealed_session_is_refused_at_open() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
-        let core = stand_in_worker_core(&path);
+        let core = stand_in_worker_core(&path, ":;");
         let mut client = peer(&core, "c");
         let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path})
             .to_string();
@@ -7512,6 +7519,37 @@ done"#
             workers.with_entry(&session_id, |entry| entry.close.attachments),
             Some(1)
         );
+    }
+    /// A foreign lease that appears while a worker-runtime open is in flight is caught once the worker owns
+    /// the session: the open is refused and the fresh worker torn down, even when the open asked to be retained.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_holder_that_appears_during_a_worker_open_rolls_the_open_back() {
+        use crate::session_held::test_support::plant_foreign_holder;
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let holder = plant_foreign_holder(&staging.join("s.jsonl").to_string_lossy(), "d").await;
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        // The lease lands only at commit, after the open's first held check passed.
+        let on_commit = format!(
+            "cp -R '{}' '{}';",
+            staging.join("session-holders").display(),
+            temp.path().display()
+        );
+        let core = stand_in_worker_core(&path, &on_commit);
+        let mut client = peer(&core, "c");
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path,"retain_on_disconnect":true})
+            .to_string();
+        core.handle(Some("c"), &open).await.unwrap();
+        let refused = reply_to(&mut client, "o").await;
+        assert_eq!(
+            refused["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{refused}"
+        );
+        assert_eq!(refused["errorData"]["holders"][0]["pid"], holder.pid());
+        assert_eq!(core.workers.as_ref().unwrap().size(), 0);
     }
     /// An in-process host counts the processes registered to its daemon (a generation's host child) as its
     /// own family (senpi `holderPids`): their lease does not refuse an open, while the same lease held by an
