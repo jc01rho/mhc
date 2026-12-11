@@ -371,7 +371,7 @@ fn resolve_kernel_bash(
         return (is_local_drive_path(&normalized)
             && is_bash_like(&normalized)
             && usable(&normalized, system_root_str, is_file))
-        .then(|| KernelBash {
+        .then_some(KernelBash {
             path: normalized,
             promotable: true,
         });
