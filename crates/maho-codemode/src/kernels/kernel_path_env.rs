@@ -217,13 +217,11 @@ fn normalize_shell_path_value(value: &str) -> String {
             .to_string_lossy()
             .into_owned();
     }
-    if cfg!(windows) {
-        if let Some(rest) = normalized.strip_prefix("~\\") {
-            return Path::new(&home_dir_string())
-                .join(rest)
-                .to_string_lossy()
-                .into_owned();
-        }
+    if let Some(rest) = normalized.strip_prefix("~\\").filter(|_| cfg!(windows)) {
+        return Path::new(&home_dir_string())
+            .join(rest)
+            .to_string_lossy()
+            .into_owned();
     }
     if let Some(rest) = normalized.strip_prefix("file://") {
         return rest.to_owned();

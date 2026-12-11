@@ -45,7 +45,7 @@ fn comparable(path: &str) -> String {
     out
 }
 
-fn windows_disk(files: &[&str]) -> impl Fn(&str) -> bool + Send + Sync {
+fn windows_disk(files: &[&str]) -> impl Fn(&str) -> bool + Send + Sync + use<> {
     let present: HashSet<String> = files.iter().map(|file| comparable(file)).collect();
     move |path: &str| present.contains(&comparable(path))
 }
