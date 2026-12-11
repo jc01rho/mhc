@@ -8452,6 +8452,9 @@ fn endpoint_superseded(
 }
 /// One accepted connection's lifetime: register its writer, pump its commands, release it.
 #[cfg(any(unix, windows))]
+/// How long a connection may still take, after its peer's FIN, to answer and flush what the peer asked before it
+/// (senpi `PEER_END_REPLY_GRACE_MS`, senpi#7354).
+pub const PEER_END_REPLY_GRACE_MS: u64 = 30_000;
 async fn serve_socket_connection(
     core: std::sync::Arc<HostCore>,
     connection: String,
@@ -8472,6 +8475,7 @@ async fn serve_socket_connection(
     use tokio::io::AsyncBufReadExt;
     let mut buffer = String::new();
     let mut commands = Vec::new();
+    let mut peer_fin = false;
     loop {
         buffer.clear();
         let read = tokio::select! {
@@ -8479,7 +8483,11 @@ async fn serve_socket_connection(
             read=lines.read_line(&mut buffer)=>read,
         };
         match read {
-            Ok(0) | Err(_) => break,
+            Ok(0) => {
+                peer_fin = true;
+                break;
+            }
+            Err(_) => break,
             Ok(_) => {}
         }
         let line = buffer
@@ -8489,6 +8497,29 @@ async fn serve_socket_connection(
         let core = core.clone();
         let tag = connection.clone();
         commands.push(Box::pin(async move { core.handle(Some(&tag), &line).await }) as HostCommand);
+    }
+    // senpi `endAfterPeerFin` (senpi#7354): after the peer's FIN the connection still answers what the peer asked
+    // before it - every command it sent settles and its replies are flushed - and only then ends, within
+    // `PEER_END_REPLY_GRACE_MS`; a writer that fails (the peer went away entirely) ends the wait early.
+    if peer_fin {
+        let drain = core
+            .fanout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection_drain(&connection);
+        if let Some(crate::session_event_fanout::ConnectionDrain { drained, failed }) = drain {
+            let answered = async {
+                while !commands.is_empty() {
+                    let _settled = poll_host_commands(&mut commands).await;
+                }
+                drained.await
+            };
+            tokio::select! {
+                _ = answered => {}
+                () = failed => {}
+                () = tokio::time::sleep(std::time::Duration::from_millis(PEER_END_REPLY_GRACE_MS)) => {}
+            }
+        }
     }
     // senpi `runSocketHost` `detach`: the socket and its writer go at once, but every command the
     // connection sent was started as `void handle(line)` and still settles (a `prompt` runs its whole
@@ -8576,8 +8607,11 @@ mod tests {
     }
 
     /// senpi `runSocketHost` runs every line as `void handle(line)`: a command still in flight when its
-    /// socket closes settles anyway. A host `prompt` runs its whole turn inside its command, so a
+    /// peer leaves settles anyway. A host `prompt` runs its whole turn inside its command, so a
     /// client that disconnects after `started` (`host session open --prompt`) must not cancel the turn.
+    /// Since senpi#7354 the peer's FIN no longer drops the reply either: the host answers the command
+    /// it was sent before the FIN, then ends the connection (rpc-host-peer-fin.test.ts "answers a slow
+    /// request (a session open) sent right before the FIN, then ends").
     #[tokio::test]
     async fn a_command_in_flight_settles_after_its_socket_closes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8633,22 +8667,131 @@ mod tests {
             .await
             .expect("the open reaches the runtime factory")
             .expect("entered");
-        // The host sees EOF and lets the socket go; reading EOF here proves it got past the read loop.
+        // The peer's FIN: the host keeps the connection for the reply it owes.
         client.shutdown().await.unwrap();
-        let mut rest = Vec::new();
-        tokio::time::timeout(bound, client.read_to_end(&mut rest))
-            .await
-            .expect("the host closes the socket")
-            .unwrap();
         release.notify_one();
         tokio::time::timeout(bound, settled)
             .await
             .expect("bounded")
             .expect("the in-flight open settled instead of being dropped with its socket");
+        let mut rest = Vec::new();
+        tokio::time::timeout(bound, client.read_to_end(&mut rest))
+            .await
+            .expect("the host ends the connection once it answered")
+            .unwrap();
+        let replies = String::from_utf8(rest).unwrap();
+        assert!(
+            replies.lines().any(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .is_ok_and(|record| record["type"] == "response" && record["id"] == "o")
+            }),
+            "the open's reply reaches the peer after its FIN: {replies}"
+        );
         tokio::time::timeout(bound, served)
             .await
             .expect("the connection finishes once its commands settled")
             .unwrap();
+    }
+    /// rpc-host-peer-fin.test.ts "answers a request sent right before the FIN, then ends" and "ends a connection
+    /// whose peer sends its FIN without any request" (senpi#7354): the peer stays half-open, so only the host can
+    /// end the connection.
+    #[tokio::test]
+    async fn a_peer_fin_is_answered_and_then_the_connection_ends() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for request in [
+            r#"{"id":"p","type":"get_protocol_info","observe":true}"#,
+            "",
+        ] {
+            let (core, _, _directory) = test_core();
+            let (mut client, server) = tokio::io::duplex(1 << 16);
+            let served = tokio::spawn(serve_socket_connection(
+                core,
+                "socket-1".into(),
+                Box::new(server),
+            ));
+            if !request.is_empty() {
+                client
+                    .write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            client.shutdown().await.unwrap();
+            let bound = std::time::Duration::from_secs(10);
+            let mut rest = Vec::new();
+            tokio::time::timeout(bound, client.read_to_end(&mut rest))
+                .await
+                .expect("the host ends the connection")
+                .unwrap();
+            let records: Vec<serde_json::Value> = String::from_utf8(rest)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            if request.is_empty() {
+                assert_eq!(records, Vec::<serde_json::Value>::new());
+            } else {
+                assert!(records.iter().any(|record| record["type"] == "response"
+                    && record["id"] == "p"
+                    && record["success"] == true));
+            }
+            tokio::time::timeout(bound, served)
+                .await
+                .expect("served ends")
+                .unwrap();
+        }
+    }
+
+    /// rpc-host-peer-end.test.ts "closes at the grace when a reply owed since before the FIN never settles".
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_that_never_settles_ends_the_connection_at_the_grace() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let directory = tempfile::tempdir().unwrap();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let create_runtime: HostRuntimeFactory = std::sync::Arc::new(
+            move |_profile: crate::session_registry::RpcSessionLaunchProfile| {
+                let entered_tx = entered_tx.clone();
+                Box::pin(async move {
+                    if let Some(entered) = entered_tx.lock().unwrap().take() {
+                        let _ = entered.send(());
+                    }
+                    std::future::pending::<()>().await;
+                    Err("never".to_owned())
+                })
+            },
+        );
+        let core = std::sync::Arc::new(HostCore::new(
+            HostCoreOptions {
+                agent_dir: directory.path().to_owned(),
+                cwd: directory.path().to_string_lossy().into_owned(),
+                create_runtime,
+                capabilities: vec![],
+                close_grace_ms: 10_000,
+            },
+            std::sync::Arc::new(crate::session_event_writer::SessionWriterActor::new(
+                tokio::io::sink(),
+            )),
+        ));
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        drop(tokio::spawn(serve_socket_connection(
+            core,
+            "socket-1".into(),
+            Box::new(server),
+        )));
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":directory.path()});
+        client
+            .write_all(format!("{open}\n").as_bytes())
+            .await
+            .unwrap();
+        entered.await.expect("the open reaches the runtime factory");
+        client.shutdown().await.unwrap();
+        let fin_at = tokio::time::Instant::now();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert!(
+            fin_at.elapsed() >= std::time::Duration::from_millis(PEER_END_REPLY_GRACE_MS),
+            "the host waited out its grace for the owed reply"
+        );
     }
     #[tokio::test]
     async fn open_session_rejects_lone_provider_or_model_id() {
