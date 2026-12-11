@@ -122,11 +122,23 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     } else {
         None
     };
+    // @file도 provider 설정 전에 확장해 판정한다. 확장 실패(파일 없음 등)는 기존 경로가 그대로 보고하게
+    // 두지만, 공백만 있는 파일은 프롬프트가 아니다. 확장한 텍스트는 실행 지점 가드와 prepare가 재사용한다.
+    let early_files = if prompt_run && !parsed.file_args.is_empty() {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        super::file_processor::process_file_arguments(&parsed.file_args, &cwd, None)
+            .await
+            .ok()
+    } else {
+        None
+    };
     if prompt_run
-        && parsed.file_args.is_empty()
         && let Some(error) = startup::print_mode_empty_prompt_error(
             mode,
-            startup::has_nonempty_prompt(early_stdin.as_deref(), &parsed.messages),
+            startup::has_nonempty_prompt(early_stdin.as_deref(), &parsed.messages)
+                || early_files
+                    .as_ref()
+                    .is_some_and(|files| startup::has_nonempty_file_text(&files.text)),
         )
     {
         return Err(error);
@@ -1127,14 +1139,16 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                 );
                 maho_core::timings::print_timings();
                 // senpi main.ts (#3521): print/json 빈 실행은 성공이 아니라 usage 오류다. stdin·@file이
-                // 초기 메시지를 만들면 프롬프트가 있는 것으로 본다.
-                if let Some(error) = startup::print_mode_empty_prompt_error(
-                    mode,
-                    startup::has_nonempty_prompt(
-                        initial.initial_message.as_deref(),
-                        &parsed.messages,
-                    ),
-                ) {
+                // 초기 메시지를 만들면 프롬프트가 있는 것으로 본다. --print-prompt-sizes는 턴을 열지 않아 면제다.
+                if !parsed.print_prompt_sizes
+                    && let Some(error) = startup::print_mode_empty_prompt_error(
+                        mode,
+                        startup::has_nonempty_prompt(
+                            initial.initial_message.as_deref(),
+                            &parsed.messages,
+                        ),
+                    )
+                {
                     return Err(error);
                 }
                 // senpi print-mode.ts `runPrintMode`: the session header, session events (not raw agent

@@ -246,8 +246,9 @@ pub fn ensure_agent_dir(agent_dir: &str) -> std::io::Result<()> {
             break;
         }
         match std::fs::symlink_metadata(dir) {
-            Ok(metadata) => {
-                if !metadata.is_dir() && dir == path {
+            Ok(_) => {
+                // 링크를 따라가 판정한다: 디렉터리를 가리키는 심링크는 유효한 agent dir다.
+                if dir == path && !path_is_dir(path) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotADirectory,
                         format!("agent dir is not a directory: {}", dir.display()),
@@ -513,21 +514,36 @@ mod tests {
 
     #[test]
     fn ensure_agent_dir_accepts_relative_paths_without_creating_the_empty_ancestor() {
-        // 상대 경로 `agent`·`a/b`에서 빈 Path("")를 만들려 하지 않아야 한다.
-        struct RestoreCwd(std::path::PathBuf);
-        impl Drop for RestoreCwd {
-            fn drop(&mut self) {
-                let _ = std::env::set_current_dir(&self.0);
-            }
+        // 상대 경로는 프로세스 cwd를 바꿔야 검증할 수 있는데, 테스트는 병렬 실행이라 전역 cwd를 건드리면
+        // 다른 테스트가 흔들린다. 이 테스트 바이너리를 cwd를 가진 자식으로 다시 띄워 검증한다.
+        // (serial_test 패턴이 repo에 없어 자식 프로세스 방식을 택했다.)
+        const CHILD_ENV: &str = "MAHO_CORE_TEST_RELATIVE_AGENT_DIR";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            ensure_agent_dir("agent").expect("relative single component");
+            assert!(Path::new("agent").is_dir());
+            ensure_agent_dir("a/b").expect("relative nested");
+            assert!(Path::new("a/b").is_dir());
+            return;
         }
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(tmp.path()).expect("canonicalize");
-        let original = std::env::current_dir().expect("cwd");
-        let _guard = RestoreCwd(original);
-        std::env::set_current_dir(&root).expect("chdir");
-        ensure_agent_dir("agent").expect("relative single component");
+        let test_exe = std::env::current_exe().expect("test binary");
+        let output = std::process::Command::new(test_exe)
+            .env(CHILD_ENV, "1")
+            .current_dir(&root)
+            .args([
+                "ensure_agent_dir_accepts_relative_paths_without_creating_the_empty_ancestor",
+                "--exact",
+                "--nocapture",
+            ])
+            .output()
+            .expect("run relative agent dir child");
+        assert!(
+            output.status.success(),
+            "child: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(root.join("agent").is_dir());
-        ensure_agent_dir("a/b").expect("relative nested");
         assert!(root.join("a/b").is_dir());
     }
 
@@ -537,6 +553,25 @@ mod tests {
         let file = tmp.path().join("agent-file");
         std::fs::write(&file, "not a dir").expect("write");
         let error = ensure_agent_dir(file.to_str().expect("utf8")).expect_err("file is not a dir");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_agent_dir_follows_a_symlink_to_a_directory_and_refuses_a_symlink_to_a_file() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real-agent");
+        std::fs::create_dir(&real_dir).expect("mkdir");
+        let dir_link = tmp.path().join("agent-link-dir");
+        symlink(&real_dir, &dir_link).expect("symlink dir");
+        ensure_agent_dir(dir_link.to_str().expect("utf8")).expect("link to a directory");
+        let real_file = tmp.path().join("real-file");
+        std::fs::write(&real_file, "not a dir").expect("write");
+        let file_link = tmp.path().join("agent-link-file");
+        symlink(&real_file, &file_link).expect("symlink file");
+        let error = ensure_agent_dir(file_link.to_str().expect("utf8"))
+            .expect_err("link to a file is not a directory");
         assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
     }
 

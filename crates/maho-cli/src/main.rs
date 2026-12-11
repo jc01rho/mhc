@@ -783,9 +783,14 @@ fn run() -> Result<(), String> {
             return output(&help_text(grok, &extension_flags_text(&flags)));
         }
         // senpi #6560: 캐시 없는 help는 확장을 로딩하므로, 리소스 로딩이 agent dir 아래에 쓰기 전에
-        // 0700으로 만든다. 캐시 help는 읽는 것만으로 답하므로 디렉터리를 만들 수 없어도 막지 않는다.
-        maho_core::config::ensure_agent_dir(&maho_core::config::get_agent_dir())
-            .map_err(|error| error.to_string())?;
+        // 0700으로 만든다. 만들 수 없으면 경고만 남기고 help는 계속 답한다(진단은 디렉터리 없이도 읽을 수 있다).
+        if let Err(error) = maho_core::config::ensure_agent_dir(&maho_core::config::get_agent_dir())
+        {
+            eprintln!(
+                "Warning: could not create agent dir {}: {error}",
+                maho_core::config::get_agent_dir()
+            );
+        }
         // senpi main.ts:1030: migrations run before the help answer that main.ts produces.
         maho_cli::migrations::run_migrations(
             &cwd,
