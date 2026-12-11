@@ -3549,4 +3549,34 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn settings_writes_are_synchronous_so_exit_needs_no_flush() {
+        // senpi#5080/#9630 (row 20): fork writes block on the file lock until published,
+        // so a contended write is durable before the caller returns; no deferred flush queue exists.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let mut manager = SettingsManager::create(
+            &dir.path().to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            false,
+        );
+        let mut values = Settings::new();
+        values.insert(
+            "defaultThinkingLevel".to_owned(),
+            serde_json::json!("medium"),
+        );
+        manager
+            .set(SettingsScope::Global, &values)
+            .expect("settings write");
+        let state_path = agent_dir.join("state.json");
+        let settings_path = agent_dir.join("settings.json");
+        let on_disk_state = std::fs::read_to_string(&state_path).unwrap_or_default();
+        let on_disk_settings = std::fs::read_to_string(&settings_path).unwrap_or_default();
+        assert!(
+            on_disk_state.contains("medium") || on_disk_settings.contains("medium"),
+            "write must be durable on return (state={on_disk_state} settings={on_disk_settings})"
+        );
+    }
 }
