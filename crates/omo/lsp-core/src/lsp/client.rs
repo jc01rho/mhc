@@ -357,7 +357,7 @@ impl LspClient {
     async fn confirm_clean_typescript_document(
         &self,
         snapshot: &DiagnosticSnapshot,
-        remaining_ms: &dyn Fn() -> f64,
+        remaining_ms: &(dyn Fn() -> f64 + Sync),
         signal: Option<&AbortSignal>,
     ) -> Result<bool, LspError> {
         // typescript-language-server suppresses repeated empty publishes. Its advertised command
@@ -412,7 +412,7 @@ impl LspClient {
     async fn confirm_clean_before_push(
         &self,
         snapshot: &DiagnosticSnapshot,
-        remaining_ms: &dyn Fn() -> f64,
+        remaining_ms: &(dyn Fn() -> f64 + Sync),
         signal: Option<&AbortSignal>,
     ) -> Result<bool, LspError> {
         let race = AbortController::new();
