@@ -60,11 +60,11 @@ fn run(outcomes: &[Outcome], class: McpRequestClass) -> (usize, Vec<u64>, bool) 
     }
 }
 
-fn post(method: &str, params: Value) -> Value {
+fn rpc_post(method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 }
 fn tool_call() -> McpRequestClass {
-    classify_mcp_request(None, &post("tools/call", json!({"name": "write"})))
+    classify_mcp_request(None, &rpc_post("tools/call", json!({"name": "write"})))
 }
 fn continuation() -> McpRequestClass {
     classify_mcp_request(
@@ -76,7 +76,7 @@ fn continuation() -> McpRequestClass {
     )
 }
 fn listing() -> McpRequestClass {
-    classify_mcp_request(None, &post("tools/list", json!({})))
+    classify_mcp_request(None, &rpc_post("tools/list", json!({})))
 }
 
 // http-retry.test.ts "%s on %#: %i attempt(s) until success".
