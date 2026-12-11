@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use super::private_directory::ensure_private_directory;
 use super::types::StoreError;
 
 const LOCK_RETRY_MIN: Duration = Duration::from_millis(1);
@@ -25,6 +26,9 @@ pub fn with_task_record_lock_options<T>(
     operation: impl FnOnce() -> Result<T, StoreError>,
     holder_wait: Duration,
 ) -> Result<T, StoreError> {
+    if let Some(parent) = record_path.parent() {
+        ensure_private_directory(parent)?;
+    }
     let lock_path = lock_path_for(record_path);
     acquire_lock(&lock_path, holder_wait)?;
     let result = operation();
