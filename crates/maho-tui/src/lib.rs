@@ -45,6 +45,7 @@ pub mod terminal; // todo 6
 pub mod terminal_capabilities; // todo 6
 pub mod terminal_colors; // todo 6
 pub mod terminal_image; // todo 9
+pub mod terminal_string_tail; // senpi terminal-string-tail.ts
 pub mod terminal_text; // todo 6
 pub mod tmux_cursor_query; // todo 6
 pub mod tmux_focus; // todo 6
