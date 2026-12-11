@@ -822,7 +822,14 @@ impl RefreshModelsContext {
         force: Option<bool>,
         signal: AbortSignal,
     ) -> Self {
-        Self { credential, stored, publish, allow_network, force, signal }
+        Self {
+            credential,
+            stored,
+            publish,
+            allow_network,
+            force,
+            signal,
+        }
     }
 
     /// Persists and applies a model update unless the refresh was superseded or aborted.
