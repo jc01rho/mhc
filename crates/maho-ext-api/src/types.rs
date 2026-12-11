@@ -1957,6 +1957,7 @@ pub struct TerminalInputResult {
 }
 pub type TerminalInputHandler = Arc<dyn Fn(&str) -> Option<TerminalInputResult> + Send + Sync>;
 pub type UiUnsubscribe = Box<dyn FnOnce() + Send>;
+pub type IdleEscapeHandler = Arc<dyn Fn() -> bool + Send + Sync>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionOption {
     pub label: String,
@@ -2129,6 +2130,10 @@ pub trait ExtensionUiActions: Send + Sync {
         options: QuestionOptions,
     ) -> ExtensionFuture<'_, QuestionResponse>;
     fn on_terminal_input(&self, handler: TerminalInputHandler) -> UiUnsubscribe;
+    /// Handle otherwise-unclaimed Escape at the idle TUI editor. Return true to consume it.
+    fn on_idle_escape(&self, _handler: IdleEscapeHandler) -> UiUnsubscribe {
+        Box::new(|| {})
+    }
     fn set_working_message(&self, message: Option<&str>);
     fn set_working_visible(&self, visible: bool);
     fn set_working_indicator(&self, options: Option<WorkingIndicatorOptions>);
@@ -2359,6 +2364,15 @@ pub trait ExtensionUi: Send + Sync {
             .actions()
             .ok_or_else(|| ExtensionFailure::new("Terminal input is not available"))?
             .on_terminal_input(handler))
+    }
+    fn on_idle_escape(
+        &self,
+        handler: IdleEscapeHandler,
+    ) -> Result<Option<UiUnsubscribe>, ExtensionFailure> {
+        match self.actions() {
+            Some(actions) => Ok(actions.on_idle_escape(handler)),
+            None => Ok(None),
+        }
     }
     fn set_working_message(&self, message: Option<&str>) -> Result<(), ExtensionFailure> {
         self.actions()

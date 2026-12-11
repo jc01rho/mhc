@@ -8,6 +8,7 @@ use crate::{
 use maho_ext_api::{ExtensionContext, ExtensionEvent, ExtensionFailure};
 use std::sync::{Arc, Mutex};
 struct State {
+    wait_interrupt_unsubscribe: Option<maho_ext_api::UiUnsubscribe>,
     context: Option<ExtensionContext>,
     accounting: GoalTurnAccounting,
     input: GoalDirectInputLifecycle,
@@ -15,6 +16,7 @@ struct State {
     subscriptions: Vec<maho_ext_api::BusSubscription>,
 }
 pub struct GoalRuntime {
+    owner: std::sync::Mutex<Option<std::sync::Weak<GoalRuntime>>>,
     state: tokio::sync::Mutex<State>,
     pub monitor: Arc<Mutex<MonitorAwareGoalContinuation>>,
     reference: GoalStoreReference,
@@ -27,7 +29,9 @@ impl GoalRuntime {
             Ok(())
         });
         Self {
+            owner: std::sync::Mutex::new(None),
             state: tokio::sync::Mutex::new(State {
+                wait_interrupt_unsubscribe: None,
                 context: None,
                 accounting: Default::default(),
                 input: Default::default(),
@@ -258,6 +262,15 @@ impl GoalRuntime {
                     .lock()
                     .map_err(|error| ExtensionFailure::new(error.to_string()))?
                     .dispose();
+                if let Some(unsubscribe) = state.wait_interrupt_unsubscribe.take() {
+                    unsubscribe();
+                }
+                state.wait_interrupt_unsubscribe =
+                    crate::wait_interrupt::register_goal_wait_interrupt(
+                        context.clone(),
+                        self.monitor.clone(),
+                        self.on_user_abort_callback(),
+                    );
                 // `migrateLegacyGoal` imports under the goal lock, so a concurrent writer cannot
                 // overwrite a fresh import.
                 crate::store::migrate_legacy_goal(&reference)
@@ -355,6 +368,10 @@ impl GoalRuntime {
                 let route =
                     crate::agent_end_continuation::goal_agent_end_route(goal.as_ref(), &ended);
                 if route == crate::agent_end_continuation::GoalAgentEndRoute::AgentEnd {
+                    self.monitor
+                        .lock()
+                        .map_err(|error| ExtensionFailure::new(error.to_string()))?
+                        .discard_obsolete_non_monitor_wait();
                     let mut monitor = self
                         .monitor
                         .lock()
@@ -588,6 +605,9 @@ impl GoalRuntime {
                         .map_err(failure)?;
                 }
                 state.accounting.clear();
+                if let Some(unsubscribe) = state.wait_interrupt_unsubscribe.take() {
+                    unsubscribe();
+                }
                 state.context = None;
                 state.subscriptions.clear();
                 self.monitor
@@ -607,6 +627,38 @@ impl GoalRuntime {
         }
         self.refresh(&mut state, context, goal.as_ref()).await?;
         Ok(goal)
+    }
+    /// senpi `onUserAbort` for the idle-Escape wait interrupt: the same accounting and
+    /// pause/block transition as `SessionAbort`, driven directly at the idle prompt.
+    pub async fn on_user_abort(&self, context: &ExtensionContext) -> Result<(), ExtensionFailure> {
+        self.event(&ExtensionEvent::SessionAbort, context).await?;
+        Ok(())
+    }
+    /// Records the shared owner `extension.rs` built, so the idle-Escape handler can reach
+    /// this runtime after `SessionStart` re-binds it.
+    pub fn set_owner(self: &Arc<Self>) {
+        if let Ok(mut slot) = self.owner.lock() {
+            *slot = Some(Arc::downgrade(self));
+        }
+    }
+    fn on_user_abort_callback(
+        &self,
+    ) -> Arc<dyn Fn(ExtensionContext) -> maho_ext_api::ExtensionFuture<'static, ()> + Send + Sync>
+    {
+        let owner = self
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Arc::new(move |abort_ctx| {
+            let owner = owner.clone();
+            Box::pin(async move {
+                let Some(runtime) = owner.and_then(|weak| weak.upgrade()) else {
+                    return Err(ExtensionFailure::new("Goal runtime is no longer available"));
+                };
+                runtime.on_user_abort(&abort_ctx).await
+            })
+        })
     }
     pub async fn store_changed(&self, thread_id: &str) -> Result<Option<Goal>, ExtensionFailure> {
         self.store_changed_with_context(&crate::store_changed_event::GoalStoreChangedEvent {

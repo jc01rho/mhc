@@ -457,6 +457,19 @@ impl MonitorAwareGoalContinuation {
     pub fn note_continuation_started(&mut self) {
         self.ended_turn_was_user_initiated = false;
     }
+    /// senpi#4050: a clean turn end discards an obsolete non-monitor wait so the next monitor
+    /// wait can be scheduled instead of being declined behind it.
+    pub fn discard_obsolete_non_monitor_wait(&mut self) {
+        if self
+            .armed_timer
+            .is_some_and(|timer| timer.kind != GoalWaitKind::Monitor)
+            || self
+                .held_timer
+                .is_some_and(|timer| timer.kind != GoalWaitKind::Monitor)
+        {
+            self.cancel_wait();
+        }
+    }
     /// `afterAgentEnd`: a turn that did not end in a provider failure resets the backoff, so a
     /// later outage starts over at an immediate first retry.
     pub fn reset_provider_retry_backoff(&mut self) {
@@ -517,6 +530,12 @@ impl MonitorAwareGoalContinuation {
         } else {
             self.toolless_continuation_streak += 1;
         }
+    }
+    /// senpi `cancelWait`: retire the armed/held wait and its schedule without touching recovery staging.
+    pub fn cancel_wait(&mut self) {
+        self.armed_timer = None;
+        self.held_timer = None;
+        self.scheduled_cache = None;
     }
     pub fn reset_continuation_state(&mut self) {
         self.pending_system_recovery = None;

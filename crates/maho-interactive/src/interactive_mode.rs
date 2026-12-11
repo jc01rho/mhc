@@ -6546,6 +6546,10 @@ impl InteractiveMode {
         if !text.trim().is_empty() {
             return;
         }
+        if self.extension_ui.consume_idle_escape() {
+            self.last_escape_ms = None;
+            return;
+        }
         let action = self
             .session
             .with_settings_manager(|settings| settings.get_string("doubleEscapeAction"))

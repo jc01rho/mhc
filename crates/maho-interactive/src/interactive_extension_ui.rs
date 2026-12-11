@@ -146,6 +146,7 @@ pub struct InteractiveExtensionUi {
     pub statuses: Mutex<BTreeMap<String, String>>,
     pub theme: Mutex<Theme>,
     pub terminal_input: Arc<Mutex<Vec<TerminalInputHandler>>>,
+    pub idle_escape_handlers: Arc<Mutex<Vec<IdleEscapeHandler>>>,
     pub tools_expanded: std::sync::atomic::AtomicBool,
     pub editor_factory: Mutex<Option<EditorFactory>>,
     pub theme_directory: Mutex<std::path::PathBuf>,
@@ -185,6 +186,15 @@ impl InteractiveExtensionUi {
     /// senpi `setBeforeSessionInvalidate(() => resetExtensionUI())`: the synchronously shared parts
     /// (`clearExtensionStatuses`, `clearExtensionTerminalInputListeners`) reset at once; the mode-owned
     /// parts reset when the queued request is drained.
+    /// senpi idle-editor Escape (`extensionIdleEscapeHandlers`): true when a handler consumed the key.
+    pub fn consume_idle_escape(&self) -> bool {
+        let handlers = self
+            .idle_escape_handlers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        handlers.iter().any(|handler| handler())
+    }
     pub fn reset_before_session_invalidate(&self) {
         // senpi `clearExtensionStatuses(HOST_STATUS_KEYS)`: host-owned statuses survive the reset.
         self.statuses
@@ -192,6 +202,10 @@ impl InteractiveExtensionUi {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|key, _| key.as_str() == crate::lifecycle_status::LIFECYCLE_STATUS_KEY);
         self.terminal_input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.idle_escape_handlers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -364,6 +378,7 @@ impl InteractiveExtensionUi {
                 statuses: Mutex::new(BTreeMap::new()),
                 theme: Mutex::new(theme),
                 terminal_input: Arc::new(Mutex::new(Vec::new())),
+                idle_escape_handlers: Arc::new(Mutex::new(Vec::new())),
                 tools_expanded: std::sync::atomic::AtomicBool::new(false),
             }),
             receiver,
@@ -483,6 +498,14 @@ impl ExtensionUi for InteractiveExtensionUi {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|listener| !Arc::ptr_eq(listener, &handler))
         }))
+    }
+    fn on_idle_escape(
+        &self,
+        handler: IdleEscapeHandler,
+    ) -> Result<Option<UiUnsubscribe>, ExtensionFailure> {
+        Ok(Some(<Self as ExtensionUiActions>::on_idle_escape(
+            self, handler,
+        )))
     }
     fn set_hidden_thinking_label(&self, label: Option<&str>) -> Result<(), ExtensionFailure> {
         self.send(UiRequest::HiddenThinkingLabel(label.map(str::to_owned)));
@@ -697,6 +720,19 @@ impl ExtensionUiActions for InteractiveExtensionUi {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(handler.clone());
         let listeners = self.terminal_input.clone();
+        Box::new(move || {
+            listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|listener| !Arc::ptr_eq(listener, &handler))
+        })
+    }
+    fn on_idle_escape(&self, handler: IdleEscapeHandler) -> UiUnsubscribe {
+        self.idle_escape_handlers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handler.clone());
+        let listeners = self.idle_escape_handlers.clone();
         Box::new(move || {
             listeners
                 .lock()

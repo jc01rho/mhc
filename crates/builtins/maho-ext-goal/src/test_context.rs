@@ -46,6 +46,7 @@ impl ModelRegistry for Registry {
 }
 #[derive(Default)]
 pub struct Ui {
+    pub idle_handlers: std::sync::Mutex<Vec<maho_ext_api::IdleEscapeHandler>>,
     pub statuses: std::sync::Mutex<Vec<(String, Option<String>)>>,
     pub selection: std::sync::Mutex<Option<String>>,
     pub choices: std::sync::Mutex<Vec<Vec<String>>>,
@@ -81,6 +82,19 @@ impl ExtensionUi for Ui {
     }
     fn notify(&self, message: &str, _: NotificationType) {
         self.notices.lock().unwrap().push(message.to_owned());
+    }
+    fn on_idle_escape(
+        &self,
+        handler: maho_ext_api::IdleEscapeHandler,
+    ) -> Result<Option<maho_ext_api::UiUnsubscribe>, ExtensionFailure> {
+        self.idle_handlers.lock().unwrap().push(handler.clone());
+        let handlers = self.idle_handlers.clone();
+        Ok(Some(Box::new(move || {
+            handlers
+                .lock()
+                .unwrap()
+                .retain(|existing| !std::sync::Arc::ptr_eq(existing, &handler));
+        })))
     }
     fn set_status(&self, key: &str, text: Option<&str>) {
         self.statuses
@@ -186,4 +200,32 @@ pub fn bind_session(context: &mut ExtensionContext) -> maho_core::agent_session:
     .unwrap();
     context.session_manager = Arc::new(Session(Some(session.extension_context_actions())));
     session
+}
+
+/// Test seam for senpi#4050: fire the idle-Escape handlers a context registered, in order.
+pub fn press_idle_escape(ui: &Ui) -> bool {
+    let handlers = ui.idle_handlers.lock().unwrap().clone();
+    handlers.iter().any(|handler| handler())
+}
+
+/// Test seam: arm a monitor wait on `monitor` for goal `goal_id` at `now_ms`.
+pub fn arm_monitor_wait(
+    monitor: &mut crate::monitor_continuation::MonitorAwareGoalContinuation,
+    goal_id: &str,
+    now_ms: f64,
+) {
+    let goal: crate::types::Goal = serde_json::from_value(serde_json::json!({
+        "id": goal_id, "threadId": "s", "objective": "work", "status": "active",
+        "tokensUsed": 0, "timeUsedSeconds": 0, "createdAt": 0, "updatedAt": 0
+    }))
+    .expect("goal fixture");
+    monitor.sync_goal(Some(&goal));
+    monitor.set_wake_source_count("task", 1.0, &[], now_ms, 30_000.0);
+    monitor.arm_timer(
+        crate::wait_progress::GoalWaitKind::Monitor,
+        60_000.0,
+        60_000.0,
+        false,
+        now_ms,
+    );
 }
