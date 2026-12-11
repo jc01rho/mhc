@@ -168,6 +168,38 @@ mod tests {
     }
 
     #[test]
+    fn session_scoped_learning_persists_then_cleanup_drops_it() {
+        let session = format!("unissued-session-{}", std::process::id());
+        let failure = HttpFailure {
+            status: Some(400),
+            message: "reasoning encrypted_content was not issued to this caller".into(),
+        };
+        let sent = params(json!([
+            {"type": "reasoning", "id": "rs_old"},
+            {"type": "reasoning", "id": "rs_new"},
+            {"type": "message", "role": "user"},
+        ]));
+        let mut first =
+            UnissuedReasoningReplay::new("https://example.invalid", "model", Some(&session));
+        assert!(first.learn_from(
+            &failure,
+            &params(json!([
+                {"type": "reasoning", "id": "rs_old"},
+            ]))
+        ));
+        let later =
+            UnissuedReasoningReplay::new("https://example.invalid", "model", Some(&session));
+        assert_eq!(reasoning_ids(&later.strip(&sent)["input"]), vec!["rs_new"]);
+        crate::session_resources::cleanup_session_resources(Some(&session)).expect("cleanup");
+        let after_cleanup =
+            UnissuedReasoningReplay::new("https://example.invalid", "model", Some(&session));
+        assert_eq!(
+            reasoning_ids(&after_cleanup.strip(&sent)["input"]),
+            vec!["rs_old", "rs_new"]
+        );
+    }
+
+    #[test]
     fn leaves_an_unrelated_400_alone() {
         let mut replay = UnissuedReasoningReplay::new("https://example.invalid", "model", None);
         let sent = params(json!([{"type": "reasoning", "id": "rs_old"}]));

@@ -385,8 +385,12 @@ pub fn normalize_tool_parameters_for_object_root(
         normalized.insert("type".into(), Value::String("object".into()));
     }
     for combiner in COMBINER_KEYS {
+        let mut drop_combiner = false;
         if let Some(Value::Array(branches)) = normalized.get_mut(combiner) {
             let kept = root_combiner_branches(std::mem::take(branches), combiner);
+            if kept.is_empty() && combiner != "allOf" {
+                drop_combiner = true;
+            }
             *branches = kept
                 .into_iter()
                 .map(|branch| match branch {
@@ -396,6 +400,9 @@ pub fn normalize_tool_parameters_for_object_root(
                     other => other,
                 })
                 .collect();
+        }
+        if drop_combiner {
+            normalized.shift_remove(combiner);
         }
         if let Some(merged) = merge_root_object_combiner(&normalized, Some(combiner)) {
             normalized = merged;
@@ -637,6 +644,40 @@ mod tests {
             flattened["properties"]["options"],
             json!({"type": ["object", "null"], "properties": {"depth": {"type": "integer"}}})
         );
+    }
+
+    #[test]
+    fn object_root_root_level_type_list_projects_to_object() {
+        let flattened = normalize_tool_parameters_for_object_root(&obj(json!({
+            "type": ["object", "null"],
+            "properties": {"path": {"type": "string"}}
+        })));
+        assert_eq!(flattened["type"], json!("object"));
+        assert_eq!(flattened["properties"]["path"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn object_root_oneof_true_branch_keeps_required_empty() {
+        let opened = normalize_tool_parameters_for_object_root(&obj(json!({
+            "type": "object",
+            "properties": {"code": {"type": "string"}},
+            "oneOf": [{"required": ["code"]}, true]
+        })));
+        assert!(!opened.contains_key("oneOf"));
+        assert!(opened.get("required").is_none_or(Value::is_null));
+    }
+
+    #[test]
+    fn object_root_all_pruned_union_drops_the_combiner_key() {
+        let pruned = normalize_tool_parameters_for_object_root(&obj(json!({
+            "type": "object",
+            "properties": {"code": {"type": "string"}},
+            "anyOf": [{"type": "string"}, {"type": "null"}, false]
+        })));
+        assert!(!pruned.contains_key("anyOf"));
+        if let Some(Value::Array(branches)) = pruned.get("anyOf") {
+            assert!(!branches.is_empty());
+        }
     }
 
     #[test]

@@ -2348,9 +2348,10 @@ async fn drive(
                     Err(failure) => {
                         let before_content = failure.in_band_before_content;
                         let failure = failure.failure;
-                        if crate::api::openai_responses_unissued_reasoning::is_unissued_reasoning_error(
-                            &failure,
-                        )
+                        if !before_content
+                            && crate::api::openai_responses_unissued_reasoning::is_unissued_reasoning_error(
+                                &failure,
+                            )
                         {
                             let stripped = {
                                 let mut replay = reasoning_replay

@@ -153,7 +153,9 @@ pub fn find_builtin_model_compat(
         if model.api != api {
             continue;
         }
-        let normalized = normalize_builtin_model(Some(model))?;
+        let Some(normalized) = normalize_builtin_model(Some(model)) else {
+            continue;
+        };
         if provider == provider_id {
             return normalized.compat;
         }
