@@ -200,7 +200,7 @@ impl AgentRunContinuations {
             }),
         };
         match result {
-            Err(error) if base.is_some_and(|base| self.starts() > base) => Ok(true),
+            Err(_) if base.is_some_and(|base| self.starts() > base) => Ok(true),
             other => other,
         }
     }

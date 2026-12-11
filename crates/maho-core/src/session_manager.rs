@@ -625,13 +625,18 @@ fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], pat
         return;
     };
     for message in head_messages.iter_mut() {
-        if message.get("role").and_then(Value::as_str) == Some("compactionSummary") {
-            if let Some(object) = message.as_object_mut() {
-                object.insert(
-                    "userLanguage".to_owned(),
-                    Value::String(user_language.clone()),
-                );
-            }
+        let is_compaction_summary =
+            message.get("role").and_then(Value::as_str) == Some("compactionSummary");
+        let object = if is_compaction_summary {
+            message.as_object_mut()
+        } else {
+            None
+        };
+        if let Some(object) = object {
+            object.insert(
+                "userLanguage".to_owned(),
+                Value::String(user_language.clone()),
+            );
         }
     }
 }

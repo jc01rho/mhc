@@ -144,8 +144,7 @@ pub enum ReplyLanguageReading {
 /// Fenced or inline code, links and tagged blocks are not the user's prose.
 fn user_prose(text: &str) -> String {
     let mut out = text.to_owned();
-    loop {
-        let Some(start) = out.find("```") else { break };
+    while let Some(start) = out.find("```") {
         let Some(end) = out[start + 3..].find("```") else {
             break;
         };
