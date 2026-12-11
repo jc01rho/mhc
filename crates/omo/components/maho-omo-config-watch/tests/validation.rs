@@ -316,3 +316,42 @@ fn deprecated_key_notices_never_reject_a_reload() -> Result<(), std::io::Error> 
     assert_eq!(errors, vec!["Invalid omo config".to_string()]);
     Ok(())
 }
+
+#[test]
+fn a_new_catalog_cycle_rejects_even_when_its_path_is_another_file() {
+    use std::sync::{Arc, Mutex};
+    let diagnostics: Arc<Mutex<Vec<maho_omo_config_resolution::SenpiConfigDiagnostic>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let current = diagnostics.clone();
+    let env = std::collections::BTreeMap::from([("HOME".into(), "/home/test".into())]);
+    let mut validator = OmoConfigValidator::with_loader(
+        "/home/test/project".into(),
+        env,
+        Box::new(move |_, _| {
+            current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }),
+    );
+    // given: a cycle diagnostic that carries an absolute path outside the changed layer.
+    *diagnostics
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        vec![maho_omo_config_resolution::SenpiConfigDiagnostic::Model(
+            omo_config_core::ModelReferenceDiagnostic {
+                kind: "model_catalog_cycle",
+                message: "Model catalog entry \"loop\" references itself".into(),
+                path: "/elsewhere/.omo/omo.jsonc".into(),
+            },
+        )];
+
+    // when / then: the merged-config cycle is attributed to the reload and rejects it.
+    let changed = [std::path::PathBuf::from(
+        "/home/test/project/.omo/omo.jsonc",
+    )];
+    assert!(matches!(
+        validator.validate(&changed),
+        ConfigWatchValidation::Rejected { .. }
+    ));
+}

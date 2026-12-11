@@ -20,9 +20,11 @@ struct LoadedConfig<'a> {
     value: Map<String, Value>,
 }
 
-/// Legacy top-level keys deliberately left unimported: `agents` and `categories` overrides moved to
-/// the shared base and `[native]` blocks with different shapes (#10139), so they have no
-/// unambiguous current equivalent and are reported as not imported instead.
+/// Legacy top-level keys upstream leaves unimported (`agents` and `categories` overrides moved to the
+/// shared base and `[native]` blocks with different shapes, #10139). The fork keeps its own rewrite of
+/// these two keys (agent renames and model-version migrations) and imports the rewritten values into
+/// the `[opencode]` view instead of reporting them; this list is what the filter imports on top of
+/// [`IMPORTABLE_OPENCODE_KEYS`].
 pub const OMITTED_LEGACY_OPENCODE_KEYS: [&str; 2] = ["agents", "categories"];
 
 /// Legacy top-level keys the current `[opencode]` view still accepts under the same name
@@ -161,7 +163,7 @@ fn transform_legacy_keys(
     let mut not_imported: Vec<String> = Vec::new();
     for (key, entry) in config {
         if IMPORTABLE_OPENCODE_KEYS.contains(&key.as_str())
-            || matches!(key.as_str(), "agents" | "categories")
+            || OMITTED_LEGACY_OPENCODE_KEYS.contains(&key.as_str())
         {
             imported.insert(key, entry);
         } else if !not_imported.contains(&key) {

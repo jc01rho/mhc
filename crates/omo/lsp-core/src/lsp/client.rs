@@ -457,12 +457,12 @@ impl LspClient {
         if !confirm_finished {
             confirm.await.ok();
         }
-        if let Some(source) = signal {
-            throw_if_aborted(Some(source))?;
-        }
+        // Unlink every listener before surfacing a caller abort, so an abort never leaks one.
+        let caller_abort = throw_if_aborted(signal);
         for (linked_signal, id) in linked {
             linked_signal.remove_listener(id);
         }
+        caller_abort?;
         result
     }
 

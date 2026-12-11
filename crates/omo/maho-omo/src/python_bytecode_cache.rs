@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use maho_omo_comment_checker::resolver::default_comment_checker_cache_dir;
+
 use crate::scheduler::DeferredTask;
 
 /// A bytecode file nobody read or rewrote for this long belongs to a checkout or interpreter that is gone.
@@ -35,24 +37,20 @@ pub struct PruneResult {
 
 /// Shell children inherit this environment: a bundled skill's Python must not write
 /// `__pycache__` into a signed app (#11373), so bytecode goes to `<user cache>/omo-senpi/pycache`
-/// unless the user set either variable, even to an empty string. Returns the directory only when
-/// this call chose it: a prefix the user picked is never omo's to prune.
-pub fn apply_python_bytecode_cache_default(
-    env: &mut BTreeMap<String, String>,
-    platform: &str,
-    cache_dir_for: &dyn Fn() -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    if env.contains_key("PYTHONDONTWRITEBYTECODE") || env.contains_key("PYTHONPYCACHEPREFIX") {
+/// unless the user set either variable, even to an empty string. Returns the prefix only when omo
+/// chose it: a prefix the user picked is never omo's to prune. `read` looks up one environment
+/// variable (the provisioning reader in production).
+pub fn owned_python_bytecode_prefix(read: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if read("PYTHONDONTWRITEBYTECODE").is_some() || read("PYTHONPYCACHEPREFIX").is_some() {
         return None;
     }
-    let _ = platform;
-    let root = cache_dir_for()?.parent()?.to_path_buf();
-    let prefix = root.join("pycache");
-    env.insert(
-        "PYTHONPYCACHEPREFIX".to_owned(),
-        prefix.to_string_lossy().into_owned(),
-    );
-    Some(prefix)
+    let env: BTreeMap<String, String> = ["XDG_CACHE_HOME", "LOCALAPPDATA", "APPDATA"]
+        .into_iter()
+        .filter_map(|name| Some((name.to_owned(), read(name)?)))
+        .collect();
+    let platform = if cfg!(windows) { "win32" } else { "linux" };
+    let cache_dir = default_comment_checker_cache_dir(platform, Some(&env), Some("omo-senpi"));
+    Some(cache_dir.parent()?.join("pycache"))
 }
 
 /// Removes bytecode under `root` that nothing read or wrote within `max_age_ms` (#11389), then
@@ -111,11 +109,15 @@ fn prune_dir(dir: &Path, cutoff: SystemTime, budget: &mut PruneBudget) {
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        let freshest = [metadata.accessed().ok(), metadata.modified().ok()]
+        // A file whose age cannot be read is never assumed stale.
+        let Some(freshest) = [metadata.accessed().ok(), metadata.modified().ok()]
             .into_iter()
             .flatten()
-            .max();
-        if freshest.is_some_and(|at| at >= cutoff) {
+            .max()
+        else {
+            continue;
+        };
+        if freshest >= cutoff {
             continue;
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -127,7 +129,7 @@ fn prune_dir(dir: &Path, cutoff: SystemTime, budget: &mut PruneBudget) {
 /// The deferred task compose schedules once per process when omo chose the prefix.
 pub fn prune_task(root: PathBuf) -> DeferredTask {
     Box::new(move || {
-        let _ = prune_python_bytecode_cache(&root, PruneOptions::default());
+        prune_python_bytecode_cache(&root, PruneOptions::default());
     })
 }
 
@@ -139,60 +141,66 @@ mod tests {
     fn bytecode(path: &Path, at: SystemTime) {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(path, "pyc").expect("write");
-        // Tests set the mtime back by rewriting through filetime-free means: use utimens via std is
-        // unavailable, so freshness is steered through the `now` cutoff instead (see below).
-        let _ = at;
+        let file = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open");
+        file.set_times(std::fs::FileTimes::new().set_accessed(at).set_modified(at))
+            .expect("set times");
+    }
+
+    fn ago(now: SystemTime, ms: u64) -> SystemTime {
+        now.checked_sub(Duration::from_millis(ms))
+            .expect("past time")
     }
 
     #[test]
     fn prune_removes_only_stale_files_and_the_directories_they_leave_empty() {
-        // given: stale and fresh bytecode under the prefix, judged by an injected `now`.
+        // given: stale and fresh bytecode under the prefix, and a stale file outside it.
+        let now = SystemTime::now();
         let dir = tempfile::tempdir().expect("tempdir");
         let prefix = dir.path().join("pycache");
         let stale = prefix.join("old/checkout/mod.cpython-312.pyc");
         let fresh = prefix.join("usr/lib/os.cpython-313.pyc");
-        bytecode(&stale, SystemTime::UNIX_EPOCH);
-        bytecode(&fresh, SystemTime::UNIX_EPOCH);
         let outside = dir.path().join("outside.pyc");
-        bytecode(&outside, SystemTime::UNIX_EPOCH);
+        bytecode(&stale, ago(now, PYTHON_BYTECODE_MAX_AGE_MS + 60_000));
+        bytecode(&fresh, ago(now, 60_000));
+        bytecode(&outside, ago(now, PYTHON_BYTECODE_MAX_AGE_MS * 2));
 
-        // when: `now` is 31 days past the files' atime/mtime (both are "now" at write time, so
-        // prune as of 31 days from now).
+        // when
         let result = prune_python_bytecode_cache(
             &prefix,
             PruneOptions {
-                now: Some(
-                    SystemTime::now() + Duration::from_millis(PYTHON_BYTECODE_MAX_AGE_MS + 60_000),
-                ),
+                now: Some(now),
                 ..PruneOptions::default()
             },
         );
 
-        // then: only the prefix tree is pruned; the outside file and the root stay.
-        assert_eq!(result.removed, 2);
+        // then: only the stale file and the directories it leaves empty go; the fresh file,
+        // the outside file and the root stay.
+        assert_eq!(result.removed, 1);
         assert!(!stale.exists());
         assert!(!prefix.join("old").exists());
-        assert!(!fresh.exists());
+        assert!(fresh.exists());
         assert!(outside.exists());
         assert!(prefix.exists());
     }
 
     #[test]
     fn prune_stops_at_the_entry_bound() {
+        let now = SystemTime::now();
         let dir = tempfile::tempdir().expect("tempdir");
         let prefix = dir.path().join("pycache");
         for name in ["a", "b", "c", "d", "e"] {
             bytecode(
                 &prefix.join(format!("{name}.cpython-312.pyc")),
-                SystemTime::UNIX_EPOCH,
+                ago(now, PYTHON_BYTECODE_MAX_AGE_MS + 60_000),
             );
         }
         let result = prune_python_bytecode_cache(
             &prefix,
             PruneOptions {
-                now: Some(
-                    SystemTime::now() + Duration::from_millis(PYTHON_BYTECODE_MAX_AGE_MS + 60_000),
-                ),
+                now: Some(now),
                 max_entries: Some(2),
                 ..PruneOptions::default()
             },
@@ -216,34 +224,26 @@ mod tests {
     }
 
     #[test]
-    fn applying_the_default_sets_and_returns_the_omo_prefix() {
-        let mut env: BTreeMap<String, String> = BTreeMap::from([
-            ("XDG_CACHE_HOME".into(), "/cache".into()),
-            ("LOCALAPPDATA".into(), "/cache".into()),
-        ]);
-        let owned = apply_python_bytecode_cache_default(&mut env, "linux", &|| {
-            Some(PathBuf::from("/cache/omo-senpi/comment-checker"))
-        });
-        assert_eq!(owned, Some(PathBuf::from("/cache/omo-senpi/pycache")));
+    fn the_default_prefix_is_omos_when_the_user_set_neither_variable() {
+        let read = |name: &str| match name {
+            "XDG_CACHE_HOME" | "LOCALAPPDATA" => Some("/cache".to_owned()),
+            _ => None,
+        };
         assert_eq!(
-            env.get("PYTHONPYCACHEPREFIX").map(String::as_str),
-            Some("/cache/omo-senpi/pycache")
+            owned_python_bytecode_prefix(&read),
+            Some(Path::new("/cache").join("omo-senpi").join("pycache"))
         );
     }
 
     #[test]
     fn a_user_chosen_prefix_is_never_omos_to_prune() {
-        for initial in [
-            BTreeMap::from([("PYTHONDONTWRITEBYTECODE".into(), String::new())]),
-            BTreeMap::from([("PYTHONPYCACHEPREFIX".into(), String::new())]),
-            BTreeMap::from([("PYTHONPYCACHEPREFIX".into(), "/mine".into())]),
-        ] {
-            let mut env = initial.clone();
-            let owned = apply_python_bytecode_cache_default(&mut env, "linux", &|| {
-                Some(PathBuf::from("/cache/omo-senpi/comment-checker"))
-            });
-            assert_eq!(owned, None);
-            assert_eq!(env, initial);
+        for set in ["PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"] {
+            let read = move |name: &str| match name {
+                "XDG_CACHE_HOME" | "LOCALAPPDATA" => Some("/cache".to_owned()),
+                n if n == set => Some(String::new()),
+                _ => None,
+            };
+            assert_eq!(owned_python_bytecode_prefix(&read), None, "{set}");
         }
     }
 }

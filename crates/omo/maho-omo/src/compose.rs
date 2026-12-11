@@ -19,8 +19,6 @@ use maho_ext_api::{
     FlagType, FlagValue, LoadedExtension, SendMessageOptions, SourceInfo,
 };
 
-use maho_omo_comment_checker::resolver::default_comment_checker_cache_dir;
-
 use crate::coordinator::{Delivery, IdleInjectionDelivery, IdleInjectionMessage};
 use crate::logger::StderrLogger;
 use crate::provisioning::{ProvisioningOptions, provision_dag_sdk_root, provision_toolkit_path};
@@ -197,29 +195,18 @@ impl Extension for OmoExtension {
         // __pycache__ into a signed app, so bytecode goes to <user cache>/omo-senpi/pycache unless
         // the user set either variable, even to an empty string. When omo chose that prefix, one
         // bounded prune per process is deferred (#11389); a user prefix is never pruned.
-        let mut owned_python_bytecode_cache: Option<std::path::PathBuf> = None;
-        if self.provisioning.read("PYTHONDONTWRITEBYTECODE").is_none()
-            && self.provisioning.read("PYTHONPYCACHEPREFIX").is_none()
-        {
-            let env: std::collections::BTreeMap<String, String> =
-                ["XDG_CACHE_HOME", "LOCALAPPDATA", "APPDATA"]
-                    .into_iter()
-                    .filter_map(|name| Some((name.to_owned(), self.provisioning.read(name)?)))
-                    .collect();
-            let platform = if cfg!(windows) { "win32" } else { "linux" };
-            let cache_dir =
-                default_comment_checker_cache_dir(platform, Some(&env), Some("omo-senpi"));
-            if let Some(root) = cache_dir.parent() {
-                let prefix = root.join("pycache");
-                if let Some(sink) = &self.provisioning.sink {
-                    sink("PYTHONPYCACHEPREFIX", Some(&prefix.to_string_lossy()));
-                }
-                environment.insert(
-                    "PYTHONPYCACHEPREFIX".to_owned(),
-                    prefix.to_string_lossy().into_owned(),
-                );
-                owned_python_bytecode_cache = Some(prefix);
+        let owned_python_bytecode_cache =
+            crate::python_bytecode_cache::owned_python_bytecode_prefix(&|name| {
+                self.provisioning.read(name)
+            });
+        if let Some(prefix) = &owned_python_bytecode_cache {
+            if let Some(sink) = &self.provisioning.sink {
+                sink("PYTHONPYCACHEPREFIX", Some(&prefix.to_string_lossy()));
             }
+            environment.insert(
+                "PYTHONPYCACHEPREFIX".to_owned(),
+                prefix.to_string_lossy().into_owned(),
+            );
         }
         drop(environment);
 

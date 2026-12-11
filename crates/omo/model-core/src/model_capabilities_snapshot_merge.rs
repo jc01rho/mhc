@@ -24,29 +24,38 @@ fn entry_names_retired_gpt_mini(
         || serde_json::to_string(entry).is_ok_and(|serialized| names_retired_gpt_mini(&serialized))
 }
 
-/// Merges a fresh models.dev snapshot into the committed one, minus every upstream entry that
-/// names the retired GPT Mini model: models.dev keeps listing it, and the tracked catalog must
-/// not carry it back in (#10283).
+/// Merges a fresh models.dev snapshot into the committed one, minus every entry that names the
+/// retired GPT Mini model: models.dev keeps listing it, and the tracked catalog must not carry it
+/// back in (#10283). Upstream filters only the fresh side and keeps the committed catalog clean
+/// with a separate repository audit (`gpt-mini-reference-audit.test.ts`); the fork has no such
+/// audit, so a retired entry already in the committed snapshot is dropped here too and is never
+/// reported as kept without an upstream entry.
 #[must_use]
 pub fn refresh_model_capabilities_snapshot(
     committed: &ModelCapabilitiesSnapshot,
     upstream: &ModelCapabilitiesSnapshot,
 ) -> ModelCapabilitiesSnapshotRefresh {
     let mut retired: Vec<String> = Vec::new();
-    let mut kept_models = IndexMap::new();
-    for (id, entry) in &upstream.models {
-        if entry_names_retired_gpt_mini(id, entry) {
-            retired.push(id.clone());
-        } else {
-            kept_models.insert(id.clone(), entry.clone());
+    let mut without_retired = |snapshot: &ModelCapabilitiesSnapshot| {
+        let mut kept_models = IndexMap::new();
+        for (id, entry) in &snapshot.models {
+            if entry_names_retired_gpt_mini(id, entry) {
+                if !retired.contains(id) {
+                    retired.push(id.clone());
+                }
+            } else {
+                kept_models.insert(id.clone(), entry.clone());
+            }
         }
-    }
-    retired.sort();
-    let filtered = ModelCapabilitiesSnapshot {
-        models: kept_models,
-        ..upstream.clone()
+        ModelCapabilitiesSnapshot {
+            models: kept_models,
+            ..snapshot.clone()
+        }
     };
-    let merged = merge_model_capabilities_snapshots(committed, &filtered);
+    let filtered_committed = without_retired(committed);
+    let filtered_upstream = without_retired(upstream);
+    retired.sort();
+    let merged = merge_model_capabilities_snapshots(&filtered_committed, &filtered_upstream);
     ModelCapabilitiesSnapshotRefresh {
         snapshot: merged.snapshot,
         changes: merged.changes,

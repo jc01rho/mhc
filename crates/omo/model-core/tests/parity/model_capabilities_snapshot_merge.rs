@@ -250,3 +250,30 @@ fn refresh_drops_an_entry_whose_family_is_the_retired_display_name() {
     assert!(!result.snapshot.models.contains_key("vendor/renamed"));
     assert_eq!(result.retired, vec!["vendor/renamed".to_string()]);
 }
+
+#[test]
+fn refresh_drops_a_retired_entry_already_in_the_committed_snapshot() {
+    // given: the committed catalog still carries the retired model, and upstream no longer lists it.
+    let committed = snapshot(
+        "old",
+        &[("gpt-5.4", Some(1)), (RETIRED_GPT_MINI_ID, Some(2))],
+    );
+    let upstream = snapshot("new", &[("gpt-5.4", Some(1))]);
+
+    // when
+    let result = refresh_model_capabilities_snapshot(&committed, &upstream);
+
+    // then: it leaves the catalog, is named as retired, and is not kept without an upstream entry.
+    assert!(!result.snapshot.models.contains_key(RETIRED_GPT_MINI_ID));
+    assert_eq!(result.retired, vec![RETIRED_GPT_MINI_ID.to_string()]);
+    assert!(result.changes.kept_without_upstream.is_empty());
+    assert_eq!(
+        result
+            .snapshot
+            .models
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["gpt-5.4"]
+    );
+}

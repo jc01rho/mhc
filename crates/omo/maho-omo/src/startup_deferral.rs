@@ -50,7 +50,11 @@ impl StartupDeferral {
                 });
             }
             Err(_) => {
-                std::thread::spawn(move || this.run_one(id));
+                // Keep the deferral: the backstop delay applies on the fallback thread too.
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    this.run_one(id);
+                });
             }
         }
     }

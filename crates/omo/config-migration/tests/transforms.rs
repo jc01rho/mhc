@@ -369,8 +369,18 @@ fn legacy_config_keys_are_rewritten_to_their_current_omo_equivalents() {
 #[test]
 fn importable_keys_match_the_opencode_contract_minus_the_deliberately_omitted() {
     // given/then (#10957): the importable set is the upstream contract the fork carries verbatim
-    // (`[opencode]` is record(any())), minus `agents`/`categories` which report as not imported.
-    assert!(config_migration::OMITTED_LEGACY_OPENCODE_KEYS.contains(&"agents"));
+    // (`[opencode]` is record(any())); `agents`/`categories` are the separately listed keys the
+    // fork rewrites, and the two lists never overlap.
+    assert_eq!(
+        config_migration::OMITTED_LEGACY_OPENCODE_KEYS,
+        ["agents", "categories"]
+    );
+    for key in config_migration::OMITTED_LEGACY_OPENCODE_KEYS {
+        assert!(
+            !config_migration::IMPORTABLE_OPENCODE_KEYS.contains(&key),
+            "{key} is in both lists"
+        );
+    }
 }
 
 #[test]
