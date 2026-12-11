@@ -82,15 +82,8 @@ pub fn monitor_share_chars(events: &[MonitorEvent], notice: &str) -> usize {
         }
 }
 
-fn clip(text: String, max_chars: usize) -> String {
-    let units = text.encode_utf16().collect::<Vec<_>>();
-    if units.len() <= max_chars {
-        return text;
-    }
-    if max_chars <= 3 {
-        return String::from_utf16_lossy(&units[..max_chars]);
-    }
-    format!("{}...", String::from_utf16_lossy(&units[..max_chars - 3]))
+fn take_units(text: &str, max_chars: usize) -> String {
+    String::from_utf16_lossy(&text.encode_utf16().take(max_chars).collect::<Vec<_>>())
 }
 
 fn format_events(events: &[MonitorEvent]) -> String {
@@ -113,37 +106,52 @@ fn format_events(events: &[MonitorEvent]) -> String {
         .join("\n")
 }
 
-/// One wake message. The notifier fills a wake by whole monitors within `max_chars`, so the clip is a
-/// last-resort guard that a correctly sized wake never reaches.
+pub struct BuiltWakeMessage {
+    pub content: String,
+    pub full_wake_text: Option<String>,
+}
+
+/// One wake message. A single summary or overflow notice can exceed a whole wake: the full text is preserved
+/// in the session message details and any pause instruction stays visible within the same budget.
 pub fn build_wake_message(
     events: &[MonitorEvent],
     notices: &[String],
     pace_notice: &str,
     max_chars: usize,
-) -> String {
-    let suffix = notices
+) -> BuiltWakeMessage {
+    let events_text = format_events(events);
+    let mut parts: Vec<&str> = vec![events_text.as_str()];
+    parts.extend(notices.iter().map(String::as_str));
+    let full_wake_text = parts
         .iter()
-        .map(String::as_str)
-        .chain([pace_notice])
-        .filter(|text| !text.is_empty())
+        .filter(|part| !part.is_empty())
+        .copied()
         .collect::<Vec<_>>()
         .join("\n");
-    let fixed = utf16_len(SYSTEM_REMINDER_OPEN)
-        + utf16_len(SYSTEM_REMINDER_CLOSE)
-        + if suffix.is_empty() {
-            0
-        } else {
-            utf16_len(&suffix) + 1
+    let pause = if !pace_notice.is_empty() && !full_wake_text.is_empty() {
+        format!("\n{pace_notice}")
+    } else {
+        pace_notice.to_owned()
+    };
+    let fixed =
+        utf16_len(SYSTEM_REMINDER_OPEN) + utf16_len(SYSTEM_REMINDER_CLOSE) + utf16_len(&pause);
+    if utf16_len(&full_wake_text) <= max_chars.saturating_sub(fixed) {
+        return BuiltWakeMessage {
+            content: format!(
+                "{SYSTEM_REMINDER_OPEN}{full_wake_text}{pause}{SYSTEM_REMINDER_CLOSE}"
+            ),
+            full_wake_text: None,
         };
-    let body = clip(format_events(events), max_chars.saturating_sub(fixed));
-    format!(
-        "{SYSTEM_REMINDER_OPEN}{body}{}{suffix}{SYSTEM_REMINDER_CLOSE}",
-        if !body.is_empty() && !suffix.is_empty() {
-            "\n"
-        } else {
-            ""
-        }
-    )
+    }
+    let marker = "\n[Shortened; full text in session message details.fullWakeText.]";
+    let available = max_chars
+        .saturating_sub(fixed)
+        .saturating_sub(utf16_len(marker));
+    let prefix = take_units(&full_wake_text, available);
+    BuiltWakeMessage {
+        content: format!("{SYSTEM_REMINDER_OPEN}{prefix}{marker}{pause}{SYSTEM_REMINDER_CLOSE}"),
+        full_wake_text: Some(full_wake_text),
+    }
 }
 
 #[cfg(test)]
@@ -170,7 +178,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            build_wake_message(&events, &[], "", 4096),
+            build_wake_message(&events, &[], "", 4096).content,
             "<system-reminder>Monitor event(one): first second\nwatcher completed\nMonitor event(two): other</system-reminder>"
         );
     }
@@ -179,7 +187,7 @@ mod tests {
     fn share_chars_match_the_rendered_group_and_notice() {
         let events = vec![line("b1", "one", "abc"), line("b1", "one", "de")];
         let notice = "[2 more]";
-        let message = build_wake_message(&events, &[notice.to_owned()], "", 4096);
+        let message = build_wake_message(&events, &[notice.to_owned()], "", 4096).content;
         let wrapper = utf16_len(SYSTEM_REMINDER_OPEN) + utf16_len(SYSTEM_REMINDER_CLOSE);
         assert_eq!(
             utf16_len(&message),
@@ -203,8 +211,20 @@ mod tests {
     #[test]
     fn notices_and_pace_notice_survive_last_resort_clip() {
         let events = vec![line("b1", "one", &"x".repeat(500))];
-        let text = build_wake_message(&events, &["[3 more]".to_owned()], "paced", 150);
-        assert_eq!(utf16_len(&text), 150);
-        assert!(text.ends_with("...\n[3 more]\npaced</system-reminder>"));
+        let built = build_wake_message(&events, &["[3 more]".to_owned()], "paced", 150);
+        assert_eq!(utf16_len(&built.content), 150);
+        assert!(
+            built
+                .content
+                .contains("[Shortened; full text in session message details.fullWakeText.]")
+        );
+        assert!(built.content.ends_with("paced</system-reminder>"));
+        assert!(
+            built
+                .full_wake_text
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[3 more]")
+        );
     }
 }
