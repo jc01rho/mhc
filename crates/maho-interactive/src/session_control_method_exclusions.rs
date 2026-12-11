@@ -61,6 +61,22 @@ mod tests {
     }
 
     #[test]
+    fn the_record_names_the_gate_exactly_for_the_frames_it_admits() {
+        // senpi#6160 follow-up: a reason says the delegated gate decides it exactly when the
+        // gate admits that record under the answer grant. In this fork the admitted set is
+        // the presenter frames (terminal-presenter-surface); subscribe stays table-refused.
+        for (command, reason) in TUI_METHOD_CLASS_EXCLUSIONS {
+            let admitted =
+                crate::terminal_presenter_surface::is_terminal_presenter_command(command);
+            assert_eq!(
+                reason.contains("decided by the delegated gate"),
+                admitted,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
     fn every_presenter_frame_is_excluded() {
         for frame in crate::terminal_presenter_surface::TERMINAL_PRESENTER_COMMANDS {
             assert!(is_tui_method_class_exclusion(frame), "{frame}");
