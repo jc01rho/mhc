@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use maho_core::diagnostics::{ResourceDiagnostic, ResourceDiagnosticType};
+use maho_core::diagnostics::{ResourceDiagnostic, ResourceDiagnosticKind, ResourceDiagnosticType};
 use maho_core::source_info::SourceInfo;
 use maho_tui::components::spacer::Spacer;
 use maho_tui::tui::Component;
@@ -377,6 +377,13 @@ fn format_path_with_source(path: &str, source_info: Option<&SourceInfo>) -> Stri
 }
 
 /// senpi `formatDiagnostics`: collisions grouped by name, then the remaining diagnostics.
+fn is_collision_diagnostic(diagnostic: &ResourceDiagnostic) -> bool {
+    match diagnostic.kind {
+        Some(kind) => kind == ResourceDiagnosticKind::Collision,
+        None => diagnostic.diagnostic_type == ResourceDiagnosticType::Collision,
+    }
+}
+
 pub fn format_diagnostics(
     diagnostics: &[ResourceDiagnostic],
     source_infos: &HashMap<String, SourceInfo>,
@@ -456,11 +463,25 @@ pub fn format_diagnostics(
                     text: format!("    {}", diagnostic.message),
                     tone,
                 });
+                if let Some(hint) = &diagnostic.hint {
+                    lines.push(NoticeLine {
+                        text: format!("    {hint}"),
+                        tone,
+                    });
+                }
             }
-            None => lines.push(NoticeLine {
-                text: format!("  {}", diagnostic.message),
-                tone,
-            }),
+            None => {
+                lines.push(NoticeLine {
+                    text: format!("  {}", diagnostic.message),
+                    tone,
+                });
+                if let Some(hint) = &diagnostic.hint {
+                    lines.push(NoticeLine {
+                        text: format!("    {hint}"),
+                        tone,
+                    });
+                }
+            }
         }
     }
     lines
@@ -737,7 +758,41 @@ pub fn build_loaded_resources(
                     .push(build_notice_box(&spec, tool_output_expanded, theme));
                 view.children.push(Rc::new(RefCell::new(Spacer::new(1))));
             };
-        add_diagnostic_notice(&mut view, "Skill conflicts", &resources.skill_diagnostics);
+        let (skill_conflicts, invalid_skills): (Vec<ResourceDiagnostic>, Vec<ResourceDiagnostic>) =
+            resources
+                .skill_diagnostics
+                .iter()
+                .partition(|diagnostic| is_collision_diagnostic(diagnostic));
+        let add_skill_notice = |view: &mut LoadedResourcesView,
+                                title: &str,
+                                why: &str,
+                                diagnostics: &[ResourceDiagnostic]| {
+            if diagnostics.is_empty() {
+                return;
+            }
+            let spec = NoticeSpec {
+                title: title.to_owned(),
+                tone: Some(ThemeColor::Warning),
+                why: why.to_owned(),
+                extra: format_diagnostics(diagnostics, &source_infos),
+                expanded_line: None,
+            };
+            view.children
+                .push(build_notice_box(&spec, tool_output_expanded, theme));
+            view.children.push(Rc::new(RefCell::new(Spacer::new(1))));
+        };
+        add_skill_notice(
+            &mut view,
+            "Skill conflicts",
+            "Multiple skills claim the same name; only the first is loaded.",
+            &skill_conflicts,
+        );
+        add_skill_notice(
+            &mut view,
+            "Invalid skill files",
+            "Skill files could not be loaded or have invalid metadata.",
+            &invalid_skills,
+        );
         add_diagnostic_notice(&mut view, "Prompt conflicts", &resources.prompt_diagnostics);
         add_diagnostic_notice(
             &mut view,
@@ -817,6 +872,8 @@ mod tests {
         let collision = |loser: &str| ResourceDiagnostic {
             category: None,
             diagnostic_type: ResourceDiagnosticType::Collision,
+            kind: None,
+            hint: None,
             message: String::new(),
             path: None,
             collision: Some(ResourceCollision {

@@ -17010,6 +17010,8 @@ async fn loaded_skills_returns_the_session_snapshot_with_diagnostics() {
         vec![crate::diagnostics::ResourceDiagnostic {
             category: None,
             diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Warning,
+            kind: None,
+            hint: None,
             message: "warn".to_owned(),
             path: Some("/tmp/demo/SKILL.md".to_owned()),
             collision: None,
@@ -17029,6 +17031,8 @@ async fn security_notices_follow_resource_replacement_runtime_removal_and_dispos
     let diagnostic = crate::diagnostics::ResourceDiagnostic {
         category: Some("skill-link-blocked".into()),
         diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Warning,
+        kind: None,
+        hint: None,
         message: "blocked".into(),
         path: Some("/project/skill".into()),
         collision: None,
