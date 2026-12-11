@@ -140,63 +140,6 @@ pub fn moved_above_viewport(
     prev_viewport_top: usize,
     height: usize,
 ) -> usize {
-    if new_lines.get(prev_viewport_top) == previous_lines.get(prev_viewport_top) {
-        return 0;
-    }
-    let changed_rows: Vec<usize> = (prev_viewport_top..prev_viewport_top + height)
-        .filter(|&row| {
-            previous_lines
-                .get(row)
-                .is_some_and(|previous| Some(previous) != new_lines.get(row))
-        })
-        .collect();
-    let resemblance_at = |up: usize| -> usize {
-        changed_rows
-            .iter()
-            .map(|&row| {
-                shared_prefix_length(
-                    previous_lines.get(row).map(String::as_str).unwrap_or(""),
-                    new_lines
-                        .get(row.saturating_sub(up))
-                        .map(String::as_str)
-                        .unwrap_or(""),
-                )
-            })
-            .sum()
-    };
-    let mut best = 0usize;
-    let mut best_resemblance = resemblance_at(0);
-    for up in 1..=height.min(prev_viewport_top) {
-        let resemblance = resemblance_at(up);
-        if resemblance > best_resemblance {
-            best = up;
-            best_resemblance = resemblance;
-        }
-    }
-    best
-}
-
-/// How far the last frame's visible rows moved up across `prev_viewport_top` in the new frame
-/// (senpi#3669).
-///
-/// A re-layout that shortens rows above the viewport (a wrapped table cell unwrapping as its
-/// column widens) while the frame grows below puts the old top rows above the viewport. A repaint
-/// from the old viewport top then overwrites their screen rows, so they are in neither the
-/// scrollback nor the screen until the catch-up replay.
-///
-/// Re-laid rows are new strings, so exact matches cannot follow them. A re-laid row keeps its
-/// leading content (its label, its first cell) and changes later (padding, column widths), so
-/// each offset is scored by the prefix every changed old visible row shares with the new row at
-/// that offset. Rows unchanged in place are not at risk and are not scored. An upward offset
-/// counts only when it scores strictly higher than staying in place, so an in-place re-layout
-/// (the #2836 streamed table) keeps its start and adds no copies, and rows that look alike
-/// everywhere tie and stay in place.
-pub fn moved_above_viewport(
-    previous_lines: &[String],
-    new_lines: &[String],
-    prev_viewport_top: usize,
-    height: usize,
-) -> usize {
     moved_above_viewport_bounded(
         previous_lines,
         new_lines,

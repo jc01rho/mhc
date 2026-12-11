@@ -256,3 +256,43 @@ fn detects_insertion_above_past_identical_rows() {
         "the repeated rows are not pushed again"
     );
 }
+
+/// Row 46 case: no row crossed the old viewport top, so unchanged scrollback rows must not
+/// be re-emitted.
+#[test]
+fn does_not_reemit_unchanged_scrollback_rows_when_top_row_disappears() {
+    let mut terminal = CountingTerminal::new(60, 12);
+    let mut base = TuiBase::new();
+    base.set_mux_detector(Box::new(|| false));
+    let header = text("card header 0");
+    let spinner = text("spinner line");
+    let body_rows: Vec<String> = std::iter::once("alpha row".to_string())
+        .chain((0..10).map(|index| format!("live {index}")))
+        .collect();
+    let body = text(&body_rows.join("\n"));
+    base.add_child(header.clone());
+    base.add_child(text(
+        &(0..4)
+            .map(|index| format!("above {index}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ));
+    base.add_child(spinner.clone());
+    base.add_child(body.clone());
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+    base.do_render(&mut terminal);
+    base.set_scrollback_replay_hold(ScrollbackReplayHold::On);
+
+    header.borrow_mut().set_text("card header 1");
+    base.remove_child(&spinner);
+    let mut next_body = body_rows.clone();
+    next_body.push("live 10".to_string());
+    body.borrow_mut().set_text(next_body.join("\n"));
+    base.do_render(&mut terminal);
+
+    let rows = painted_rows(&terminal.out);
+    for row in ["above 0", "above 1", "above 2", "above 3", "alpha row"] {
+        assert_eq!(count_exact(&rows, row), 1, "{row} reaches the buffer once");
+    }
+}
