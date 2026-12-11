@@ -1161,12 +1161,13 @@ mod tests {
         let claimer = maho_ext_api::AbortSignal::default();
         let late = maho_ext_api::AbortSignal::default();
 
+        /// The claimer's retry gate: flight 2 parks here until the test releases it.
+        type SecondGate = std::sync::Arc<
+            std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>>,
+        >;
         struct TwoGateRecovery {
             inner: GatedRecovery,
-            second: std::sync::Arc<
-                std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>>,
-            >,
-            entered_second: tokio::sync::Notify,
+            second: SecondGate,
         }
         impl crate::worker::run_reconciliation::ReflectionRecoveryPort for TwoGateRecovery {
             fn hostname(&self) -> String {
@@ -1187,9 +1188,9 @@ mod tests {
             }
             fn wait_outcome<'a>(
                 &'a self,
-                path: &'a std::path::Path,
-                deadline: f64,
-                signal: Option<&'a maho_ext_api::AbortSignal>,
+                _: &'a std::path::Path,
+                _: f64,
+                _: Option<&'a maho_ext_api::AbortSignal>,
             ) -> crate::worker::run_reconciliation::ReconcileFuture<'a> {
                 let gate = self
                     .inner
@@ -1240,7 +1241,6 @@ mod tests {
         let port = TwoGateRecovery {
             inner: recovery,
             second: gate2_pending,
-            entered_second: tokio::sync::Notify::new(),
         };
         let first = runtime.reconcile_with_signal(&now, &port, &launch, Some(&owner));
         let second = runtime.reconcile_with_signal(&now, &port, &launch, Some(&claimer));

@@ -157,12 +157,12 @@ pub fn run_group_guard(leader_pid: u32, env: &BTreeMap<String, String>) {
                 if command == FINISHED {
                     return;
                 }
-                if command == "SIGKILL" || command == "SIGTERM" {
-                    if let Err(error) = signal_own_supervisor_group(leader_pid, command, env) {
-                        maho_ext_api::diagnostic(&format!(
-                            "group guard signal {command} failed: {error}"
-                        ));
-                    }
+                if (command == "SIGKILL" || command == "SIGTERM")
+                    && let Err(error) = signal_own_supervisor_group(leader_pid, command, env)
+                {
+                    maho_ext_api::diagnostic(&format!(
+                        "group guard signal {command} failed: {error}"
+                    ));
                 }
             }
             Err(_) => break,

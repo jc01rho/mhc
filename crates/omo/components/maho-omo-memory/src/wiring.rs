@@ -501,7 +501,7 @@ impl MemoryWiring {
                                         error.unwrap_or("deadline reached")
                                     ))
                                 },
-                                Some(&context),
+                                Some(context),
                             )
                             .await;
                         Ok(())
