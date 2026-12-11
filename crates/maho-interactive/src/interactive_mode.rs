@@ -1126,6 +1126,7 @@ pub struct InteractiveMode {
     )>,
     working_started_ms: Option<f64>,
     working_message: Option<String>,
+    provider_wait: crate::provider_wait_status::ProviderWaitStatus,
     working_visible: bool,
     /// senpi `turnWorkingTip`: one working tip per turn, resolved once and reset at turn start.
     turn_working_tip: crate::tips::working_tip::WorkingTipCache,
@@ -3232,6 +3233,7 @@ impl InteractiveMode {
             pending_auth_select: None,
             working_started_ms: None,
             working_message: None,
+            provider_wait: crate::provider_wait_status::ProviderWaitStatus::new(),
             working_visible: true,
             turn_working_tip: crate::tips::working_tip::WorkingTipCache::new(),
             session_shown_tip_ids: std::collections::HashSet::new(),
@@ -12996,6 +12998,22 @@ impl InteractiveMode {
                 }
             }
             AgentSessionEvent::BashExecutionUpdate { delta, .. } => { if let Some((component, _)) = &self.pending_bash { component.borrow_mut().append_output(delta); } }
+            AgentSessionEvent::ProviderWait { silent_since } => {
+                self.provider_wait.update(*silent_since);
+                match self.provider_wait.tick_line_now() {
+                    Some(Some(line)) => {
+                        if self.active_status_indicator.is_none()
+                            || self.active_status_indicator.as_ref().is_some_and(|indicator| indicator.borrow().kind == StatusIndicatorKind::Working)
+                        {
+                            self.working_message = Some(line);
+                        }
+                    }
+                    Some(None) => {
+                        self.working_message = None;
+                    }
+                    None => {}
+                }
+            }
             AgentSessionEvent::AgentIdle | AgentSessionEvent::AgentSettled => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; }
             AgentSessionEvent::SessionAbort => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; self.clear_status_indicator(Some(StatusIndicatorKind::Retry)); }
             AgentSessionEvent::EntryAppended { entry } if entry.kind == "custom" => self.add_custom_entry_to_chat(&entry.data),
@@ -15108,6 +15126,10 @@ impl InteractiveMode {
     }
 
     pub fn tick(&mut self, now_ms: f64) {
+        if let Some(Some(line)) = self.provider_wait.tick_line(now_ms as i64) {
+            self.working_message = Some(line);
+            self.frame_dirty = true;
+        }
         self.poll_footer_sources(now_ms);
         for (id, value) in self.tool_args_reveal.tick(now_ms) {
             if let Some(component) = self.pending_tools.get(&id) {

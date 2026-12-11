@@ -7074,6 +7074,11 @@ pub enum AgentSessionEvent {
     ContinuationError {
         error_message: String,
     },
+    /// The active provider request received no bytes since `silent_since` (epoch ms), or resumed
+    /// (`None`) (senpi#4608).
+    ProviderWait {
+        silent_since: Option<i64>,
+    },
     SkillInvocation {
         skills: Vec<SkillInvocation>,
     },

@@ -18,6 +18,7 @@ pub mod search;
 pub mod stream_fn;
 pub mod tool_arguments;
 pub mod tool_name_alias;
+pub mod transport_silence;
 pub mod types;
 
 pub use harness::env::nodejs::NodeExecutionEnv;
@@ -67,6 +68,10 @@ pub use tool_arguments::{prepare_agent_tool_call_arguments, prepare_tool_argumen
 pub use tool_name_alias::{
     resolve_call_tool, resolve_tool_name_alias, tool_name_correction_notice,
     with_tool_name_correction,
+};
+pub use transport_silence::{
+    StreamTransportSilentError, TRANSPORT_SILENCE_NOTICE_MS, TransportSilenceStatus,
+    TransportSilenceWatch,
 };
 pub use types::*;
 

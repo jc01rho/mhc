@@ -48,6 +48,11 @@ pub enum AgentStreamError {
     /// \`ProviderRetryWatchdogAbortError\`.
     #[error("{provider_cause}")]
     ProviderRetryWatchdogAbort { provider_cause: String },
+    /// `StreamTransportSilentError` (senpi#4608): no bytes at all for the bound on a keep-alive route.
+    #[error(
+        "Provider transport went silent and timed out after {timeout_ms}ms (raise transportSilenceTimeoutMs: retry.provider.transportSilenceTimeoutMs in senpi settings; 0 disables)"
+    )]
+    TransportSilent { timeout_ms: u64 },
     #[error("{message}")]
     ProviderFailure {
         message: String,
@@ -72,6 +77,9 @@ impl AgentStreamError {
             AgentStreamError::ProviderRetryWatchdogAbort { provider_cause } => {
                 provider_cause.clone()
             }
+            AgentStreamError::TransportSilent { timeout_ms } => format!(
+                "Provider transport went silent and timed out after {timeout_ms}ms (raise transportSilenceTimeoutMs: retry.provider.transportSilenceTimeoutMs in senpi settings; 0 disables)"
+            ),
             AgentStreamError::Other { message }
             | AgentStreamError::ProviderFailure { message, .. }
             | AgentStreamError::OAuthRefreshUnavailable { message } => message.clone(),

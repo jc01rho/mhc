@@ -701,3 +701,56 @@ async fn emitted_events_carry_the_usage_as_of_their_own_push() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_keep_alive_route_ends_with_a_retryable_stall() {
+    use maho_ai::types::AssistantFailureSource;
+    let stream_fn: StreamFn =
+        Arc::new(|_model, _context, _options| AssistantMessageEventStream::assistant());
+    let mut model = test_model();
+    model.api = "anthropic-messages".to_owned();
+    let agent = Agent::new(AgentOptions {
+        stream_fn: Some(stream_fn),
+        initial_state: Some(PartialAgentState {
+            model: Some(model),
+            ..PartialAgentState::default()
+        }),
+        transport_silence_timeout_ms: Some(80),
+        timeout_ms: None,
+        stream_start_timeout_ms: None,
+        ..AgentOptions::default()
+    });
+    let statuses: Arc<std::sync::Mutex<Vec<Option<i64>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&statuses);
+    let _sub = agent.on_transport_silence(Arc::new(move |status| {
+        seen.lock().unwrap().push(status.silent_since);
+    }));
+    let prompt_agent = agent.clone();
+    let prompt = tokio::spawn(async move {
+        prompt_agent.prompt(AgentPromptInput::text("go")).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), prompt)
+        .await
+        .expect("silence bound settles the run")
+        .expect("prompt task");
+    let last = agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("assistant message");
+    assert_eq!(last.stop_reason, StopReason::Error);
+    assert_ne!(last.failure_source, Some(AssistantFailureSource::Local));
+    let message = last.error_message.unwrap_or_default();
+    assert!(
+        message.starts_with("Provider transport went silent and timed out after 80ms"),
+        "unexpected error: {message}"
+    );
+    let mut provider_message = last.clone();
+    provider_message.stop_reason = StopReason::Error;
+    assert!(maho_ai::utils::retry::is_provider_stream_stall_error(
+        &provider_message
+    ));
+}

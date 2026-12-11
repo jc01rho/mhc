@@ -192,6 +192,9 @@ pub struct AgentOptions {
     pub stream_start_timeout_ms: Option<u64>,
     /// Maximum time to await each raw subscriber; defaults to 60 seconds (senpi#4054).
     pub listener_timeout_ms: Option<u64>,
+    /// Optional bound on a provider request that receives no bytes at all, on routes that send
+    /// keep-alives (senpi#4608).
+    pub transport_silence_timeout_ms: Option<u64>,
     pub max_retry_delay_ms: Option<u64>,
     pub tool_execution: Option<ToolExecutionMode>,
     pub removed_tool_hints: Option<BTreeMap<String, String>>,
@@ -383,6 +386,8 @@ struct AgentInner {
     internal_channel: Option<crate::internal_events::InternalAgentChannel>,
     state: Mutex<AgentState>,
     listeners: Mutex<Listeners>,
+    transport_silence_listeners:
+        Mutex<Vec<(u64, crate::transport_silence::TransportSilenceListener)>>,
     steering_queue: Mutex<PendingMessageQueue>,
     follow_up_queue: Mutex<PendingMessageQueue>,
     /// The last run ended in a provider error with follow-ups queued: the next run takes them at its first turn.
@@ -412,6 +417,7 @@ struct AgentSettings {
     timeout_ms: Option<u64>,
     stream_start_timeout_ms: Option<u64>,
     listener_timeout_ms: u64,
+    transport_silence_timeout_ms: Option<u64>,
     max_retry_delay_ms: Option<u64>,
     tool_execution: ToolExecutionMode,
     removed_tool_hints: BTreeMap<String, String>,
@@ -482,6 +488,7 @@ impl Agent {
             timeout_ms: options.timeout_ms,
             stream_start_timeout_ms: options.stream_start_timeout_ms,
             listener_timeout_ms,
+            transport_silence_timeout_ms: options.transport_silence_timeout_ms,
             max_retry_delay_ms: options.max_retry_delay_ms,
             tool_execution: options
                 .tool_execution
@@ -500,6 +507,7 @@ impl Agent {
                     next_id: 0,
                     entries: Vec::new(),
                 }),
+                transport_silence_listeners: Mutex::new(Vec::new()),
                 steering_queue: Mutex::new(PendingMessageQueue::new(
                     options.steering_mode.unwrap_or(QueueMode::OneAtATime),
                 )),
@@ -1170,6 +1178,19 @@ impl Agent {
         config.transform_context = settings.transform_context.clone();
         config.get_api_key = settings.get_api_key.clone();
         config.stream_start_timeout_ms = settings.stream_start_timeout_ms;
+        config.transport_silence_timeout_ms = settings.transport_silence_timeout_ms;
+        {
+            let agent = self.clone();
+            config.on_transport_silence = Some(Arc::new(move |status| {
+                let listeners: Vec<_> = lock(&agent.inner.transport_silence_listeners)
+                    .iter()
+                    .map(|(_, listener)| Arc::clone(listener))
+                    .collect();
+                for listener in listeners {
+                    listener(status);
+                }
+            }));
+        }
         config.initial_request_timeout_ms = options.initial_request_timeout_ms;
         config.initial_request_stream_start_timeout_ms =
             options.initial_request_stream_start_timeout_ms;
@@ -1850,6 +1871,30 @@ impl Agent {
 
     pub fn set_stream_start_timeout_ms(&self, timeout_ms: Option<u64>) {
         lock(&self.inner.settings).stream_start_timeout_ms = timeout_ms;
+    }
+
+    /// `Agent.transportSilenceTimeoutMs` (senpi#4608).
+    pub fn transport_silence_timeout_ms(&self) -> Option<u64> {
+        lock(&self.inner.settings).transport_silence_timeout_ms
+    }
+
+    pub fn set_transport_silence_timeout_ms(&self, timeout_ms: Option<u64>) {
+        lock(&self.inner.settings).transport_silence_timeout_ms = timeout_ms;
+    }
+
+    /// The provider-wait status of the active request (senpi#4608). Returns the subscription.
+    pub fn on_transport_silence(
+        &self,
+        listener: crate::transport_silence::TransportSilenceListener,
+    ) -> AgentSubscription {
+        let mut listeners = lock(&self.inner.transport_silence_listeners);
+        let id = listeners.len() as u64;
+        listeners.push((id, listener));
+        AgentSubscription { id }
+    }
+
+    pub fn remove_transport_silence_listener(&self, subscription: &AgentSubscription) {
+        lock(&self.inner.transport_silence_listeners).retain(|(id, _)| *id != subscription.id);
     }
 
     /// `Agent.maxRetryDelayMs`.

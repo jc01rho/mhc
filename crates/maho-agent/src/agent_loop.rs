@@ -1053,6 +1053,8 @@ async fn stream_assistant_response(
         }
     }
 
+    let silence_watch: Arc<Mutex<Option<crate::transport_silence::TransportSilenceWatch>>> =
+        Arc::new(Mutex::new(None));
     let outcome: Result<StreamedAssistantResponse, AgentStreamError> = async {
         let pre_stream =
             PreStreamBound::new(config.stream_start_timeout_ms, stream_idle_timeout_ms);
@@ -1104,6 +1106,31 @@ async fn stream_assistant_response(
             request_options.on_tool_result = Some(sink);
         }
 
+        {
+            let controller = request_abort_controller.clone();
+            let timeout_ms =
+                if maho_ai::utils::transport_keep_alive_routes::sends_transport_keep_alives(
+                    &config.model,
+                ) {
+                    normalize_timeout_ms(config.transport_silence_timeout_ms)
+                } else {
+                    None
+                };
+            let on_status = config.on_transport_silence.clone();
+            let watch = crate::transport_silence::TransportSilenceWatch::new(
+                timeout_ms,
+                move |error: crate::transport_silence::StreamTransportSilentError| {
+                    controller.abort(Some(AbortReason::new(
+                        "StreamTransportSilentError",
+                        error.message(),
+                    )));
+                },
+                on_status.map(|listener| move |status| listener(status)),
+            );
+            *silence_watch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(watch);
+        }
         response_timing.requested();
         let response = pre_stream
             .run(
@@ -1152,6 +1179,7 @@ async fn stream_assistant_response(
                 pre_stream.remaining_start_ms(),
                 signal.clone(),
             );
+            event_reader.on_transport_activity = Some(Arc::clone(&silence_watch));
             event_reader.configured_start_timeout_ms =
                 normalize_timeout_ms(config.stream_start_timeout_ms);
             event_reader.records = sink.is_some();
@@ -1163,6 +1191,14 @@ async fn stream_assistant_response(
                     Err(error) => return Err(error),
                 };
                 let Some(record) = next else { break };
+                {
+                    let guard = silence_watch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(watch) = guard.as_ref() {
+                        watch.activity();
+                    }
+                }
                 let captured = match record {
                     AssistantRecord::Progress(progress) => {
                         if let Some(sink) = &sink {
@@ -1480,7 +1516,9 @@ async fn stream_assistant_response(
                     provider_tool_results: buffered,
                 })
             } else {
-                let aborted = signal.as_ref().is_some_and(AbortSignal::aborted);
+                let transport_silent = matches!(error, AgentStreamError::TransportSilent { .. });
+                let aborted =
+                    !transport_silent && signal.as_ref().is_some_and(AbortSignal::aborted);
                 let reason = if aborted {
                     StopReason::Aborted
                 } else {
@@ -1533,6 +1571,13 @@ async fn stream_assistant_response(
         }
     };
 
+    if let Some(watch) = silence_watch
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        watch.dispose();
+    }
     request_abort_controller.abort(None);
     if let Some(signal) = signal.as_ref()
         && let Some(listener) = detach_caller_abort
@@ -1670,6 +1715,15 @@ fn stream_error(error: StreamError) -> AgentStreamError {
 /// `abortSource: "provider"`.
 fn abort_error(signal: Option<&AbortSignal>) -> AgentStreamError {
     match signal.and_then(AbortSignal::reason) {
+        Some(reason) if reason.name == "StreamTransportSilentError" => {
+            let timeout_ms = reason
+                .message
+                .split_whitespace()
+                .find_map(|word| word.strip_suffix("ms"))
+                .and_then(|digits| digits.parse::<u64>().ok())
+                .unwrap_or(0);
+            AgentStreamError::TransportSilent { timeout_ms }
+        }
         Some(reason) if reason.name == PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME => {
             AgentStreamError::ProviderRetryWatchdogAbort {
                 provider_cause: reason.message,
@@ -1768,6 +1822,8 @@ struct AssistantEventReader {
     records: bool,
     signal: Option<AbortSignal>,
     on_idle_timeout: Option<Arc<dyn Fn(AgentStreamError) + Send + Sync>>,
+    on_transport_activity:
+        Option<Arc<Mutex<Option<crate::transport_silence::TransportSilenceWatch>>>>,
 }
 
 impl AssistantEventReader {
@@ -1790,6 +1846,7 @@ impl AssistantEventReader {
             records: false,
             signal: Some(signal),
             on_idle_timeout,
+            on_transport_activity: None,
         }
     }
 
@@ -1908,6 +1965,12 @@ impl AssistantEventReader {
                     let chunks = self.stream.provider_chunk_count();
                     if chunks != seen_chunks {
                         seen_chunks = chunks;
+                        if let Some(slot) = self.on_transport_activity.as_ref() {
+                            let guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Some(watch) = guard.as_ref() {
+                                watch.activity();
+                            }
+                        }
                         deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
                         continue;
                     }

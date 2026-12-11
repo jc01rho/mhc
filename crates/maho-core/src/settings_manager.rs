@@ -23,6 +23,9 @@ use crate::settings_overrides::without_override;
 use crate::text::strip_bom;
 
 pub const DEFAULT_STREAM_START_TIMEOUT_MS: u64 = 300_000;
+/// How long a provider request may receive no bytes at all on a route that sends keep-alives
+/// while the model thinks (senpi#4608).
+pub const DEFAULT_TRANSPORT_SILENCE_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_PROVIDER_STREAM_RETRY_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_SESSION_SHUTDOWN_HANDLER_WARN_MS: u64 = 2_000;
 pub const DEFAULT_SESSION_SHUTDOWN_HANDLER_TIMEOUT_MS: u64 = 10_000;
@@ -1945,6 +1948,21 @@ impl SettingsManager {
             .map(|idle| DEFAULT_STREAM_START_TIMEOUT_MS.min(idle)))
     }
 
+    /// Bound on a provider request that receives no bytes at all, enforced on routes known to
+    /// send keep-alives. `retry.provider.transportSilenceTimeoutMs` overrides the 60-second
+    /// default; 0 disables it (senpi#4608).
+    pub fn get_agent_transport_silence_timeout_ms(&self) -> Result<Option<u64>, String> {
+        let explicit = self
+            .get_value("retry")
+            .and_then(|retry| retry.get("provider"))
+            .and_then(|provider| provider.get("transportSilenceTimeoutMs"))
+            .and_then(settings_ms);
+        if let Some(explicit) = explicit {
+            return Ok((explicit > 0).then_some(explicit));
+        }
+        Ok(Some(DEFAULT_TRANSPORT_SILENCE_TIMEOUT_MS))
+    }
+
     /// `getWebSocketConnectTimeoutMs`: an invalid value is an error
     /// (`Invalid websocketConnectTimeoutMs setting: <v>`).
     pub fn get_websocket_connect_timeout_ms(&self) -> Result<Option<u64>, String> {
@@ -3345,6 +3363,23 @@ mod tests {
                 manager.get_agent_stream_start_timeout_ms()
             ),
             (Ok(Some(1_000)), Ok(None))
+        );
+        assert_eq!(
+            manager.get_agent_transport_silence_timeout_ms(),
+            Ok(Some(60_000))
+        );
+        let manager = SettingsManager::in_memory(
+            settings("{\"retry\":{\"provider\":{\"transportSilenceTimeoutMs\":0}}}"),
+            false,
+        );
+        assert_eq!(manager.get_agent_transport_silence_timeout_ms(), Ok(None));
+        let manager = SettingsManager::in_memory(
+            settings("{\"retry\":{\"provider\":{\"transportSilenceTimeoutMs\":45000}}}"),
+            false,
+        );
+        assert_eq!(
+            manager.get_agent_transport_silence_timeout_ms(),
+            Ok(Some(45_000))
         );
     }
 

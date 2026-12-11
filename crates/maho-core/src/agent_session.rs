@@ -5034,6 +5034,20 @@ impl AgentSession {
         }));
         *lock(&session.agent_subscription) = Some(subscription);
 
+        {
+            let weak = Arc::downgrade(&session.inner);
+            let silence_subscription =
+                session.agent.on_transport_silence(Arc::new(move |status| {
+                    if let Some(inner) = weak.upgrade() {
+                        let session = AgentSession { inner };
+                        session.emit(AgentSessionEvent::ProviderWait {
+                            silent_since: status.silent_since,
+                        });
+                    }
+                }));
+            *lock(&session.transport_silence_subscription) = Some(silence_subscription);
+        }
+
         let weak = Arc::downgrade(&session.inner);
         session
             .agent
@@ -21464,6 +21478,9 @@ impl AgentSession {
         lock(&self.extension_rpc_event_forward).take();
         lock(&self.settings_source_subscription).take();
         lock(&self.agent_subscription).take();
+        if let Some(sub) = lock(&self.transport_silence_subscription).take() {
+            self.agent.remove_transport_silence_listener(&sub);
+        }
         self.state().extension_event_sender.take();
         self.state().extension_events = None;
         self.state().mcp_wire_status = None;
