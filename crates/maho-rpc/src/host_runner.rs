@@ -429,11 +429,25 @@ pub fn short_build(id: &str) -> String {
 
 /// The stale-install detail of a busy host holding an idle handover to the installed build
 /// (`handover_pending` / `handover_switching` / `handover_blocked`), or `None`.
+fn sanitize_reason(raw: Option<&str>) -> String {
+    let token: String = raw
+        .unwrap_or("unknown")
+        .chars()
+        .filter(|char| char.is_ascii_alphanumeric() || matches!(char, '_' | '-' | '.'))
+        .take(64)
+        .collect();
+    if token.is_empty() {
+        "unknown".to_owned()
+    } else {
+        token
+    }
+}
+
 pub fn stale_install_detail(handover: &serde_json::Value) -> Option<String> {
-    let target = handover
+    let target_value = handover
         .get("targetRuntimeBuildId")
-        .or_else(|| handover.get("target_runtime_build_id"))?
-        .as_str()?;
+        .or_else(|| handover.get("target_runtime_build_id"))?;
+    let target = crate::runtime_build_id::parse_runtime_build_id(target_value)?;
     match handover.get("state").and_then(serde_json::Value::as_str) {
         Some("handover_pending") | Some("handover_switching") => Some(format!(
             "stale install: hands over to {} when idle",
@@ -441,10 +455,7 @@ pub fn stale_install_detail(handover: &serde_json::Value) -> Option<String> {
         )),
         Some("handover_blocked") => Some(format!(
             "stale install: handover blocked ({})",
-            handover
-                .get("reason")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
+            sanitize_reason(handover.get("reason").and_then(serde_json::Value::as_str))
         )),
         _ => None,
     }
@@ -934,6 +945,31 @@ mod stale_install_tests {
         let shown = short_build(&id);
         assert!(shown.starts_with("sha256:"));
         assert_eq!(shown.chars().count(), "sha256:".len() + 12);
+    }
+
+    #[test]
+    fn an_invalid_target_names_nothing() {
+        let handover = serde_json::json!({
+            "state": "handover_pending",
+            "targetRuntimeBuildId": "not-a-build-id with spaces\nand\ttabs",
+        });
+        assert_eq!(stale_install_detail(&handover), None);
+    }
+
+    #[test]
+    fn a_blocked_reason_is_sanitized_to_a_token() {
+        let handover = serde_json::json!({
+            "state": "handover_blocked",
+            "targetRuntimeBuildId": format!("sha256:{}", "b".repeat(64)),
+            "reason": "bad\nreason with spaces and a very long tail tail tail tail tail tail tail",
+        });
+        let detail = stale_install_detail(&handover).expect("detail");
+        assert!(
+            detail.starts_with("stale install: handover blocked ("),
+            "{detail}"
+        );
+        assert!(!detail.contains('\n'), "{detail}");
+        assert!(!detail.contains(' '), "{detail}");
     }
 
     #[test]

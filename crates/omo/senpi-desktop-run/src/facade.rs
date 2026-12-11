@@ -66,8 +66,12 @@ impl DesktopFacade {
         let res = (self.root.scope.call)("capabilities", json!({}))
             .await
             .map_err(DesktopRunError::Engine)?;
-        let value = senpi_desktop_service::parse::to_capabilities(&res);
-        value.ok_or_else(|| {
+        // The engine channel already unwraps the JSON-RPC envelope (errors surface as
+        // `DesktopError` above), so `res` is the result payload: extract it the same way every
+        // sibling method does, then narrow unknown interventionWatch states for hand-out.
+        let payload: serde_json::Value =
+            expect_result("capabilities", res).map_err(DesktopRunError::Engine)?;
+        senpi_desktop_service::parse::to_capabilities(&payload).ok_or_else(|| {
             DesktopRunError::Engine(senpi_desktop_service::rpc_client::DesktopError::Service(
                 senpi_desktop_service::rpc_client::DesktopServiceError::internal(
                     "desktop engine sent a malformed capabilities result".to_string(),

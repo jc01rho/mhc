@@ -144,19 +144,20 @@ fn launcher_runtime(options: &UnitLaunchOptions) -> Result<String, ColdWakeUnitE
     } else {
         "bun"
     };
-    let find = |runtime_name: &str| {
-        options
+    // Per name, try the finder candidate then the PATH candidate; a candidate that fails the
+    // absolute-path check does not abort the search, it falls through to the next candidate.
+    for runtime_name in [first, if first == "bun" { "node" } else { "bun" }] {
+        let finder_candidate = options
             .find_runtime
             .as_ref()
-            .and_then(|lookup| lookup(runtime_name))
-            .or_else(|| executable_on_path(runtime_name, options.path.as_deref()))
-    };
-    // A candidate that fails the absolute-path check does not abort the search: try the next name.
-    for runtime_name in [first, if first == "bun" { "node" } else { "bun" }] {
-        if let Some(runtime) = find(runtime_name)
-            && let Ok(checked_runtime) = checked("runtime", &runtime, true)
-        {
-            return Ok(checked_runtime);
+            .and_then(|lookup| lookup(runtime_name));
+        let path_candidate = executable_on_path(runtime_name, options.path.as_deref());
+        for candidate in [finder_candidate, path_candidate] {
+            if let Some(runtime) = candidate
+                && let Ok(checked_runtime) = checked("runtime", &runtime, true)
+            {
+                return Ok(checked_runtime);
+            }
         }
     }
     Err(ColdWakeUnitError(

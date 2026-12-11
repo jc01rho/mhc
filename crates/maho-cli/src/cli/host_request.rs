@@ -348,23 +348,37 @@ pub async fn run(
     // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build asks
     // the host's conditional idle handover for the installed build. The host keeps serving, so
     // the run's exit code does not change.
-    if parsed.subcommand == HostSubcommand::Ensure
-        && outcome.exit_code == maho_rpc::host_runner::HOST_EXIT_OK
-        && parsed.policy != "never"
-        && let Some(stale) = stale_handover_terms(&outcome.payload)
-    {
-        let handover_request = HostRequest::Handoff {
-            target: host_target(socket, agent_dir),
-            options: Box::new(decoding_handoff_options(parsed, socket, agent_dir)),
-            env_keys: Vec::new(),
-            handover: Some(stale.terms),
-            client_runtime_build_id: stale.client_build,
-        };
+    if let Some(handover_request) = stale_handover_request(parsed, socket, agent_dir, &outcome) {
         if let Err(error) = run_host_request_with(handover_request, request_options(parsed)).await {
             eprintln!("host handover for the stale host could not be asked: {error}");
         }
     }
     Ok(outcome)
+}
+
+/// The idle-handover request a successful ensure outcome dictates, or `None` when the policy
+/// forbids touching the host (`never`), the ensure did not succeed, or the reused host already
+/// serves this build. Pure: the transport runs it, so policy/target/options are unit-testable.
+fn stale_handover_request(
+    parsed: &ParsedHostArgs,
+    socket: &str,
+    agent_dir: &Path,
+    outcome: &HostOutcome,
+) -> Option<HostRequest> {
+    if parsed.subcommand != HostSubcommand::Ensure
+        || outcome.exit_code != maho_rpc::host_runner::HOST_EXIT_OK
+        || parsed.policy == "never"
+    {
+        return None;
+    }
+    let stale = stale_handover_terms(&outcome.payload)?;
+    Some(HostRequest::Handoff {
+        target: host_target(socket, agent_dir),
+        options: Box::new(decoding_handoff_options(parsed, socket, agent_dir)),
+        env_keys: Vec::new(),
+        handover: Some(stale.terms),
+        client_runtime_build_id: stale.client_build,
+    })
 }
 
 fn decoding_handoff_options(
@@ -433,6 +447,119 @@ fn stale_handover_terms(payload: &serde_json::Value) -> Option<StaleHandover> {
         },
         client_build: Some(client_build.to_owned()),
     })
+}
+
+#[cfg(test)]
+mod stale_handover_request_tests {
+    use super::*;
+
+    fn ensure_parsed(policy: &str) -> ParsedHostArgs {
+        let mut parsed = parse_host_args(&["ensure".to_owned()]).expect("ensure args");
+        parsed.policy = policy.to_owned();
+        parsed
+    }
+
+    fn outcome(exit_code: i32, payload: serde_json::Value) -> HostOutcome {
+        HostOutcome { exit_code, payload }
+    }
+
+    fn reuse(status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "action": "reuse",
+            "runtimeBuildId": "sha256:aaa",
+            "clientRuntimeBuildId": "sha256:bbb",
+            "instanceId": "inst-1",
+            "generation": 3.0,
+            "handover": {"state": status},
+        })
+    }
+
+    #[test]
+    fn successful_ensure_with_stale_host_builds_handoff_request() {
+        let agent_dir = std::path::Path::new("/agent");
+        let request = stale_handover_request(
+            &ensure_parsed("upgrade"),
+            "/agent/rpc/rpc.sock",
+            agent_dir,
+            &outcome(
+                maho_rpc::host_runner::HOST_EXIT_OK,
+                reuse("handover_pending"),
+            ),
+        )
+        .expect("handoff request");
+        match request {
+            HostRequest::Handoff {
+                target,
+                options,
+                env_keys,
+                handover,
+                client_runtime_build_id,
+            } => {
+                assert_eq!(target.socket, "/agent/rpc/rpc.sock");
+                assert_eq!(target.agent_dir, agent_dir);
+                assert!(env_keys.is_empty());
+                let terms = handover.expect("terms");
+                assert_eq!(terms.if_instance_id, "inst-1");
+                assert_eq!(terms.if_generation, 3);
+                assert_eq!(terms.target_runtime_build_id, "sha256:bbb");
+                assert_eq!(client_runtime_build_id.as_deref(), Some("sha256:bbb"));
+                assert!(options.expected_runtime_build_id.is_none());
+                assert!(options.launch_profile_id.is_empty());
+                assert!(options.launch.is_none());
+                assert!(
+                    options
+                        .host_args
+                        .iter()
+                        .any(|arg| arg == "/agent/rpc/rpc.sock")
+                );
+            }
+            other => panic!("expected Handoff, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_never_suppresses_the_handoff() {
+        let request = stale_handover_request(
+            &ensure_parsed("never"),
+            "/s",
+            std::path::Path::new("/agent"),
+            &outcome(
+                maho_rpc::host_runner::HOST_EXIT_OK,
+                reuse("handover_pending"),
+            ),
+        );
+        assert!(request.is_none());
+    }
+
+    #[test]
+    fn failed_ensure_suppresses_the_handoff_and_preserves_the_outcome() {
+        let request = stale_handover_request(
+            &ensure_parsed("upgrade"),
+            "/s",
+            std::path::Path::new("/agent"),
+            &outcome(
+                maho_rpc::host_runner::HOST_EXIT_REFUSED,
+                reuse("handover_pending"),
+            ),
+        );
+        assert!(
+            request.is_none(),
+            "a refused ensure must not ask for handover"
+        );
+    }
+
+    #[test]
+    fn same_build_suppresses_the_handoff() {
+        let mut payload = reuse("handover_pending");
+        payload["runtimeBuildId"] = serde_json::json!("sha256:bbb");
+        let request = stale_handover_request(
+            &ensure_parsed("upgrade"),
+            "/s",
+            std::path::Path::new("/agent"),
+            &outcome(maho_rpc::host_runner::HOST_EXIT_OK, payload),
+        );
+        assert!(request.is_none());
+    }
 }
 
 #[cfg(test)]

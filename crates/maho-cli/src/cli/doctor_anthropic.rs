@@ -264,7 +264,9 @@ pub fn anthropic_subscription_lines(
     } else if ready == 0 {
         let until = accounts
             .iter()
-            .filter_map(|slot| slot.get("blockedUntil").and_then(Value::as_i64))
+            .zip(states.iter())
+            .filter(|(_, state)| **state == SlotStateKind::Blocked)
+            .filter_map(|(slot, _)| slot.get("blockedUntil").and_then(Value::as_i64))
             .filter(|until| *until > now_ms)
             .min()
             .map_or_else(|| "?".to_owned(), iso_ms);
@@ -487,6 +489,27 @@ mod tests {
         let lines = anthropic_subscription_lines(&dir, &env(&[]), NOW);
         assert_eq!(states(&lines), ["WARN"]);
         assert!(lines[0].contains(&iso_ms(NOW + 60_000)), "{lines:?}");
+    }
+
+    #[test]
+    fn blocked_reset_ignores_sign_in_accounts_blocked_until() {
+        // The sign-in account carries an earlier blockedUntil; the reported reset must be the
+        // blocked account's own, not the sign-in account's.
+        let dir_auth = serde_json::json!({
+            "anthropic-subscription": {
+                "type": "oauth",
+                "accounts": [
+                    {"name": "a", "store": "claude-cli", "dirId": "a", "signInRequired": "login_expired", "blockedUntil": NOW + 10_000},
+                    {"name": "b", "store": "claude-cli", "dirId": "b", "blockReason": "rate_limit", "blockedUntil": NOW + 120_000}
+                ]
+            }
+        })
+        .to_string();
+        let (_host, dir) = dir_with(Some(dir_auth.as_str()), None);
+        let lines = anthropic_subscription_lines(&dir, &env(&[]), NOW);
+        assert_eq!(states(&lines), ["WARN"], "{lines:?}");
+        assert!(lines[0].contains(&iso_ms(NOW + 120_000)), "{lines:?}");
+        assert!(!lines[0].contains(&iso_ms(NOW + 10_000)), "{lines:?}");
     }
 
     #[test]

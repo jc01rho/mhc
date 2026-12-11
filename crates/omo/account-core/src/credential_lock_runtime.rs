@@ -16,11 +16,23 @@ use super::{
     LockClock, LockError, credential_lock_paths_in, same_process_holder,
 };
 
-struct RealLockClock;
+/// The real clock: monotonic, so a wall rollback or forward jump cannot stretch or shrink the
+/// wait bound (the old `Instant` deadline behaved this way).
+struct RealLockClock {
+    started: Instant,
+}
+
+impl RealLockClock {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+        }
+    }
+}
 
 impl LockClock for RealLockClock {
     fn now_ms(&self) -> i64 {
-        chrono::Utc::now().timestamp_millis()
+        i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX)
     }
 
     fn sleep(&self, ms: u64) {
@@ -29,7 +41,7 @@ impl LockClock for RealLockClock {
 }
 
 fn real_clock() -> std::sync::Arc<dyn LockClock> {
-    std::sync::Arc::new(RealLockClock)
+    std::sync::Arc::new(RealLockClock::new())
 }
 use crate::account_home::account_home;
 use crate::protocol::SignInError;
@@ -186,7 +198,7 @@ where
         &paths.lock,
         owner_tag,
         clock.as_ref(),
-        options.is_real_time || options.clock.is_none(),
+        options.clock.is_none(),
     )
     .await
     .map_err(CredentialLockError::Lock)?;

@@ -64,7 +64,10 @@ impl RuntimeBuildIdInput {
 /// This process's runtime build id over its own launch profile, or `None` when unreadable
 /// (omo b9a4f146d5): a `host ensure` that reused a stale host asks for the idle handover to it.
 pub fn client_runtime_build_id() -> Option<String> {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let cwd = std::env::current_dir()
         .map(|cwd| cwd.to_string_lossy().into_owned())
         .unwrap_or_default();

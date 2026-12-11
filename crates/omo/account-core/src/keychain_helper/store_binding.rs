@@ -256,10 +256,15 @@ impl HelperBinding {
             return known;
         }
         let resolved = (self.access)();
-        *self
-            .access_verdict
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved.clone());
+        // Only a Ready verdict is cached for the binding's life: a helper installed or replaced
+        // after a Missing/Invalid resolution is picked up on the next call instead of staying
+        // invisible until the process ends.
+        if matches!(resolved, HelperAccess::Ready { .. }) {
+            *self
+                .access_verdict
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved.clone());
+        }
         resolved
     }
 
@@ -304,7 +309,12 @@ impl HelperBinding {
             )));
         }
         let probe = self.owner_marker.clone().unwrap_or_else(owner_marker_probe);
-        let found_invalid = matches!(self.cached_access(), HelperAccess::Invalid { .. });
+        // Lazy: only a helper-owned item needs the found-kind distinction, so resolve here and
+        // only after the probe confirms ownership. `guard_helperless_read_with_found` re-checks
+        // the probe, so delegating the verdict to it keeps one ownership decision.
+        let found_invalid = probe(&self.key_service, &self.key_name)
+            == super::owner_marker::MarkerVerdict::HelperOwned
+            && matches!(self.cached_access(), HelperAccess::Invalid { .. });
         guard_helperless_read_with_found(
             &self.key_service,
             &self.key_name,

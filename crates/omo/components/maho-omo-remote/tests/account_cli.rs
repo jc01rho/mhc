@@ -1027,3 +1027,36 @@ async fn devices_answers_a_rate_limited_refresh_without_sending_a_request() {
         "a rate-limited refresh restores the credential it journaled"
     );
 }
+
+#[tokio::test]
+async fn session_failure_with_a_journal_deadline_reports_uncertain_with_the_deadline() {
+    // LOW 5 (PR #264 merge-gate 2차): the valid-deadline branch of pending_deadline formats the
+    // journal deadline into the uncertain payload; previously only the {} branch was covered.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let deadline_ms = NOW_MS + 42_000;
+    let mut stored = credential("dev_a", -60_000, "rt-first");
+    stored.refresh_state = Some("uncertain".to_owned());
+    stored.refresh_attempt = Some(json!({ "deadline": deadline_ms }));
+    let store = MemoryStore::new(Some(stored));
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    // Any refresh refusal routes through session_failure, which re-reads the journal.
+    h.deps.refresh_token = Arc::new(|_, _| {
+        Box::pin(async {
+            RefreshOutcome::Refused {
+                status: 401,
+                code: "unknown_refusal".into(),
+            }
+        })
+    });
+    let (code, out, _) = h.run(&["token"], None).await;
+    assert_eq!(code, AccountExit::Uncertain.code());
+    assert_eq!(
+        out,
+        vec![json!({ "uncertain": { "deadline": iso_at(42_000) } })],
+        "the journal deadline is formatted into the uncertain payload"
+    );
+}

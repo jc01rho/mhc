@@ -88,10 +88,12 @@ fn newest_first(left: &str, right: &str) -> std::cmp::Ordering {
             for (a_part, b_part) in a_parts.iter().zip(b_parts.iter()) {
                 let a_num = a_part.parse::<u64>();
                 let b_num = b_part.parse::<u64>();
+                // Semver precedence: numeric identifiers always have LOWER precedence than
+                // non-numeric ones, so newest-first the alphanumeric side wins.
                 let order = match (a_num, b_num) {
                     (Ok(a_num), Ok(b_num)) => b_num.cmp(&a_num),
-                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Less,
                     (Err(_), Err(_)) => b_part.cmp(a_part),
                 };
                 if order != std::cmp::Ordering::Equal {
