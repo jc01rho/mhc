@@ -482,13 +482,18 @@ fn is_local_drive_path(path: &str) -> bool {
 /// (and `file://C:/...`) is normalized to `C:\...` first; root-relative, UNC, and device
 /// paths are rejected so a promoted directory or a startup probe never waits on the network.
 fn normalize_configured_bash_path(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("file:///") {
-        return normalize_windows_shell_path(&format!("/{rest}"));
+    let Some(rest) = path
+        .strip_prefix("file:///")
+        .or_else(|| path.strip_prefix("file://"))
+    else {
+        return path.to_owned();
+    };
+    // `file:///D:/x` leaves `D:/x`: a drive path, written with Windows separators. Any other
+    // rest (`/c/x`, `/mnt/c/x`) goes through the MSYS drive-path conversion.
+    if is_local_drive_path(rest) {
+        return rest.replace('/', "\\");
     }
-    if let Some(rest) = path.strip_prefix("file://") {
-        return normalize_windows_shell_path(&format!("/{rest}"));
-    }
-    path.to_owned()
+    normalize_windows_shell_path(&format!("/{}", rest.trim_start_matches('/')))
 }
 
 fn path_entries(env: &HashMap<String, String>) -> Vec<String> {
