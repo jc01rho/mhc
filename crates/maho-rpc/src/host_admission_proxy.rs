@@ -5,7 +5,7 @@
 //! senpi passes the public filter as `auth` (every reply through `auth.response()`, reads from `auth.input`, no
 //! batched fast path). Here a public client arrives already wrapped by `rpc_public_auth::public_rpc_stream`, whose
 //! reads are the released frames and whose writes pass `response()`, so the same contract holds for any `client`.
-use crate::host_admission::{HostAdmission, host_stopping_response};
+use crate::host_admission::{HostAdmission, host_stopping_response, host_unavailable_response};
 use crate::jsonl::{JsonlLineReader, LineRecord, MAX_RPC_LINE_CHARACTERS, serialize_json_line};
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,15 @@ fn record(line: &[u8]) -> Option<Map<String, Value>> {
             Value::Object(map) => Some(map),
             _ => None,
         })
+}
+
+/// The command a reply names: the request's `type`, or `parse` when it has none.
+fn command_of(kind: Option<&Value>) -> String {
+    kind.map(|kind| {
+        kind.as_str()
+            .map_or_else(|| kind.to_string(), str::to_owned)
+    })
+    .unwrap_or_else(|| "parse".into())
 }
 
 fn line_of(value: &Value) -> Vec<u8> {
@@ -111,7 +120,17 @@ pub async fn proxy_with_admission<C, I>(
     C: AsyncRead + AsyncWrite + Send + 'static,
     I: AsyncRead + AsyncWrite + Send + 'static,
 {
-    proxy_frames(client, internal, admission, true).await;
+    proxy_frames(client, internal, admission, true, None).await;
+}
+
+/// senpi `proxyWithAdmission(..., hopFailure)` (senpi#7388): a client whose hop to the host could not be set up. Every
+/// request is answered `host_unavailable` naming `detail` (a stopping host still answers as stopping), instead of a
+/// bare reset; returns when the client ends.
+pub async fn proxy_with_hop_failure<C>(client: C, admission: Arc<HostAdmission>, detail: String)
+where
+    C: AsyncRead + AsyncWrite + Send + 'static,
+{
+    proxy_frames::<C, tokio::io::DuplexStream>(client, None, admission, true, Some(detail)).await;
 }
 
 #[cfg(windows)]
@@ -120,7 +139,7 @@ pub(crate) async fn proxy_named_pipe(
     internal: Option<tokio::net::windows::named_pipe::NamedPipeClient>,
     admission: Arc<HostAdmission>,
 ) {
-    proxy_frames(client, internal, admission, false).await;
+    proxy_frames(client, internal, admission, false, None).await;
 }
 
 async fn proxy_frames<C, I>(
@@ -128,6 +147,7 @@ async fn proxy_frames<C, I>(
     internal: Option<I>,
     admission: Arc<HostAdmission>,
     half_close: bool,
+    hop_failure: Option<String>,
 ) where
     C: AsyncRead + AsyncWrite + Send + 'static,
     I: AsyncRead + AsyncWrite + Send + 'static,
@@ -179,6 +199,14 @@ async fn proxy_frames<C, I>(
                         response.insert("success".into(), true.into());
                         response.insert("data".into(), Value::Object(admission.protocol()));
                         reply(&client, &line_of(&Value::Object(response))).await?;
+                    } else if let Some(detail) =
+                        hop_failure.as_deref().filter(|_| internal_write.is_none())
+                    {
+                        reply(
+                            &client,
+                            &line_of(&host_unavailable_response(id, &command_of(kind), detail)),
+                        )
+                        .await?;
                     } else if admission.stopping()
                         && (kind == Some(&json!("open_session")) || internal_write.is_none())
                     {
@@ -396,7 +424,13 @@ mod tests {
     async fn a_full_close_proxy_ends_when_only_the_client_leaves() {
         let (client, proxied) = tokio::io::duplex(4096);
         let (internal, mut child) = tokio::io::duplex(4096);
-        let proxy = tokio::spawn(proxy_frames(proxied, Some(internal), admission(), false));
+        let proxy = tokio::spawn(proxy_frames(
+            proxied,
+            Some(internal),
+            admission(),
+            false,
+            None,
+        ));
         drop(client);
         tokio::time::timeout(std::time::Duration::from_secs(10), proxy)
             .await
@@ -411,7 +445,13 @@ mod tests {
     async fn a_half_close_proxy_outlives_its_client_until_the_hop_ends() {
         let (client, proxied) = tokio::io::duplex(4096);
         let (internal, mut child) = tokio::io::duplex(4096);
-        let proxy = tokio::spawn(proxy_frames(proxied, Some(internal), admission(), true));
+        let proxy = tokio::spawn(proxy_frames(
+            proxied,
+            Some(internal),
+            admission(),
+            true,
+            None,
+        ));
         drop(client);
         let mut rest = Vec::new();
         child.read_to_end(&mut rest).await.expect("half closed");
