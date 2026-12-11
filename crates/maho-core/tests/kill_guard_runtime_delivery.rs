@@ -323,3 +323,78 @@ async fn runtime_delivery_holder_stack_and_user_vs_agent_bash() {
 
     session.dispose().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deleted_shim_directory_is_restored_off_the_hand_out_path() {
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let _guard = HolderGuard::new(agent_dir.path());
+    let runtime_home = agent_dir.path().join("kill-guard");
+    let version_dir = std::fs::read_dir(&runtime_home)
+        .expect("kill-guard root")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir() && path.join(".senpi-kill-guard").exists())
+        .expect("installed shim directory");
+    std::fs::remove_dir_all(&version_dir).expect("delete shim directory");
+    assert!(!version_dir.exists());
+    let env = active_kill_guard_environment(&BTreeMap::new());
+    assert!(
+        env.get("PATH")
+            .is_some_and(|path| path.contains("kill-guard")),
+        "hand-out still names the layer before the restore lands: {env:?}"
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if version_dir.join(".senpi-kill-guard").exists() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "shim directory was not restored within the deadline"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[test]
+fn kernel_layer_resolves_through_the_owning_agent_dir() {
+    let first = tempfile::tempdir().expect("first agent dir");
+    let second = tempfile::tempdir().expect("second agent dir");
+    let _first_guard = HolderGuard::new(first.path());
+    let _second_guard = HolderGuard::new(second.path());
+    let env =
+        maho_core::kill_guard::active_kill_guard_environment_for(&BTreeMap::new(), first.path())
+            .expect("first layer resolves");
+    assert!(
+        env.get("PATH")
+            .is_some_and(|path| path.contains(&shim_root(first.path()))),
+        "first dir layer: {env:?}"
+    );
+    let env =
+        maho_core::kill_guard::active_kill_guard_environment_for(&BTreeMap::new(), second.path())
+            .expect("second layer resolves");
+    assert!(
+        env.get("PATH")
+            .is_some_and(|path| path.contains(&shim_root(second.path()))),
+        "second dir layer: {env:?}"
+    );
+}
+
+#[test]
+fn unknown_agent_dir_fails_closed_instead_of_another_sessions_layer() {
+    let first = tempfile::tempdir().expect("first agent dir");
+    let unknown = tempfile::tempdir().expect("unknown agent dir");
+    let _guard = HolderGuard::new(first.path());
+    let refused =
+        maho_core::kill_guard::active_kill_guard_environment_for(&BTreeMap::new(), unknown.path());
+    assert!(
+        refused.is_err(),
+        "expected fail-closed refusal, got {refused:?}"
+    );
+    assert!(
+        refused
+            .expect_err("refusal carries the reason")
+            .contains("another session's layer is never used"),
+    );
+}
