@@ -488,7 +488,7 @@ impl ExtensionUi for InteractiveExtensionUi {
         self.send(UiRequest::HiddenThinkingLabel(label.map(str::to_owned)));
         Ok(())
     }
-    fn editor<'a>(
+    fn editor_with_opts<'a>(
         &'a self,
         title: &'a str,
         prefill: Option<&'a str>,
