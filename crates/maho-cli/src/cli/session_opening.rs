@@ -2,12 +2,24 @@
 //!
 //! An interactive launch warns, after the runtime publishes its own holder, when another process
 //! still holds the session. The lookup is advisory and never aborts startup. senpi calls
-//! `sessionHolderWarning(file, id)` directly. Here the caller passes the lookup, which is normally
-//! `maho_core::foreign_session_holders::session_holder_warning` over the host's probes.
+//! `sessionHolderWarning(file, id)` directly. Here the caller passes the lookup: `runtime::run`'s
+//! interactive startup supplies `maho_core::foreign_session_holders::held_session_refusal` over
+//! this process's holder read, so the warning uses the one refusal sentence the other admission
+//! paths do.
 
 use std::future::Future;
 
 use maho_core::project_trust::AppMode;
+use maho_core::schedule::native_probes::NativeProbes;
+
+/// This process's probes, for a startup holder read: `None` when the machine's own boot identity
+/// cannot be read, in which case the caller warns nothing rather than guessing.
+pub(crate) fn native_holder_probes() -> Option<NativeProbes> {
+    NativeProbes::new(std::sync::Arc::new(|| {
+        chrono::Utc::now().timestamp_millis().max(0) as u64
+    }))
+    .ok()
+}
 
 /// senpi `prepareSessionOpening`. `warn` receives the coloured `Warning: ...` line that senpi
 /// prints with `console.error`.

@@ -1154,6 +1154,37 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                 if !startup_benchmark {
                     maho_core::timings::print_timings();
                 }
+                // senpi `prepareSessionOpening` (#5756/#6059): the runtime has published its own
+                // holder by now, and the TUI has not taken the terminal yet, so a session another
+                // process still holds is named here with the one refusal sentence and its
+                // `host session close` remedy. Advisory: startup never aborts on it.
+                let opening_file = session.session_file();
+                super::session_opening::prepare_session_opening(
+                    mode,
+                    || async move {
+                        let session_file = opening_file?;
+                        let native = super::session_opening::native_holder_probes()?;
+                        let probes =
+                            maho_rpc::session_held::HostGenerationProbes::from_process_env(&native);
+                        let holders = maho_core::foreign_session_holders::foreign_session_holders(
+                            Some(session_file.as_str()),
+                            None,
+                            &probes,
+                        )
+                        .await
+                        .ok()?;
+                        (!holders.is_empty()).then(|| {
+                            maho_core::foreign_session_holders::held_session_refusal(
+                                &session_file,
+                                &holders,
+                            )
+                        })
+                    },
+                    &mut |line: &str| {
+                        maho_core::output_guard::maho_write_stderr(&format!("{line}\n"));
+                    },
+                )
+                .await;
                 super::interactive_entry::run(
                     session.clone(),
                     &parsed,
