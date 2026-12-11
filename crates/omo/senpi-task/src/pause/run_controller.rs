@@ -78,6 +78,11 @@ pub trait RunPauseEffects: Send + Sync {
     ) -> Effect<'a, Option<ObservedHold>> {
         Box::pin(async { Ok(None) })
     }
+    /// Whether the participant's task record proves a confirmed terminal epoch (d3076fc909):
+    /// only that proof stops post-release retries; a missing live hold never does.
+    fn is_terminal(&self, _participant: &PauseParticipant) -> bool {
+        false
+    }
 }
 struct ResumeTransaction {
     pause_seq: u64,
@@ -283,16 +288,16 @@ impl RunPauseController {
         {
             return Ok(vec![]);
         }
-        let credential = self
-            .released
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(parent)
-            .filter(|t| t.pause_seq == seq)
-            .map(|t| t.credential.clone());
         let resume_id = record
             .resume
-            .map_or_else(|| format!("parent-resume:{seq}"), |r| r.resume_id);
+            .as_ref()
+            .map_or_else(|| format!("parent-resume:{seq}"), |r| r.resume_id.clone());
+        // The released credential comes from the barrier (d3076fc909), so a controller rebuilt
+        // after a restart retries with the live credential instead of a stale in-memory one.
+        let credential = self
+            .registry
+            .barrier
+            .released_credential(parent, seq, &resume_id);
         let current = || -> Result<bool, PauseError> {
             Ok(self
                 .registry
@@ -303,6 +308,21 @@ impl RunPauseController {
         let mut failures = vec![];
         for participant in self.registry.ordered_admissions(parent)? {
             if participant.state != ParticipantState::Lost {
+                continue;
+            }
+            if !current()? {
+                break;
+            }
+            // An open barrier after restart has no queued admission or credential to replay:
+            // settle and drop it instead of failing every later session start (#10864).
+            if participant.kind == ParticipantKind::HeldAdmission && credential.is_none() {
+                self.registry.drop(parent, seq, &participant.key)?;
+                continue;
+            }
+            // Only a terminal task record proves it is safe to stop retrying. A missing live
+            // hold does not (d3076fc909).
+            if self.effects.is_terminal(&participant) {
+                self.registry.drop(parent, seq, &participant.key)?;
                 continue;
             }
             match self

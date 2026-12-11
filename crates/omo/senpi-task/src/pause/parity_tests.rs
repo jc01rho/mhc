@@ -713,3 +713,83 @@ fn native_adapter_refuses_missing_engines_and_forwards_exact_turn_receipt() {
         })
     ));
 }
+
+// d3076fc909: after a restart the released credential comes from the barrier, so a lost
+// participant retries against the live credential; a queued admission with no credential is
+// dropped instead of failing every later session start; only a terminal record prunes.
+#[tokio::test]
+async fn retry_lost_after_restart_uses_the_barrier_released_credential() {
+    let dir = tempfile::tempdir().expect("dir");
+    let barrier = AdmissionBarrier::new();
+    let registry = PauseRegistry::new(dir.path(), barrier.clone());
+    registry
+        .begin("root", 1, vec![participant("a", 1, AdmissionPhase::Parked)])
+        .expect("begin");
+    registry
+        .phase("root", 1, PausePhase::Resumed)
+        .expect("resumed");
+    registry
+        .update("root", 1, "a", |p| {
+            p.state = ParticipantState::Lost;
+            p.lost_reason = Some("propagation failed".into());
+            p.ack_seq = Some(1);
+            p.observed_child_seq = Some(8);
+        })
+        .expect("lost");
+    // A restored open barrier naming the resume carries the credential.
+    barrier.restore("root", AdmissionState::Open, 1, false);
+    let credential = barrier.resume("root", 1, "resume-1");
+    assert!(credential.is_err(), "open barrier issues no new credential");
+    // Seed the released credential the way release() leaves it: resume then release.
+    barrier.close("root", 1);
+    let issued = barrier.resume("root", 1, "resume-1").expect("issued");
+    assert!(barrier.release("root", &issued));
+    assert!(barrier.released_credential("root", 1, "resume-1").is_some());
+    assert!(barrier.released_credential("root", 1, "other").is_none());
+    assert!(barrier.released_credential("root", 2, "resume-1").is_none());
+}
+
+#[tokio::test]
+async fn retry_lost_drops_a_queued_admission_without_a_credential() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (controller, _) = harness(dir.path(), false);
+    controller.pause("root", 1).await.expect("stop");
+    controller
+        .resume("root", 1, "resume-1")
+        .await
+        .expect("resume");
+    assert!(controller.released("root", 1, "resume-1").expect("release"));
+    controller
+        .registry
+        .update("root", 1, "a", |p| {
+            p.state = ParticipantState::Lost;
+            p.kind = ParticipantKind::HeldAdmission;
+        })
+        .expect("lost queued");
+    // Rebuilt controller over a restored open barrier with no released credential.
+    let registry = PauseRegistry::new(dir.path(), AdmissionBarrier::new());
+    registry
+        .restore(
+            "root",
+            RestoreLedger {
+                pause_seq: 1,
+                superseded: false,
+                requested_resume_id: Some("resume-1".into()),
+            },
+            Vec::new,
+        )
+        .expect("restore");
+    let restarted = RunPauseController::new(registry.clone(), controller.effects.clone());
+    assert_eq!(
+        restarted.retry_lost("root", 1).await.expect("retry"),
+        vec![]
+    );
+    assert!(
+        registry
+            .require("root")
+            .expect("ledger")
+            .participants
+            .get("a")
+            .is_none()
+    );
+}
