@@ -19119,7 +19119,7 @@ async fn abort_keep_queued_delivers_queued_follow_up_after_the_aborted_run() {
                 maho_ai::types::UserContent::Blocks(blocks) => blocks
                     .iter()
                     .filter_map(|block| match block {
-                        maho_ai::types::ContentBlock::Text(text) => Some(text.clone()),
+                        maho_ai::types::ContentBlock::Text(content) => Some(content.text.clone()),
                         _ => None,
                     })
                     .collect::<Vec<_>>()

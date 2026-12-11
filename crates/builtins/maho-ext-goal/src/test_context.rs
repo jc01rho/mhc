@@ -46,7 +46,7 @@ impl ModelRegistry for Registry {
 }
 #[derive(Default)]
 pub struct Ui {
-    pub idle_handlers: std::sync::Mutex<Vec<maho_ext_api::IdleEscapeHandler>>,
+    pub idle_handlers: std::sync::Arc<std::sync::Mutex<Vec<maho_ext_api::IdleEscapeHandler>>>,
     pub statuses: std::sync::Mutex<Vec<(String, Option<String>)>>,
     pub selection: std::sync::Mutex<Option<String>>,
     pub choices: std::sync::Mutex<Vec<Vec<String>>>,
@@ -88,8 +88,9 @@ impl ExtensionUi for Ui {
         handler: maho_ext_api::IdleEscapeHandler,
     ) -> Result<Option<maho_ext_api::UiUnsubscribe>, ExtensionFailure> {
         self.idle_handlers.lock().unwrap().push(handler.clone());
+        let handlers = self.idle_handlers.clone();
         Ok(Some(Box::new(move || {
-            self.idle_handlers
+            handlers
                 .lock()
                 .unwrap()
                 .retain(|existing| !std::sync::Arc::ptr_eq(existing, &handler));

@@ -242,38 +242,16 @@ mod tests {
         root.join(format!("senpi-rpc-{}", digest.get(..8).unwrap_or(&digest)))
     }
 
-    /// Test-only TMPDIR override. `std::env::set_var` is `unsafe` in edition 2024 and this crate forbids
-    /// unsafe code, so the write rides this crate's single test-only allow.
+    /// Test-only TMPDIR override via the test-support lock. `std::env::set_var` is `unsafe` in edition
+    /// 2024 and this crate forbids unsafe code, so the write rides the support crate's single allow.
     #[cfg(unix)]
-    #[allow(unsafe_code)]
-    fn set_tmpdir(root: &Path) -> (TmpdirGuard, std::sync::MutexGuard<'static, ()>) {
-        static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        let lock = ENV_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .expect("env lock");
-        let previous = std::env::var_os("TMPDIR");
-        // SAFETY: serialized by ENV_LOCK; restored by TmpdirGuard's drop.
-        unsafe { std::env::set_var("TMPDIR", root) };
-        (TmpdirGuard { previous }, lock)
-    }
-
-    #[cfg(unix)]
-    struct TmpdirGuard {
-        previous: Option<std::ffi::OsString>,
-    }
-    #[cfg(unix)]
-    impl Drop for TmpdirGuard {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            // SAFETY: serialized by the ENV_LOCK held alongside this guard; restored on drop.
-            unsafe {
-                match &self.previous {
-                    Some(value) => std::env::set_var("TMPDIR", value),
-                    None => std::env::remove_var("TMPDIR"),
-                }
-            }
-        }
+    fn set_tmpdir(
+        root: &Path,
+    ) -> (
+        test_support::TmpdirGuard,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        test_support::set_tmpdir(root)
     }
 
     #[cfg(unix)]
