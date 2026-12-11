@@ -386,10 +386,12 @@ async fn a_refusal_outside_the_revoking_codes_keeps_the_credential_and_expires_t
     });
 
     let (code, out, _) = h.run(&["token"], None).await;
-    assert_eq!(code, AccountExit::Ended.code());
+    // desktop#8613 (a971189908): a stored renewal journal without a recovery verdict is
+    // uncertain, not ended; the next call that evaluates the journal gives the verdict.
+    assert_eq!(code, AccountExit::Uncertain.code());
     assert_eq!(
         out,
-        vec![json!({ "ended": { "code": "refresh_recovery_expired" } })],
+        vec![json!({ "uncertain": {} })],
         "an unrecognised refusal is not a reason to discard the key"
     );
     let kept = store.current().expect("the credential was retained");
@@ -944,11 +946,11 @@ async fn devices_answers_the_refresh_outcome_when_the_stored_token_is_expired() 
         &dir.path().join("pins"),
     );
     let (code, out, _) = h.run(&["devices"], None).await;
-    assert_eq!(code, AccountExit::Ended.code());
+    assert_eq!(code, AccountExit::Uncertain.code());
     assert_eq!(
         out,
-        vec![json!({ "ended": { "code": "refresh_recovery_expired" } })],
-        "a refresh that cannot be had journals uncertain and answers ended"
+        vec![json!({ "uncertain": {} })],
+        "a refresh that cannot be had journals uncertain and answers uncertain (desktop#8613)"
     );
     assert!(h.requests().is_empty(), "no token means no request");
     assert_eq!(

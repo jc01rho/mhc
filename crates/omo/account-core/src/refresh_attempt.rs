@@ -91,8 +91,11 @@ pub fn new_refresh_attempt(
 }
 
 /// The journaled attempt when it may still be resent under the same idempotency key: same
-/// origin, owner (generation included) and token, same boot, an untampered deadline, wall and
-/// continuous clocks that agree within a second, and still inside the send budget.
+/// origin, owner (generation included) and token, same boot, an untampered deadline, and still
+/// inside the send budget. Within one boot the continuous clock is the authority (desktop#8613):
+/// a wall step after wake (NTP, either way) moves only the wall clock, so it never ends recovery
+/// by itself; the larger elapsed time is judged, so neither clock running behind can hide a
+/// sleep past the budget.
 pub fn eligible_attempt(
     raw: &serde_json::Value,
     origin: &str,
@@ -116,10 +119,7 @@ pub fn eligible_attempt(
     }
     let wall_elapsed = (current.wall_time_ms - attempt.first_send.wall_time_ms) as f64;
     let continuous_elapsed = current.continuous_time_ms - attempt.first_send.continuous_time_ms;
-    if wall_elapsed < 0.0
-        || continuous_elapsed < 0.0
-        || (wall_elapsed - continuous_elapsed).abs() > 1000.0
-    {
+    if continuous_elapsed < 0.0 {
         return None;
     }
     if wall_elapsed.max(continuous_elapsed) >= REFRESH_SEND_BUDGET_MS as f64 {

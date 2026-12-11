@@ -118,6 +118,9 @@ fn an_exhausted_skewed_or_expired_attempt_is_not_eligible() {
         )
         .is_none()
     );
+    // desktop#8613 (a971189908): within one boot the continuous clock is the authority, so a wall
+    // step (NTP either way, or a clock that ran behind) never ends recovery by itself; the larger
+    // elapsed time alone decides the budget.
     let skewed = reading(1_000_500, 52_000.0);
     assert!(
         eligible_attempt(
@@ -126,6 +129,28 @@ fn an_exhausted_skewed_or_expired_attempt_is_not_eligible() {
             &owner(3),
             "refresh-token",
             Some(&skewed)
+        )
+        .is_none()
+    );
+    let stepped_back = reading(900_000, 50_500.0);
+    assert!(
+        eligible_attempt(
+            &journaled(),
+            origin,
+            &owner(3),
+            "refresh-token",
+            Some(&stepped_back)
+        )
+        .is_some()
+    );
+    let stepped_forward = reading(1_000_000 + REFRESH_SEND_BUDGET_MS + 1, 50_500.0);
+    assert!(
+        eligible_attempt(
+            &journaled(),
+            origin,
+            &owner(3),
+            "refresh-token",
+            Some(&stepped_forward)
         )
         .is_none()
     );
