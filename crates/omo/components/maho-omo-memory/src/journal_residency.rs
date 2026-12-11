@@ -76,9 +76,7 @@ impl JournalResidency {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use memory_core::journal::entries::{
-        TextTranscriptEntry, TranscriptEntry, TranscriptProjection,
-    };
+    use memory_core::journal::entries::TranscriptProjection;
 
     fn turn(id: &str, text: &str) -> TranscriptProjection {
         TranscriptProjection::User {
@@ -103,16 +101,13 @@ mod tests {
             .journal_for("live", live_at)
             .reconcile(&[turn("u0", "question")])
             .unwrap();
-        let mut released = 0;
         for index in 0..50 {
             let id = format!("parked-{index}");
             assert!(
-                residency.resident.get(&id).is_none(),
+                !residency.resident.contains_key(&id),
                 "{id} should be evicted"
             );
-            released += 1;
         }
-        assert_eq!(released, 50);
         assert!(residency.resident.contains_key("live"));
     }
 
@@ -157,8 +152,6 @@ mod tests {
             .read_entries()
             .unwrap();
         assert_eq!(entries.len(), 3);
-        let _ = TextTranscriptEntry::new("user", "x", "t", "l", "m");
-        let _ = TranscriptEntry::Text(TextTranscriptEntry::new("user", "x", "t", "l", "m"));
     }
 
     #[test]

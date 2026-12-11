@@ -4,7 +4,7 @@ use memory_core::journal::{
     store::{AppendResult, JournalError, TranscriptJournal},
 };
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 fn message(entry: &Value) -> Option<(&str, &str, &Value)> {
     if entry.get("type")?.as_str()? != "message" {
         return None;
