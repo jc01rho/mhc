@@ -3172,6 +3172,43 @@ impl HostCore {
             session_start_reason: None,
             speculative: false,
         };
+        // senpi `dispatchSessionBinding`: a reopen of a path or durable id another process still
+        // holds is refused before admission, an early, explained refusal; the holder lease taken when
+        // the runtime opens stays the authority. A worker host runs each session in its own child
+        // process that holds that session's lease, so the guard runs in the worker's own command
+        // boundary instead of here.
+        let probes = if self.workers.is_none() {
+            maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+                crate::connection_handler::now_ms() as u64
+            }))
+            .inspect_err(|error| {
+                eprintln!("session-held guard unavailable for open_session: {error}")
+            })
+            .ok()
+        } else {
+            None
+        };
+        if let Some(probes) = probes
+            && let Err(holders) = crate::session_held::session_held_check(
+                session_path.as_deref(),
+                durable_session_id.as_deref(),
+                &probes,
+                &[],
+            )
+            .await
+        {
+            let message = session_path.as_deref().map_or_else(
+                || "This session is open in another process.".to_owned(),
+                |session_path| {
+                    maho_core::foreign_session_holders::held_session_refusal(session_path, &holders)
+                },
+            );
+            return Err(OpenRefusal::with_data(
+                message,
+                crate::session_held::RPC_ERROR_SESSION_HELD,
+                crate::session_held::holders_detail(&holders),
+            ));
+        }
         let retain = retain_on_disconnect.unwrap_or(false);
         // senpi#6686: a folder that exists but is a file (or a socket) is refused, typed, before anything is opened
         // or created. A missing folder, or one this host cannot stat, keeps today's answer from the registry.
@@ -7324,6 +7361,59 @@ mod handoff_tests {
             })
         );
     }
+    /// A worker host runs each session in a child that takes that session's holder lease itself, so
+    /// the host must not refuse the open from its own holder read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_host_leaves_the_held_check_to_the_worker() {
+        use crate::connection_handler::test_support::{held_session_file, plant_foreign_holder};
+        let temp = tempfile::tempdir().unwrap();
+        let path = held_session_file(temp.path())
+            .to_string_lossy()
+            .into_owned();
+        let mut holder = plant_foreign_holder(&path, "held").await;
+        let script = format!(
+            r#"while IFS= read -r line; do
+  r=$(printf '%s' "$line" | sed -n 's/.*"request":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"type":"prepare"'*) printf '{{"type":"prepared","request":%s,"sessionPath":"{path}"}}\n' "$r" ;;
+    *'"type":"commit"'*) printf '{{"type":"ready","request":%s,"snapshot":{{"state":{{"sessionId":"d"}},"sessionPath":"{path}","liveSessionPaths":["{path}"],"busy":false,"streaming":false}}}}\n' "$r" ;;
+    *'"request":'*) printf '{{"type":"result","request":%s}}\n' "$r" ;;
+  esac
+done"#
+        );
+        let spawn: crate::session_worker_client::SpawnSessionWorker =
+            std::sync::Arc::new(move || {
+                tokio::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&script)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+            });
+        let core = std::sync::Arc::try_unwrap(idle_core())
+            .ok()
+            .expect("the idle core is uniquely owned")
+            .with_worker_registry(crate::worker_session_registry::WorkerSessionRegistry::new(
+                serde_json::json!({}),
+                spawn,
+                0,
+            ));
+        let core = std::sync::Arc::new(core);
+        let mut client = peer(&core, "c");
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path})
+            .to_string();
+        core.handle(Some("c"), &open).await.unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert_ne!(
+            opened["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{opened}"
+        );
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn a_worker_reattach_to_a_sealed_session_is_refused_at_open() {
@@ -8606,6 +8696,36 @@ mod tests {
         );
         assert!(core.registry.lock().await.list_sessions(true).is_empty());
         assert!(!directory.path().join("file-cwd.jsonl").exists());
+    }
+
+    /// A host without workers serves sessions in-process, so a reopen of a path another process
+    /// holds must be refused before admission rather than raced at the runtime lease.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_session_refuses_a_path_another_process_holds() {
+        use crate::connection_handler::test_support::{held_session_file, plant_foreign_holder};
+        let (core, _, directory) = test_core();
+        let path = held_session_file(directory.path());
+        let mut holder = plant_foreign_holder(&path.to_string_lossy(), "held").await;
+        let command: crate::rpc_types::RpcCommand = serde_json::from_value(serde_json::json!({
+            "type":"open_session",
+            "cwd":directory.path().to_string_lossy(),
+            "sessionPath":path.to_string_lossy()
+        }))
+        .unwrap();
+        let refusal = core
+            .open_session_inner(None, &command.body, None)
+            .await
+            .err();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        let refusal = refusal.expect("a held path is refused");
+        assert_eq!(
+            refusal.code.as_deref(),
+            Some(crate::session_held::RPC_ERROR_SESSION_HELD)
+        );
+        assert_eq!(refusal.data.unwrap()["holders"][0]["pid"], holder.id());
+        assert!(core.registry.lock().await.list_sessions(true).is_empty());
     }
 
     #[tokio::test]
