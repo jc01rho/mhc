@@ -40,6 +40,7 @@ struct State {
     rename_index: usize,
     diagnostic_index: usize,
     pending: HashMap<String, PendingRequest>,
+    released_diagnostic_responses: Vec<Box<dyn FnOnce(&Server) + Send>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -138,7 +139,12 @@ impl Server {
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": "workspace/configuration", "params": { "items": [] } }));
     }
 
-    fn apply_publish_steps(self: &Arc<Self>, trigger: &str, fallback_uri: Option<Value>) {
+    fn apply_publish_steps(
+        self: &Arc<Self>,
+        trigger: &str,
+        fallback_uri: Option<Value>,
+        version_override: Option<Value>,
+    ) {
         let steps: Vec<Value> = self
             .scenario
             .get("publishDiagnostics")
@@ -159,8 +165,8 @@ impl Server {
                     "uri".into(),
                     step.get("uri").cloned().or(fallback).unwrap_or(Value::Null),
                 );
-                if let Some(version) = step.get("version") {
-                    params.insert("version".into(), version.clone());
+                if let Some(version) = version_override.clone().or_else(|| step.get("version").cloned()) {
+                    params.insert("version".into(), version);
                 }
                 let diagnostics = step
                     .get("diagnostics")
@@ -297,7 +303,7 @@ impl Server {
                     "params": message.get("params"), "diagnosticIndex": diagnostic_index,
                 }));
                 let uri = message.pointer("/params/textDocument/uri").cloned();
-                self.apply_publish_steps("diagnosticRequest", uri);
+                self.apply_publish_steps("diagnosticRequest", uri, None);
                 let step = step.unwrap_or(Value::Null);
                 let delay = delay_ms(step.get("delayMs"));
                 match step.get("action").and_then(Value::as_str) {
@@ -333,6 +339,51 @@ impl Server {
                     }));
                     server.send_response(&id, result);
                 });
+            }
+            "workspace/executeCommand" if self.scenario.get("typeScriptDiagnostics").is_some() => {
+                self.record(json!({
+                    "type": "clientRequest", "method": method, "id": id, "params": message.get("params"),
+                }));
+                let command = message
+                    .pointer("/params/arguments/0")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let file = message.pointer("/params/arguments/1/file").cloned();
+                self.apply_publish_steps("typeScriptDiagnosticRequest", file, None);
+                let diagnostics = self
+                    .scenario
+                    .pointer("/typeScriptDiagnostics")
+                    .and_then(|table| table.get(&command))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                if diagnostics == json!("hang") {
+                    return;
+                }
+                if diagnostics == json!("releaseOnDidChange") {
+                    let command = command.clone();
+                    lock(&self.state).released_diagnostic_responses.push(Box::new(
+                        move |server: &Server| {
+                            server.record(json!({
+                                "type": "clientResponse", "method": "workspace/executeCommand", "id": id,
+                                "result": { "type": "response", "command": command, "success": true, "body": [] },
+                            }));
+                            server.send_response(
+                                &id,
+                                json!({ "type": "response", "command": command, "success": true, "body": [] }),
+                            );
+                        },
+                    ));
+                    return;
+                }
+                self.record(json!({
+                    "type": "clientResponse", "method": method, "id": id,
+                    "result": { "type": "response", "command": command, "success": true, "body": diagnostics },
+                }));
+                self.send_response(
+                    &id,
+                    json!({ "type": "response", "command": command, "success": true, "body": diagnostics }),
+                );
             }
             _ => self.send_response(&id, Value::Null),
         }
@@ -370,12 +421,13 @@ impl Server {
                 {
                     self.send_apply_edit(edit, PendingRequest::Unscoped);
                 }
-                self.apply_publish_steps("initialized", None);
+                self.apply_publish_steps("initialized", None, None);
             }
             "textDocument/didOpen" => {
                 self.apply_publish_steps(
                     "didOpen",
                     message.pointer("/params/textDocument/uri").cloned(),
+                    None,
                 );
             }
             "textDocument/didChange" => {
@@ -397,7 +449,24 @@ impl Server {
                 self.apply_publish_steps(
                     "didChange",
                     message.pointer("/params/textDocument/uri").cloned(),
+                    None,
                 );
+                let version = message.pointer("/params/textDocument/version").cloned();
+                self.apply_publish_steps(
+                    &format!(
+                        "didChange:{}",
+                        version.as_ref().and_then(Value::as_i64).unwrap_or(0)
+                    ),
+                    message.pointer("/params/textDocument/uri").cloned(),
+                    version,
+                );
+                let released: Vec<_> = lock(&self.state)
+                    .released_diagnostic_responses
+                    .drain(..)
+                    .collect();
+                for release in released {
+                    release(self);
+                }
             }
             "exit" => std::process::exit(0),
             _ => {}

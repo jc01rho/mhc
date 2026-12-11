@@ -5,6 +5,8 @@
 pub mod client_diagnostics_concurrency;
 #[path = "client_diagnostics_freshness.rs"]
 pub mod client_diagnostics_freshness;
+#[path = "client_typescript_diagnostics.rs"]
+pub mod client_typescript_diagnostics;
 #[cfg(unix)]
 #[path = "directory_diagnostics_group_scan.rs"]
 pub mod directory_diagnostics_group_scan;

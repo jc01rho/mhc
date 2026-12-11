@@ -34,6 +34,10 @@ use tokio::io::AsyncReadExt;
 
 const STDERR_CHUNK_LIMIT: usize = 100;
 
+/// Upstream `TYPESCRIPT_TSSERVER_REQUEST`: the executeCommand the TypeScript server advertises
+/// for queued tsserver checks.
+pub const TYPESCRIPT_TSSERVER_REQUEST: &str = "typescript.tsserverRequest";
+
 /// TS `LspClientTimeoutOptions`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LspClientTimeoutOptions {
@@ -65,6 +69,7 @@ pub struct LspClientTransport {
     publish_diagnostics_hook: Mutex<Option<PublishDiagnosticsHook>>,
     diagnostic_pull_supported: AtomicBool,
     document_formatting_supported: AtomicBool,
+    typescript_server_requests_supported: AtomicBool,
 }
 
 impl std::fmt::Debug for LspClientTransport {
@@ -95,6 +100,7 @@ impl LspClientTransport {
             publish_diagnostics_hook: Mutex::new(None),
             diagnostic_pull_supported: AtomicBool::new(false),
             document_formatting_supported: AtomicBool::new(false),
+            typescript_server_requests_supported: AtomicBool::new(false),
         }
     }
 
@@ -146,6 +152,16 @@ impl LspClientTransport {
     pub fn set_document_formatting_supported(&self, supported: bool) {
         self.document_formatting_supported
             .store(supported, Ordering::SeqCst);
+    }
+
+    pub fn set_typescript_server_requests_supported(&self, supported: bool) {
+        self.typescript_server_requests_supported
+            .store(supported, Ordering::SeqCst);
+    }
+
+    pub fn supports_typescript_server_requests(&self) -> bool {
+        self.typescript_server_requests_supported
+            .load(Ordering::SeqCst)
     }
 
     fn stderr_tail(&self, count: usize) -> Option<String> {
@@ -457,6 +473,16 @@ impl LspClientTransport {
                 .is_some_and(|v| v == &Value::Bool(true) || v.is_object())
         });
         self.set_document_formatting_supported(formatting_supported);
+        let commands = caps
+            .and_then(|c| c.get("executeCommandProvider"))
+            .and_then(|provider| provider.get("commands"))
+            .and_then(Value::as_array);
+        let typescript_supported = commands.is_some_and(|commands| {
+            commands
+                .iter()
+                .any(|command| command.as_str() == Some(TYPESCRIPT_TSSERVER_REQUEST))
+        });
+        self.set_typescript_server_requests_supported(typescript_supported);
         self.send_notification("initialized", Some(json!({})))
             .await?;
         self.send_notification(

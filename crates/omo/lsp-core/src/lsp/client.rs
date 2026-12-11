@@ -3,6 +3,7 @@ use crate::abort::AbortSignal;
 use crate::lsp::errors::LspError;
 use crate::lsp::transport::LspClientTimeoutOptions;
 use crate::lsp::transport::LspClientTransport;
+use crate::lsp::transport::TYPESCRIPT_TSSERVER_REQUEST;
 use crate::lsp::types::Diagnostic;
 use crate::lsp::types::FormattingOptions;
 use crate::lsp::types::ResolvedServer;
@@ -28,6 +29,11 @@ use std::time::Instant;
 
 const DIAGNOSTICS_FRESHNESS_TIMEOUT_MS: u64 = 3_000;
 const VERSIONLESS_PUBLISH_QUIESCENCE_MS: f64 = 250.0;
+const TYPESCRIPT_DIAGNOSTIC_COMMANDS: [&str; 3] = [
+    "syntacticDiagnosticsSync",
+    "semanticDiagnosticsSync",
+    "suggestionDiagnosticsSync",
+];
 const PRE_COMMIT_ABORT_MESSAGE: &str = "LSP request cancelled before workspace edit commit";
 /// Keeps only the most recent pull-diagnostics failures.
 const DIAGNOSTIC_PULL_ERROR_LIMIT: usize = 100;
@@ -346,6 +352,106 @@ impl LspClient {
         }
     }
 
+    async fn confirm_clean_typescript_document(
+        &self,
+        snapshot: &DiagnosticSnapshot,
+        remaining_ms: &dyn Fn() -> f64,
+        signal: Option<&AbortSignal>,
+    ) -> Result<bool, LspError> {
+        // typescript-language-server suppresses repeated empty publishes. Its advertised command
+        // queues these checks on the same tsserver that received didChange; all three must prove empty.
+        for command in TYPESCRIPT_DIAGNOSTIC_COMMANDS {
+            let remaining = remaining_ms();
+            if remaining <= 0.0 {
+                return Ok(false);
+            }
+            let params = json!({
+                "command": TYPESCRIPT_TSSERVER_REQUEST,
+                "arguments": [command, { "file": snapshot.uri }],
+            });
+            let report = match self
+                .transport
+                .send_request(
+                    "workspace/executeCommand",
+                    Some(params),
+                    Some(remaining.ceil() as u64),
+                    signal,
+                )
+                .await
+            {
+                Ok(report) => report,
+                Err(error) => {
+                    if let Some(signal) = signal {
+                        signal.throw_if_aborted()?;
+                    }
+                    if matches!(
+                        error,
+                        LspError::RequestTimeout { .. } | LspError::JsonRpc { .. }
+                    ) {
+                        return Ok(false);
+                    }
+                    return Err(error);
+                }
+            };
+            let valid = report.get("type").and_then(Value::as_str) == Some("response")
+                && report.get("command").and_then(Value::as_str) == Some(command)
+                && report.get("success").and_then(Value::as_bool) == Some(true)
+                && report
+                    .get("body")
+                    .and_then(Value::as_array)
+                    .is_some_and(|body| body.is_empty());
+            if !valid {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn confirm_clean_before_push(
+        &self,
+        snapshot: &DiagnosticSnapshot,
+        remaining_ms: &dyn Fn() -> f64,
+        signal: Option<&AbortSignal>,
+    ) -> Result<bool, LspError> {
+        let race = AbortController::new();
+        let combined = AbortController::new();
+        let mut linked: Vec<AbortSignal> = Vec::new();
+        if let Some(source) = signal {
+            if let Some(reason) = source.reason() {
+                combined.abort_with(reason);
+            } else {
+                let target = combined.clone();
+                linked.push(source.on_abort(move |reason| target.abort_with(reason.clone())));
+            }
+        }
+        {
+            let target = combined.clone();
+            let race_signal = race.signal();
+            linked.push(race_signal.on_abort(move |reason| target.abort_with(reason.clone())));
+        }
+        let combined_signal = combined.signal();
+        let wait_ms = remaining_ms().max(0.0);
+        let confirm =
+            self.confirm_clean_typescript_document(snapshot, remaining_ms, Some(&combined_signal));
+        let wait = self
+            .documents
+            .wait_for_diagnostics_activity(snapshot, wait_ms);
+        tokio::pin!(confirm);
+        tokio::pin!(wait);
+        let result = tokio::select! {
+            () = &mut wait => Ok(false),
+            outcome = &mut confirm => outcome,
+        };
+        race.abort();
+        if let Some(source) = signal {
+            throw_if_aborted(Some(source))?;
+            for id in linked {
+                source.remove_listener(id);
+            }
+        }
+        result
+    }
+
     /// TS `diagnostics`: prefers a version-matched push publish, otherwise pulls
     /// `textDocument/diagnostic` until the freshness deadline, falling back to push waits.
     pub async fn diagnostics(
@@ -360,6 +466,7 @@ impl LspClient {
         let started = Instant::now();
         let deadline_ms = self.diagnostics_freshness_timeout_ms as f64;
         let remaining_ms = || deadline_ms - started.elapsed().as_secs_f64() * 1000.0;
+        let mut probed_document: Option<(String, i64)> = None;
 
         loop {
             throw_if_aborted(signal)?;
@@ -472,6 +579,37 @@ impl LspClient {
                     });
                 }
                 return Ok(self.freshness_timeout(&abs_path));
+            }
+            if matches!(push, PushDiagnosticsResolution::Missing)
+                && !self.transport.is_diagnostic_pull_supported()
+                && self.transport.supports_typescript_server_requests()
+                && probed_document
+                    .as_ref()
+                    .is_none_or(|probed| probed != &(snapshot.path.clone(), snapshot.version))
+                && self
+                    .documents
+                    .has_earlier_versionless_clean_publish(&snapshot)
+            {
+                probed_document = Some((snapshot.path.clone(), snapshot.version));
+                let confirmed = self
+                    .confirm_clean_before_push(&snapshot, &remaining_ms, signal)
+                    .await?;
+                throw_if_aborted(signal)?;
+                if confirmed
+                    && self.documents.is_current_snapshot(&snapshot)
+                    && self
+                        .documents
+                        .capture_diagnostic_snapshot(&abs_path)
+                        .is_some_and(|current| {
+                            current.publish_generation == snapshot.publish_generation
+                        })
+                {
+                    return Ok(LspDiagnosticsResult {
+                        items: Vec::new(),
+                        transient_error: None,
+                    });
+                }
+                continue;
             }
             let wait_ms = match push {
                 PushDiagnosticsResolution::Wait(wait_ms) => wait_ms.min(remaining),
