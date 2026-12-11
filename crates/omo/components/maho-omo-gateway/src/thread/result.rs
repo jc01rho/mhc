@@ -111,11 +111,14 @@ pub fn result_from_row_with_wait(
         collapsed: false,
         outcome: None,
     };
+    // A follow-up's promised turn id (#15871): carried on its receipt while it waits.
+    let promised = row.reserved_turn_epoch.map(|epoch| epoch.to_string());
     if matches!(row.state, DeliveryState::Admitted | DeliveryState::Applied) {
         if let Some(wait) = session_wait.or_else(|| admitted_wait(row)) {
             return ok(GatewayDeliveryDelivery::Queued {
                 queue_position: queue_position.max(1),
                 waiting_on: Some(wait),
+                turn_id: promised,
             });
         }
         return match row.admission_kind.as_deref() {
@@ -128,6 +131,7 @@ pub fn result_from_row_with_wait(
             _ => ok(GatewayDeliveryDelivery::Queued {
                 queue_position: queue_position.max(1),
                 waiting_on: None,
+                turn_id: promised,
             }),
         };
     }
@@ -159,11 +163,13 @@ pub fn result_from_row_with_wait(
         return ok(GatewayDeliveryDelivery::QueuedOffline {
             queue_position: queue_position.max(1),
             reason: None,
+            turn_id: promised,
         });
     }
     ok(GatewayDeliveryDelivery::Queued {
         queue_position: queue_position.max(1),
         waiting_on: session_wait,
+        turn_id: promised,
     })
 }
 
@@ -267,6 +273,7 @@ mod tests {
             verbatim_text: None,
             verbatim_display_text: None,
             collapse_key: None,
+            reserved_turn_epoch: None,
         }
     }
 
@@ -349,6 +356,7 @@ mod tests {
                 GatewayDeliveryDelivery::QueuedOffline {
                     queue_position: 1,
                     reason: None,
+                    turn_id: None,
                 }
             ),
             other => panic!("expected ok, got {other:?}"),
@@ -367,6 +375,7 @@ mod tests {
                         kind: "hold".to_owned(),
                         device: None,
                     }),
+                    turn_id: None,
                 }
             ),
             other => panic!("expected queued hold, got {other:?}"),
@@ -383,6 +392,7 @@ mod tests {
                 GatewayDeliveryDelivery::Queued {
                     queue_position: 1,
                     waiting_on: Some(wait),
+                    turn_id: None,
                 }
             ),
             other => panic!("expected queued hold ahead of started, got {other:?}"),

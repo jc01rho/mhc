@@ -60,6 +60,8 @@ pub enum ExternalAdmissionKind {
     TurnConflict,
     HeldDraft,
     AlreadyAdmitted,
+    /// The engine enqueued nothing: the delivery stays with its sender (senpi#7890).
+    Busy,
 }
 
 impl ExternalAdmissionKind {
@@ -72,6 +74,7 @@ impl ExternalAdmissionKind {
             "turn_conflict" => Some(Self::TurnConflict),
             "held_draft" => Some(Self::HeldDraft),
             "already_admitted" => Some(Self::AlreadyAdmitted),
+            "busy" => Some(Self::Busy),
             _ => None,
         }
     }
@@ -119,6 +122,7 @@ impl GatewayAdmissionKind {
             ExternalAdmissionKind::TurnConflict => Self::TurnConflict,
             ExternalAdmissionKind::HeldDraft => Self::HeldDraft,
             ExternalAdmissionKind::AlreadyAdmitted => Self::AlreadyAdmitted,
+            ExternalAdmissionKind::Busy => Self::Queued,
         }
     }
 }
@@ -299,6 +303,9 @@ pub struct AdmitExternalMessageInput {
     pub sender: Option<DeliverySender>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_text: Option<String>,
+    /// A follow-up's promised turn id (#15871): the row starts alone at this id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_turn_epoch: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

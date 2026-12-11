@@ -350,12 +350,15 @@ fn read_degraded(
         source_incomplete: Some(slice.source_incomplete),
         error_note,
         device: None,
+        queued_turns: None,
+        queued_turns_error: None,
     })
 }
 
 /// `thread_read`: the live transcript through the thread's control; else its session file when no engine holds it.
 pub async fn read_thread(
     call: &ThreadCall,
+    store: &dyn GatewayStoreApi,
     thread: &str,
     all_scope: bool,
     max_bytes: Option<u64>,
@@ -380,7 +383,7 @@ pub async fn read_thread(
         Ok(preset) => preset,
         Err(_) => None,
     };
-    Ok(ok_json(&ThreadReadOk {
+    let result = ok_json(&ThreadReadOk {
         link: thread_link(&thread_id, control.title()),
         thread: thread_id,
         items: items_of(&slice.items),
@@ -391,7 +394,12 @@ pub async fn read_thread(
         source_incomplete: None,
         error_note: None,
         device,
-    }))
+        queued_turns: None,
+        queued_turns_error: None,
+    });
+    Ok(crate::thread::queued_turns::with_queued_turns(
+        store, result,
+    ))
 }
 
 #[cfg(test)]

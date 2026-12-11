@@ -237,6 +237,7 @@ fn read_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
         finish(
             read_thread(
                 &call,
+                options.store.as_ref(),
                 thread,
                 flag(&args, "all_scope").unwrap_or(false),
                 max_bytes,

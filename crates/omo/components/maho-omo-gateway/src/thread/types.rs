@@ -328,6 +328,9 @@ pub struct DeliveryRow {
     /// The sender's collapse key (v16, omo#14428); null on a row sent without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapse_key: Option<String>,
+    /// The turn id a follow-up was promised at enqueue (#15871, FAP); null on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_turn_epoch: Option<i64>,
 }
 
 /// Who is sending. Every kind maps to one receipt/budget principal and one causal-graph node.
@@ -453,6 +456,8 @@ pub struct ReconcileRequest {
     pub self_identity: ProcessIdentity,
     pub ledger: AdmissionLedger,
     pub session_path: Option<String>,
+    /// The session's current turn id, recorded as issued so no reservation names it (#15871).
+    pub turn_epoch: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +472,9 @@ pub struct ReconcileOutcome {
     pub queued: Vec<DeliveryRow>,
     pub transitions: Vec<DeliveryTransition>,
     pub dual_runtime: Vec<String>,
+    /// The highest turn id the session reported issuing, and the highest one reserved for its open follow-ups (#15871).
+    pub turn_epoch_issued: i64,
+    pub reserved_through: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -541,11 +549,17 @@ pub enum GatewayDeliveryDelivery {
         queue_position: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         waiting_on: Option<DeliveryWait>,
+        /// A follow-up's own turn id, promised at enqueue (#15871).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
     },
     QueuedOffline {
         queue_position: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// A follow-up's own turn id, promised at enqueue (#15871).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
     },
 }
 

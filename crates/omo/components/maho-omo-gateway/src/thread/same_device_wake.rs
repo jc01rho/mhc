@@ -56,7 +56,12 @@ impl SameDeviceWake {
             thread_id,
             delivery_id,
             message_seq,
-            delivery: GatewayDeliveryDelivery::QueuedOffline { queue_position, .. },
+            delivery:
+                GatewayDeliveryDelivery::QueuedOffline {
+                    queue_position,
+                    turn_id,
+                    ..
+                },
             effective_mode,
             endpoint_kind,
             deduplicated,
@@ -94,6 +99,7 @@ impl SameDeviceWake {
                 delivery: GatewayDeliveryDelivery::QueuedOffline {
                     queue_position: *queue_position,
                     reason: Some("wake_unavailable".to_owned()),
+                    turn_id: turn_id.clone(),
                 },
                 effective_mode: effective_mode.clone(),
                 endpoint_kind: *endpoint_kind,
@@ -113,6 +119,7 @@ impl SameDeviceWake {
                     kind: "wake".to_owned(),
                     device: None,
                 }),
+                turn_id: None,
             },
             effective_mode: effective_mode.clone(),
             endpoint_kind: *endpoint_kind,

@@ -181,6 +181,8 @@ impl InboxDrain {
             self_identity,
             ledger,
             session_path: (self.options.session_path)(),
+            // The session's current turn id is recorded as issued, so no reservation names it (#15871).
+            turn_epoch: Some((self.options.runtime.admission_gate)().turn_epoch),
         })?;
         for id in &reconciled.dual_runtime {
             self.log(&format!(
@@ -390,6 +392,7 @@ pub(super) fn kind_label(kind: super::adapter::ExternalAdmissionKind) -> &'stati
         super::adapter::ExternalAdmissionKind::TurnConflict => "turn_conflict",
         super::adapter::ExternalAdmissionKind::HeldDraft => "held_draft",
         super::adapter::ExternalAdmissionKind::AlreadyAdmitted => "already_admitted",
+        super::adapter::ExternalAdmissionKind::Busy => "busy",
     }
 }
 
@@ -444,6 +447,7 @@ mod tests {
             verbatim_text: None,
             verbatim_display_text: None,
             collapse_key: None,
+            reserved_turn_epoch: None,
         }
     }
 
@@ -526,6 +530,7 @@ mod tests {
                     },
                     endpoint_kind: None,
                     collapse_key: None,
+                    reserved_turn_epoch: None,
                 })
                 .expect("enqueue");
             assert!(matches!(outcome, EnqueueOutcome::Inserted { .. }));

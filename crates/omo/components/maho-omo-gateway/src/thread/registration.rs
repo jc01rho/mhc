@@ -153,6 +153,9 @@ pub fn admission_input(input: &AdmitExternalMessageInput) -> Value {
     if let Some(turn) = input.expected_turn_id {
         wire["expected_turn_id"] = json!(turn);
     }
+    if let Some(seat) = input.start_turn_epoch {
+        wire["start_turn_epoch"] = json!(seat);
+    }
     if let Some(when_idle) = input.when_idle {
         wire["whenIdle"] = json!(match when_idle {
             WhenIdle::Start => "start",
@@ -336,6 +339,7 @@ mod tests {
                 name: None,
             }),
             display_text: None,
+            start_turn_epoch: None,
         };
         assert_eq!(
             admission_input(&input),

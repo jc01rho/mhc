@@ -124,6 +124,7 @@ fn sample_admitted_row(admission_kind: &str, turn_epoch: i64) -> DeliveryRow {
         verbatim_text: None,
         verbatim_display_text: None,
         collapse_key: None,
+        reserved_turn_epoch: None,
     }
 }
 

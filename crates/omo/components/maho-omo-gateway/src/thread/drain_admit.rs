@@ -74,13 +74,33 @@ impl InboxDrain {
         claimed: &DeliveryRow,
         joins_start: bool,
     ) -> Result<AdmitStep, StoreError> {
+        self.admit_claimed_at(out, row, claimed, joins_start, claimed.reserved_turn_epoch)
+    }
+
+    fn admit_claimed_at(
+        &self,
+        out: &mut DrainOutputs,
+        row: &DeliveryRow,
+        claimed: &DeliveryRow,
+        joins_start: bool,
+        mut reserved: Option<i64>,
+    ) -> Result<AdmitStep, StoreError> {
         let runtime = &self.options.runtime;
-        let decision = decide_delivery(
-            TargetState::Phase((runtime.phase)()),
-            row.mode_requested,
-            row.expected_turn_id,
-            Some((runtime.admission_gate)().turn_epoch),
-        );
+        // A follow-up promised its own turn opens it alone, whatever the live table would say (#15871).
+        let decision = if reserved.is_some() {
+            DeliveryDecision::Admit {
+                deliver_as: GatewayDeliveryMode::FollowUp,
+                expected_turn_id: None,
+                expect: Expect::Started,
+            }
+        } else {
+            decide_delivery(
+                TargetState::Phase((runtime.phase)()),
+                row.mode_requested,
+                row.expected_turn_id,
+                Some((runtime.admission_gate)().turn_epoch),
+            )
+        };
         let (deliver_as, decided_turn, expect) = match decision {
             DeliveryDecision::Admit {
                 deliver_as,
@@ -93,9 +113,17 @@ impl InboxDrain {
             }
         };
         // Only a row the live decision would start joins the held start: a turn-pinned steer or anything else keeps
-        // its own lane.
-        let joins = joins_start && expect == Expect::Started;
-        let lane = if joins {
+        // its own lane. A promised follow-up never joins: it opens its own turn alone (#15871).
+        let joins = reserved.is_none() && joins_start && expect == Expect::Started;
+        // A promised follow-up opens its own turn: it keeps the lane its sender was answered (a start when the
+        // session was idle, a follow-up when it waited for this turn).
+        let lane = if reserved.is_some() {
+            if row.mode_effective == Some(EffectiveLane::FollowUp) {
+                EffectiveLane::FollowUp
+            } else {
+                EffectiveLane::Start
+            }
+        } else if joins {
             EffectiveLane::Steer
         } else {
             effective_lane_of(deliver_as, expect)
@@ -106,19 +134,23 @@ impl InboxDrain {
         let mut shown = claimed.clone();
         shown.mode_effective = Some(lane);
         let (text, display_text) = admission_text(&shown);
-        let admitted = (runtime.admit_external_message)(AdmitExternalMessageInput {
-            delivery_id: engine_id.clone(),
-            text,
-            deliver_as: if joins {
-                GatewayDeliveryMode::Steer
-            } else {
-                deliver_as
-            },
-            expected_turn_id: if joins { None } else { decided_turn },
-            when_idle: joins.then_some(WhenIdle::Queue),
-            sender: Some(delivery_sender(claimed)),
-            display_text: Some(display_text),
-        });
+        let admit_once = |reserved: Option<i64>| {
+            (runtime.admit_external_message)(AdmitExternalMessageInput {
+                delivery_id: engine_id.clone(),
+                text: text.clone(),
+                deliver_as: if joins {
+                    GatewayDeliveryMode::Steer
+                } else {
+                    deliver_as
+                },
+                expected_turn_id: if joins { None } else { decided_turn },
+                when_idle: joins.then_some(WhenIdle::Queue),
+                sender: Some(delivery_sender(claimed)),
+                display_text: Some(display_text.clone()),
+                start_turn_epoch: reserved,
+            })
+        };
+        let admitted = admit_once(reserved);
         let result = match admitted {
             Ok(result) => result,
             Err(error) => {
@@ -130,6 +162,39 @@ impl InboxDrain {
                 return Ok(AdmitStep::Stop);
             }
         };
+        // senpi#7890: the engine took nothing (`busy`/`held` enqueued nothing); the delivery stays with its
+        // sender, so it waits for the next drain. A reserved follow-up the session cannot open alone now waits in
+        // the store for the next idle pass (#15871): the row is held instead of refused, under its promised id.
+        if matches!(
+            result.kind,
+            ExternalAdmissionKind::Busy | ExternalAdmissionKind::Held
+        ) && reserved.is_none()
+        {
+            self.record(row, OutcomeRecord::Requeue)?;
+            self.log(&format!(
+                "admission closed for {}: engine is busy",
+                self.options.durable_id
+            ));
+            return Ok(AdmitStep::Stop);
+        }
+        if matches!(
+            result.kind,
+            ExternalAdmissionKind::Busy | ExternalAdmissionKind::Held
+        ) && reserved.is_some()
+        {
+            self.record(row, OutcomeRecord::Requeue)?;
+            let wait_kind =
+                ((runtime.phase)() == RuntimePhase::WaitingQuestion).then_some("approval");
+            self.options
+                .store
+                .hold_queued(self.now(), &row.delivery_id, wait_kind)?;
+            self.notice_queued(row);
+            out.admitted.push(Admission {
+                delivery_id: row.delivery_id.clone(),
+                kind: ExternalAdmissionKind::Queued,
+            });
+            return Ok(AdmitStep::Next);
+        }
         if result.kind == ExternalAdmissionKind::HeldDraft {
             self.record(row, OutcomeRecord::Requeue)?;
             if let Ok(mut held) = self.held.lock() {
@@ -147,6 +212,37 @@ impl InboxDrain {
                 .push((row.delivery_id.clone(), GatewayAdmissionKind::HeldDraft));
             return Ok(AdmitStep::Stop);
         }
+        // A run took the promised id before the store learned of it: promise the next free id and start there, in
+        // this same step, so the follow-up keeps its place ahead of every later one (#15871). A reserved turn start
+        // needs the engine's `start_turn_epoch` seat; when this engine cannot seat it, the conflict stands.
+        let result = if result.kind == ExternalAdmissionKind::TurnConflict
+            && let Some(_seat) = reserved
+        {
+            let issued = result.turn_epoch.max((runtime.admission_gate)().turn_epoch);
+            match self.options.store.rereserve_turn(
+                &row.delivery_id,
+                &self.options.durable_id,
+                issued,
+            ) {
+                Ok(next) => {
+                    reserved = Some(next);
+                    match admit_once(reserved) {
+                        Ok(retried) => retried,
+                        Err(error) => {
+                            self.record(row, OutcomeRecord::Requeue)?;
+                            self.log(&format!(
+                                "admission closed for {}: {error}",
+                                self.options.durable_id
+                            ));
+                            return Ok(AdmitStep::Stop);
+                        }
+                    }
+                }
+                Err(_) => result,
+            }
+        } else {
+            result
+        };
         if result.kind == ExternalAdmissionKind::TurnConflict {
             if row.mode_requested == GatewayDeliveryMode::Auto {
                 self.record(row, OutcomeRecord::Requeue)?;

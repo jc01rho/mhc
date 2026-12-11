@@ -270,6 +270,26 @@ pub struct ThreadReadOk {
     pub error_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// The follow-ups waiting for their own turn on this device (FAP, #15871): each waiting row's promised id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_turns: Option<Vec<QueuedTurn>>,
+    /// Why this device's waiting follow-ups could not be listed; the read itself stays whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_turns_error: Option<String>,
+}
+
+/// One follow-up waiting for its own turn (FAP, #15871): its promised id and the delivery that carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedTurn {
+    pub turn_id: String,
+    pub status: QueuedTurnStatus,
+    pub delivery_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedTurnStatus {
+    Queued,
 }
 
 /// A query-only read of the caller's original delivery; the transcript read result stays unchanged (omo#14623).
