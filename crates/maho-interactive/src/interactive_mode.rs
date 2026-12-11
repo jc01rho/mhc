@@ -198,8 +198,9 @@ const SHARE_CANCEL: &str = "Cancel";
 #[derive(Default)]
 pub struct AuthNotices {
     pub messages: Vec<String>,
-    /// Runs after the messages were shown.
-    pub mark_seen: Option<Box<dyn FnOnce()>>,
+    /// Runs after the first frame showing the messages was written; returns any failure to
+    /// record them as seen, which startup shows too (senpi#3499).
+    pub mark_seen: Option<Box<dyn FnOnce() -> Vec<String>>>,
 }
 
 type AuthUiEvents = tokio::sync::mpsc::UnboundedReceiver<AuthUiEvent>;
@@ -1039,6 +1040,9 @@ pub struct InteractiveMode {
     startup_migrated_providers: Vec<String>,
     startup_model_fallback_message: Option<String>,
     startup_auth_notices: Option<AuthNotices>,
+    /// Failures from recording credential notices as seen, left by the after-first-render
+    /// effect and shown once by `render_document` (senpi#3499).
+    pending_notice_failures: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
     share_requests: Option<tokio::sync::mpsc::UnboundedReceiver<ShareUiRequest>>,
     /// senpi `this.autoTrustOnReloadCwd`.
     auto_trust_on_reload_cwd: Option<String>,
@@ -3291,6 +3295,7 @@ impl InteractiveMode {
             share: None,
             share_requests: None,
             startup_auth_notices: options.auth_notices,
+            pending_notice_failures: None,
             startup_migrated_providers: options.migrated_providers,
             startup_model_fallback_message: options.model_fallback_message,
             auto_trust_on_reload_cwd: options.auto_trust_on_reload_cwd,
@@ -5995,7 +6000,22 @@ impl InteractiveMode {
                 self.show_warning(message);
             }
             if let Some(mark_seen) = notices.mark_seen {
-                mark_seen();
+                // Seen only once a frame holding the notices was written; a failed record is
+                // shown as well (senpi#3499). The deferred effect cannot borrow the mode
+                // during render, so it leaves the failures in a shared cell that
+                // `render_document` drains right after the chat pass.
+                let failures = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let cell = std::sync::Arc::clone(&failures);
+                self.chat.add_component(Rc::new(RefCell::new(
+                    crate::components::after_first_render::after_first_render(Box::new(
+                        move || {
+                            *cell
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = mark_seen();
+                        },
+                    )),
+                )));
+                self.pending_notice_failures = Some(failures);
             }
         }
         if let Some(message) = self.startup_model_fallback_message.take() {
@@ -16047,6 +16067,22 @@ impl InteractiveMode {
         let mut lines = self.header_container.render(width);
         lines.extend(self.loaded_resources_container.render(width));
         lines.extend(self.chat.render(width));
+        // The after-first-render effect ran during the chat pass above (senpi#3499): show
+        // any failure to record the credential notices as seen. Showing appends to the
+        // chat, so it paints on the next frame.
+        if let Some(cell) = &self.pending_notice_failures {
+            let failures: Vec<String> = std::mem::take(
+                &mut *cell
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            if !failures.is_empty() {
+                self.pending_notice_failures = None;
+                for failure in &failures {
+                    self.show_warning(failure);
+                }
+            }
+        }
         lines
     }
     pub(crate) fn render_dock(&mut self, width: usize) -> Vec<String> {
