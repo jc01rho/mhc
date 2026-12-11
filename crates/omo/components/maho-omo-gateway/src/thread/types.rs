@@ -118,6 +118,8 @@ pub enum RefusalReason {
     /// A newer delivery from the same sender under the same collapse key replaced it before the target took it
     /// (omo#14428).
     Superseded,
+    /// The follow-up's own sender withdrew it by its promised turn id before it started (FAP, #15871).
+    Retracted,
 }
 
 impl RefusalReason {
@@ -129,6 +131,7 @@ impl RefusalReason {
             Self::SenderNotAdmitted => "sender_not_admitted",
             Self::TargetClosed => "target_closed",
             Self::Superseded => "superseded",
+            Self::Retracted => "retracted",
         }
     }
 
@@ -140,6 +143,7 @@ impl RefusalReason {
             "sender_not_admitted" => Some(Self::SenderNotAdmitted),
             "target_closed" => Some(Self::TargetClosed),
             "superseded" => Some(Self::Superseded),
+            "retracted" => Some(Self::Retracted),
             _ => None,
         }
     }

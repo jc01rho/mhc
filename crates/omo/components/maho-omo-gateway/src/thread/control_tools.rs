@@ -1,5 +1,5 @@
 //! The thread tools that read and control sessions on this device: `thread_list`, `thread_read`, `thread_interrupt`,
-//! `thread_close`, `thread_rename`, `thread_set_model`, `thread_set_reasoning` and `thread_archive`.
+//! `thread_close`, `thread_rename`, `thread_set_model`, `thread_set_reasoning`, `thread_retract` and `thread_archive`.
 //!
 //! Upstream counterpart: the control half of `thread/tools.ts` (v5.1.79). Each tool takes one host view, resolves its
 //! thread through `control::locate`, and runs the one body in `control::operations`. A control's typed refusal is the
@@ -19,6 +19,7 @@ use super::control::operations::{
 };
 use super::control::port::{ControlError, ControlResult};
 use super::control::rename::rename_thread;
+use super::control::retract::retract_queued_turn;
 use super::errors::thread_tool_failure;
 use super::read_ops::{
     ScannedSessions, list_threads, read_thread, scan_listed_sessions, with_backlog,
@@ -399,6 +400,61 @@ fn archive_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Valu
     })
 }
 
+fn retract_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> {
+    Box::pin(async move {
+        let Some(thread) = text(&args, "thread") else {
+            return invalid("thread must be a thread address.");
+        };
+        let Some(turn_id) = text(&args, "turn_id") else {
+            return invalid("turn_id must name the queued follow-up's promised turn id.");
+        };
+        let caller_id = (options.caller_session_id)();
+        if caller_id.is_empty() {
+            return error_json(thread_tool_failure(
+                "caller_context_missing",
+                "A retract needs the calling session's durable id: only a follow-up's sender can withdraw it.",
+                "Retry from a session that passes its execution context.",
+                None,
+            ));
+        }
+        // FAP (#15871): a follow-up on another device waits in that device's queue, which this device cannot reach.
+        let call = match thread_call(&options).await {
+            Ok(call) => call,
+            Err(result) => return result,
+        };
+        let all_scope = flag(&args, "all_scope").unwrap_or(false);
+        let resolved = match locate_control(&call, thread, all_scope).await {
+            LocatedControl::Error(failure) => return error_json(failure),
+            LocatedControl::NotLive { thread_id, .. } => Some(thread_id),
+            LocatedControl::Control(control) => {
+                if let Some(device) = control.device() {
+                    return error_json(thread_tool_failure(
+                        "unsupported",
+                        format!(
+                            "Withdrawing a follow-up from a thread on device {device} is not offered yet: its queue lives on that device."
+                        ),
+                        "Interrupt the turn once it starts (tool.thread_interrupt({ thread, turn_id }) in an eval cell), or retract it from that device.",
+                        Some(json!({ "reason": "retract_remote_unsupported", "thread": thread })),
+                    ));
+                }
+                Some(control.thread_id().to_owned())
+            }
+        };
+        let Some(thread_id) = resolved else {
+            return invalid("thread must be a thread address.");
+        };
+        match retract_queued_turn(
+            options.store.as_ref(),
+            &thread_id,
+            turn_id,
+            &format!("session:{caller_id}"),
+        ) {
+            Ok(answer) => answer,
+            Err(error) => transport_failure(&error.to_string()),
+        }
+    })
+}
+
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
@@ -408,7 +464,7 @@ fn object(properties: Value, required: &[&str]) -> Value {
     })
 }
 
-/// The eight session-control tools over `options.host`.
+/// The nine session-control tools over `options.host`.
 pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool> {
     vec![
         tool(
@@ -526,6 +582,21 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                 &["thread", "level"],
             ),
             set_reasoning_body,
+        ),
+        tool(
+            options,
+            "thread_retract",
+            "Withdraws a queued follow-up by its promised turn id (FAP), for when a caller sent a follow-up it no longer wants delivered. Only the follow-up's own sender can withdraw it; a turn that already started answers too_late with its status.".to_owned(),
+            object(
+                json!({
+                    "thread": { "type": "string", "description": ADDRESS },
+                    "turn_id": { "type": "string", "minLength": 1, "description": "The queued follow-up's turn id, as delivery.turn_id or tool.thread_read() lists it." },
+                    "all_scope": { "type": "boolean", "description": ALL_SCOPE },
+                    "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
+                }),
+                &["thread", "turn_id"],
+            ),
+            retract_body,
         ),
         tool(
             options,

@@ -666,6 +666,7 @@ mod tests {
             "thread_rename",
             "thread_set_model",
             "thread_set_reasoning",
+            "thread_retract",
             "thread_archive",
             "thread_create",
         ] {

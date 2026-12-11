@@ -376,6 +376,17 @@ pub struct ThreadCloseOk {
 }
 
 /// `thread_handoff` answers the thread it reached flat, like `thread_create`.
+/// `thread_retract`'s answer (FAP, #15871): whether the queued follow-up was withdrawn, and the turn's status
+/// when it was not (`too_late`: the drain took it first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRetractOk {
+    pub thread: String,
+    pub turn_id: String,
+    pub retracted: bool,
+    pub reason: String,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadHandoffOk {
     #[serde(flatten)]
