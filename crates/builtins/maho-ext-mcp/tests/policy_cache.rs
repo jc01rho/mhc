@@ -132,7 +132,8 @@ fn empty_catalog_has_no_filter_warning_whatever_the_filters() {
             ..Default::default()
         },
     ] {
-        let result = compute_mcp_exposure_policy(&[], &config, &default_settings());
+        let result: McpExposurePolicyResult<Entry> =
+            compute_mcp_exposure_policy(&[], &config, &default_settings());
         assert!(result.warnings.is_empty());
         assert!(result.registered_entries.is_empty());
     }
