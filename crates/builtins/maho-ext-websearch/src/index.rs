@@ -435,9 +435,10 @@ fn clear_ui(ctx: &maho_ext_api::ExtensionContext) {
 }
 type ConfigProvider = std::sync::Arc<dyn Fn() -> ConfigLoadResult + Send + Sync>;
 /// senpi `searchableConfig` (`8e1723e7af`, `29e148b912`): a search is a gated action. A config loaded from the
-/// project's own websearch.json runs only while the session's trust says trusted; otherwise the search uses the
-/// user's own config, so the project's key never reaches the project's endpoint after trust is gone. A context
-/// with no trust to read fresh (`None`) keeps the loaded config, matching upstream's `ctx === undefined` branch.
+/// project's own websearch.json runs only while a fresh trust read says trusted; otherwise the search uses the
+/// user's own config, so the project's key never reaches the project's endpoint after trust is gone. This port
+/// has no `refreshProjectTrust` surface, so `is_project_trusted()` is that live read; `None` (no context) keeps
+/// the loaded config, matching upstream's `ctx === undefined` branch in `8e1723e7af`.
 async fn searchable_config(
     loaded: ConfigProvider,
     cwd: &std::path::Path,
