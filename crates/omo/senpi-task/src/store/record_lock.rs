@@ -8,7 +8,9 @@ use super::types::StoreError;
 
 const LOCK_RETRY_MIN: Duration = Duration::from_millis(1);
 const LOCK_RETRY: Duration = Duration::from_millis(10);
-const LOCK_WAIT_TIMEOUT: Duration = Duration::from_millis(1_000);
+// A normal record writer can spend 1,270 ms retrying a Windows rename (omo#11269). Its waiter
+// must allow that bounded operation to finish before treating the holder as stalled.
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_millis(3_000);
 // Any lock older than this was left by a crashed holder. File age is the staleness authority
 // because a pid probe can false-alive after pid reuse; the pid+timestamp body is diagnostic only.
 const LOCK_STALE: Duration = Duration::from_millis(5_000);
@@ -96,22 +98,37 @@ fn is_windows_sharing_error(error: &std::io::Error) -> bool {
             || matches!(error.raw_os_error(), Some(32 | 33)))
 }
 
-// Pinned record-write.ts retries Windows EPERM/EBUSY/EACCES eight times at 5 ms.
-// Retry the syscall, not its caller: a committed write must never be replayed, and a
-// persistent permission error must retain its original IO error rather than become success.
+// Pinned record-write.ts retries Windows EPERM/EBUSY/EACCES with exponential backoff
+// (1,270 ms total, omo#11269). Retry the syscall, not its caller: a committed write must
+// never be replayed, and a persistent permission error must retain its original IO error.
+pub(crate) const WINDOWS_RENAME_DELAYS_MS: &[u64] = &[10, 20, 40, 80, 160, 320, 640];
+
 pub(crate) fn retry_windows_sharing<T>(
     mut operation: impl FnMut() -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    let mut retries = 0;
-    loop {
+    with_windows_retry(&mut operation)
+}
+
+/// Bounded exponential retry for a Windows sharing refusal (EPERM/EBUSY/EACCES): delays total
+/// 1,270 ms, like practical writers and graceful-fs, so an ordinary reader/indexer hold clears
+/// instead of expiring in 40 ms. Any other platform or error fails at once. The operation is
+/// retried, never its caller, so a committed write is never replayed.
+pub(crate) fn with_windows_retry<T>(
+    operation: &mut impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    for (attempt, delay) in WINDOWS_RENAME_DELAYS_MS.iter().enumerate() {
         match operation() {
-            Err(error) if retries < 8 && is_windows_sharing_error(&error) => {
-                retries += 1;
-                std::thread::sleep(Duration::from_millis(5));
+            Err(error) if is_windows_sharing_error(&error) => {
+                if attempt + 1 >= WINDOWS_RENAME_DELAYS_MS.len() {
+                    // Final attempt still refused: one more try, then surface the error.
+                    return operation();
+                }
+                std::thread::sleep(Duration::from_millis(*delay));
             }
             result => return result,
         }
     }
+    operation()
 }
 
 fn is_stale_lock(lock_path: &Path) -> bool {

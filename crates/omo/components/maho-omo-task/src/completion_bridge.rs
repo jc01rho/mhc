@@ -32,6 +32,29 @@ impl CompletionObservingStore {
     pub fn backing_store(&self) -> TaskRecordStore {
         self.backing.clone()
     }
+    pub fn mark_spawn_failed(
+        &self,
+        record: &TaskRecord,
+        error_message: Option<&str>,
+    ) -> Result<Option<TaskRecord>, StoreError> {
+        let before = self.backing.load(&record.task_id)?;
+        let failed = self.backing.mark_spawn_failed(record, error_message)?;
+        if let (Some(before), Some(failed_record)) = (&before, &failed)
+            && !before.status.is_terminal()
+            && failed_record.status.is_terminal()
+        {
+            self.deps.notifier.notify_terminal(&CompletionRequest {
+                record: failed_record.clone(),
+                parent_state: (self.deps.parent_state)(),
+                run_in_background: (self.deps.was_background)(&record.task_id),
+                tokens: None,
+            })?;
+            if let Some(terminal) = &self.deps.on_terminal {
+                terminal(failed_record);
+            }
+        }
+        Ok(failed)
+    }
     pub fn transition(
         &self,
         id: &str,

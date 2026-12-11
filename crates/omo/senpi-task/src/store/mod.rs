@@ -21,7 +21,9 @@ pub use event_log::redact_event_payload;
 pub use record_lock::with_task_record_lock;
 pub(crate) use record_lock::with_task_record_lock_options;
 pub use record_parse::parse_task_record;
-pub use record_store::{TaskRecordStore, TaskRecordStoreResidentFigures, to_storable_task_record};
+pub use record_store::{
+    TaskRecordStore, TaskRecordStoreResidentFigures, describe_store_error, to_storable_task_record,
+};
 pub use types::{
     ListTaskRecordsResult, PersistedTaskEvent, StateDirConfig, StoreError, TaskRecordDiagnostic,
     TombstoneResult, resolve_state_dir,

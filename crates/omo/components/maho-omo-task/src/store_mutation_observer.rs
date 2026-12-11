@@ -47,6 +47,15 @@ impl MutationNotifyingStore {
         self.notify(&record.task_id, Some(record.clone()));
         Ok(())
     }
+    pub fn mark_spawn_failed(
+        &self,
+        record: &TaskRecord,
+        error_message: Option<&str>,
+    ) -> Result<Option<TaskRecord>, StoreError> {
+        let failed = self.backing.mark_spawn_failed(record, error_message)?;
+        self.notify(&record.task_id, failed.clone());
+        Ok(failed)
+    }
     pub fn mutate(
         &self,
         id: &str,

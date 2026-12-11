@@ -3654,7 +3654,13 @@ impl Inner {
             if let Some(lease) = &admission_lease {
                 lease.release();
             }
-            return self.bookkeeping_failed(spec, &claimed, &registration.name, execution_mode);
+            return self.bookkeeping_failed_with_cause(
+                spec,
+                &claimed,
+                &registration.name,
+                execution_mode,
+                Some(&error),
+            );
         }
         if let Some(lease) = &admission_lease {
             lease.release();
@@ -3792,32 +3798,39 @@ impl Inner {
         name: &str,
         execution_mode: ExecutionMode,
     ) -> StartResult {
+        self.bookkeeping_failed_with_cause(spec, claimed, name, execution_mode, None)
+    }
+
+    fn bookkeeping_failed_with_cause(
+        &self,
+        spec: &ManagerStartSpec,
+        claimed: &TaskRecord,
+        name: &str,
+        execution_mode: ExecutionMode,
+        cause: Option<&crate::store::StoreError>,
+    ) -> StartResult {
         if Some(name) != claimed.name.as_deref() {
             lock(&self.names).release(&spec.parent_session_id, name);
         }
         lock(&self.state).background.remove(&claimed.task_id);
         let timestamp = self.now_iso();
-        let started = self.transition(
-            &claimed.task_id,
-            &TaskTransition::Start {
-                timestamp: timestamp.clone(),
-                pid: None,
-                child_session_id: None,
-            },
+        let message = cause.map_or_else(
+            || SPAWN_BOOKKEEPING_FAILED.to_string(),
+            |cause| crate::manager::spawn_failure::spawn_failure_message(cause),
         );
-        let failed = self.transition(
-            &claimed.task_id,
-            &TaskTransition::Fail {
-                timestamp,
-                error_message: SPAWN_BOOKKEEPING_FAILED.to_string(),
-                killed: false,
-                run_stats: None,
-            },
+        let error_message = crate::manager::spawn_failure::persist_spawn_refusal(
+            &self.store,
+            claimed,
+            &timestamp,
+            &message,
+            cause,
         );
-        assert!(
-            started && failed,
-            "spawn bookkeeping failure transitions were not applied"
-        );
+        // A terminal record (sidecar or transitions) frees the claimed name for reuse.
+        if let Some(terminal) = self.try_load(&claimed.task_id)
+            && is_terminal_record(&terminal)
+        {
+            lock(&self.names).release(&spec.parent_session_id, name);
+        }
         StartResult::StartFailed(StartFailure {
             task_id: claimed.task_id.clone(),
             name: name.to_string(),
@@ -3827,7 +3840,7 @@ impl Inner {
             model: claimed.model.clone(),
             resolved_model: claimed.resolved_model.clone(),
             run_in_background: spec.run_in_background,
-            error_message: SPAWN_BOOKKEEPING_FAILED.to_string(),
+            error_message,
         })
     }
 
@@ -3926,7 +3939,9 @@ impl Inner {
             }
             return Ok(());
         }
-        let applied = self.transition(
+        // The runner has not been called yet: a failed start write (a Windows-held target)
+        // commits the terminal sidecar instead of stranding the record pending (#11269).
+        let start_result = self.store.transition(
             &record.task_id,
             &TaskTransition::Start {
                 timestamp: self.now_iso(),
@@ -3934,6 +3949,29 @@ impl Inner {
                 child_session_id: None,
             },
         );
+        let applied = match &start_result {
+            Ok(result) => result.applied,
+            Err(error) => {
+                let failed = crate::manager::spawn_failure::record_spawn_failure(
+                    &self.store,
+                    &record,
+                    error,
+                );
+                self.release_slot(&record.task_id, &context.model, epoch);
+                let message = crate::manager::spawn_failure::spawn_failure_message(error);
+                if failed.as_ref().is_some_and(is_terminal_record) {
+                    if let Some(terminal) = &failed {
+                        lock(&self.names).release(
+                            &terminal.parent_session_id,
+                            terminal.name.as_deref().unwrap_or(&record.task_id),
+                        );
+                    }
+                    lock(&self.state).background.remove(&record.task_id);
+                    self.settle_waiters(&record.task_id);
+                }
+                return Err(message);
+            }
+        };
         if !applied {
             self.release_slot(&record.task_id, &context.model, epoch);
             self.drop_pending(&record.task_id);

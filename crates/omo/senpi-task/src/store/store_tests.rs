@@ -1680,3 +1680,67 @@ fn cancel_requested_serializes_and_reloads_through_the_store() {
     let loaded = store.load("st_02000104").expect("load").expect("record");
     assert_eq!(loaded.cancel_requested, record.cancel_requested);
 }
+
+#[test]
+fn mark_spawn_failed_commits_a_terminal_sidecar_readers_resolve() {
+    // omo#11269 (195df63521, 33d3e94b3d, 844cc01d4c): the held primary stays untouched;
+    // load/list resolve the sidecar, a re-save collides, and removal clears both.
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000001");
+    store.save(&record).expect("save");
+    let primary = tasks_dir(root.path()).join("st_00000001.json");
+    let primary_before = std::fs::read_to_string(&primary).expect("primary");
+    let failed = store
+        .mark_spawn_failed(
+            &record,
+            Some("spawn bookkeeping failed: EPERM file=st_00000001.json: denied"),
+        )
+        .expect("mark")
+        .expect("failed record");
+    assert_eq!(failed.status, TaskStatus::Error);
+    assert_eq!(
+        failed.residency_state,
+        crate::state::ResidencyState::Disposed
+    );
+    assert!(failed.terminal_at.is_some());
+    assert_eq!(
+        std::fs::read_to_string(&primary).expect("primary after"),
+        primary_before
+    );
+    // Readers resolve the sidecar even before any new write.
+    assert_eq!(
+        store.load("st_00000001").expect("load"),
+        Some(failed.clone())
+    );
+    assert_eq!(store.list().expect("list").records, vec![failed.clone()]);
+    assert!(matches!(
+        store.save(&record),
+        Err(StoreError::Collision { .. })
+    ));
+    // Guards: a stale owner/epoch or an already-terminal record is returned unchanged.
+    let mut stale = record.clone();
+    stale.notification.run_epoch += 1;
+    assert_eq!(
+        store.mark_spawn_failed(&stale, None).expect("stale"),
+        Some(failed.clone())
+    );
+    // Removal clears the sidecar too.
+    store.remove("st_00000001").expect("remove");
+    assert!(!primary.exists());
+    assert!(
+        !tasks_dir(root.path())
+            .join("st_00000001.json.spawn-failed")
+            .exists()
+    );
+    assert_eq!(store.load("st_00000001").expect("load gone"), None);
+    store.save(&record).expect("save after removal");
+}
+
+#[test]
+fn mark_spawn_failed_without_a_record_is_none() {
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000009");
+    assert_eq!(store.mark_spawn_failed(&record, None).expect("mark"), None);
+}
