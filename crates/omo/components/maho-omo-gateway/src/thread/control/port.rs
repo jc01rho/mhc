@@ -38,7 +38,7 @@ pub fn session_model_state(state: &Value) -> Option<SessionModelState> {
         model,
         thinking_level,
         pending_model: state
-            .get("pendingModel")
+            .get("pendingModelSwitch")
             .and_then(|value| thread_model(Some(value))),
     })
 }
@@ -280,6 +280,28 @@ mod tests {
                 &json!({ "model": { "provider": "openai", "id": "gpt-6" }, "thinkingLevel": 3 })
             ),
             None
+        );
+        // The engine names the held switch `pendingModelSwitch`; the internal-only `pendingModel` carries nothing.
+        let held = json!({
+            "model": { "provider": "openai", "id": "gpt-6" },
+            "thinkingLevel": "high",
+            "pendingModelSwitch": { "provider": "openai", "id": "gpt-7" },
+        });
+        assert_eq!(
+            session_model_state(&held).map(|state| state.pending_model),
+            Some(Some(ThreadModel {
+                provider: "openai".into(),
+                id: "gpt-7".into(),
+            }))
+        );
+        let internal_only = json!({
+            "model": { "provider": "openai", "id": "gpt-6" },
+            "thinkingLevel": "high",
+            "pendingModel": { "provider": "openai", "id": "gpt-7" },
+        });
+        assert_eq!(
+            session_model_state(&internal_only).map(|state| state.pending_model),
+            Some(None)
         );
     }
 }

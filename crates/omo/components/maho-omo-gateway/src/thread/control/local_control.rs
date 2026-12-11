@@ -462,6 +462,7 @@ mod tests {
             "success": true,
             "data": {
                 "model": { "provider": "anthropic", "id": "claude-opus" },
+                "pendingModelSwitch": { "provider": "anthropic", "id": "claude-haiku" },
                 "thinkingLevel": "medium",
             }
         }))]);
@@ -474,7 +475,10 @@ mod tests {
                     id: "claude-opus".into(),
                 },
                 thinking_level: "medium".into(),
-                pending_model: None,
+                pending_model: Some(ThreadModel {
+                    provider: "anthropic".into(),
+                    id: "claude-haiku".into(),
+                }),
             }))
         );
     }

@@ -610,6 +610,8 @@ mod tests {
             Ok(Some(model_state("openai", "gpt-x", "low"))),
             Ok(Some(model_state("openai", "gpt-x", "low"))),
             Ok(Some(model_state("openai", "gpt-previous", "low"))),
+            // The rollback confirms the restored model with its own read before the classifier's final read.
+            Ok(Some(model_state("openai", "gpt-previous", "low"))),
         ]);
         *control.set_thinking.lock().expect("set_thinking") = VecDeque::from([Err(refuse(
             "thinking_level_unsupported",

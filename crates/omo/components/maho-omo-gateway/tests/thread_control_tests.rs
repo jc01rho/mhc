@@ -79,6 +79,11 @@ impl FakeHost {
                 { "provider": "anthropic", "id": "opus" },
                 { "provider": "openai", "id": "gpt-6" },
             ] })),
+            // The switch's outcome is read back from this state (#14939): the reviewer runs gpt-6 at a low level.
+            "get_state" => ok(json!({
+                "model": { "provider": "openai", "id": "gpt-6" },
+                "thinkingLevel": "low",
+            })),
             "set_model" => ok(json!({ "provider": command["provider"], "id": command["modelId"] })),
             _ => {
                 json!({ "type": "response", "command": kind, "success": false, "error": "unsupported" })
@@ -318,6 +323,17 @@ fn controls_reach_the_thread_through_its_own_endpoint() {
         json!({ "provider": "openai", "id": "gpt-6" }),
         "{switched}"
     );
+    assert_eq!(switched["model_switch"], "applied", "{switched}");
+    assert_eq!(
+        switched["in_effect"],
+        json!({
+            "model": { "provider": "openai", "id": "gpt-6" },
+            "thinking_level": "low",
+        }),
+        "{switched}"
+    );
+    assert!(_host.sent("get_state").len() >= 1, "{switched}");
+    assert!(_host.sent("set_thinking_level").is_empty(), "{switched}");
     let taken = run(&component, "thread_rename", json!({ "name": "reviewer" }));
     assert_eq!(taken["error"]["code"], "name_conflict", "{taken}");
     let missing = run(&component, "thread_read", json!({ "thread": "nobody" }));
