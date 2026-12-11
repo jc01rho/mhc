@@ -50,6 +50,7 @@ pub mod startup_tools;
 pub mod streaming_reveal;
 pub mod streaming_reveal_content;
 pub mod streaming_reveal_pacing;
+pub mod terminal_presenter_surface;
 pub mod theme;
 pub mod tips;
 pub mod tmux_setup;

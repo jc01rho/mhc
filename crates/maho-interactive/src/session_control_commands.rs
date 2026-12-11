@@ -62,6 +62,9 @@ pub struct ControlCommandContext {
     pub wake: Arc<dyn Fn(Vec<String>) -> BoxFuture<'static, Value> + Send + Sync>,
     pub attachments: Arc<ControlAttachments>,
     pub rpc: RpcCommandContext,
+    /// Whether this endpoint has a presenter surface (senpi#5782): only then does
+    /// `get_protocol_info` advertise the MCP presenter frames.
+    pub presenters: bool,
 }
 
 pub const TUI_CONTROL_CAPABILITY: &str = "tui_control";
@@ -85,6 +88,22 @@ fn tui_control_commands() -> Vec<&'static str> {
         .chain(TUI_RPC_COMMANDS.iter())
         .copied()
         .collect()
+}
+
+/// `TUI_CONTROL_COMMANDS` as `get_protocol_info` advertises it (senpi#5782): the presenter
+/// frames are listed only when the endpoint serves them.
+pub fn advertised_tui_control_commands(presenters: bool) -> Vec<&'static str> {
+    let commands = tui_control_commands();
+    if presenters {
+        commands
+    } else {
+        commands
+            .into_iter()
+            .filter(|command| {
+                !crate::terminal_presenter_surface::is_terminal_presenter_command(command)
+            })
+            .collect()
+    }
 }
 
 pub async fn run_control_command(
@@ -119,7 +138,7 @@ pub async fn run_control_command(
                     "generation": 0,
                     "engineVersion": build.text,
                     "engineOrdinal": build.ordinal,
-                    "commands": tui_control_commands(),
+                    "commands": advertised_tui_control_commands(context.presenters),
                 })),
             ))
         }
@@ -395,6 +414,33 @@ mod tests {
 
     fn questions() -> Vec<Value> {
         vec![serde_json::from_str(QUESTION).expect("question")]
+    }
+
+    #[test]
+    fn presenter_frames_are_advertised_only_with_a_presenter_surface() {
+        // senpi#5782: without a presenter surface the five frames stay off the list.
+        let without = advertised_tui_control_commands(false);
+        let with_surface = advertised_tui_control_commands(true);
+        for frame in crate::terminal_presenter_surface::TERMINAL_PRESENTER_COMMANDS {
+            assert!(
+                !without.contains(&frame),
+                "{frame} advertised without a surface"
+            );
+            assert!(
+                with_surface.contains(&frame),
+                "{frame} missing with a surface"
+            );
+        }
+        assert!(without.contains(&"get_protocol_info"));
+        assert!(without.contains(&"open_session"));
+        let kept: Vec<_> = with_surface
+            .iter()
+            .filter(|command| {
+                !crate::terminal_presenter_surface::is_terminal_presenter_command(command)
+            })
+            .copied()
+            .collect();
+        assert_eq!(kept, without);
     }
 
     #[test]

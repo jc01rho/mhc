@@ -191,6 +191,7 @@ async fn start_endpoint_with(
         agent_dir: agent_dir.to_string_lossy().into_owned(),
         surface: surface.clone(),
         editor_revision: Arc::new(|| 0),
+        presenters: false,
     };
     let ControlEndpointOutcome::Registered {
         registration,
@@ -1442,6 +1443,7 @@ async fn start_endpoint_with_provider_models(
         agent_dir: agent_dir.to_string_lossy().into_owned(),
         surface: surface.clone(),
         editor_revision: Arc::new(|| 0),
+        presenters: false,
     };
     let ControlEndpointOutcome::Registered {
         registration,

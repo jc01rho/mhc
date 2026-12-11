@@ -145,6 +145,7 @@ async fn open_endpoint(
         session,
         agent_dir,
         surface,
+        presenters,
         ..
     } = context;
     // The writer stamp's process lookup is a process constant: started here, it overlaps the header
@@ -250,6 +251,7 @@ async fn open_endpoint(
     let released_effects = release_effects.clone();
     cleanups.push(Box::pin(async move { released_effects() }));
     let commands = Arc::new(ControlCommandContext {
+        presenters,
         instance_id: instance_id.clone(),
         session: session.clone(),
         surface: surface.clone(),

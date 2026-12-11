@@ -2926,6 +2926,10 @@ impl InteractiveMode {
         > = Arc::default();
         let control_session = session.clone();
         let control_surface = control_surface_slot.clone();
+        // senpi#5782: the endpoint advertises the presenter frames only when enforcement is on
+        // and a local presenter factory was injected (the same gate as the private forms).
+        let presenter_surface =
+            options.mcp_presenter_enforcement && options.local_mcp_presenter.is_some();
         let session_control_host =
             crate::session_control_host::TuiSessionControlHost::new(Arc::new(move || {
                 // Set right after the host is built, before any extension can register.
@@ -2938,6 +2942,7 @@ impl InteractiveMode {
                     control_session.clone(),
                     control_session.agent_dir(),
                     surface,
+                    presenter_surface,
                 )
             }));
         let in_flight_host = session_control_host.clone();
