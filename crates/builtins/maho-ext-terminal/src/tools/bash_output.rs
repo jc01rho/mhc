@@ -88,7 +88,8 @@ pub fn execute_bash_output_view<R: BashOutputRuntime>(
         )));
     }
     let delta = runtime.read_delta()?;
-    let formatted = format_terminal_tool_output(&apply_filter(delta.text, filter));
+    let filtered = apply_filter(&delta.text, filter);
+    let formatted = format_terminal_tool_output(&filtered);
     let dropped_notice = if delta.dropped_chars > 0 {
         Some(format!("[{} earlier chars dropped]", delta.dropped_chars))
     } else {
@@ -98,10 +99,17 @@ pub fn execute_bash_output_view<R: BashOutputRuntime>(
         .as_ref()
         .map(|notice| format!("{notice}\n"))
         .unwrap_or_default();
+    let empty = match filter {
+        None => "(no new output)",
+        Some(_) if delta.text.is_empty() => {
+            "(no unread output to filter; output shown at background start or on an earlier read is already consumed)"
+        }
+        Some(_) => "(no new output lines matched the filter)",
+    };
     let text = format!(
         "{status}\n{dropped}{}",
         if formatted.text.is_empty() {
-            "(no new output)"
+            empty
         } else {
             &formatted.text
         }
@@ -202,6 +210,17 @@ mod tests {
             first_text(&peek(&runtime, "bash-1", None, false)),
             "status: running\n(no new output)"
         );
+    }
+    #[test]
+    fn peek_distinguishes_an_already_read_delta_from_unmatched_filter_lines() {
+        let runtime = FakeRuntime::default();
+        runtime.emit("already shown\n");
+        let _ = peek(&runtime, "bash-1", None, false);
+        let read = first_text(&peek(&runtime, "bash-1", Some("needle"), false));
+        assert!(read.contains("(no unread output to filter"));
+        runtime.emit("other\n");
+        let unmatched = first_text(&peek(&runtime, "bash-1", Some("needle"), false));
+        assert!(unmatched.contains("(no new output lines matched the filter)"));
     }
     #[test]
     fn peek_applies_the_filter_regex() {
