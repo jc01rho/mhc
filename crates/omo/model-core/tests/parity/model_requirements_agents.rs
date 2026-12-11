@@ -290,6 +290,8 @@ fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_high_then_opus_with_no_gpt_6
             Some("high")
         )
     );
+    assert_eq!(chain[5], entry(&["opencode-go"], "glm-5.2", None));
+    assert_eq!(chain.len(), 6);
     assert!(chain.iter().all(|entry| entry.model != "gpt-6-astra"));
     assert!(
         chain

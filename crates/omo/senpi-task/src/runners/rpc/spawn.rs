@@ -39,10 +39,13 @@ pub struct RpcSpawnRuntime {
     pub parent_env: BTreeMap<String, String>,
     pub resolve_rpc_entry: Arc<dyn Fn() -> String + Send + Sync>,
     pub resolve_senpi_executable: Option<ExecutableResolver>,
-    /// Diagnostics for rejected launch candidates and a dropped `--spawned-by` (07f062a8a2).
-    /// `RpcProcessRunner` routes them to its own warning sink; a direct caller that omits it gets none.
+    /// Diagnostics for a dropped `--spawned-by` (07f062a8a2). `RpcProcessRunner` routes them to
+    /// its own warning sink; when none is wired they go to the debug log ([`SPAWN_WARNING_LOG`]).
     pub on_warning: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
+
+/// The debug-log message a spawn warning is written under when no sink is wired.
+pub const SPAWN_WARNING_LOG: &str = "senpi-task spawn warning";
 
 impl Default for RpcSpawnRuntime {
     /// The Rust host is not a Node process, so the `execPath + rpc-entry` fallback launches `node`
@@ -419,12 +422,19 @@ pub fn build_rpc_spawn_for_engine(
                 .unwrap_or_else(|| launcher.command.clone()),
             None => (runtime.resolve_rpc_entry)(),
         };
-        if let Some(on_warning) = &runtime.on_warning {
-            on_warning(format!(
-                "senpi-task: launching {} without --spawned-by: its engine version ({}) does not accept it",
-                target_name,
-                target.engine_version.as_deref().unwrap_or("unknown")
-            ));
+        let warning = format!(
+            "senpi-task: launching {} without --spawned-by: its engine version ({}) does not accept it",
+            target_name,
+            target.engine_version.as_deref().unwrap_or("unknown")
+        );
+        match &runtime.on_warning {
+            Some(on_warning) => on_warning(warning),
+            // No sink wired (the CLI's native builder, a runner built without one): the warning
+            // still reaches the debug log, as upstream 234e7d30b6's default runtime does.
+            None => utils::logger::log(
+                SPAWN_WARNING_LOG,
+                Some(&serde_json::json!({ "message": warning })),
+            ),
         }
     }
     if let Some(launcher) = target.launcher {

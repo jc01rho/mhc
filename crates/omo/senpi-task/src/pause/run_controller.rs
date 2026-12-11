@@ -108,7 +108,6 @@ pub struct RunPauseController {
     pub registry: PauseRegistry,
     pub effects: Arc<dyn RunPauseEffects>,
     resuming: Mutex<BTreeMap<String, Arc<ResumeTransaction>>>,
-    released: Mutex<BTreeMap<String, Arc<ResumeTransaction>>>,
 }
 impl RunPauseController {
     pub fn new(registry: PauseRegistry, effects: Arc<dyn RunPauseEffects>) -> Self {
@@ -116,7 +115,6 @@ impl RunPauseController {
             registry,
             effects,
             resuming: Mutex::new(BTreeMap::new()),
-            released: Mutex::new(BTreeMap::new()),
         }
     }
     pub fn pause<'a>(&'a self, parent: &'a str, seq: u64) -> Effect<'a, ()> {
@@ -516,12 +514,9 @@ impl RunPauseController {
             return Ok(false);
         }
         self.registry.phase(parent, seq, PausePhase::Resumed)?;
-        if let Some(transaction) = resuming.remove(parent) {
-            self.released
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(parent.into(), transaction);
-        }
+        // The released credential lives on the barrier (d3076fc909); retry_lost reads it there,
+        // so the finished transaction is simply dropped.
+        resuming.remove(parent);
         Ok(true)
     }
     pub async fn cancel(&self, parent: &str, run_ref: &RunRef) -> Result<(), PauseError> {

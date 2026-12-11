@@ -9,7 +9,10 @@ use super::types::StoreError;
 const LOCK_RETRY_MIN: Duration = Duration::from_millis(1);
 const LOCK_RETRY: Duration = Duration::from_millis(10);
 // A normal record writer can spend 1,270 ms retrying a Windows rename (omo#11269). Its waiter
-// must allow that bounded operation to finish before treating the holder as stalled.
+// must allow that bounded operation to finish before treating the holder as stalled. Inside the
+// lock a holder does at most one retried rename (1,270 ms) plus one unretried temp-file cleanup
+// and an unretried event append (record_store.rs `write_atomic_at`, `transition`), so a healthy
+// holder stays well under this bound.
 const LOCK_WAIT_TIMEOUT: Duration = Duration::from_millis(3_000);
 // Any lock older than this was left by a crashed holder. File age is the staleness authority
 // because a pid probe can false-alive after pid reuse; the pid+timestamp body is diagnostic only.
@@ -92,7 +95,7 @@ fn is_occupied_windows_lock(error: &std::io::Error, lock_path: &Path) -> bool {
     }
 }
 
-fn is_windows_sharing_error(error: &std::io::Error) -> bool {
+pub(crate) fn is_windows_sharing_error(error: &std::io::Error) -> bool {
     cfg!(windows)
         && (error.kind() == std::io::ErrorKind::PermissionDenied
             || matches!(error.raw_os_error(), Some(32 | 33)))
@@ -109,22 +112,27 @@ pub(crate) fn retry_windows_sharing<T>(
     with_windows_retry(&mut operation)
 }
 
-/// Bounded exponential retry for a Windows sharing refusal (EPERM/EBUSY/EACCES): delays total
-/// 1,270 ms, like practical writers and graceful-fs, so an ordinary reader/indexer hold clears
-/// instead of expiring in 40 ms. Any other platform or error fails at once. The operation is
-/// retried, never its caller, so a committed write is never replayed.
+/// Bounded exponential retry for a Windows sharing refusal (EPERM/EBUSY/EACCES): every refusal
+/// waits out its full delay before the next try, so the delays total 1,270 ms over eight tries,
+/// like practical writers and graceful-fs, and an ordinary reader/indexer hold clears instead of
+/// expiring in 40 ms. Any other platform or error fails at once. The operation is retried, never
+/// its caller, so a committed write is never replayed.
 pub(crate) fn with_windows_retry<T>(
     operation: &mut impl FnMut() -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    for (attempt, delay) in WINDOWS_RENAME_DELAYS_MS.iter().enumerate() {
+    retry_with_delays(operation, is_windows_sharing_error, &mut std::thread::sleep)
+}
+
+/// [`with_windows_retry`] with the refusal classifier and the delay injected, so the schedule
+/// is testable on every platform without sleeping.
+fn retry_with_delays<T>(
+    operation: &mut impl FnMut() -> std::io::Result<T>,
+    is_transient: impl Fn(&std::io::Error) -> bool,
+    sleep: &mut impl FnMut(Duration),
+) -> std::io::Result<T> {
+    for delay in WINDOWS_RENAME_DELAYS_MS {
         match operation() {
-            Err(error) if is_windows_sharing_error(&error) => {
-                if attempt + 1 >= WINDOWS_RENAME_DELAYS_MS.len() {
-                    // Final attempt still refused: one more try, then surface the error.
-                    return operation();
-                }
-                std::thread::sleep(Duration::from_millis(*delay));
-            }
+            Err(error) if is_transient(&error) => sleep(Duration::from_millis(*delay)),
             result => return result,
         }
     }
@@ -146,5 +154,63 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<(), StoreError> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_persistent_sharing_refusal_waits_out_every_delay_before_the_final_try() {
+        let mut attempts = 0;
+        let mut slept = Vec::new();
+        let result: std::io::Result<()> = retry_with_delays(
+            &mut || {
+                attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            },
+            |_| true,
+            &mut |delay| slept.push(delay),
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, WINDOWS_RENAME_DELAYS_MS.len() + 1);
+        assert_eq!(slept.iter().map(Duration::as_millis).sum::<u128>(), 1_270);
+        assert_eq!(slept.last(), Some(&Duration::from_millis(640)));
+    }
+
+    #[test]
+    fn a_refusal_that_clears_stops_retrying_and_other_errors_fail_at_once() {
+        let mut attempts = 0;
+        let mut slept = Vec::new();
+        let result = retry_with_delays(
+            &mut || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(attempts)
+                }
+            },
+            |_| true,
+            &mut |delay| slept.push(delay),
+        );
+        assert_eq!(result.expect("cleared"), 3);
+        assert_eq!(
+            slept,
+            vec![Duration::from_millis(10), Duration::from_millis(20)]
+        );
+
+        let mut tries = 0;
+        let refused: std::io::Result<()> = retry_with_delays(
+            &mut || {
+                tries += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            },
+            |_| false,
+            &mut |_| panic!("a non-transient error never sleeps"),
+        );
+        assert!(refused.is_err());
+        assert_eq!(tries, 1);
     }
 }

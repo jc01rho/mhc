@@ -2,6 +2,7 @@ pub type RecordListenerCallback = std::sync::Arc<
     std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&str, Option<&TaskRecord>) + Send + Sync>>>,
 >;
 pub type ListenerCallback = Option<std::sync::Arc<dyn Fn(&str, Option<&TaskRecord>) + Send + Sync>>;
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,8 +10,10 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::event_log::{append_task_event, event_log_path};
+use super::private_directory::ensure_private_directory;
 use super::record_lock::{
-    remove_if_present, retry_windows_sharing, with_task_record_lock, with_windows_retry,
+    is_windows_sharing_error, remove_if_present, retry_windows_sharing, with_task_record_lock,
+    with_windows_retry,
 };
 use super::record_parse::parse_task_record;
 use super::types::{
@@ -23,6 +26,7 @@ use crate::state::{
 };
 
 const TOMBSTONE_SUFFIX: &str = ".json.expunging";
+const SPAWN_FAILED_SUFFIX: &str = ".json.spawn-failed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskRecordStoreResidentFigures {
@@ -409,6 +413,28 @@ impl TaskRecordStore {
         }
     }
 
+    /// One directory listing: the record files (sorted) and the spawn-failure sidecars present,
+    /// so a listing resolves each record's sidecar from the same read instead of a stat per record.
+    fn record_files(&self) -> Result<(Vec<PathBuf>, HashSet<PathBuf>), StoreError> {
+        let tasks_dir = self.tasks_dir();
+        ensure_private_directory(&tasks_dir)?;
+        let mut files = Vec::new();
+        let mut sidecars = HashSet::new();
+        for entry in std::fs::read_dir(&tasks_dir)?.filter_map(Result::ok) {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                files.push(path);
+            } else if path.to_string_lossy().ends_with(SPAWN_FAILED_SUFFIX) {
+                sidecars.insert(path);
+            }
+        }
+        files.sort();
+        Ok((files, sidecars))
+    }
+
     /// Creates a new record file; an existing file for the id is a [`StoreError::Collision`].
     pub fn save(&self, record: &TaskRecord) -> Result<(), StoreError> {
         let task_id = parse_task_id(&record.task_id)?;
@@ -450,32 +476,37 @@ impl TaskRecordStore {
     /// the (possibly Windows-held) target (omo#11269). Guards mirror upstream: same owner/epoch,
     /// still pending or running, and no child session/pid yet. Returns the fresh record unchanged
     /// when a guard refuses, `None` when the record is gone.
+    ///
+    /// `timestamp` comes from the caller's clock, like every other transition. Observers are told
+    /// only when the marker was actually written, with the status it replaced, so a refused call
+    /// on an already-terminal record never repeats the terminal notice.
     pub fn mark_spawn_failed(
         &self,
         record: &TaskRecord,
         error_message: Option<&str>,
+        timestamp: &str,
     ) -> Result<Option<TaskRecord>, StoreError> {
         let task_id = parse_task_id(&record.task_id)?;
         let path = self.task_path(task_id);
-        let failed = with_task_record_lock(&path, || {
+        let outcome = with_task_record_lock(&path, || {
             let Some(fresh) = read_record(&path, &mut Vec::new())? else {
                 return Ok(None);
             };
             if fresh.host_pid != record.host_pid
                 || fresh.notification.run_epoch != record.notification.run_epoch
             {
-                return Ok(Some(fresh));
+                return Ok(Some((fresh, None)));
             }
             if !matches!(fresh.status, TaskStatus::Pending | TaskStatus::Running) {
-                return Ok(Some(fresh));
+                return Ok(Some((fresh, None)));
             }
             if fresh.child_session_id.is_some()
                 || fresh.host_session.is_some()
                 || fresh.pid.is_some()
             {
-                return Ok(Some(fresh));
+                return Ok(Some((fresh, None)));
             }
-            let timestamp = crate::shared::iso_from_ms(chrono::Utc::now().timestamp_millis());
+            let timestamp = timestamp.to_string();
             let failed = TaskRecord {
                 status: TaskStatus::Error,
                 residency_state: ResidencyState::Disposed,
@@ -501,14 +532,17 @@ impl TaskRecordStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&path);
-            Ok(Some(failed))
+            Ok(Some((failed, Some(fresh.status))))
         })?;
-        if let Some(record) = &failed {
-            self.notify_write(record, None);
-            self.notify_record(&record.task_id, Some(record));
+        let Some((record, replaced)) = outcome else {
+            return Ok(None);
+        };
+        if let Some(previous_status) = replaced {
+            self.notify_write(&record, Some(previous_status));
+            self.notify_record(&record.task_id, Some(&record));
             self.notify_mutation();
         }
-        Ok(failed)
+        Ok(Some(record))
     }
 
     /// Serialized read-modify-write over the freshest on-disk record; returning an equal record
@@ -567,30 +601,15 @@ impl TaskRecordStore {
         &self,
         mut keep: impl FnMut(&TaskRecord) -> bool,
     ) -> Result<ListTaskRecordsResult, StoreError> {
-        let tasks_dir = self.tasks_dir();
-        std::fs::create_dir_all(&tasks_dir)?;
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&tasks_dir)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .collect();
-        files.sort();
+        let (files, sidecars) = self.record_files()?;
         self.list_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|path, _| {
-                files.binary_search(path).is_ok()
-                    || files
-                        .iter()
-                        .any(|file| spawn_failure_path_for(file) == *path)
-            });
+            .retain(|path, _| files.binary_search(path).is_ok() || sidecars.contains(path));
         let mut records = Vec::new();
         let mut diagnostics = Vec::new();
         for file_path in files {
-            let path = self.record_write_path(&file_path);
+            let path = resolved_in(&file_path, &sidecars);
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -660,19 +679,9 @@ impl TaskRecordStore {
         &self,
         mut pred: impl FnMut(&TaskRecord) -> bool,
     ) -> Result<Option<TaskRecord>, StoreError> {
-        let tasks_dir = self.tasks_dir();
-        std::fs::create_dir_all(&tasks_dir)?;
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&tasks_dir)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .collect();
-        files.sort();
+        let (files, sidecars) = self.record_files()?;
         for file_path in files {
-            let path = self.record_write_path(&file_path);
+            let path = resolved_in(&file_path, &sidecars);
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -766,18 +775,33 @@ impl TaskRecordStore {
             }
             let result = transition_task_record(&record, transition);
             let payload = serde_json::to_value(&result.audit).unwrap_or(Value::Null);
+            // The record is written before its audit event (omo 33d3e94b3d): a refused record
+            // write must not leave an event claiming a transition that never happened.
             if result.applied {
                 let target = self.record_write_path(&path);
                 self.write_record_at(&target, &result.record, WriteMode::Replace)?;
             }
-            append_task_event(
-                &self.state_dir,
-                parsed,
-                &PersistedTaskEvent {
-                    event_type: result.audit.type_name().to_string(),
-                    payload,
-                },
-            )?;
+            let event = PersistedTaskEvent {
+                event_type: result.audit.type_name().to_string(),
+                payload,
+            };
+            if let Err(error) = append_task_event(&self.state_dir, parsed, &event) {
+                if !result.applied {
+                    return Err(error);
+                }
+                // The transition is already committed. Reporting failure would make a retry see
+                // `applied = false` and drop the audit event silently, so keep the commit and
+                // record the lost event in the debug log instead.
+                utils::logger::log(
+                    "senpi-task transition audit event lost",
+                    Some(&serde_json::json!({
+                        "taskId": task_id,
+                        "type": &event.event_type,
+                        "payload": &event.payload,
+                        "error": error.to_string(),
+                    })),
+                );
+            }
             Ok((Some(result), Some(record.status)))
         })?;
         if let Some(result) = &result
@@ -811,7 +835,7 @@ impl TaskRecordStore {
     ) -> Result<TombstoneResult, StoreError> {
         let parsed = parse_task_id(task_id)?;
         let path = self.task_path(parsed);
-        std::fs::create_dir_all(self.tasks_dir())?;
+        ensure_private_directory(&self.tasks_dir())?;
         let result = with_task_record_lock(&path, || {
             let Some(current) = read_record(&path, &mut Vec::new())? else {
                 return Ok(TombstoneResult::Missing);
@@ -872,7 +896,7 @@ impl TaskRecordStore {
     }
     pub fn list_expunging(&self) -> Result<Vec<String>, StoreError> {
         let tasks_dir = self.tasks_dir();
-        std::fs::create_dir_all(&tasks_dir)?;
+        ensure_private_directory(&tasks_dir)?;
         let mut ids: Vec<String> = std::fs::read_dir(&tasks_dir)?
             .filter_map(Result::ok)
             .filter_map(|entry| entry.file_name().into_string().ok())
@@ -919,7 +943,7 @@ impl TaskRecordStore {
         mode: WriteMode,
     ) -> Result<(), StoreError> {
         let task_id = parse_task_id(&record.task_id)?;
-        std::fs::create_dir_all(self.tasks_dir())?;
+        ensure_private_directory(&self.tasks_dir())?;
         let payload = if record.status == TaskStatus::Paused {
             serde_json::to_string(
                 &to_storable_task_record(record)
@@ -974,17 +998,20 @@ fn write_atomic_at(path: &Path, payload: &str) -> Result<(), StoreError> {
         .map_err(StoreError::Io)
         .and_then(|()| {
             with_windows_retry(&mut || std::fs::rename(&tmp, path)).map_err(|error| {
-                if is_windows_sharing(&error) {
+                if is_windows_sharing_error(&error) {
                     StoreError::RecordWrite(describe_io_error(&error, Some(path)))
                 } else {
                     StoreError::Io(error)
                 }
             })
         });
-    if let Err(error) = with_windows_retry(&mut || std::fs::remove_file(&tmp))
+    // One cleanup attempt, not a retried one: after a successful rename the temp is already gone
+    // (NotFound), and after an exhausted hold a second 1,270 ms of retries would keep the record
+    // lock held for no reader's benefit. Cleanup must never replace the write's cause; a
+    // leftover temp is ignored by every reader (listings take `.json` files only).
+    if let Err(error) = std::fs::remove_file(&tmp)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        // Cleanup must never replace the write's cause. A held tmp is ignored by readers.
         utils::logger::log(
             "senpi-task temporary record cleanup failed",
             Some(&serde_json::json!({
@@ -994,13 +1021,6 @@ fn write_atomic_at(path: &Path, payload: &str) -> Result<(), StoreError> {
         );
     }
     write
-}
-
-fn is_windows_sharing(error: &std::io::Error) -> bool {
-    cfg!(windows)
-        && (error.kind() == std::io::ErrorKind::PermissionDenied
-            || matches!(error.raw_os_error(), Some(32 | 33)))
-        || matches!(error.raw_os_error(), Some(13 | 16) if cfg!(windows))
 }
 
 fn describe_io_error(error: &std::io::Error, path: Option<&Path>) -> String {
@@ -1051,14 +1071,27 @@ fn sanitize_record_error_paths(message: &str) -> String {
         .join(" ")
 }
 
+/// The spawn-failure sidecar of a record path. A tombstone (`{id}.json.expunging`) resolves the
+/// sidecar of the record it came from (`{id}.json.spawn-failed`): only `.expunging` is dropped,
+/// as upstream `recordWritePath` does.
 fn spawn_failure_path_for(path: &Path) -> PathBuf {
     let original = match path.to_string_lossy().strip_suffix(TOMBSTONE_SUFFIX) {
-        Some(stripped) => PathBuf::from(stripped),
+        Some(stem) => PathBuf::from(format!("{stem}.json")),
         None => path.to_path_buf(),
     };
     let mut name = original.as_os_str().to_os_string();
     name.push(".spawn-failed");
     PathBuf::from(name)
+}
+
+/// A listed record file resolved through the sidecars present in the same listing.
+fn resolved_in(file: &Path, sidecars: &HashSet<PathBuf>) -> PathBuf {
+    let sidecar = spawn_failure_path_for(file);
+    if sidecars.contains(&sidecar) {
+        sidecar
+    } else {
+        file.to_path_buf()
+    }
 }
 
 fn read_record(path: &Path, warnings: &mut Vec<String>) -> Result<Option<TaskRecord>, StoreError> {
@@ -1227,5 +1260,35 @@ mod write_observer_tests {
         );
         // Then
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod sidecar_path_tests {
+    use super::*;
+
+    #[test]
+    fn a_record_and_its_tombstone_resolve_the_same_sidecar() {
+        let dir = Path::new("/state/tasks");
+        let sidecar = dir.join("st_00000001.json.spawn-failed");
+        assert_eq!(
+            spawn_failure_path_for(&dir.join("st_00000001.json")),
+            sidecar
+        );
+        assert_eq!(
+            spawn_failure_path_for(&dir.join("st_00000001.json.expunging")),
+            sidecar
+        );
+    }
+
+    #[test]
+    fn a_listing_resolves_a_record_through_a_sidecar_of_the_same_listing() {
+        let dir = Path::new("/state/tasks");
+        let file = dir.join("st_00000001.json");
+        let sidecar = dir.join("st_00000001.json.spawn-failed");
+        let sidecars = HashSet::from([sidecar.clone()]);
+        assert_eq!(resolved_in(&file, &sidecars), sidecar);
+        let other = dir.join("st_00000002.json");
+        assert_eq!(resolved_in(&other, &sidecars), other);
     }
 }

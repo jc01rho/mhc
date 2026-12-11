@@ -126,6 +126,9 @@ impl HostHeartbeatMachine {
             );
             self.unresponsive_deadline = None;
             self.next_close_at = Some(now);
+            // A fresh terminal-pending stretch counts its own failed confirms from zero.
+            self.close_failures = 0;
+            self.close_escalated = false;
         }
         if self.terminal_pending() {
             // The close port resolves only after authoritative host absence; it is retried.
@@ -214,25 +217,27 @@ impl HostHeartbeatMachine {
     }
 
     /// One confirmed-close attempt failed (#11347, #6f7276ff3f): count it once per attempt;
-    /// after 3 consecutive failures publish the one-time escalated terminal-pending status.
+    /// after 3 consecutive failures publish the one-time escalated terminal-pending status. Only
+    /// a terminal-pending session closes, so a failure reported in any other state is not counted.
     pub fn close_failed(&mut self, changes: &mut Vec<HostLivenessStatus>) {
         if self.stopped {
             return;
         }
+        let HostLivenessStatus::TerminalPending { since, .. } = self.status else {
+            return;
+        };
         self.close_failures += 1;
         if self.close_escalated || self.close_failures < CLOSE_ESCALATION_FAILURES {
             return;
         }
-        if let HostLivenessStatus::TerminalPending { since, .. } = self.status {
-            self.close_escalated = true;
-            self.publish(
-                HostLivenessStatus::TerminalPending {
-                    since,
-                    escalated: true,
-                },
-                changes,
-            );
-        }
+        self.close_escalated = true;
+        self.publish(
+            HostLivenessStatus::TerminalPending {
+                since,
+                escalated: true,
+            },
+            changes,
+        );
     }
 
     pub fn stop(&mut self) {

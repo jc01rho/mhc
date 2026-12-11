@@ -3569,9 +3569,6 @@ impl Inner {
                         spec: isolation_spec,
                     } => Some((*handle, *baseline, isolation_spec)),
                     IsolationPreparation::Refused { reason } => {
-                        if Some(registration.name.as_str()) != claimed.name.as_deref() {
-                            lock(&self.names).release(&spec.parent_session_id, &registration.name);
-                        }
                         let message = format!("isolation_unavailable: {reason}");
                         if let Some(lease) = &admission_lease {
                             lease.release();
@@ -3943,20 +3940,27 @@ impl Inner {
         let applied = match &start_result {
             Ok(result) => result.applied,
             Err(error) => {
-                let failed =
-                    crate::manager::spawn_failure::record_spawn_failure(&self.store, record, error);
+                let failed = crate::manager::spawn_failure::record_spawn_failure(
+                    &self.store,
+                    record,
+                    error,
+                    &self.now_iso(),
+                );
                 self.release_slot(&record.task_id, &context.model, epoch);
                 let message = crate::manager::spawn_failure::spawn_failure_message(error);
-                if failed.as_ref().is_some_and(is_terminal_record) {
-                    if let Some(terminal) = &failed {
-                        lock(&self.names).release(
-                            &terminal.parent_session_id,
-                            terminal.name.as_deref().unwrap_or(&record.task_id),
-                        );
-                    }
-                    lock(&self.state).background.remove(&record.task_id);
-                    self.settle_waiters(&record.task_id);
+                // The child never launches, so its queued steering can never be delivered: drop
+                // it, and settle waiters, whether or not the terminal marker could be written
+                // (like the refused-start branch below). Only a terminal record frees its name.
+                if let Some(terminal) = failed.as_ref().filter(|record| is_terminal_record(record))
+                {
+                    lock(&self.names).release(
+                        &terminal.parent_session_id,
+                        terminal.name.as_deref().unwrap_or(&record.task_id),
+                    );
                 }
+                lock(&self.state).background.remove(&record.task_id);
+                self.drop_pending(&record.task_id);
+                self.settle_waiters(&record.task_id);
                 return Err(message);
             }
         };
@@ -4955,12 +4959,14 @@ impl Inner {
             {
                 log("senpi-task liveness steering drain failed", &id, &error);
             }
-            let state = crate::state::host_liveness::host_liveness_text(status);
+            // Dedupe on the rendered text (an escalation keeps the state but changes the text);
+            // the immediate terminal-pending bypass below still branches on the status itself.
+            let noticed = crate::state::host_liveness::host_liveness_text(status);
             let generation = {
                 let mut slot = lock(&notice.0);
                 slot.0 += 1;
                 notice.1.notify_all();
-                if slot.1 == state {
+                if slot.1 == noticed {
                     return;
                 }
                 slot.0
@@ -4982,7 +4988,7 @@ impl Inner {
                                 callback(&current, status)
                             }));
                         match delivered {
-                            Ok(()) => lock(&notice.0).1 = state,
+                            Ok(()) => lock(&notice.0).1 = noticed,
                             Err(_) => utils::logger::log(
                                 "senpi-task host liveness notice failed",
                                 Some(&json!({ "taskId": id })),

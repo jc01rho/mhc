@@ -227,7 +227,7 @@ fn runs_daily_heavy_as_fable_5_2_at_high_then_fable_5_1_at_xhigh() {
 }
 
 #[test]
-fn runs_geeky_normal_as_gpt_6_2_astra_then_gpt_6_astra_then_the_sol_tiers_medium() {
+fn runs_geeky_normal_as_gpt_6_2_astra_then_the_sol_tiers_medium_with_no_gpt_6_astra_rung() {
     let models: Vec<(Vec<&str>, &str, Option<&str>)> = profiles()["geeky-normal"]
         .models
         .iter()

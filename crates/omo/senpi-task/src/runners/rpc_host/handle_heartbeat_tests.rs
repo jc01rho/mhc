@@ -178,26 +178,25 @@ fn three_failed_close_confirms_escalate_once_and_retries_continue() {
 
 #[test]
 fn close_failure_count_resets_on_recovery() {
-    // omo #11347 (0dfd5cd532): a good probe answer before terminal-pending resets the
-    // failure ladder and returns to Running, so a later terminal-pending needs 3 fresh
-    // failed confirms before it escalates. (Once terminal-pending, answers are ignored:
-    // stop intent stands - see three_failed_close_confirms_escalate_once above.)
+    // omo #11347 (0dfd5cd532): failed confirms reported outside terminal-pending are not
+    // counted, and entering terminal-pending starts the ladder from zero, so a fresh
+    // terminal-pending needs three failed confirms of its own before it escalates.
     let mut machine = HostHeartbeatMachine::new(INTERVAL, 0);
     advance_silent(&mut machine, 0, 45_000);
     assert!(matches!(
         machine.status(),
         HostLivenessStatus::Unresponsive { .. }
     ));
-    let mut changes = Vec::new();
-    machine.answered(46_000, &mut changes);
+    let mut primed = Vec::new();
+    machine.close_failed(&mut primed);
+    machine.close_failed(&mut primed);
+    machine.close_failed(&mut primed);
+    assert!(primed.is_empty(), "{primed:?}");
+    machine.answered(46_000, &mut primed);
     assert!(
         matches!(machine.status(), HostLivenessStatus::Running),
-        "{changes:?}"
+        "{primed:?}"
     );
-    // Two failed confirms primed before recovery do not carry: after a fresh silent
-    // stretch into terminal-pending, two failures still do not escalate, the third does.
-    machine.close_failed(&mut changes);
-    machine.close_failed(&mut changes);
     let (_, later) = advance_silent(&mut machine, 46_000, 400_000);
     assert!(later.iter().all(|s| !s.is_escalated()), "{later:?}");
     assert!(matches!(
@@ -207,8 +206,15 @@ fn close_failure_count_resets_on_recovery() {
             ..
         }
     ));
-    let mut esc = Vec::new();
-    machine.close_failed(&mut esc);
-    assert_eq!(esc.len(), 1, "{esc:?}");
-    assert!(esc[0].is_escalated());
+    let mut first_two = Vec::new();
+    machine.close_failed(&mut first_two);
+    machine.close_failed(&mut first_two);
+    assert!(
+        first_two.is_empty(),
+        "two failures do not escalate: {first_two:?}"
+    );
+    let mut third = Vec::new();
+    machine.close_failed(&mut third);
+    assert_eq!(third.len(), 1, "{third:?}");
+    assert!(third[0].is_escalated());
 }

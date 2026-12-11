@@ -109,18 +109,6 @@ impl ObservingStore {
         self.backing.load(task_id)
     }
 
-    pub fn mark_spawn_failed(
-        &self,
-        record: &TaskRecord,
-        error_message: Option<&str>,
-    ) -> Result<Option<TaskRecord>, StoreError> {
-        let before = self.peek(&record.task_id);
-        let result = self.backing.mark_spawn_failed(record, error_message)?;
-        let after = self.peek(&record.task_id);
-        self.observe_write(before.as_ref(), after.as_ref());
-        Ok(result)
-    }
-
     pub fn list(&self) -> Result<ListTaskRecordsResult, StoreError> {
         self.backing.list()
     }
@@ -417,7 +405,6 @@ mod tests {
         let _transition = ObservingStore::transition_with::<
             fn(&TaskRecordStore) -> Result<TaskTransitionResult, StoreError>,
         >;
-        let _mark_spawn_failed = ObservingStore::mark_spawn_failed;
         assert!(
             lock_observations(&observing.observations)
                 .breaches

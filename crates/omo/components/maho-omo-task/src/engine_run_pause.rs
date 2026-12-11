@@ -59,6 +59,23 @@ use senpi_task::pause::{
     },
 };
 
+/// d3076fc909 `isTerminal`: only a terminal record of the participant's OWN run epoch proves the
+/// participant can never rejoin the Stop. A record that moved to a newer run (a re-launch), a
+/// participant that names no epoch, and a missing record are not proof.
+pub fn is_terminal_for_epoch(
+    record: Option<&senpi_task::state::TaskRecord>,
+    run_epoch: Option<u64>,
+) -> bool {
+    match (record, run_epoch) {
+        (Some(record), Some(epoch)) => {
+            record.status.is_terminal()
+                && u64::try_from(record.notification.run_epoch)
+                    .is_ok_and(|current| current == epoch)
+        }
+        _ => false,
+    }
+}
+
 /// What a pause source contributes to one parent's custody.
 pub trait RunPauseSource: Send + Sync {
     /// The runs this source owns for the parent, as references.
@@ -922,14 +939,7 @@ impl EngineRunPause {
             is_terminal_task: {
                 let manager = manager.clone();
                 Arc::new(move |task_id: &str, run_epoch: Option<u64>| {
-                    manager.get(task_id).is_some_and(|record| {
-                        record.status.is_terminal()
-                            && run_epoch.is_none_or(|epoch| {
-                                epoch
-                                    == u64::try_from(record.notification.run_epoch)
-                                        .unwrap_or(u64::MAX)
-                            })
-                    })
+                    is_terminal_for_epoch(manager.get(task_id).as_ref(), run_epoch)
                 })
             },
         });
@@ -1046,6 +1056,44 @@ impl senpi_task::manager::run_pause::TaskChildPausePort for NativeTaskPausePort 
 mod parity_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn record_at(
+        status: senpi_task::state::TaskStatus,
+        run_epoch: i64,
+    ) -> senpi_task::state::TaskRecord {
+        let mut record = senpi_task::state::create_task_record(
+            senpi_task::state::TaskRecordInput {
+                execution_mode: "in-process".into(),
+                ..Default::default()
+            },
+            Some(0),
+        )
+        .expect("record");
+        record.status = status;
+        record.notification.run_epoch = run_epoch;
+        record
+    }
+
+    #[test]
+    fn only_a_terminal_record_of_the_participants_own_epoch_is_terminal_evidence() {
+        use senpi_task::state::TaskStatus;
+        let failed = record_at(TaskStatus::Error, 2);
+        assert!(is_terminal_for_epoch(Some(&failed), Some(2)));
+        // A re-launched task (newer epoch) is not proof about the paused run.
+        assert!(!is_terminal_for_epoch(Some(&failed), Some(1)));
+        assert!(!is_terminal_for_epoch(
+            Some(&record_at(TaskStatus::Completed, 3)),
+            Some(2)
+        ));
+        // A live record of the same epoch is not terminal.
+        assert!(!is_terminal_for_epoch(
+            Some(&record_at(TaskStatus::Running, 2)),
+            Some(2)
+        ));
+        // No epoch on the participant, or no record at all, proves nothing.
+        assert!(!is_terminal_for_epoch(Some(&failed), None));
+        assert!(!is_terminal_for_epoch(None, Some(2)));
+    }
 
     fn effects() -> EngineRunPauseEffects {
         EngineRunPauseEffects {

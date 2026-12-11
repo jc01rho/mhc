@@ -61,6 +61,13 @@ struct CloseAttempt {
     changed: std::sync::Condvar,
 }
 
+impl CloseAttempt {
+    fn settle(&self, result: Result<(), HostError>) {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+        self.changed.notify_all();
+    }
+}
+
 pub fn create_unresponsive_close(input: UnresponsiveCloseInput) -> UnresponsiveClose {
     UnresponsiveClose {
         inner: Arc::new(UnresponsiveCloseInner {
@@ -150,15 +157,30 @@ impl UnresponsiveCloseInner {
                     drop(slot);
                     let worker = Arc::clone(&created);
                     let this = Arc::clone(self);
-                    std::thread::spawn(move || {
-                        let result = this.run_close();
-                        {
-                            let mut done =
-                                worker.done.lock().unwrap_or_else(PoisonError::into_inner);
-                            *done = Some(result);
-                        }
-                        worker.changed.notify_all();
-                    });
+                    // Every exit of the attempt settles it: a panicking close and a worker that
+                    // could not start both answer `Err`, so no joiner waits forever and the
+                    // settled slot is cleared for the next tick.
+                    let spawned = std::thread::Builder::new()
+                        .name("senpi-unresponsive-close".into())
+                        .spawn(move || {
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    this.run_close()
+                                }))
+                                .unwrap_or_else(|_| {
+                                    Err(HostError {
+                                        message: "the unresponsive session close panicked".into(),
+                                    })
+                                });
+                            worker.settle(result);
+                        });
+                    if let Err(error) = spawned {
+                        created.settle(Err(HostError {
+                            message: format!(
+                                "the unresponsive session close could not start: {error}"
+                            ),
+                        }));
+                    }
                     created
                 }
             }
@@ -232,4 +254,59 @@ fn log_abort_pending(task_id: &str, error: &str) {
         "senpi-task unresponsive session abort pending",
         Some(&json!({ "taskId": task_id, "error": error })),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panicking_close() -> UnresponsiveClose {
+        create_unresponsive_close(UnresponsiveCloseInput {
+            task_id: "st_00000001".into(),
+            close_grace: Duration::from_millis(10),
+            reattach: None,
+            port: Arc::new(|| -> Arc<dyn HostSessionPort> { panic!("port unavailable") }),
+            session: Arc::new(|| HostSessionIdentity {
+                routing_id: String::new(),
+                session_path: String::new(),
+                instance_id: String::new(),
+            }),
+            stopped: Arc::new(|| false),
+            adopt: Arc::new(|_, _| {}),
+        })
+    }
+
+    #[test]
+    fn a_panicking_close_settles_every_joiner_and_frees_the_slot() {
+        let close = Arc::new(panicking_close());
+        let (answers_tx, answers_rx) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let close = Arc::clone(&close);
+            let answers = answers_tx.clone();
+            std::thread::spawn(move || {
+                answers.send(close.close()).expect("answer");
+            });
+        }
+        for _ in 0..2 {
+            let answer = answers_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a panicking close still answers");
+            assert!(
+                answer.is_err_and(|error| error.message.contains("panicked")),
+                "a panicking close answers Err"
+            );
+        }
+        // The settled slot is free: a later tick starts (and settles) a new attempt.
+        let (later_tx, later_rx) = std::sync::mpsc::channel();
+        let later = Arc::clone(&close);
+        std::thread::spawn(move || {
+            later_tx.send(later.close()).expect("answer");
+        });
+        assert!(
+            later_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the next attempt answers")
+                .is_err()
+        );
+    }
 }

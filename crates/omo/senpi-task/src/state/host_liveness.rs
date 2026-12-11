@@ -31,14 +31,6 @@ impl HostLivenessStatus {
             }
         )
     }
-
-    pub fn state_key(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Unresponsive { .. } => "unresponsive",
-            Self::TerminalPending { .. } => "terminal-pending",
-        }
-    }
 }
 
 fn iso(ms: i64) -> String {

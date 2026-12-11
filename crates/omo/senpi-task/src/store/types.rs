@@ -66,4 +66,8 @@ pub enum StoreError {
     /// `TaskRecordWriteError`): only this classifies as the spawn-bookkeeping fallback.
     #[error("{0}")]
     RecordWrite(String),
+    /// A status transition the table refused (`applied = false`) where the caller needed it
+    /// committed: the spawn-refusal bookkeeping treats it like any other persistence failure.
+    #[error("{0}")]
+    TransitionRefused(String),
 }
