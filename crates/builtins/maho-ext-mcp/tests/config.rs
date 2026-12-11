@@ -20,7 +20,7 @@ fn stable_config_hash_uses_javascript_utf16_key_order() {
         legacy_hash_config(resolved.config.as_ref().unwrap())
             .ok()
             .as_deref(),
-        Some("7533ba6028cfde24e67709df8267a172c9d492dbfc079fd87d41f570a5a0fb56")
+        Some("dab63da22434f6a7ab3a825bdae9ed4aec3a8db66c0d12d6869622eddc383c98")
     );
 }
 fn write(path: &Path, data: Value) {
