@@ -280,6 +280,43 @@ impl ExternalAdmission {
             Ok(result(kind, epoch))
         }
     }
+    /// Whether a queued (not started) delivery is still held: neither written, handled, nor cleared.
+    pub fn holds_queued(&self, delivery_id: &str) -> bool {
+        let l = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(
+            l.pending.get(delivery_id).map(String::as_str),
+            Some("steer" | "followUp")
+        )
+    }
+    /// An `input` handler took a queued delivery (it answered a waiting question, senpi#3786): it never gets its own
+    /// transcript entry, so it is settled as emitted now and its sender learns it was delivered.
+    pub fn observe_handled(&self, delivery_id: &str) {
+        let taken = {
+            let mut l = self
+                .ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if l.pending.shift_remove(delivery_id).is_some() {
+                l.emitted.insert(delivery_id.to_owned());
+                true
+            } else {
+                false
+            }
+        };
+        if taken {
+            for (_, listener) in self
+                .emitted_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+            {
+                listener(delivery_id);
+            }
+        }
+    }
     pub fn list(&self) -> Value {
         self.release_restored();
         let l = self

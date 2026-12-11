@@ -6005,7 +6005,7 @@ impl AgentSession {
             &self.holds(),
             self.requires_human_continuation(),
         );
-        self.external_admission.admit_with_holds(
+        let admitted = self.external_admission.admit_with_holds(
             input,
             editor,
             self.is_streaming(),
@@ -6026,7 +6026,90 @@ impl AgentSession {
                 )
                 .map_err(|e| e.message)
             },
-        )
+        );
+        // While a blocking question waits, a delivery admitted into the run is offered to input handlers with
+        // source session_control (senpi#3786): detached so admission itself stays synchronous.
+        if maho_ext_api::has_blocking_question(&self.session_id())
+            && let Ok(result) = &admitted
+            && matches!(result["kind"].as_str(), Some("steered" | "queued"))
+            && let Ok(message_value) =
+                serde_json::to_value(crate::external_admission::delivery_message(input))
+            && let Ok(message) =
+                serde_json::from_value::<maho_agent::types::AgentMessage>(message_value)
+        {
+            let session = self.clone();
+            let lane = result["kind"].as_str().unwrap_or("followUp").to_owned();
+            self.spawn_session_task(async move {
+                session.offer_delivery_as_input(message, &lane).await;
+            });
+        }
+        admitted
+    }
+
+    /// A delivery admitted while the agent waits on a blocking question reaches the same `input` interception as
+    /// typed input (senpi#3786), so the question can take it as its answer instead of leaving it queued behind the
+    /// tool. It leaves the queue while handlers decide, so it is never both an answer and a steer. One nobody handled
+    /// goes back to its lane; if the run ended meanwhile it waits as a follow-up, as an unlaunched delivery start
+    /// does. Only offered while such a question waits: the loop cannot drain the queue then, so taking a delivery out
+    /// never reorders it.
+    async fn offer_delivery_as_input(&self, message: maho_agent::types::AgentMessage, lane: &str) {
+        let maho_agent::types::AgentMessage::Custom(custom) = &message else {
+            return;
+        };
+        let delivery_id = match queued_delivery_id(&message) {
+            Some(id) => id,
+            None => return,
+        };
+        let maho_agent::harness::messages::CustomMessageContent::Text(content) = &custom.content
+        else {
+            return;
+        };
+        if !self.agent.remove_queued_message(&message) {
+            return;
+        }
+        let input_id = format!(
+            "{}:{}",
+            self.session_id(),
+            self.reserve_queued_input_order()
+        );
+        let handled = match self
+            .run_input_handlers(
+                content,
+                None,
+                Some(maho_ext_api::InputSource::SessionControl),
+                Some(if lane == "steer" {
+                    maho_ext_api::StreamingBehavior::Steer
+                } else {
+                    maho_ext_api::StreamingBehavior::FollowUp
+                }),
+            )
+            .await
+        {
+            Ok(None) => true,
+            _ => false,
+        };
+        if handled {
+            self.external_admission.observe_handled(&delivery_id);
+            if let Some(ticket) = message_ticket(&message) {
+                let _ = self.with_work_obligations(|registry| registry.cancel(&ticket));
+            }
+        } else if self.external_admission.holds_queued(&delivery_id) {
+            let running =
+                self.agent_run_active.load(Ordering::SeqCst) || self.state().prompt_start_pending;
+            if lane == "steer" && running {
+                self.agent.steer(message);
+            } else {
+                self.agent.follow_up(message);
+            }
+        }
+        if !handled {
+            let _ = self
+                .dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
+                    input_id,
+                    disposition: maho_ext_api::InputDisposition::Queued,
+                })
+                .await;
+        }
     }
 
     pub fn external_admission(&self) -> &crate::external_admission::ExternalAdmission {
