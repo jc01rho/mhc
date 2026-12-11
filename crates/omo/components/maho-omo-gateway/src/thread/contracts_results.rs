@@ -101,6 +101,9 @@ pub struct ThreadResultSummary {
     /// The version of the engine that endpoint runs, as its `get_protocol_info` names it (#14278).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_version: Option<String>,
+    /// Set when this device's thread runs an older engine than the one installed here (#15901).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_outdated: Option<crate::thread::engine_outdated::EngineOutdated>,
     /// This device's undelivered messages for the thread (#14428): how many, where, since when.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlog: Option<ThreadBacklog>,
@@ -318,6 +321,10 @@ pub struct ThreadSendOk {
     pub thread: String,
     pub link: String,
     pub delivery: ThreadDelivery,
+    /// Set when the target (a thread on this device) runs an older engine than the one installed here; it still
+    /// got the message (#15901).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_outdated: Option<crate::thread::engine_outdated::EngineOutdated>,
     /// The gateway row's sequence; absent for a session on another device, which has no row here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_seq: Option<i64>,

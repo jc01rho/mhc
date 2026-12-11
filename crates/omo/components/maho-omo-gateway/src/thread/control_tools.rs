@@ -12,6 +12,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::adapter::BoxFuture;
+use super::contracts_results::ThreadListOk;
 use super::contracts_state::ThreadState;
 use super::control::local_session_host::LocalSessionHost;
 use super::control::locate::{LocatedControl, ThreadCall, book_of, locate_control};
@@ -194,6 +195,14 @@ fn list_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
             all_scope,
             states.as_deref(),
         );
+        // This device's rows only: another device's listing names no installed version here (#15901).
+        let listed = ThreadListOk {
+            threads: crate::thread::engine_outdated::with_engine_outdated(
+                listed.threads,
+                options.installed_engine().as_deref(),
+            ),
+            ..listed
+        };
         let with_bl = with_backlog(options.store.as_ref(), listed);
         let surface = call
             .remote

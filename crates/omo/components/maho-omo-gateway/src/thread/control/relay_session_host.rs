@@ -79,6 +79,7 @@ pub fn listed_thread(row: &RemoteSessionRow, machine: Option<&str>) -> ThreadRes
         turn_id: None,
         waiting_on,
         engine_version,
+        engine_outdated: None,
         backlog: None,
         as_of,
         machine: machine.map(str::to_owned),
@@ -480,6 +481,7 @@ impl RelaySessionHost {
             model: None,
             waiting: None,
             engine_version: None,
+            engine_outdated: None,
             created_at: non_empty(state.get("createdAt"))
                 .or_else(|| non_empty(state.get("created_at"))),
             updated_at: non_empty(state.get("updatedAt"))

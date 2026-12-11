@@ -28,6 +28,7 @@ pub mod drain_admit;
 pub mod endpoint_controls;
 pub mod endpoint_registry;
 pub mod engine;
+pub mod engine_outdated;
 pub mod errors;
 pub mod extension_registrations;
 pub mod extension_session_await;

@@ -62,6 +62,18 @@ pub struct ThreadToolsOptions {
     /// The senders of those deliveries, as each delivery stated them (decision 0027 section 6): the reply is approved
     /// from that evidence alone and must resolve to that sender on `device` (amendment A4.3.1 of #13037).
     pub caller_reply_senders: Arc<dyn Fn() -> Vec<ReplySender> + Send + Sync>,
+    /// The newest engine version installed on this device (#15901); absent, or answering `None`, no version is
+    /// known and no `engine_outdated` is claimed.
+    pub installed_engine_version: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+}
+
+impl ThreadToolsOptions {
+    /// The installed engine version this surface claims against, when it knows one.
+    pub fn installed_engine(&self) -> Option<String> {
+        self.installed_engine_version
+            .as_ref()
+            .and_then(|read| read())
+    }
 }
 
 fn error_result(error: impl serde::Serialize) -> Value {
@@ -204,7 +216,27 @@ pub(crate) async fn deliver_thread_send(
         .and_then(Value::as_str)
         .map(str::to_owned);
     let result = engine.deliver(request).await;
-    delivery_result(result, thread_link(&target, thread))
+    let answered = delivery_result(result, thread_link(&target, thread));
+    // #15901: a send's answer names the gap when its target is a thread on this device running an older engine
+    // than the installed one; the message still delivered. Another device's thread claims nothing here.
+    let local_engine = async {
+        match super::control_tools::thread_call(options).await {
+            Ok(call) => call
+                .view
+                .sessions
+                .iter()
+                .find(|session| session.thread_id() == target)
+                .and_then(|session| session.engine_version.clone()),
+            Err(_) => None,
+        }
+    }
+    .await;
+    crate::thread::engine_outdated::with_target_engine_outdated(
+        answered,
+        local_engine.as_deref(),
+        &target,
+        options.installed_engine().as_deref(),
+    )
 }
 
 /// Decision 0027 section 6, enforcement half (amendment A4.3.1 of #13037): `Some(thread id, all_scope)` when the send

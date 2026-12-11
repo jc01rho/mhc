@@ -61,6 +61,16 @@ fn parse_omo_release_fields(version: &str) -> Option<[i64; 4]> {
     None
 }
 
+/// `version`'s senpi CalVer fields `[year, month, day, post]` when it is one; an omo stamp (a compiled release or
+/// an omob dev build) or anything unreadable names no CalVer and is `None`, so two versions compare only within
+/// one scheme (#15901).
+pub fn senpi_calver_fields(version: &str) -> Option<[i64; 4]> {
+    if version.starts_with(OMOB_PREFIX) || parse_omo_release_fields(version).is_some() {
+        return None;
+    }
+    parse_calver_fields(version)
+}
+
 fn at_least(fields: &[i64; 4], floor: &[i64; 4]) -> bool {
     for (field, bound) in fields.iter().zip(floor.iter()) {
         if field != bound {
