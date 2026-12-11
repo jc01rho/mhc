@@ -3864,7 +3864,9 @@ impl TuiBase {
         let mut buffer = FRAME_BEGIN.to_string();
         let previous_kitty_ids = self.state.borrow().previous_kitty_image_ids.clone();
         buffer += &Self::delete_kitty_images(previous_kitty_ids);
-        if !self.should_preserve_mux_scrollback() {
+        if !self.should_preserve_mux_scrollback()
+            && crate::native_platform::node_platform() != "win32"
+        {
             buffer += "\x1b[3J";
         }
 
