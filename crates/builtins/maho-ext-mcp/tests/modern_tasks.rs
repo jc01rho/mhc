@@ -1200,6 +1200,8 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
         updates[0].contains(&format!("MCP task {id}: working - processing batch")),
         "{updates:?}"
     );
+    // senpi#4376: a task status line is not a progress counter.
+    assert!(!updates[0].contains("progress 0"), "{updates:?}");
     if mode != "complete" {
         sent_tasks_cancel(&script).await;
     }
