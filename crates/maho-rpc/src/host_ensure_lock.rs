@@ -46,9 +46,7 @@ pub async fn acquire_host_ensure_lock(
     platform: &str,
 ) -> Result<OwnershipSafeLock, LockError> {
     let target = host_ensure_lock_target(socket, platform);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    prepare_host_lock_directory_in(&std::env::temp_dir())?;
     let mut options = std::fs::OpenOptions::new();
     options.append(true).create(true);
     #[cfg(unix)]
@@ -60,6 +58,51 @@ pub async fn acquire_host_ensure_lock(
     let mut lock_path = target.into_os_string();
     lock_path.push(".lock");
     acquire_ownership_safe_lock(&PathBuf::from(lock_path), host_ensure_lock_options(wait_ms)).await
+}
+
+/// The refusal of a lock directory that is not a private directory of this user (senpi#7872).
+pub const HOST_LOCK_DIR_UNSAFE: &str = "host_lock_dir_unsafe";
+
+#[cfg(unix)]
+fn lock_dir_unsafe(directory: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "{HOST_LOCK_DIR_UNSAFE}: {} is not a private directory of this user",
+            directory.display()
+        ),
+    )
+}
+
+/// Creates this user's lock directory under `base` 0700, or proves an existing one is a real directory of this user:
+/// opened without following a symlink and checked through that handle, so nothing planted at the predictable name is
+/// ever used or changed (senpi#7872). A loose mode is tightened through the same handle. Anything else is refused with
+/// [`HOST_LOCK_DIR_UNSAFE`] instead of an unexplained start failure.
+fn prepare_host_lock_directory_in(base: &Path) -> std::io::Result<PathBuf> {
+    let directory = host_lock_directory(base, current_uid());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)?;
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&directory)
+            .map_err(|_| lock_dir_unsafe(&directory))?;
+        let metadata = handle.metadata()?;
+        if !metadata.is_dir() || metadata.uid() != current_uid() {
+            return Err(lock_dir_unsafe(&directory));
+        }
+        if metadata.mode() & 0o077 != 0 {
+            handle.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&directory)?;
+    Ok(directory)
 }
 
 pub fn host_ensure_lock_options(wait_ms: u64) -> LockRetries {
@@ -126,6 +169,56 @@ mod tests {
             host_lock_directory(Path::new("/t"), 1000),
             host_lock_directory(Path::new("/t"), 1001)
         );
+    }
+
+    // senpi#7872: the lock directory is a 0700 directory of this user, tightened when it was left loose.
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_directory_is_private_and_a_loose_one_is_tightened() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = tempfile::tempdir().expect("tempdir");
+        let directory = host_lock_directory(base.path(), current_uid());
+        std::fs::create_dir(&directory).expect("mkdir");
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777))
+            .expect("loosen");
+
+        assert_eq!(
+            prepare_host_lock_directory_in(base.path()).expect("prepared"),
+            directory
+        );
+
+        let metadata = std::fs::metadata(&directory).expect("stat");
+        assert_eq!(metadata.mode() & 0o777, 0o700);
+        assert_eq!(metadata.uid(), current_uid());
+        // A directory that did not exist is created private.
+        let fresh = tempfile::tempdir().expect("tempdir");
+        let created = prepare_host_lock_directory_in(fresh.path()).expect("created");
+        assert_eq!(
+            std::fs::metadata(created).expect("stat").mode() & 0o777,
+            0o700
+        );
+    }
+
+    // senpi#7872: a symlink planted at the lock directory's name is refused, and nothing is written through it.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_planted_at_the_lock_directory_is_refused() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let elsewhere = base.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("mkdir");
+        let directory = host_lock_directory(base.path(), current_uid());
+        std::os::unix::fs::symlink(&elsewhere, &directory).expect("symlink");
+
+        let refused = prepare_host_lock_directory_in(base.path()).expect_err("refused");
+
+        assert!(refused.to_string().starts_with(HOST_LOCK_DIR_UNSAFE));
+        assert!(
+            std::fs::symlink_metadata(&directory)
+                .expect("lstat")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_dir(&elsewhere).expect("list").count(), 0);
     }
 
     #[tokio::test]
