@@ -2706,6 +2706,31 @@ impl HostCore {
                     );
                     return Ok(());
                 }
+                // senpi#7580: a session opened with no tools can never run a process, by its model or by a client.
+                if matches!(command.body, crate::rpc_types::RpcCommandBody::Bash { .. })
+                    && self.session_tools_disabled(&session_id).await
+                {
+                    self.respond(
+                        connection,
+                        &crate::rpc_types::RpcResponse {
+                            id: command.id.clone(),
+                            record_type: crate::rpc_types::ResponseRecordType::Response,
+                            command: "bash".into(),
+                            session_id: Some(session_id),
+                            result: crate::rpc_types::RpcResponseResult::Error {
+                                error: format!(
+                                    "{}: this session was opened with no tools",
+                                    crate::session_persona::RPC_ERROR_TOOLS_DISABLED
+                                ),
+                                error_code: Some(
+                                    crate::session_persona::RPC_ERROR_TOOLS_DISABLED.to_owned(),
+                                ),
+                                error_data: None,
+                            },
+                        },
+                    );
+                    return Ok(());
+                }
                 if let Some(workers) = &self.workers {
                     let kind = value["type"].as_str().unwrap_or_default().to_owned();
                     match workers.get_for_command(
@@ -3255,6 +3280,24 @@ impl HostCore {
             crate::host_handover_parked::clear_handover_parked_session(dir, path).await;
         }
         opened
+    }
+    /// Whether the session's own persona chose no tools (senpi#7580 `sessionToolsDisabled`).
+    async fn session_tools_disabled(&self, session_id: &str) -> bool {
+        match &self.workers {
+            Some(workers) => workers
+                .with_entry(session_id, |entry| {
+                    crate::session_persona::session_tools_disabled(entry.profile.persona.as_ref())
+                })
+                .unwrap_or(false),
+            None => self
+                .registry
+                .lock()
+                .await
+                .get(session_id)
+                .is_some_and(|entry| {
+                    crate::session_persona::session_tools_disabled(entry.profile.persona.as_ref())
+                }),
+        }
     }
     /// The new session file an `open_session { forkFrom }` opens (omo #13031): the source's entries copied under a new
     /// header (senpi `SessionManager.forkFrom`, as its `session-move/copy.ts` writes a copy) into the folder this host
@@ -8542,6 +8585,83 @@ mod tests {
         (core, client_read, directory)
     }
 
+    // senpi#7580: a session opened with no tools (`persona.tools: []`) has its RPC `bash` refused with `tools_disabled`;
+    // a session with tools is not (control).
+    #[tokio::test]
+    async fn a_no_tools_session_bash_is_refused_with_tools_disabled() {
+        use tokio::io::AsyncBufReadExt;
+        let (core, client_read, directory) = test_core();
+        let admit = |persona: Option<crate::session_persona::SessionPersona>| {
+            let mut profile = crate::session_registry::RpcSessionLaunchProfile {
+                persona,
+                ..Default::default()
+            };
+            profile.runtime.cwd = directory.path().to_string_lossy().into_owned();
+            profile
+        };
+        let none = admit(Some(crate::session_persona::SessionPersona {
+            tools: Some(Vec::new()),
+            ..Default::default()
+        }));
+        let some = admit(Some(crate::session_persona::SessionPersona {
+            tools: Some(vec!["read".into()]),
+            ..Default::default()
+        }));
+        let mut handles = Vec::new();
+        for profile in [none, some] {
+            let admission = core
+                .registry
+                .lock()
+                .await
+                .admit_open(profile, false, 0.0)
+                .unwrap();
+            let crate::session_registry::OpenAdmission::Create(handle) = admission else {
+                panic!("a new session should be admitted");
+            };
+            handles.push(handle);
+        }
+        let mut lines = tokio::io::BufReader::new(client_read);
+        let answer = |line: String| {
+            let core = std::sync::Arc::clone(&core);
+            async move {
+                core.handle(None, &line).await.unwrap();
+            }
+        };
+        for (index, handle) in handles.iter().enumerate() {
+            answer(
+                serde_json::json!({"id":format!("b{index}"),"type":"bash","sessionId":handle,"command":"true"})
+                    .to_string(),
+            )
+            .await;
+        }
+        let mut codes = Vec::new();
+        while codes.len() < 2 {
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                lines.read_line(&mut line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if record["type"] == "response" {
+                codes.push((record["id"].clone(), record["errorCode"].clone()));
+            }
+        }
+        assert_eq!(
+            codes[0],
+            (
+                serde_json::json!("b0"),
+                serde_json::json!(crate::session_persona::RPC_ERROR_TOOLS_DISABLED)
+            )
+        );
+        assert_eq!(codes[1].0, "b1");
+        assert_ne!(
+            codes[1].1,
+            serde_json::json!(crate::session_persona::RPC_ERROR_TOOLS_DISABLED)
+        );
+    }
     // senpi#7570: a malformed `open_session.persona` is refused as an invalid launch profile, never ignored.
     #[tokio::test]
     async fn a_malformed_persona_is_refused_as_an_invalid_launch_profile() {
