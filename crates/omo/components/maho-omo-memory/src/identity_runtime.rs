@@ -221,17 +221,34 @@ impl MemoryIdentityRuntime {
         signal: Option<&maho_ext_api::AbortSignal>,
     ) -> Result<Vec<(String, String)>, String> {
         use crate::worker::run_liveness::{OBSERVATION_ABORTED, throw_if_aborted};
+        enum Joined {
+            Drive(u64, tokio::sync::watch::Sender<Option<ReconcileOutcome>>),
+            Join(
+                tokio::sync::watch::Receiver<Option<ReconcileOutcome>>,
+                Option<maho_ext_api::AbortSignal>,
+            ),
+        }
         let mut attempt = 0;
         loop {
             throw_if_aborted(signal)?;
-            // Join the flight in progress, or become its driver.
+            // Join the flight in progress, or become its driver. The first attempt joins; a
+            // foreign-abort retry takes the shared slot itself under the caller's OWN signal
+            // (upstream `attempt > 0` branch, #11277): it never joins a third caller's flight.
             let joined = {
                 let mut slot = self
                     .reconciliation
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match slot.as_ref() {
-                    Some(flight) => Err((flight.done.clone(), flight.signal.clone())),
+                    Some(flight) if attempt == 0 => {
+                        Joined::Join(flight.done.clone(), flight.signal.clone())
+                    }
+                    Some(_) => {
+                        // A third caller opened this flight while the retry was waking up; the
+                        // retry waits for it below and then drives its own flight.
+                        let displaced = slot.take().expect("flight present");
+                        Joined::Join(displaced.done, displaced.signal)
+                    }
                     None => {
                         let (publish, done) = tokio::sync::watch::channel(None);
                         let id = NEXT_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -240,12 +257,12 @@ impl MemoryIdentityRuntime {
                             signal: signal.cloned(),
                             done,
                         });
-                        Ok((id, publish))
+                        Joined::Drive(id, publish)
                     }
                 }
             };
             let outcome = match joined {
-                Ok((id, publish)) => {
+                Joined::Drive(id, publish) => {
                     // Clears the flight even when the driver future is dropped mid-pass; joiners then
                     // see the closed channel as a cancelled flight.
                     let _clear = ClearFlight {
@@ -259,7 +276,7 @@ impl MemoryIdentityRuntime {
                     outcome.as_ref().map_err(Clone::clone)?;
                     outcome
                 }
-                Err((mut done, flight_signal)) => {
+                Joined::Join(mut done, flight_signal) => {
                     let outcome = match done.wait_for(Option::is_some).await {
                         Ok(value) => value
                             .clone()
@@ -267,7 +284,10 @@ impl MemoryIdentityRuntime {
                         // The driver was dropped before publishing: it was cancelled, not finished.
                         Err(_) => Err(OBSERVATION_ABORTED.to_owned()),
                     };
-                    // A foreign observer's abort is not this caller's: retry once as its own flight.
+                    // A foreign observer's abort is not this caller's: retry as its own flight.
+                    // The retry always runs under the joiner's OWN signal (#11277): it waits for
+                    // any flight a third caller opened meanwhile, then takes the shared slot
+                    // itself, so a third caller's abort can never fail it.
                     let foreign_abort = outcome
                         .as_ref()
                         .is_err_and(|error| error == OBSERVATION_ABORTED)
@@ -277,6 +297,25 @@ impl MemoryIdentityRuntime {
                         && signal.map(|own| own.is_aborted()) != Some(true);
                     if foreign_abort && attempt == 0 {
                         attempt += 1;
+                        // Wait for a free slot: a third caller may have opened the next flight
+                        // while this joiner was waking up; driving it under their signal would
+                        // let their abort fail this caller.
+                        let pending = {
+                            let slot = self
+                                .reconciliation
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            slot.as_ref().map(|flight| flight.done.clone())
+                        };
+                        if let Some(mut done) = pending {
+                            let _ = done.wait_for(Option::is_some).await;
+                        }
+                        throw_if_aborted(signal)?;
+                        continue;
+                    }
+                    // A retry that displaced a third caller's flight still owes its own pass:
+                    // the displaced flight's outcome is not this caller's result.
+                    if attempt > 0 {
                         continue;
                     }
                     outcome
@@ -1068,5 +1107,158 @@ mod tests {
                 "{kind:?} later pass"
             );
         }
+    }
+
+    /// #11277: a foreign-abort retry runs under its OWN signal even when a third caller's flight
+    /// also aborts underneath it: owner aborts flight 1, the claimer (joined) claims flight 2
+    /// and aborts too, and the late joiner must still complete its own pass.
+    #[tokio::test]
+    async fn foreign_abort_retry_survives_a_third_callers_abort_under_its_own_signal() {
+        use crate::worker::run_liveness::OBSERVATION_ABORTED;
+        let root = tempfile::tempdir().unwrap();
+        let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
+        crate::engine_session::prepare_memory_engine_session("agent", &paths, Default::default())
+            .unwrap();
+        let run = paths.reflection.join("runs/run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        crate::worker::run_artifacts::write_run_json_atomic(
+            &run.join("ledger.json"),
+            &serde_json::json!({"version":1,"runId":"run-1","kind":"reflection","trigger":"manual","startedAt":"now","hardDeadlineAt":100,"terminationGraceMs":5,"deadlineAt":105,"mergePolicy":"auto","worktreeDir":"missing","worktreeBranch":"memory/run","baseSha":"sha","gitFilePath":"missing/.git","gitFileSnapshot":"gitdir: missing","commonConfigPath":"config","commonConfigSnapshot":null,"pid":42,"processStart":"supervisor","childPid":43,"childProcessStart":"child"}),
+            0o600,
+        )
+        .unwrap();
+        let context = MemoryIdentityContext::new(
+            "agent".into(),
+            paths,
+            crate::binding::MemorySessionBinding {
+                identity: "agent".into(),
+                repo_path_hash: "hash".into(),
+                bound_at: 0.0,
+            },
+        );
+        let runtime = create_identity_runtime(
+            context,
+            &crate::reflection_settings::resolve_memory_settings(None).unwrap(),
+        )
+        .unwrap();
+        // Two gated waits: flight 1 (owner) and flight 2 (claimer retry) park until released.
+        let recovery = GatedRecovery {
+            entered: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(None),
+            waits: Default::default(),
+        };
+        let (gate1_tx, gate1_rx) = tokio::sync::oneshot::channel();
+        *recovery.release.lock().unwrap() = Some(gate1_rx);
+        let (gate2_tx, gate2_rx) = tokio::sync::oneshot::channel();
+        let gate2_pending = std::sync::Arc::new(std::sync::Mutex::new(Some(gate2_rx)));
+        let now = || 200_i64;
+        let launch = |_: &memory_core::reflection::ReservedRun| {};
+        let owner = maho_ext_api::AbortSignal::default();
+        let claimer = maho_ext_api::AbortSignal::default();
+        let late = maho_ext_api::AbortSignal::default();
+
+        struct TwoGateRecovery {
+            inner: GatedRecovery,
+            second: std::sync::Arc<
+                std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>>,
+            >,
+            entered_second: tokio::sync::Notify,
+        }
+        impl crate::worker::run_reconciliation::ReflectionRecoveryPort for TwoGateRecovery {
+            fn hostname(&self) -> String {
+                self.inner.hostname()
+            }
+            fn pid_liveness(&self, pid: u32) -> memory_core::locks::ProcessLiveness {
+                self.inner.pid_liveness(pid)
+            }
+            fn process_start(&self, pid: u32) -> Option<String> {
+                self.inner.process_start(pid)
+            }
+            fn classify(
+                &self,
+                pid: Option<u64>,
+                start: Option<Option<&str>>,
+            ) -> crate::worker::run_liveness::RunProcessVerdict {
+                self.inner.classify(pid, start)
+            }
+            fn wait_outcome<'a>(
+                &'a self,
+                path: &'a std::path::Path,
+                deadline: f64,
+                signal: Option<&'a maho_ext_api::AbortSignal>,
+            ) -> crate::worker::run_reconciliation::ReconcileFuture<'a> {
+                let gate = self
+                    .inner
+                    .release
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .or_else(|| self.second.lock().unwrap().take());
+                self.inner
+                    .waits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    match gate {
+                        Some(gate) => gate.await.expect("released"),
+                        None => Ok(()),
+                    }
+                })
+            }
+            fn wait_until<'a>(
+                &'a self,
+                deadline: f64,
+                signal: Option<&'a maho_ext_api::AbortSignal>,
+            ) -> crate::worker::run_reconciliation::ReconcileFuture<'a> {
+                self.inner.wait_until(deadline, signal)
+            }
+            fn signal_group(&self, pid: u64, signal: &str) -> Result<(), String> {
+                self.inner.signal_group(pid, signal)
+            }
+            fn fail(
+                &self,
+                path: &std::path::Path,
+                ledger: &crate::worker::reservation_run_ledger::ReservationRunLedger,
+                a: bool,
+                b: bool,
+            ) -> Result<Option<crate::worker::run_finalization_types::ReservationRunResult>, String>
+            {
+                self.inner.fail(path, ledger, a, b)
+            }
+            fn abandon(
+                &self,
+                path: &std::path::Path,
+                ledger: &crate::worker::reservation_run_ledger::ReservationRunLedger,
+            ) -> Result<Option<crate::worker::run_finalization_types::ReservationRunResult>, String>
+            {
+                self.inner.abandon(path, ledger)
+            }
+        }
+        let port = TwoGateRecovery {
+            inner: recovery,
+            second: gate2_pending,
+            entered_second: tokio::sync::Notify::new(),
+        };
+        let first = runtime.reconcile_with_signal(&now, &port, &launch, Some(&owner));
+        let second = runtime.reconcile_with_signal(&now, &port, &launch, Some(&claimer));
+        let third = runtime.reconcile_with_signal(&now, &port, &launch, Some(&late));
+        // Let flight 1 reach its gated wait, abort its owner, and let it settle.
+        tokio::task::yield_now().await;
+        owner.abort();
+        gate1_tx.send(Ok(())).unwrap();
+        // Flight 2 (the claimer's retry) parks on gate2; abort the claimer too.
+        tokio::task::yield_now().await;
+        claimer.abort();
+        gate2_tx.send(Ok(())).unwrap();
+        let (first, second, third) = tokio::join!(first, second, third);
+        assert_eq!(first, Err(OBSERVATION_ABORTED.to_owned()), "owner");
+        assert_eq!(second, Err(OBSERVATION_ABORTED.to_owned()), "claimer");
+        assert!(
+            third.is_ok(),
+            "late joiner completes under its own signal: {third:?}"
+        );
+        assert!(
+            runtime.reconciliation.lock().unwrap().is_none(),
+            "flight cleared"
+        );
     }
 }
