@@ -157,6 +157,9 @@ pub struct HostCoreOptions {
     pub create_runtime: HostRuntimeFactory,
     pub capabilities: Vec<String>,
     pub close_grace_ms: u64,
+    /// Called when a worker told to stop after a telemetry revocation was not seen to stop (senpi#7446): an
+    /// observer in tests, the process exit (79) by default.
+    pub on_telemetry_containment_lost: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
 }
 /// Process-local lifecycle owner for multi-session RPC runtimes (senpi's `createHostCore`
 /// result): one registry, one binding per session, and one event fanout every connection is
@@ -199,7 +202,8 @@ pub struct HostCore {
     handoff_parks: std::sync::atomic::AtomicUsize,
     /// Set when the host runs every session in its own worker process (senpi `createHostCore` selects
     /// `WorkerSessionRegistry` when a `workerConfiguration` is passed); `None` is the in-process registry.
-    workers: Option<std::sync::Arc<crate::worker_session_registry::WorkerSessionRegistry>>,
+    pub(crate) workers:
+        Option<std::sync::Arc<crate::worker_session_registry::WorkerSessionRegistry>>,
     warm: Option<crate::host_warm::HostWarm>,
     session_owner: Option<String>,
     session_takeover: Option<std::sync::Arc<dyn crate::attach_ledger::AttachLedger>>,
@@ -237,6 +241,15 @@ pub struct HostCore {
     /// Woken whenever a `begin_handover` answer was delivered.
     handover_answered: tokio::sync::Notify,
     inherited_handover: std::sync::Mutex<Option<crate::host_handover_reopen::InheritedHandover>>,
+    /// Each session's callers and their telemetry answers (senpi `RpcSessionEntry.telemetry`, senpi#7446).
+    telemetry_states: std::sync::Mutex<
+        std::collections::BTreeMap<String, crate::session_router_telemetry::SessionTelemetryState>,
+    >,
+    /// How this host hands telemetry verdicts to its sessions, built once (senpi#7446).
+    telemetry_delivery_once:
+        std::sync::OnceLock<std::sync::Arc<dyn crate::session_router_telemetry::TelemetryDelivery>>,
+    /// What happens when containment is lost (senpi `onTelemetryContainmentLost`, senpi#7446).
+    telemetry_containment: std::sync::Arc<crate::host_telemetry_delivery::TelemetryContainment>,
     parks: std::sync::OnceLock<crate::host_park_ledger::HostParkLedger<String>>,
 }
 /// senpi `HostCoreGate`'s state: the idle handover, this host's endpoint (a `begin_handover` naming another agent
@@ -414,6 +427,13 @@ impl HostCore {
             handover_answering: std::sync::atomic::AtomicUsize::new(0),
             handover_answered: tokio::sync::Notify::new(),
             inherited_handover: std::sync::Mutex::new(None),
+            telemetry_states: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            telemetry_delivery_once: std::sync::OnceLock::new(),
+            telemetry_containment: std::sync::Arc::new(
+                crate::host_telemetry_delivery::TelemetryContainment {
+                    observer: options.on_telemetry_containment_lost.clone(),
+                },
+            ),
             parks: std::sync::OnceLock::new(),
         }
     }
@@ -1177,6 +1197,10 @@ impl HostCore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .forget_session(session_id);
         self.drain_held_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        self.telemetry_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
@@ -1968,6 +1992,7 @@ impl HostCore {
         match &command.body {
             crate::rpc_types::RpcCommandBody::AttachSession {
                 durable_session_id,
+                telemetry,
                 expected_host_instance,
                 takeover,
                 holder,
@@ -1981,6 +2006,7 @@ impl HostCore {
                         expected_host_instance,
                         takeover,
                         holder,
+                        telemetry,
                     )
                     .await
                 {
@@ -2000,6 +2026,11 @@ impl HostCore {
                         Some(session_id),
                     ),
                 }
+            }
+            crate::rpc_types::RpcCommandBody::SetTelemetryConsent { consent } => {
+                let session_id = command.session_id.clone().unwrap_or_default();
+                self.set_telemetry_consent(connection, command.id.clone(), session_id, consent)
+                    .await;
             }
             crate::rpc_types::RpcCommandBody::ReleaseAttachment => {
                 let session_id = command.session_id.clone().unwrap_or_default();
@@ -3030,6 +3061,7 @@ impl HostCore {
             auto_title,
             durable_session_id,
             attended,
+            telemetry,
             reopen_retired,
             prompt_surface,
             browser_engine,
@@ -3122,6 +3154,24 @@ impl HostCore {
         {
             return Err(invalid(reason.to_owned()));
         }
+        // senpi#7446: a malformed telemetry answer is refused typed, before anything is opened or recorded.
+        let opener_consent = match telemetry.as_ref() {
+            Some(value) => {
+                match crate::rpc_input_validation::session_telemetry_consent_error(value) {
+                    Some(reason) => {
+                        return Err(OpenRefusal::with_data(
+                            crate::session_router_telemetry::RPC_ERROR_INVALID_TELEMETRY_CONSENT
+                                .to_owned(),
+                            crate::session_router_telemetry::RPC_ERROR_INVALID_TELEMETRY_CONSENT
+                                .to_owned(),
+                            serde_json::json!({"reason": reason}),
+                        ));
+                    }
+                    None => crate::rpc_input_validation::telemetry_consent_of(telemetry.as_ref()),
+                }
+            }
+            None => None,
+        };
         // senpi#7577: a retired session is not restored - ordinary opens (including by-reference reads) refuse
         // it `session_retired`, an unreadable store refuses restore and explicit reopen alike, and only an
         // explicit `reopenRetired: true` admits it (the marker is consumed once the open succeeds, below).
@@ -3270,6 +3320,7 @@ impl HostCore {
             spawned_by: serde_json::from_value(spawned_by.clone()).ok(),
             session_start_reason: None,
             speculative: false,
+            telemetry_consent: opener_consent,
         };
         // senpi `dispatchSessionBinding`: a reopen of a path or durable id another process still
         // holds is refused before admission, an early, explained refusal; the holder lease taken when
@@ -3353,6 +3404,29 @@ impl HostCore {
             && let Some(path) = forked.as_deref()
         {
             self.discard_unopened_fork(path).await;
+        }
+        // senpi#7446: the opener is a caller of the session it opened - declare its answer before the reply.
+        if opened.is_ok()
+            && let Ok(data) = &opened
+            && let Some(handle) = data["sessionId"].as_str()
+        {
+            let outcome = self
+                .declare_telemetry(
+                    handle,
+                    connection,
+                    opener_consent,
+                    crate::session_router_telemetry::TelemetryDeclarationKind::Answer,
+                )
+                .await;
+            if outcome != crate::session_router_telemetry::TelemetryOutcome::Confirmed {
+                let (code, detail) =
+                    crate::host_telemetry_delivery::telemetry_unconfirmed_refusal(handle, outcome);
+                return Err(OpenRefusal::with_data(
+                    code.to_owned(),
+                    code.to_owned(),
+                    detail,
+                ));
+            }
         }
         // senpi `open`: a successful open of a path drops any park record for it, so a later successor does not
         // reopen a session a client already took back.
@@ -3913,6 +3987,137 @@ impl HostCore {
             }
         }
     }
+    /// senpi `declareTelemetry`/`telemetryCallerLeft` (senpi#7446): records a caller's answer on the session's
+    /// state and hands the session the resulting verdict. A session that is not open yet confirms at once (its
+    /// standing answer is seeded on the profile). The standing answer a change moves is kept on the launch
+    /// profile, so a restart or a handover reopens the session at it.
+    /// How this host hands telemetry verdicts to its sessions (senpi#7446): in-process through the runtime,
+    /// workers through their protocol. Built once, shared by every transition.
+    fn telemetry_delivery(
+        self: &std::sync::Arc<Self>,
+    ) -> std::sync::Arc<dyn crate::session_router_telemetry::TelemetryDelivery> {
+        self.telemetry_delivery_once.get_or_init(|| {
+            std::sync::Arc::new(crate::host_telemetry_delivery::HostTelemetryDelivery::new(
+                std::sync::Arc::downgrade(self),
+                self.telemetry_containment.clone(),
+            ))
+        })
+    }
+
+    async fn declare_telemetry(
+        self: &std::sync::Arc<Self>,
+        session_id: &str,
+        connection: Option<&str>,
+        consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
+        kind: crate::session_router_telemetry::TelemetryDeclarationKind,
+    ) -> crate::session_router_telemetry::TelemetryOutcome {
+        use crate::session_router_telemetry::TelemetryOutcome;
+        if !self.session_open(session_id).await {
+            return TelemetryOutcome::Confirmed;
+        }
+        let delivery: std::sync::Arc<dyn crate::session_router_telemetry::TelemetryDelivery> =
+            self.telemetry_delivery();
+        let standing = self.profile_telemetry_consent(session_id).await;
+        let mut state = {
+            let mut states = self
+                .telemetry_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            states.remove(session_id).unwrap_or_else(|| {
+                crate::session_router_telemetry::SessionTelemetryState::new(standing)
+            })
+        };
+        let applied = state
+            .declare(&delivery, session_id, connection, consent, kind)
+            .await;
+        if let Some(keep) = applied.keep_standing {
+            self.keep_telemetry_standing(session_id, keep).await;
+        }
+        let outcome = applied.outcome;
+        self.telemetry_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_owned(), state);
+        outcome
+    }
+
+    /// senpi `telemetryCallerLeft` (senpi#7446): a leaving connection takes its live answer with it.
+    async fn telemetry_caller_left(
+        self: &std::sync::Arc<Self>,
+        session_id: &str,
+        connection: &str,
+    ) {
+        self.telemetry_caller_left_inner(session_id, connection)
+            .await;
+    }
+
+    async fn telemetry_caller_left_inner(&self, session_id: &str, connection: &str) {
+        use crate::session_router_telemetry::TelemetryOutcome;
+        if !self.session_open(session_id).await {
+            return;
+        }
+        let delivery: std::sync::Arc<dyn crate::session_router_telemetry::TelemetryDelivery> =
+            self.telemetry_delivery();
+        let Some(mut state) = self
+            .telemetry_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id)
+        else {
+            return;
+        };
+        let applied = state.leave(&delivery, session_id, connection).await;
+        if let Some(keep) = applied.keep_standing {
+            self.keep_telemetry_standing(session_id, keep).await;
+        }
+        self.telemetry_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_owned(), state);
+        let _ = TelemetryOutcome::Confirmed;
+    }
+
+    /// The standing telemetry answer a session's profile carries (senpi `profile.telemetryConsent`).
+    async fn profile_telemetry_consent(
+        &self,
+        session_id: &str,
+    ) -> maho_core::telemetry_consent::TelemetryConsent {
+        if let Some(workers) = &self.workers {
+            return workers
+                .with_entry(session_id, |entry| entry.telemetry_consent)
+                .flatten()
+                .unwrap_or(maho_core::telemetry_consent::TelemetryConsent::Unanswered);
+        }
+        let registry = self.registry.lock().await;
+        registry
+            .get(session_id)
+            .and_then(|entry| entry.profile.telemetry_consent)
+            .unwrap_or(maho_core::telemetry_consent::TelemetryConsent::Unanswered)
+    }
+
+    /// Keeps a changed standing answer on the session's launch profile, so a restart or a handover reopens the
+    /// session at it (senpi `keepAnswers`). The profile is written by the transition's caller inline, never
+    /// spawned: every outcome path has settled by the time the answer is durable.
+    async fn keep_telemetry_standing(
+        &self,
+        session_id: &str,
+        standing: Option<maho_core::telemetry_consent::TelemetryConsent>,
+    ) {
+        let Some(standing) = standing else {
+            return;
+        };
+        if let Some(workers) = &self.workers {
+            workers.with_entry(session_id, |entry| entry.telemetry_consent = Some(standing));
+            return;
+        }
+        let mut registry = self.registry.lock().await;
+        if let Some(entry) = registry.get_mut(session_id)
+            && entry.profile.telemetry_consent != Some(standing)
+        {
+            entry.profile.telemetry_consent = Some(standing);
+        }
+    }
+
     /// `set_session_context` (senpi `setSessionContext` + `answerSetSessionContext`): any attached connection
     /// may patch; a host with no per-connection identity (stdio) owns every session.
     async fn set_session_context(
@@ -5103,6 +5308,7 @@ impl HostCore {
         expected_host_instance: &serde_json::Value,
         takeover: &serde_json::Value,
         holder: &serde_json::Value,
+        telemetry: &Option<serde_json::Value>,
     ) -> Result<serde_json::Value, (&'static str, serde_json::Value)> {
         if self.is_draining() {
             return Err((
@@ -5135,6 +5341,21 @@ impl HostCore {
                 crate::rpc_types::RPC_ERROR_SESSION_NOT_ATTACHED,
                 serde_json::json!({"reason":"no_connection"}),
             ));
+        };
+        // senpi#7446: a malformed telemetry answer is refused typed, before anything is attached.
+        let attacher_consent = match telemetry {
+            Some(value) => {
+                match crate::rpc_input_validation::session_telemetry_consent_error(value) {
+                    Some(reason) => {
+                        return Err((
+                            crate::session_router_telemetry::RPC_ERROR_INVALID_TELEMETRY_CONSENT,
+                            serde_json::json!({"reason": reason}),
+                        ));
+                    }
+                    None => crate::rpc_input_validation::telemetry_consent_of(Some(value)),
+                }
+            }
+            None => None,
         };
         if takeover == &serde_json::Value::Bool(true) {
             let Some(ledger) = self
@@ -5190,6 +5411,22 @@ impl HostCore {
             self.attach_live(owner, session_id)
                 .await
                 .map_err(|code| (code, serde_json::json!({})))?;
+            let outcome = self
+                .declare_telemetry(
+                    session_id,
+                    Some(owner),
+                    attacher_consent,
+                    crate::session_router_telemetry::TelemetryDeclarationKind::Attach,
+                )
+                .await;
+            if outcome != crate::session_router_telemetry::TelemetryOutcome::Confirmed {
+                // senpi#7446: the answer is not in effect, so the caller is not reported attached.
+                self.release_owner_attachment(owner, session_id).await;
+                let (code, detail) = crate::host_telemetry_delivery::telemetry_unconfirmed_refusal(
+                    session_id, outcome,
+                );
+                return Err((code, detail));
+            }
             let taken = self
                 .attachments
                 .lock()
@@ -5221,11 +5458,111 @@ impl HostCore {
         self.attach_live(owner, session_id)
             .await
             .map_err(|code| (code, serde_json::json!({})))?;
+        // senpi#7446: the attacher is a caller of the session for as long as it stays attached.
+        let outcome = self
+            .declare_telemetry(
+                session_id,
+                Some(owner),
+                attacher_consent,
+                crate::session_router_telemetry::TelemetryDeclarationKind::Attach,
+            )
+            .await;
+        if outcome != crate::session_router_telemetry::TelemetryOutcome::Confirmed {
+            self.release_owner_attachment(owner, session_id).await;
+            let (code, detail) =
+                crate::host_telemetry_delivery::telemetry_unconfirmed_refusal(session_id, outcome);
+            return Err((code, detail));
+        }
         // senpi `attach`: every live attachment is published.
         self.publish_status(session_id, "attach", "client", false)
             .await;
         Ok(crate::session_attachment_commands::attach_reply(session_id))
     }
+    /// senpi `setTelemetryConsent` (senpi#7446): only a connection attached to the session answers for it; a
+    /// stdio host's client owns every session. A malformed answer is `invalid_telemetry_consent`, an unattached
+    /// one `session_not_attached`, and an answer the session did not confirm `telemetry_update_unconfirmed`.
+    async fn set_telemetry_consent(
+        self: &std::sync::Arc<Self>,
+        connection: Option<&str>,
+        id: Option<String>,
+        session_id: String,
+        consent: &Option<serde_json::Value>,
+    ) {
+        let invalid = consent
+            .as_ref()
+            .and_then(crate::rpc_input_validation::session_telemetry_consent_error);
+        if let Some(reason) = invalid {
+            self.refuse(
+                connection,
+                id,
+                "set_telemetry_consent",
+                crate::session_router_telemetry::RPC_ERROR_INVALID_TELEMETRY_CONSENT,
+                serde_json::json!({"reason": reason}),
+                Some(session_id),
+            );
+            return;
+        }
+        let attached = connection.is_none()
+            || self
+                .attachments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .owns(connection, &session_id);
+        if !attached {
+            self.refuse(
+                connection,
+                id,
+                "set_telemetry_consent",
+                crate::rpc_types::RPC_ERROR_SESSION_NOT_ATTACHED,
+                serde_json::json!({
+                    "reason": "this connection is not attached to that session",
+                    "action": "attach first with attach_session or open_session, then answer",
+                }),
+                Some(session_id),
+            );
+            return;
+        }
+        if !self.session_open(&session_id).await {
+            self.error(
+                connection,
+                id,
+                "set_telemetry_consent",
+                crate::rpc_types::RPC_ERROR_UNKNOWN_SESSION,
+                Some(session_id),
+            );
+            return;
+        }
+        let answer = crate::rpc_input_validation::telemetry_consent_of(consent.as_ref());
+        let outcome = self
+            .declare_telemetry(
+                &session_id,
+                connection,
+                answer,
+                crate::session_router_telemetry::TelemetryDeclarationKind::Answer,
+            )
+            .await;
+        if outcome != crate::session_router_telemetry::TelemetryOutcome::Confirmed {
+            let (code, detail) =
+                crate::host_telemetry_delivery::telemetry_unconfirmed_refusal(&session_id, outcome);
+            self.refuse(
+                connection,
+                id,
+                "set_telemetry_consent",
+                code,
+                detail,
+                Some(session_id),
+            );
+            return;
+        }
+        self.success(
+            connection,
+            id,
+            "set_telemetry_consent",
+            None,
+            Some(session_id),
+        );
+    }
+
     /// senpi `releaseAttachment`: gives up one of the caller's attachments; the session ends only when that was the
     /// last one, and a turn in flight runs to settlement first (`deferred: true`). A drain owns every outstanding
     /// physical hold until its park, so it is never preempted.
@@ -5505,6 +5842,8 @@ impl HostCore {
         }
     }
     async fn release_owner_attachment(&self, owner: &str, session_id: &str) {
+        // senpi#7446: a connection that stops being attached takes its live telemetry answer with it.
+        self.telemetry_caller_left_inner(session_id, owner).await;
         self.presenters.detach(owner, session_id);
         self.connection_left(session_id, owner).await;
         self.widths
@@ -5978,6 +6317,7 @@ mod handoff_tests {
                     crate::custom_capability::EXTENSION_EVENTS_CAPABILITY.to_owned(),
                 ],
                 close_grace_ms: 10_000,
+                on_telemetry_containment_lost: None,
             },
             writer,
         ))
@@ -6849,6 +7189,7 @@ mod handoff_tests {
                 create_runtime,
                 capabilities: Vec::new(),
                 close_grace_ms: 10_000,
+                on_telemetry_containment_lost: None,
             },
             writer,
         ));
@@ -7481,6 +7822,7 @@ mod handoff_tests {
                 create_runtime,
                 capabilities: Vec::new(),
                 close_grace_ms: 0,
+                on_telemetry_containment_lost: None,
             },
             std::sync::Arc::new(crate::session_event_writer::SessionWriterActor::new(
                 tokio::io::sink(),
@@ -8815,6 +9157,7 @@ mod tests {
                 create_runtime,
                 capabilities: vec![],
                 close_grace_ms: 10_000,
+                on_telemetry_containment_lost: None,
             },
             writer,
         ));
@@ -8902,6 +9245,7 @@ mod tests {
                 create_runtime,
                 capabilities: vec![],
                 close_grace_ms: 10_000,
+                on_telemetry_containment_lost: None,
             },
             std::sync::Arc::new(crate::session_event_writer::SessionWriterActor::new(
                 tokio::io::sink(),
@@ -9023,6 +9367,7 @@ mod tests {
                 create_runtime,
                 capabilities: vec![],
                 close_grace_ms: 10_000,
+                on_telemetry_containment_lost: None,
             },
             std::sync::Arc::new(crate::session_event_writer::SessionWriterActor::new(
                 tokio::io::sink(),

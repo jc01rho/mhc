@@ -238,6 +238,11 @@ pub enum HostToSessionWorker {
         request: u64,
         engine: String,
     },
+    /// The callers' half of the worker session's telemetry decision (senpi#7446), as the host recomputes it.
+    TelemetryCallers {
+        request: u64,
+        verdict: maho_core::telemetry_consent::TelemetryCallersVerdict,
+    },
     /// Sent even when the record already names it: only the worker sees its live session (senpi#2842).
     PermissionPreset {
         request: u64,
@@ -872,6 +877,7 @@ mod tests {
             }),
             session_start_reason: None,
             speculative: false,
+            telemetry_consent: None,
         };
         assert_eq!(
             profile_from_wire(&profile_to_wire(&profile)).unwrap(),

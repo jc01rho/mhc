@@ -33,6 +33,7 @@ fn idle_host_core(agent_dir: &std::path::Path) -> Arc<HostCore> {
             create_runtime,
             capabilities: Vec::new(),
             close_grace_ms: 10_000,
+            on_telemetry_containment_lost: None,
         },
         writer,
     ))

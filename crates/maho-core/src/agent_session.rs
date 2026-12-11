@@ -689,6 +689,9 @@ pub type ExtensionCommandGate =
 // Staged for slices S2..S8: each field is populated by construction and consumed by the slice that
 // owns the corresponding TS member; the attribute is dropped once every slice lands.
 #[allow(dead_code)]
+const fn host_only_telemetry() -> crate::telemetry_consent::TelemetryCallersVerdict {
+    crate::telemetry_consent::HOST_ONLY_VERDICT
+}
 struct AgentSessionState {
     scoped_models: Vec<SessionModelEntry>,
     favorite_models: Vec<SessionModelEntry>,
@@ -737,6 +740,8 @@ struct AgentSessionState {
     prompt_surface: Option<maho_ext_api::PromptSurface>,
     /// senpi `_browserEngine` (`connected` / `builtin` / `none`).
     browser_engine: Option<String>,
+    /// What this session's callers permit, per use (senpi#7446); a classic launch has no caller but the host.
+    telemetry_callers: crate::telemetry_consent::TelemetryCallersVerdict,
     session_env: Option<BTreeMap<String, String>>,
     wake_sources: WakeSourceTracker,
     security_notices: crate::security_notices::SecurityNoticeSnapshot,
@@ -2961,6 +2966,10 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             _ => None,
         }
     }
+    fn get_telemetry_permitted(&self) -> bool {
+        self.session()
+            .is_ok_and(|session| session.telemetry_permitted())
+    }
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.session().ok()?.session_env()
     }
@@ -4714,6 +4723,7 @@ impl AgentSession {
             system_prompt_override: None,
             prompt_surface: None,
             browser_engine: None,
+            telemetry_callers: host_only_telemetry(),
             session_env: None,
             wake_sources: WakeSourceTracker::default(),
             security_notices: Default::default(),
@@ -14610,6 +14620,35 @@ impl AgentSession {
         self.state().browser_engine = Some(engine);
     }
 
+    /// senpi `setTelemetryCallers` (senpi#7446): the callers' half of this session's telemetry decision.
+    pub fn set_telemetry_callers(
+        &self,
+        verdict: crate::telemetry_consent::TelemetryCallersVerdict,
+    ) {
+        lock(&self.state().telemetry_callers) = verdict;
+    }
+
+    /// Whether this session's telemetry events may be collected or delivered right now; read at each use
+    /// (senpi#7446): the host permits it AND every caller granted it.
+    pub fn telemetry_permitted(&self) -> bool {
+        self.with_settings_manager(|manager| {
+            crate::telemetry_consent::telemetry_permitted(
+                crate::telemetry::is_install_telemetry_enabled(manager, None),
+                self.state().telemetry_callers.events,
+            )
+        })
+    }
+
+    /// Whether this session's next provider request may carry the provider attribution headers (senpi#7446).
+    pub fn attribution_permitted(&self) -> bool {
+        self.with_settings_manager(|manager| {
+            crate::telemetry_consent::telemetry_permitted(
+                crate::telemetry::is_install_telemetry_enabled(manager, None),
+                self.state().telemetry_callers.attribution,
+            )
+        })
+    }
+
     /// senpi `browserEngine` getter.
     pub fn browser_engine(&self) -> Option<String> {
         self.state().browser_engine.clone()
@@ -17892,24 +17931,23 @@ impl AgentSession {
             .service_tier
     }
 
-    /// senpi `mergeProviderAttributionHeaders(model, settingsManager, sessionId, requestHeaders)`:
-    /// session and attribution defaults first, the assembled request headers (including `None`
-    /// deletions) last.
+    /// senpi `mergeProviderAttributionHeaders(model, telemetryPermitted, sessionId, requestHeaders)`
+    /// (senpi#7446): session and attribution defaults first, the assembled request headers (including `None`
+    /// deletions) last. The verdict is this session's attribution decision, read per request.
     fn merge_request_attribution_headers(
         &self,
         model: &Model,
         session_id: Option<&str>,
         request_headers: ProviderHeaders,
     ) -> ProviderHeaders {
-        let mut merged: ProviderHeaders = self
-            .with_settings_manager(|manager| {
-                crate::provider_attribution::merge_provider_attribution_headers(
-                    model,
-                    manager,
-                    session_id,
-                    &[],
-                )
-            })
+        let permitted = self.attribution_permitted();
+        let mut merged: ProviderHeaders =
+            crate::provider_attribution::merge_provider_attribution_headers(
+                model,
+                permitted,
+                session_id,
+                &[],
+            )
             .unwrap_or_default()
             .into_iter()
             .map(|(name, value)| (name, Some(value)))

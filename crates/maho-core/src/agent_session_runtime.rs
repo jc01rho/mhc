@@ -260,6 +260,10 @@ pub struct AgentSessionLaunchProfile {
     pub creation_model: Option<(String, String)>,
     pub initial_thinking_level: Option<String>,
     pub auto_title: Option<bool>,
+    /// The wire opener's telemetry answer (senpi#7446); the runtime applies the callers' permit to its session.
+    pub telemetry_consent: Option<crate::telemetry_consent::TelemetryConsent>,
+    /// The verdict the callers last confirmed for this session; a replacement runs it (senpi#7446).
+    pub telemetry_callers: Option<crate::telemetry_consent::TelemetryCallersVerdict>,
     pub prompt_size_inventory:
         Option<std::sync::Arc<dyn crate::prompt_size_inventory::PromptSizeInventory>>,
 }
@@ -271,6 +275,8 @@ impl PartialEq for AgentSessionLaunchProfile {
             && self.creation_model == other.creation_model
             && self.initial_thinking_level == other.initial_thinking_level
             && self.auto_title == other.auto_title
+            && self.telemetry_consent == other.telemetry_consent
+            && self.telemetry_callers == other.telemetry_callers
             && match (&self.prompt_size_inventory, &other.prompt_size_inventory) {
                 (None, None) => true,
                 (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
@@ -588,6 +594,21 @@ impl AgentSessionRuntime {
 
     pub fn browser_engine(&self) -> Option<&str> {
         self.browser_engine.as_deref()
+    }
+
+    /// senpi `setTelemetryCallers` (the runtime half, senpi#7446): takes the callers' verdict live, and it is
+    /// kept on the launch profile so a replacement runs it too.
+    pub fn set_telemetry_callers(
+        &mut self,
+        verdict: crate::telemetry_consent::TelemetryCallersVerdict,
+    ) {
+        self.session.set_telemetry_callers(verdict);
+        self.launch_profile
+            .get_or_insert_with(|| AgentSessionLaunchProfile {
+                cwd: self.services.cwd.clone(),
+                ..Default::default()
+            })
+            .telemetry_callers = Some(verdict);
     }
 
     pub fn set_session_env(&mut self, env: std::collections::BTreeMap<String, String>) {
@@ -1245,6 +1266,14 @@ impl AgentSessionRuntime {
         }
         if let Some(env) = &self.session_env {
             created.session.set_session_env(env.clone());
+        }
+        // senpi `apply`: the callers' telemetry verdict follows the session replacement (senpi#7446).
+        if let Some(verdict) = self
+            .launch_profile
+            .as_ref()
+            .and_then(|profile| profile.telemetry_callers)
+        {
+            created.session.set_telemetry_callers(verdict);
         }
         created.session.set_extension_command_gate(command_gate);
         created.session.set_user_bash_denied(user_bash_denied);

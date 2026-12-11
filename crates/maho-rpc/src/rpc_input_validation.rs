@@ -209,6 +209,23 @@ fn unload_session_error(command: &Value) -> Option<&'static str> {
     .find(|(flag, _)| command.get(*flag).is_some_and(|value| !value.is_boolean()))
     .map(|(_, error)| error)
 }
+/// senpi `sessionTelemetryConsentError` (senpi#7446): the refusal text of a malformed telemetry answer on
+/// `open_session`, `attach_session` or `set_telemetry_consent` (its `consent` field, or the raw value for the
+/// bare command).
+pub fn session_telemetry_consent_error(value: &serde_json::Value) -> Option<&'static str> {
+    maho_core::telemetry_consent::telemetry_consent_error(value)
+}
+
+/// The answer a telemetry declaration carries, when it is a well-formed one (senpi#7446).
+pub fn telemetry_consent_of(
+    value: Option<&serde_json::Value>,
+) -> Option<maho_core::telemetry_consent::TelemetryConsent> {
+    let value = value?;
+    serde_json::from_value::<maho_core::telemetry_consent::TelemetryDeclaration>(value.clone())
+        .ok()
+        .map(|declaration| declaration.consent)
+}
+
 pub fn rpc_message_length_error(command: &Value) -> Option<String> {
     let kind = command.get("type")?.as_str()?;
     if !matches!(kind, "prompt" | "steer" | "follow_up") {

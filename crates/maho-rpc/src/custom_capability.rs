@@ -29,6 +29,9 @@ pub const SESSION_HELD_CAPABILITY: &str = "session_held";
 /// Host capability: `abort` / `interrupt` take `keepQueued: true`, so the input queued behind the ended run runs next
 /// (senpi#7861).
 pub const ABORT_KEEP_QUEUED_CAPABILITY: &str = "abort_keep_queued";
+/// HOST capability: each caller of a session answers for its own telemetry (senpi#7446) on `open_session.telemetry`,
+/// `attach_session.telemetry` and `set_telemetry_consent`; the host's own setting AND every caller's grant decide.
+pub const TELEMETRY_CONSENT_CAPABILITY: &str = "telemetry_consent";
 /// Host supports explicit held-wake release; its command reply acknowledges admission.
 pub const RESUME_SESSION_CAPABILITY: &str = "resume_session";
 /// Host honors `open_session.attended:false` instead of silently starting unattended work.

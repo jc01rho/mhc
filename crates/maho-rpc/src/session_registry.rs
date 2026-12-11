@@ -29,6 +29,9 @@ pub struct RpcSessionLaunchProfile {
     pub session_start_reason: Option<maho_ext_api::SessionReason>,
     /// Router-owned park construction; never accepted directly from the wire.
     pub speculative: bool,
+    /// The opener's telemetry answer (senpi#7446 `profile.telemetryConsent`); the standing answer a handover
+    /// reopens this session with.
+    pub telemetry_consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
 }
 pub struct SessionIdentity {
     pub kind: maho_ext_api::SessionKind,

@@ -1,0 +1,308 @@
+//! The host's side of senpi#7446: which connections are callers of a session and what each answered. The rule
+//! they feed is `maho-core`'s `telemetry_consent`; this module only records answers and hands the session the
+//! result.
+//!
+//! Fail closed: a change is computed on a copy and kept only after the session confirmed the verdict it produces
+//! (an in-process runtime takes it synchronously, a worker acknowledges it). A change the session did not confirm
+//! is not kept and the caller gets a typed refusal; a worker that did not confirm a stricter verdict is ended, so
+//! nothing it still holds is collected or delivered.
+use futures::future::BoxFuture;
+use maho_core::telemetry_consent::{
+    SessionTelemetryCallers, TelemetryCallersVerdict, TelemetryConsent, TelemetryStanding,
+    opening_callers_verdict,
+};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+/// A malformed telemetry answer on `open_session`, `attach_session` or `set_telemetry_consent`.
+pub const RPC_ERROR_INVALID_TELEMETRY_CONSENT: &str = "invalid_telemetry_consent";
+/// The session did not confirm the verdict a telemetry change produces; the change was not kept.
+pub const RPC_ERROR_TELEMETRY_UPDATE_UNCONFIRMED: &str = "telemetry_update_unconfirmed";
+/// How long a worker has to acknowledge a STRICTER verdict before the host ends it (senpi#7446). This bounds the
+/// window in which a worker can still collect or export under the use its callers withdrew.
+pub const TELEMETRY_REVOKE_ACK_MS: u64 = 2_000;
+/// How long the host waits to OBSERVE an ended worker's exit before it gives up on ending that worker alone.
+pub const TELEMETRY_END_CONFIRM_MS: u64 = 2_000;
+/// The host's exit code when it ends itself because a worker it ended was not seen to stop (senpi#7446).
+pub const TELEMETRY_CONTAINMENT_EXIT_CODE: i32 = 79;
+/// How long before the containment deadline the host tells its clients why it is about to end.
+const TELEMETRY_CONTAINMENT_NOTIFY_MS: u64 = 250;
+/// The end-to-end bound from a revocation to containment.
+pub const TELEMETRY_CONTAINMENT_BOUND_MS: u64 = TELEMETRY_REVOKE_ACK_MS + TELEMETRY_END_CONFIRM_MS;
+
+/// The caller key of a host with no per-connection identity (stdio): its one client owns every session, as
+/// `set_session_context` already treats it, so its answers are a caller's like any connection's.
+pub const SOLE_CLIENT: &str = "stdio-client";
+
+/// `answer`: the open of a new session, or a deliberate change; `attach`: a caller joining a live session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryDeclarationKind {
+    Answer,
+    Attach,
+}
+
+/// `confirmed`: the session runs the verdict. `ended`: the host observed the worker gone. `unconfirmed`: neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryOutcome {
+    Confirmed,
+    Ended,
+    Unconfirmed,
+}
+
+/// One diagnostic line, best effort: `cause` is only described inside the guard, so neither a failing stderr nor
+/// a cause whose description throws can escape a containment path (senpi `diagnose`).
+fn diagnose(line: &str, cause: Option<&dyn std::fmt::Display>) {
+    let suffix = cause.map_or_else(String::new, |cause| format!(": {cause}"));
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{line}{suffix}").and_then(|()| stderr.flush());
+}
+
+/// The last resort when a worker that can still export on its own (its runtime, extensions and provider requests
+/// run inside it) was told to stop and was not seen to stop: the host process ends, which ends every thread it
+/// holds. The end-to-end bound from a revocation to containment is therefore `TELEMETRY_REVOKE_ACK_MS +
+/// TELEMETRY_END_CONFIRM_MS`. Errors never escape it: a diagnostic that fails cannot hold the exit back.
+pub fn exit_for_telemetry_containment(session_id: &str) -> ! {
+    diagnose(
+        &format!(
+            "senpi rpc host exiting {TELEMETRY_CONTAINMENT_EXIT_CODE}: worker for session \
+             {session_id} did not stop after a telemetry revocation"
+        ),
+        None,
+    );
+    std::process::exit(TELEMETRY_CONTAINMENT_EXIT_CODE)
+}
+
+/// What the host can do with one session when handing it a verdict: take it synchronously (in-process), or push
+/// it to a worker and learn whether it was acknowledged and whether its exit was observed.
+pub trait TelemetryDelivery: Send + Sync {
+    /// Hands `verdict` to the named session: an in-process session takes it synchronously (true when it ran it);
+    /// a worker session acknowledges it over its protocol (true when it did). Resolves the target itself.
+    fn deliver(
+        &self,
+        session_id: &str,
+        verdict: TelemetryCallersVerdict,
+    ) -> BoxFuture<'static, bool>;
+    /// Ends the named session's worker (senpi `failClosed`) and settles `true` only once its exit was observed.
+    fn end_worker(&self, session_id: &str, reason: &'static str) -> BoxFuture<'static, bool>;
+    /// The record every client is told before the host gives up on ending the worker alone.
+    fn broadcast_containment(&self, session_id: &str);
+    /// Called when a worker told to stop was not seen to stop: the last resort (exit 79 by default).
+    fn on_containment_lost(&self, session_id: &str);
+}
+
+/// The containment timers of one stricter verdict pushed to a worker: at the bound minus the notify lead every
+/// client is told why (best effort, never awaited); at the bound the last resort runs, whatever happened. An
+/// acknowledgement or an observed exit cancels both.
+struct Containment {
+    notify: tokio::task::AbortHandle,
+    exit: tokio::task::JoinHandle<()>,
+}
+
+fn arm_containment(host: &Arc<dyn TelemetryDelivery>, session_id: &str) -> Containment {
+    let notify_host = host.clone();
+    let notify_id = session_id.to_owned();
+    let notify = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(
+            TELEMETRY_CONTAINMENT_BOUND_MS - TELEMETRY_CONTAINMENT_NOTIFY_MS,
+        ))
+        .await;
+        notify_host.broadcast_containment(&notify_id);
+    });
+    let exit_host = host.clone();
+    let exit_id = session_id.to_owned();
+    let exit = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(
+            TELEMETRY_CONTAINMENT_BOUND_MS,
+        ))
+        .await;
+        exit_host.on_containment_lost(&exit_id);
+    });
+    Containment {
+        notify: notify.abort_handle(),
+        exit,
+    }
+}
+
+impl Containment {
+    fn cancel(self) {
+        self.notify.abort();
+        self.exit.abort();
+    }
+}
+
+fn same_verdict(left: TelemetryCallersVerdict, right: TelemetryCallersVerdict) -> bool {
+    left.events == right.events && left.attribution == right.attribution
+}
+
+/// Whether `next` withdraws a use `confirmed` permits.
+fn tightens(confirmed: TelemetryCallersVerdict, next: TelemetryCallersVerdict) -> bool {
+    (confirmed.events && !next.events) || (confirmed.attribution && !next.attribution)
+}
+
+/// One session's callers, the verdict its session last confirmed, and the queue that orders their changes.
+pub struct SessionTelemetryState {
+    callers: SessionTelemetryCallers,
+    confirmed: TelemetryCallersVerdict,
+    queue: Mutex<()>,
+}
+
+impl SessionTelemetryState {
+    /// A session opened with this standing answer (senpi `new SessionTelemetryState(standing)`).
+    pub fn new(standing: TelemetryConsent) -> Self {
+        Self {
+            callers: SessionTelemetryCallers::new(TelemetryStanding::Consent(standing)),
+            confirmed: opening_callers_verdict(Some(standing)),
+            queue: Mutex::new(()),
+        }
+    }
+
+    pub fn confirmed(&self) -> TelemetryCallersVerdict {
+        self.confirmed
+    }
+
+    pub fn callers(&self) -> &SessionTelemetryCallers {
+        &self.callers
+    }
+
+    /// A connection became a caller of this session with this answer (silence is `unanswered`). Anything but
+    /// `confirmed` means the answer is not in effect as a running policy, and the caller must not be reported
+    /// attached.
+    pub async fn declare(
+        &mut self,
+        host: &Arc<dyn TelemetryDelivery>,
+        session_id: &str,
+        connection: Option<&str>,
+        consent: Option<TelemetryConsent>,
+        kind: TelemetryDeclarationKind,
+    ) -> AppliedTelemetry {
+        let caller = connection.unwrap_or(SOLE_CLIENT).to_owned();
+        let answer = consent.unwrap_or(TelemetryConsent::Unanswered);
+        self.transition(host, session_id, move |callers| match kind {
+            TelemetryDeclarationKind::Answer => callers.answer(&caller, answer),
+            TelemetryDeclarationKind::Attach => callers.attach(&caller, answer),
+        })
+        .await
+    }
+
+    /// A connection is no longer attached to this session: its live answer leaves with it. Leaving only removes
+    /// an answer, so an unconfirmed result leaves the session on its stricter, confirmed verdict.
+    pub async fn leave(
+        &mut self,
+        host: &Arc<dyn TelemetryDelivery>,
+        session_id: &str,
+        connection: &str,
+    ) -> AppliedTelemetry {
+        let caller = connection.to_owned();
+        self.transition(host, session_id, move |callers| callers.leave(&caller))
+            .await
+    }
+
+    /// Applies `change` to a copy and delivers the verdict if it moved. The answers that WITHDRAW a use are
+    /// recorded on the host at once (a revocation is never lost to a slow worker); the verdict the session runs is
+    /// recorded only once it is confirmed, or once the worker is seen to have ended, so the host never reports
+    /// "off" it cannot prove. An answer that only adds a use is recorded only once the session confirmed it, so an
+    /// unconfirmed grant stays off. The caller persists the returned standing answer on the launch profile when
+    /// `keep` says the answers were kept (senpi `keepAnswers`).
+    async fn transition(
+        &mut self,
+        host: &Arc<dyn TelemetryDelivery>,
+        session_id: &str,
+        change: impl FnOnce(&mut SessionTelemetryCallers),
+    ) -> AppliedTelemetry {
+        // Changes run one at a time, so a change never starts from a copy another change is about to replace.
+        let _serial = self.queue.lock().await;
+        let mut next = self.callers.copy();
+        change(&mut next);
+        let previous = self.confirmed;
+        let verdict = next.verdict();
+        let keep_standing = next.standing_consent();
+        if same_verdict(verdict, previous) {
+            self.callers = next;
+            return AppliedTelemetry {
+                outcome: TelemetryOutcome::Confirmed,
+                keep_standing: Some(keep_standing),
+            };
+        }
+        let withdraws = tightens(previous, verdict);
+        if withdraws {
+            self.callers = next.clone();
+        }
+        let outcome = deliver(host, session_id, previous, verdict).await;
+        if outcome == TelemetryOutcome::Unconfirmed {
+            return AppliedTelemetry {
+                outcome,
+                keep_standing: withdraws.then_some(keep_standing).flatten().map(Some),
+            };
+        }
+        if !withdraws {
+            self.callers = next;
+        }
+        self.confirmed = verdict;
+        AppliedTelemetry {
+            outcome,
+            keep_standing: Some(keep_standing),
+        }
+    }
+}
+
+/// What one telemetry transition decided, and the standing answer to keep on the profile when it says so.
+#[derive(Debug, Clone, Copy)]
+pub struct AppliedTelemetry {
+    pub outcome: TelemetryOutcome,
+    /// `Some(standing)` when the answers were kept (the standing may itself be absent for a host-owned
+    /// session); `None` when an unconfirmed change kept nothing.
+    pub keep_standing: Option<Option<TelemetryConsent>>,
+}
+
+/// Hands the session `verdict`. An in-process session takes it synchronously. A worker must acknowledge it. For a
+/// STRICTER verdict the containment timers run from the push: a worker that refuses, fails or misses
+/// `TELEMETRY_REVOKE_ACK_MS` is ended, and unless its exit is observed first, the last resort runs at the bound.
+async fn deliver(
+    host: &Arc<dyn TelemetryDelivery>,
+    session_id: &str,
+    confirmed: TelemetryCallersVerdict,
+    verdict: TelemetryCallersVerdict,
+) -> TelemetryOutcome {
+    let acknowledged = host.deliver(session_id, verdict);
+    if !tightens(confirmed, verdict) {
+        return if acknowledged.await {
+            TelemetryOutcome::Confirmed
+        } else {
+            TelemetryOutcome::Unconfirmed
+        };
+    }
+    let containment = arm_containment(host, session_id);
+    let accepted = tokio::time::timeout(
+        std::time::Duration::from_millis(TELEMETRY_REVOKE_ACK_MS),
+        acknowledged,
+    )
+    .await;
+    if matches!(accepted, Ok(true)) {
+        containment.cancel();
+        return TelemetryOutcome::Confirmed;
+    }
+    let ended = host
+        .end_worker(session_id, RPC_ERROR_TELEMETRY_UPDATE_UNCONFIRMED)
+        .await;
+    if !ended {
+        return TelemetryOutcome::Unconfirmed;
+    }
+    containment.cancel();
+    TelemetryOutcome::Ended
+}
+
+/// The typed refusal for an answer the session did not run. `workerEnded` is true only when the host observed the
+/// session's worker gone (nothing is collected or delivered any more); false means the end, if requested, is
+/// unproven.
+pub fn telemetry_unconfirmed_detail(
+    session_id: &str,
+    outcome: TelemetryOutcome,
+) -> serde_json::Value {
+    serde_json::json!({
+        "sessionId": session_id,
+        "workerEnded": outcome == TelemetryOutcome::Ended,
+        "reason": "the session did not confirm the telemetry policy this answer produces",
+        "action": "a stricter answer ends a session that could not confirm it; a looser one leaves its stricter policy, retry",
+    })
+}

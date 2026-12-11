@@ -167,6 +167,8 @@ pub fn multi_session_host_capabilities(
         SESSION_HELD_CAPABILITY,
         RESUME_SESSION_CAPABILITY,
         ATTENDED_CAPABILITY,
+        // Each session's telemetry is decided from the host's setting and its own callers' answers (senpi#7446).
+        TELEMETRY_CONSENT_CAPABILITY,
         // `origin: "person"` on input from a `person_inputs` connection (senpi#7850).
         PERSON_INPUTS_CAPABILITY,
         // `get_state`/`get_entries` marked `observe` never attach, and history reads page backward too (senpi#4267).

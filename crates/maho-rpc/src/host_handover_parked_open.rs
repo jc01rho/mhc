@@ -87,6 +87,7 @@ pub fn parked_entry_from_profile(
             .clone()
             .or_else(|| profile.and_then(|profile| profile.retry_fallback.clone())),
         session_env: profile.and_then(|profile| profile.session_env.clone()),
+        telemetry_consent: profile.and_then(|profile| profile.telemetry_consent),
         parked_by: None,
     }
 }
@@ -144,6 +145,13 @@ pub fn parked_open_command(entry: &HandoverParkedEntry) -> Value {
     put("auto_title", entry.auto_title.map(|title| json!(title)));
     put("retryFallback", entry.retry_fallback.clone());
     put("env", entry.session_env.as_ref().map(|env| json!(env)));
+    put(
+        "telemetry",
+        entry.telemetry_consent.map(|consent| {
+            serde_json::to_value(maho_core::telemetry_consent::TelemetryDeclaration { consent })
+                .unwrap_or_default()
+        }),
+    );
     command.insert(
         "retain_on_disconnect".into(),
         json!(entry.retain_on_disconnect),
@@ -183,6 +191,7 @@ mod tests {
             spawned_by: None,
             session_start_reason: None,
             speculative: false,
+            telemetry_consent: None,
         }
     }
 

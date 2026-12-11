@@ -1225,6 +1225,7 @@ pub fn create_host_core(
                     .as_deref(),
                 ),
                 close_grace_ms: host_close_grace_ms(),
+                on_telemetry_containment_lost: None,
             },
             writer,
         )
