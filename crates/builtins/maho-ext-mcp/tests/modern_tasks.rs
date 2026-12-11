@@ -1179,12 +1179,15 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
         output_guard: None,
         request_origin: None,
     };
-    // senpi#4376 floors a 0 hint at 250ms; this paused-clock test auto-advances to it.
-    let result = within(
-        "the tool call",
-        call_mcp_tool(&entry, json!({}), "fixture", &caller, Some(&on_update)),
-    )
-    .await;
+    // senpi#4376 floors a 0 hint at 250ms; freeze_time blocks tokio auto-advance while the blocking
+    // loopback I/O runs, so advance the paused clock to the floored poll explicitly.
+    let pending = tokio::spawn(async move {
+        call_mcp_tool(&entry, json!({}), "fixture", &caller, Some(&on_update)).await
+    });
+    tokio::time::advance(std::time::Duration::from_millis(250)).await;
+    let result = within("the tool call", pending)
+        .await
+        .expect("the tool call task");
     if mode == "complete" {
         let result = result.expect("task completes");
         assert_eq!(result["content"], json!([{"type": "text", "text": "done"}]));
