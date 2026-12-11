@@ -1160,6 +1160,8 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
         }
         Ok(())
     };
+    let clock = ManualClock::new();
+    let first_poll = clock.next_scheduled(250.0);
     let entry = McpToolCatalogEntry {
         server: "fixture".into(),
         tool: "test".into(),
@@ -1180,11 +1182,14 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
         output_guard: None,
         request_origin: None,
     };
-    let result = within(
-        "the tool call",
-        call_mcp_tool(&entry, json!({}), "fixture", &caller, Some(&on_update)),
-    )
-    .await;
+    let pending = tokio::spawn(async move {
+        call_mcp_tool(&entry, json!({}), "fixture", &caller, Some(&on_update)).await
+    });
+    within("the first poll to be scheduled", first_poll).await;
+    clock.advance(250.0);
+    let result = within("the tool call", pending)
+        .await
+        .expect("the tool call task");
     if mode == "complete" {
         let result = result.expect("task completes");
         assert_eq!(result["content"], json!([{"type": "text", "text": "done"}]));
