@@ -1,5 +1,6 @@
 //! The thread tools that read and control sessions on this device: `thread_list`, `thread_read`, `thread_interrupt`,
-//! `thread_close`, `thread_rename`, `thread_set_model`, `thread_set_reasoning`, `thread_retract` and `thread_archive`.
+//! `thread_close`, `thread_rename`, `thread_set_model`, `thread_set_reasoning`, `thread_retract`, `thread_archive`,
+//! and the FAP `harnesses`/`devices` reads.
 //!
 //! Upstream counterpart: the control half of `thread/tools.ts` (v5.1.79). Each tool takes one host view, resolves its
 //! thread through `control::locate`, and runs the one body in `control::operations`. A control's typed refusal is the
@@ -12,15 +13,19 @@ use serde_json::{Value, json};
 
 use super::adapter::BoxFuture;
 use super::contracts_state::ThreadState;
+use super::control::local_session_host::LocalSessionHost;
 use super::control::locate::{LocatedControl, ThreadCall, book_of, locate_control};
 use super::control::operations::{
     archive_not_live, archive_on, close_not_live, close_options, close_thread_with_options,
     error_json, interrupt_thread, not_live, ok_json, set_model_on, set_thinking_level_on,
 };
+use super::control::port::SessionHost as _;
 use super::control::port::{ControlError, ControlResult};
 use super::control::rename::rename_thread;
 use super::control::retract::retract_queued_turn;
+use super::devices_tool::omo_devices;
 use super::errors::thread_tool_failure;
+use super::harnesses::harnesses_result;
 use super::read_ops::{
     ScannedSessions, list_threads, read_thread, scan_listed_sessions, with_backlog,
 };
@@ -455,6 +460,31 @@ fn retract_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Valu
     })
 }
 
+fn harnesses_body(options: Arc<ThreadToolsOptions>, _args: Value) -> BoxFuture<Value> {
+    Box::pin(async move {
+        let fork = match &options.host {
+            Some(host) => {
+                let session_host = LocalSessionHost::new(host.clone(), Vec::new(), String::new());
+                session_host.forks().await.unwrap_or(false)
+            }
+            None => false,
+        };
+        let result = harnesses_result(fork, None);
+        serde_json::to_value(result).unwrap_or(Value::Null)
+    })
+}
+
+fn devices_body(options: Arc<ThreadToolsOptions>, _args: Value) -> BoxFuture<Value> {
+    Box::pin(async move {
+        let surface = options
+            .remote
+            .as_deref()
+            .and_then(|remote| remote.remote_surface());
+        let listed = omo_devices(surface).await;
+        serde_json::to_value(listed).unwrap_or(Value::Null)
+    })
+}
+
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
@@ -464,7 +494,7 @@ fn object(properties: Value, required: &[&str]) -> Value {
     })
 }
 
-/// The nine session-control tools over `options.host`.
+/// The session-control tools over `options.host`, plus the FAP `harnesses` and `devices` reads.
 pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool> {
     vec![
         tool(
@@ -597,6 +627,22 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                 &["thread", "turn_id"],
             ),
             retract_body,
+        ),
+        tool(
+            options,
+            "harnesses",
+            "Lists the agent harnesses this device can start a session on, with what each supports (steer, fork, presets, reasoning levels), for when a caller needs a harness id or must check a feature before creating a session".to_owned(),
+            object(json!({}), &[]),
+            harnesses_body,
+        ),
+        tool(
+            options,
+            "devices",
+            "Lists the account's devices a session can be created on, by name, with whether each is online and which one is this machine, for when a caller must pick a device before creating a session".to_owned(),
+            object(json!({
+                "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
+            }), &[]),
+            devices_body,
         ),
         tool(
             options,

@@ -667,6 +667,8 @@ mod tests {
             "thread_set_model",
             "thread_set_reasoning",
             "thread_retract",
+            "harnesses",
+            "devices",
             "thread_archive",
             "thread_create",
         ] {
