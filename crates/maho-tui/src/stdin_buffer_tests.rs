@@ -1227,11 +1227,26 @@ fn keeps_single_keystrokes_after_legacy_alt_underscore_or_escape() {
 
 #[test]
 fn keeps_typing_long_after_released_head_or_unterminated_tail() {
-    for (head, later) in [
-        ("\x1b", vec!["Please", " ", "h", "e", "l", "p"]),
+    let cases: [(&str, Vec<String>); 3] = [
+        (
+            "\x1b",
+            vec![
+                "Please".to_string(),
+                " ".to_string(),
+                "h".to_string(),
+                "e".to_string(),
+                "l".to_string(),
+                "p".to_string(),
+            ],
+        ),
         (
             "\x1b_",
-            vec!["\u{3148}\u{3155}", "\u{c558}", "\u{c138}", "\u{3154}"],
+            vec![
+                "\u{3148}\u{3155}".to_string(),
+                "\u{c558}".to_string(),
+                "\u{c138}".to_string(),
+                "\u{3154}".to_string(),
+            ],
         ),
         (
             "\x1b_Ga=d",
@@ -1240,7 +1255,8 @@ fn keeps_typing_long_after_released_head_or_unterminated_tail() {
                 .map(|c| c.to_string())
                 .collect::<Vec<_>>(),
         ),
-    ] {
+    ];
+    for (head, later) in cases {
         let mut h = H::default_test();
         feed(&mut h, &[head], true);
         h.advance(5_000);
