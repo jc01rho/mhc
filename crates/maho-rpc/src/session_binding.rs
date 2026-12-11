@@ -865,8 +865,9 @@ impl RpcSessionBinding {
             command["type"].as_str(),
             Some("extension_ui_response" | "extension_ui_progress")
         ) && command["secret"] != true
-            && let Some(answerers) = &self.answerers
+            && self.answerers.is_some()
         {
+            let answerers = self.answerers.as_ref().expect("checked above");
             let attached = self
                 .attached_to
                 .as_ref()
