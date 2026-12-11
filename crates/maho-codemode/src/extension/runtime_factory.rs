@@ -228,6 +228,14 @@ where
     })
 }
 
+/// Plain-session-env host builder. Extension callers with an `ExtensionContext` must use
+/// [`runtime_host_from_api_with_env`] with `session_environment_from_extension_context` so the
+/// kernel shell entry (senpi#3989) reaches the cells; this one exists only for generic
+/// `ToolContext` hosts. Grep-confirmed callers: none besides this delegation.
+#[deprecated(
+    since = "0.0.0",
+    note = "use runtime_host_from_api_with_env with session_environment_from_extension_context for ExtensionContext callers"
+)]
 pub fn runtime_host_from_api(
     api: std::sync::Arc<ExtensionApi>,
     context: &dyn ToolContext,

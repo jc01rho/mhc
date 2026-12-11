@@ -87,7 +87,7 @@ fn read_shell_path_in_dir(dir: &Path) -> Option<String> {
                     .and_then(|v| v.as_str().map(str::to_owned))
             });
         if let Some(value) = value {
-            return Some(normalize_shell_path_value(&value));
+            return Some(normalize_shell_path_value_host(&value));
         }
     }
     None
@@ -212,23 +212,29 @@ fn parse_settings_object(raw: &str) -> Option<serde_json::Map<String, serde_json
 /// `getShellPath` normalization (`normalizePath`): `~` expansion, `file:` URLs, and the
 /// Windows drive-path form. Duplicated from maho-core's copy so this crate gains no new
 /// dependency on it; values the bash tool refuses stay refused downstream.
-fn normalize_shell_path_value(value: &str) -> String {
-    let normalized = if cfg!(windows) {
+///
+/// Exposed for tests so the win32 string logic can be exercised on any host: `windows`
+/// selects the win32 conversion (and the drive-form `~\` join) as if the host were win32,
+/// and `home_dir` replaces the process home. Production passes `cfg!(windows)` and the real
+/// home (see [`normalize_shell_path_value_host`]).
+pub fn normalize_shell_path_value(value: &str, windows: bool, home_dir: &str) -> String {
+    let normalized = if windows {
         normalize_windows_shell_path(value)
     } else {
         value.to_owned()
     };
     if normalized == "~" {
-        return home_dir_string();
+        return home_dir.to_owned();
     }
     if let Some(rest) = normalized.strip_prefix("~/") {
-        return Path::new(&home_dir_string())
+        return Path::new(home_dir)
             .join(rest)
             .to_string_lossy()
             .into_owned();
     }
-    if let Some(rest) = normalized.strip_prefix("~\\").filter(|_| cfg!(windows)) {
-        return Path::new(&home_dir_string())
+    if normalized.strip_prefix("~\\").is_some() && windows {
+        let rest = &normalized[2..];
+        return Path::new(home_dir)
             .join(rest)
             .to_string_lossy()
             .into_owned();
@@ -237,6 +243,10 @@ fn normalize_shell_path_value(value: &str) -> String {
         return rest.to_owned();
     }
     normalized
+}
+
+fn normalize_shell_path_value_host(value: &str) -> String {
+    normalize_shell_path_value(value, cfg!(windows), &home_dir_string())
 }
 
 fn home_dir_string() -> String {
@@ -527,8 +537,9 @@ fn same_dir(a: &str, b: &str) -> bool {
 }
 
 /// `win32.normalize` for comparison: `.`/`..` resolved, duplicate and trailing separators
-/// dropped, case folded.
-fn comparable(path: &str) -> String {
+/// dropped, case folded. Exposed so tests drive the production normalization instead of a
+/// second copy.
+pub fn comparable(path: &str) -> String {
     let unified = path.replace('/', "\\");
     let (prefix, rest): (&str, &str) = if let Some(stripped) = unified.strip_prefix("\\\\") {
         ("\\\\", stripped)

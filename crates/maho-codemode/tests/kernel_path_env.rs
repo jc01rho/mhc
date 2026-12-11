@@ -1,7 +1,7 @@
 //! senpi kernel-path-env.test.ts (senpi#3989, omo#10894): the kernel shell environment.
 //! Windows paths are simulated in memory (`is_file`), as upstream's final test does.
 use maho_codemode::kernels::kernel_path_env::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const SYSTEM32: &str = r"C:\Windows\System32";
 const GIT_CMD: &str = r"C:\Program Files\Git\cmd";
@@ -10,43 +10,10 @@ const GIT_BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
 const WSL_LAUNCHER: &str = r"C:\Windows\System32\bash.exe";
 const SH_EXE: &str = r"C:\Program Files\Git\bin\sh.exe";
 
-fn comparable(path: &str) -> String {
-    let unified = path.replace('/', "\\");
-    let (prefix, rest): (&str, &str) = if let Some(stripped) = unified.strip_prefix("\\\\") {
-        ("\\\\", stripped)
-    } else if unified.len() >= 2 && unified.as_bytes()[1] == b':' {
-        (&unified[..2], &unified[2..])
-    } else if let Some(stripped) = unified.strip_prefix('\\') {
-        ("\\", stripped)
-    } else {
-        ("", unified.as_str())
-    };
-    let rooted = !prefix.is_empty();
-    let mut parts: Vec<&str> = Vec::new();
-    for part in rest.split('\\') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if parts.last().is_some_and(|last| *last != "..") {
-                    parts.pop();
-                } else if !rooted {
-                    parts.push("..");
-                }
-            }
-            keep => parts.push(keep),
-        }
-    }
-    let joined = parts.join("\\");
-    let mut out = prefix.to_lowercase();
-    if prefix.len() == 2 && prefix.as_bytes().get(1) == Some(&b':') {
-        out.push('\\');
-    }
-    out.push_str(&joined.to_lowercase());
-    out
-}
-
 fn windows_disk(files: &[&str]) -> impl Fn(&str) -> bool + Send + Sync + use<> {
-    let present: HashSet<String> = files.iter().map(|file| comparable(file)).collect();
+    // Drive the production normalization so a shared misunderstanding cannot pass silently.
+    let present: std::collections::HashSet<String> =
+        files.iter().map(|file| comparable(file)).collect();
     move |path: &str| present.contains(&comparable(path))
 }
 
@@ -567,6 +534,136 @@ fn session_shell_path_ignores_an_untrusted_projects_shell_path_and_keeps_the_age
     let home = root.path().join("home");
     assert_eq!(
         session_shell_path(&project, &agent, &home, false).as_deref(),
+        Some(r"C:\global\bash.exe")
+    );
+}
+
+// LOW 2/3: win32 string logic exercised host-independently through the exposed transform
+// and production normalization, with hardcoded expected values.
+
+#[test]
+fn production_comparable_matches_hardcoded_windows_normalization() {
+    assert_eq!(
+        comparable(r"C:\Program Files\Git\bin\bash.exe"),
+        r"c:\program files\git\bin\bash.exe"
+    );
+    assert_eq!(
+        comparable("C:/Program Files/Git/bin/bash.exe"),
+        r"c:\program files\git\bin\bash.exe"
+    );
+    assert_eq!(
+        comparable(r"C:\\Windows\\System32\\bash.exe"),
+        r"c:\windows\system32\bash.exe"
+    );
+    assert_eq!(
+        comparable(r"C:\Windows\System32\..\System32\bash.exe"),
+        r"c:\windows\system32\bash.exe"
+    );
+    assert_eq!(
+        comparable(r"\\server\share\bash.exe"),
+        r"\\server\share\bash.exe"
+    );
+    assert_eq!(comparable("tools\\bash.exe"), r"tools\bash.exe");
+}
+
+#[test]
+fn normalize_shell_path_value_converts_msys_drive_paths_on_any_host() {
+    let home = r"C:\Users\me";
+    assert_eq!(
+        normalize_shell_path_value("/c/Tools/bash.exe", true, home),
+        r"C:\Tools\bash.exe"
+    );
+    assert_eq!(
+        normalize_shell_path_value("/mnt/d/Tools/bash.exe", true, home),
+        r"D:\Tools\bash.exe"
+    );
+    assert_eq!(
+        normalize_shell_path_value("/cygdrive/e/Tools/bash.exe", true, home),
+        r"E:\Tools\bash.exe"
+    );
+    assert_eq!(normalize_shell_path_value("/c", true, home), r"C:\");
+    assert_eq!(
+        normalize_shell_path_value("/c/Tools/bash.exe", false, home),
+        "/c/Tools/bash.exe"
+    );
+}
+
+#[test]
+fn normalize_shell_path_value_expands_tilde_and_strips_file_urls() {
+    let home = r"C:\Users\me";
+    assert_eq!(normalize_shell_path_value("~", true, home), home);
+    assert_eq!(
+        normalize_shell_path_value("~/Tools/bash.exe", true, home),
+        format!(r"{home}\Tools\bash.exe")
+    );
+    assert_eq!(
+        normalize_shell_path_value(r"~\Tools\bash.exe", true, home),
+        format!(r"{home}\Tools\bash.exe")
+    );
+    assert_eq!(
+        normalize_shell_path_value("file:///C:/Tools/bash.exe", true, home),
+        "/C:/Tools/bash.exe"
+    );
+}
+
+#[test]
+fn configured_cmd_powershell_and_pwsh_are_never_named_or_promoted() {
+    for configured in [
+        r"C:\Tools\cmd.exe",
+        r"C:\Tools\powershell.exe",
+        r"C:\Tools\pwsh",
+    ] {
+        let is_file = windows_disk(&[configured]);
+        let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+        let read = move || Some(configured.to_owned());
+        let entry = entry_for(&windows_env(&[]), Some(&read), probe);
+        assert_eq!(entry, no_bash(), "{configured}");
+    }
+}
+
+#[test]
+fn puts_program_files_x86_install_first_when_program_files_is_absent() {
+    let x86_bin = r"C:\Program Files (x86)\Git\bin";
+    let is_file = windows_disk(&[
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\sh.exe",
+    ]);
+    let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+    let entry = entry_for(
+        &windows_env(&[("ProgramFiles(x86)", r"C:\Program Files (x86)")]),
+        None,
+        probe,
+    );
+    assert_eq!(
+        entry.get("Path").map(String::as_str),
+        Some(format!("{x86_bin};{SYSTEM32};{GIT_CMD}").as_str())
+    );
+    assert_eq!(
+        entry.get(KERNEL_BASH_ENV).map(String::as_str),
+        Some(r"C:\Program Files (x86)\Git\bin\bash.exe")
+    );
+}
+
+#[test]
+fn session_shell_path_stops_the_project_search_at_the_home_dir() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = root.path().join("home");
+    let project = home.join("project");
+    let agent = root.path().join("agent");
+    std::fs::create_dir_all(&agent).expect("agent dir");
+    std::fs::create_dir_all(home.join(".omo")).expect("home config dir");
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"shellPath":"C:\\global\\bash.exe"}"#,
+    )
+    .expect("agent settings");
+    std::fs::write(
+        home.join(".omo").join("settings.json"),
+        r#"{"shellPath":"C:\\home\\bash.exe"}"#,
+    )
+    .expect("home settings");
+    assert_eq!(
+        session_shell_path(&project, &agent, &home, true).as_deref(),
         Some(r"C:\global\bash.exe")
     );
 }
