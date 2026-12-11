@@ -1,4 +1,6 @@
 use crate::{session_worker_protocol::SESSION_WORKER_LIMITS, session_worker_signals::WorkerSignal};
+#[cfg(test)]
+use std::cell::RefCell;
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum WorkerCreditError {
     #[error("{0}")]
@@ -31,9 +33,24 @@ impl CreditWaitSite {
         CreditWaitSite::WorkerExchange,
     ];
 
-    pub const fn bound_ms(self) -> u64 {
-        SESSION_WORKER_LIMITS.credit_deadlock_ms
+    pub fn bound_ms(self) -> u64 {
+        let bound = SESSION_WORKER_LIMITS.credit_deadlock_ms;
+        #[cfg(test)]
+        CREDIT_WAIT_TRACE.with(|trace| trace.borrow_mut().push((self, bound)));
+        bound
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static CREDIT_WAIT_TRACE: RefCell<Vec<(CreditWaitSite, u64)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// The bounds the entry points asked for since the last call (test observation of the real wait path).
+#[cfg(test)]
+pub(crate) fn take_credit_wait_trace() -> Vec<(CreditWaitSite, u64)> {
+    CREDIT_WAIT_TRACE.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
 }
 
 /// Waits for the host's answer to a credit request, bounded by the site's deadlock backstop.
@@ -200,8 +217,59 @@ mod tests {
     /// senpi#4696: a credit wait that is never answered is the deadlock backstop, not the 5 s control wait: the
     /// bound sits far past any real host stall so a merely stalled host only delays the answer.
     #[test]
-    fn a_credit_wait_is_bounded_by_the_deadlock_backstop_not_the_control_wait() {
-        for site in CreditWaitSite::ALL {
+    fn every_credit_wait_entry_point_asks_for_the_deadlock_backstop() {
+        let _ = take_credit_wait_trace();
+        let _ = exchange(
+            |signal: &WorkerSignal| signal.acknowledge_grant(SessionWriteGrant::Granted),
+            None,
+            None,
+        );
+        let _ = reserve_write(|signal| signal.acknowledge_grant(SessionWriteGrant::Granted));
+        let credit = credit_answering(SessionWriteGrant::Granted);
+        let _ = credit.exchange(
+            |signal| SessionWorkerToHost::Reserve {
+                path: "/s".into(),
+                signal: signal.clone(),
+            },
+            None,
+            None,
+        );
+        let _ = credit.reserve_write("/s");
+        assert_eq!(
+            take_credit_wait_trace(),
+            [
+                (
+                    CreditWaitSite::ExchangeSend,
+                    SESSION_WORKER_LIMITS.credit_deadlock_ms
+                ),
+                (
+                    CreditWaitSite::ReserveWriteSend,
+                    SESSION_WORKER_LIMITS.credit_deadlock_ms
+                ),
+                (
+                    CreditWaitSite::SessionExchange,
+                    SESSION_WORKER_LIMITS.credit_deadlock_ms
+                ),
+                (
+                    CreditWaitSite::SessionReserveWrite,
+                    SESSION_WORKER_LIMITS.credit_deadlock_ms
+                ),
+            ]
+        );
+    }
+
+    /// A site added to the enum but left out of `ALL` would escape the per-site check above.
+    #[test]
+    fn the_site_list_names_every_variant() {
+        let named = [
+            CreditWaitSite::ExchangeSend,
+            CreditWaitSite::ReserveWriteSend,
+            CreditWaitSite::SessionExchange,
+            CreditWaitSite::SessionReserveWrite,
+            CreditWaitSite::WorkerExchange,
+        ];
+        assert_eq!(named, CreditWaitSite::ALL);
+        for site in named {
             assert_eq!(site.bound_ms(), SESSION_WORKER_LIMITS.credit_deadlock_ms);
             assert!(site.bound_ms() > SESSION_WORKER_LIMITS.control_ms);
         }

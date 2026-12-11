@@ -40,8 +40,10 @@ fn resolve_binding(
     if inherited.is_none() {
         return None;
     }
-    bootstrap(&snapshot);
-    supervisor_binding(inherited, bootstrapped())
+    if !cfg!(windows) {
+        bootstrap(&snapshot);
+    }
+    supervisor_binding(inherited, !cfg!(windows) && bootstrapped())
 }
 
 /// senpi `supervisorBinding` (senpi#4176): on POSIX the binding belongs only to a host its supervisor bootstrapped
