@@ -2122,7 +2122,7 @@ async fn drive(
             )
         });
     github_copilot_tool_limit::record_github_copilot_tool_limit(output, omitted);
-    let mut reasoning_replay =
+    let reasoning_replay =
         crate::api::openai_responses_unissued_reasoning::UnissuedReasoningReplay::new(
             &model.base_url,
             &model.id,
