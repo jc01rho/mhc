@@ -4,41 +4,181 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookSecretPattern {
     pub class: &'static str,
-    pub ere: &'static str,
-    pub exclude: Option<&'static str>,
+    pub ere: String,
+    pub exclude: Option<String>,
 }
 
-pub const HOOK_SECRET_PATTERNS: &[HookSecretPattern] = &[
-    HookSecretPattern {
-        class: "aws_access_key",
-        ere: "(^|[^A-Za-z0-9_])AKIA[0-9A-Z]{16}([^A-Za-z0-9_]|$)",
-        exclude: None,
-    },
-    HookSecretPattern {
-        class: "credential_assignment",
-        ere: "(^|[^A-Za-z0-9_])([Bb][Ee][Aa][Rr][Ee][Rr]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])[[:space:]]*[=:][[:space:]]*[^[:space:]]{1,255}",
-        exclude: Some(
-            "^[^A-Za-z0-9_]?[A-Za-z_-]+[[:space:]]*[=:][[:space:]]*(process\\.env\\.[A-Za-z_][A-Za-z0-9_]*|os\\.environ(\\.get\\(|\\[)?(\"[A-Za-z0-9_]*\")?[])]*|env\\.[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}|\\$[A-Za-z_][A-Za-z0-9_]*|\\{\\{([^}]*\\}\\})?|\\[(redacted|filtered)\\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))[],<>})\"]*$",
+/// The value a hook match carries ends where the TypeScript value tail ends (whitespace,
+/// quotes, angle brackets, commas, closing delimiters), so what follows a value is scanned as
+/// its own match (`token=$FOO,api_key=hunter2` refuses on `api_key`) and is never read as part
+/// of the value. A balanced reference that itself holds a closing delimiter (`${X}`, `{{x}}`,
+/// `[FILTERED]`) is taken whole, with any literal glued after it, so `${X}hunter2` is still one
+/// value. The exclusion is anchored to the match's OWN keyword and separator, allows one opening
+/// quote, and must consume the whole value; the token list mirrors `REFERENCE_TOKEN` in
+/// `sync/redact.ts`. A value opening with a quote or a delimiter is still screened (#11130).
+/// `[^]"'<>,})[:space:]]` — the scanner's value-tail char class as an ERE bracket expression.
+const VALUE_TAIL_ERE: &str = "[^]\"'<>,})[:space:]]";
+const BALANCED_REFERENCE: &str =
+    "(\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}|\\{\\{[^}]*\\}\\}|\\[[A-Za-z]+\\])";
+const VALUE: &str = "([^[:space:]]INTERPOLATED_BALANCED?|INTERPOLATED_BALANCED)VALUE_TAIL{0,255}";
+const REFERENCE_TOKEN: &str = "(process\\.env\\.[A-Za-z_][A-Za-z0-9_]*|os\\.environ(\\.get\\(|\\[)?|env\\.[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}|\\$[A-Za-z_][A-Za-z0-9_]*|\\{\\{[^}]*\\}\\}|\\[(redacted|filtered)\\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))";
+const MATCH_START: &str = "^[^A-Za-z0-9_]?";
+
+/// Letters of `word` in either case, each optionally separated by whitespace, as
+/// `split_credential_assignment` reads keys.
+fn spaced_key(word: &str) -> String {
+    word.chars()
+        .map(|letter| {
+            format!(
+                "[{}{}]",
+                letter.to_ascii_uppercase(),
+                letter.to_ascii_lowercase()
+            )
+        })
+        .collect::<Vec<String>>()
+        .join("[[:space:]]*")
+}
+
+fn split_key() -> String {
+    [
+        spaced_key("authorization"),
+        format!(
+            "{}[[:space:]]*({}[[:space:]]*)?[Dd]",
+            spaced_key("passw"),
+            spaced_key("or")
         ),
-    },
-    HookSecretPattern {
-        class: "authorization_header",
-        ere: "(^|[^A-Za-z0-9_])[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][[:space:]]*:[[:space:]]*[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+[^[:space:]]{1,255}",
-        exclude: Some(
-            "^[^A-Za-z0-9_]?authorization[[:space:]]*:[[:space:]]*bearer[[:space:]]+([]<>,})\"]|(process\\.env\\.[A-Za-z_][A-Za-z0-9_]*|os\\.environ(\\.get\\(|\\[)?(\"[A-Za-z0-9_]*\")?[])]*|env\\.[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}|\\$[A-Za-z_][A-Za-z0-9_]*|\\{\\{([^}]*\\}\\})?|\\[(redacted|filtered)\\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))[],<>})\"]*$)",
+        spaced_key("secret"),
+        spaced_key("token"),
+        format!(
+            "{}[[:space:]]*[-_]?[[:space:]]*{}",
+            spaced_key("api"),
+            spaced_key("key")
         ),
-    },
-    HookSecretPattern {
-        class: "openai_key",
-        ere: "(^|[^A-Za-z0-9_])sk-(proj-)?[-_A-Za-z0-9]+([^A-Za-z0-9_-]|$)",
-        exclude: None,
-    },
-    HookSecretPattern {
-        class: "vendor_token",
-        ere: "(^|[^A-Za-z0-9_])(ghp|github_pat|glpat|xox[baprs])[-_][-_A-Za-z0-9]+([^A-Za-z0-9_-]|$)",
-        exclude: None,
-    },
-];
+    ]
+    .join("|")
+}
+
+fn shell_word(expression: &str) -> String {
+    format!("'{}'", expression.replace('\'', "'\\''"))
+}
+
+fn value_expr() -> String {
+    VALUE
+        .replace("INTERPOLATED_BALANCED", BALANCED_REFERENCE)
+        .replace("VALUE_TAIL", VALUE_TAIL_ERE)
+}
+
+fn quoted_reference_expr() -> String {
+    format!("[\"']?{REFERENCE_TOKEN}$")
+}
+
+fn credential_assignment_ere() -> String {
+    format!(
+        "(^|[^A-Za-z0-9_])([Bb][Ee][Aa][Rr][Ee][Rr]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])[[:space:]]*[=:][[:space:]]*{}",
+        value_expr()
+    )
+}
+
+fn credential_assignment_exclude() -> String {
+    format!(
+        "{MATCH_START}[A-Za-z_-]+[[:space:]]*[=:][[:space:]]*{}",
+        quoted_reference_expr()
+    )
+}
+
+fn authorization_header_ere() -> String {
+    format!(
+        "(^|[^A-Za-z0-9_])[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][[:space:]]*:[[:space:]]*[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+{}",
+        value_expr()
+    )
+}
+
+fn authorization_header_exclude() -> String {
+    format!(
+        "{MATCH_START}authorization[[:space:]]*:[[:space:]]*bearer[[:space:]]+([]\"'<>,})]|{REFERENCE_TOKEN}$)"
+    )
+}
+
+fn split_credential_assignment_ere() -> String {
+    format!(
+        "({})[[:space:]]*[=:][[:space:]]*{}",
+        split_key(),
+        value_expr()
+    )
+}
+
+fn split_credential_assignment_exclude() -> String {
+    format!(
+        "^[A-Za-z_[:space:]-]+[=:][[:space:]]*({}|[^[:space:]]{{1,5}}$)",
+        quoted_reference_expr()
+    )
+}
+
+/// POSIX-ERE copies of the scanner classes in `sync/redact.ts`, kept in the SAME ORDER (plus the
+/// boundary-free split class the hook mirrors last, #11130).
+fn build_hook_secret_patterns() -> Vec<HookSecretPattern> {
+    vec![
+        HookSecretPattern {
+            class: "aws_access_key",
+            ere: "(^|[^A-Za-z0-9_])AKIA[0-9A-Z]{16}([^A-Za-z0-9_]|$)".to_string(),
+            exclude: None,
+        },
+        HookSecretPattern {
+            class: "credential_assignment",
+            ere: credential_assignment_ere(),
+            exclude: Some(credential_assignment_exclude()),
+        },
+        HookSecretPattern {
+            class: "authorization_header",
+            ere: authorization_header_ere(),
+            exclude: Some(authorization_header_exclude()),
+        },
+        HookSecretPattern {
+            class: "openai_key",
+            ere: "(^|[^A-Za-z0-9_])sk-(proj-)?[-_A-Za-z0-9]+([^A-Za-z0-9_-]|$)".to_string(),
+            exclude: None,
+        },
+        HookSecretPattern {
+            class: "vendor_token",
+            ere: "(^|[^A-Za-z0-9_])(ghp|github_pat|glpat|xox[baprs])[-_][-_A-Za-z0-9]+([^A-Za-z0-9_-]|$)".to_string(),
+            exclude: None,
+        },
+        HookSecretPattern {
+            class: "split_credential_assignment",
+            ere: split_credential_assignment_ere(),
+            exclude: Some(split_credential_assignment_exclude()),
+        },
+    ]
+}
+
+/// The hook table, in declaration order.
+pub fn hook_secret_patterns() -> Vec<HookSecretPattern> {
+    build_hook_secret_patterns()
+}
+
+fn secret_scan_lines(patterns: &[HookSecretPattern]) -> String {
+    let mut lines = Vec::new();
+    for pattern in patterns {
+        let check = match &pattern.exclude {
+            None => format!(
+                "      if printf '%s' \"$blob\" | grep -E -q -e {}; then",
+                shell_word(&pattern.ere)
+            ),
+            Some(exclude) => format!(
+                "      if printf '%s' \"$blob\" | grep -E -o -e {} | grep -E -v -i -e {} | grep -q .; then",
+                shell_word(&pattern.ere),
+                shell_word(exclude)
+            ),
+        };
+        lines.push(check);
+        lines.push(format!(
+            "        printf 'memory pre-commit: %s contains secret-like content ({})\\n' \"$p\"",
+            pattern.class
+        ));
+        lines.push("      fi".to_string());
+    }
+    lines.join("\n")
+}
 
 /// Pre-commit validator script for staged memory markdown.
 pub const PRE_COMMIT_HOOK_SCRIPT: &str = r##"#!/bin/sh
@@ -207,10 +347,10 @@ secret_failed=$(
       if printf '%s' "$blob" | grep -E -q -e '(^|[^A-Za-z0-9_])AKIA[0-9A-Z]{16}([^A-Za-z0-9_]|$)'; then
         printf 'memory pre-commit: %s contains secret-like content (aws_access_key)\n' "$p"
       fi
-      if printf '%s' "$blob" | grep -E -o -e '(^|[^A-Za-z0-9_])([Bb][Ee][Aa][Rr][Ee][Rr]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])[[:space:]]*[=:][[:space:]]*[^[:space:]]{1,255}' | grep -E -v -i -e '^[^A-Za-z0-9_]?[A-Za-z_-]+[[:space:]]*[=:][[:space:]]*(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?("[A-Za-z0-9_]*")?[]\)]*|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{([^}]*\}\})?|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))[],<>})"]*$' | grep -q .; then
+      if printf '%s' "$blob" | grep -E -o -e '(^|[^A-Za-z0-9_])([Bb][Ee][Aa][Rr][Ee][Rr]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])[[:space:]]*[=:][[:space:]]*([^[:space:]](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}' | grep -E -v -i -e '^[^A-Za-z0-9_]?[A-Za-z_-]+[[:space:]]*[=:][[:space:]]*["'\'']?(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))$' | grep -q .; then
         printf 'memory pre-commit: %s contains secret-like content (credential_assignment)\n' "$p"
       fi
-      if printf '%s' "$blob" | grep -E -o -e '(^|[^A-Za-z0-9_])[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][[:space:]]*:[[:space:]]*[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+[^[:space:]]{1,255}' | grep -E -v -i -e '^[^A-Za-z0-9_]?authorization[[:space:]]*:[[:space:]]*bearer[[:space:]]+([]<>,})"]|(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?("[A-Za-z0-9_]*")?[]\)]*|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{([^}]*\}\})?|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))[],<>})"]*$)' | grep -q .; then
+      if printf '%s' "$blob" | grep -E -o -e '(^|[^A-Za-z0-9_])[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][[:space:]]*:[[:space:]]*[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+([^[:space:]](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}' | grep -E -v -i -e '^[^A-Za-z0-9_]?authorization[[:space:]]*:[[:space:]]*bearer[[:space:]]+([]"'\''<>,})]|(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))$)' | grep -q .; then
         printf 'memory pre-commit: %s contains secret-like content (authorization_header)\n' "$p"
       fi
       if printf '%s' "$blob" | grep -E -q -e '(^|[^A-Za-z0-9_])sk-(proj-)?[-_A-Za-z0-9]+([^A-Za-z0-9_-]|$)'; then
@@ -218,6 +358,9 @@ secret_failed=$(
       fi
       if printf '%s' "$blob" | grep -E -q -e '(^|[^A-Za-z0-9_])(ghp|github_pat|glpat|xox[baprs])[-_][-_A-Za-z0-9]+([^A-Za-z0-9_-]|$)'; then
         printf 'memory pre-commit: %s contains secret-like content (vendor_token)\n' "$p"
+      fi
+      if printf '%s' "$blob" | grep -E -o -e '([Aa][[:space:]]*[Uu][[:space:]]*[Tt][[:space:]]*[Hh][[:space:]]*[Oo][[:space:]]*[Rr][[:space:]]*[Ii][[:space:]]*[Zz][[:space:]]*[Aa][[:space:]]*[Tt][[:space:]]*[Ii][[:space:]]*[Oo][[:space:]]*[Nn]|[Pp][[:space:]]*[Aa][[:space:]]*[Ss][[:space:]]*[Ss][[:space:]]*[Ww][[:space:]]*([Oo][[:space:]]*[Rr][[:space:]]*)?[Dd]|[Ss][[:space:]]*[Ee][[:space:]]*[Cc][[:space:]]*[Rr][[:space:]]*[Ee][[:space:]]*[Tt]|[Tt][[:space:]]*[Oo][[:space:]]*[Kk][[:space:]]*[Ee][[:space:]]*[Nn]|[Aa][[:space:]]*[Pp][[:space:]]*[Ii][[:space:]]*[-_]?[[:space:]]*[Kk][[:space:]]*[Ee][[:space:]]*[Yy])[[:space:]]*[=:][[:space:]]*([^[:space:]](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}' | grep -E -v -i -e '^[A-Za-z_[:space:]-]+[=:][[:space:]]*(["'\'']?(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))$|[^[:space:]]{1,5}$)' | grep -q .; then
+        printf 'memory pre-commit: %s contains secret-like content (split_credential_assignment)\n' "$p"
       fi
     done
 )

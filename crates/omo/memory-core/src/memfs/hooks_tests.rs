@@ -505,11 +505,27 @@ mod hook_behaviour {
             "token: process.env.GITHUB_TOKEN",
             "api_key: env.API_KEY",
             "Authorization: Bearer $TOKEN",
+            // single-quoted lookups, quoted references and comma-separated assignments (#11130)
+            "api_key = os.environ.get('OPENAI_API_KEY')",
+            "token: os.environ['X']",
+            "TOKEN=\"$GITHUB_TOKEN\"",
+            "token=$FOO,api_key=$BAR",
+            "Authorization: Bearer '$TOKEN'",
+            // a reference ends at a closing bracket, so what follows it is not part of the value (#11130)
+            "token: $FOO}realsecret",
+            "token: ${FOO}}realsecret",
+            "token: [REDACTED]]realsecret",
+            "token={{ secrets.GITHUB_TOKEN }}",
         ];
         for ref_line in references {
             let note = format!("---\ndescription: Reference\n---\n\n{ref_line}\n");
             let result = commit(&dir, &[("reference/note.md", &note)], "ref write", &[]);
             assert_eq!(result.code, 0, "should accept reference: {ref_line}");
+            assert_eq!(
+                crate::sync::scan_secret_like_material(ref_line),
+                Vec::<crate::sync::SecretMatch>::new(),
+                "scanner should accept reference: {ref_line}"
+            );
         }
 
         let credentials = [
@@ -519,6 +535,15 @@ mod hook_behaviour {
             "password=hunter2Xyz9Qreal:true",
             "password=process.env.X||hunter2real",
             "token: ${FOO}realsecret",
+            // a real value next to a reference is still refused (#11130)
+            "token=$FOO,api_key=Qx9realSecretVal",
+            "token: os.environ['X'],password=hunter2Abrx9",
+            "api_key = os.environ.get(OPENAI_API_KEY)",
+            "Authorization: Bearer $TOKEN,token=hunter2Abrx9",
+            "token={{ unclosed",
+            // a keyword glued to a word prefix carries a credential of six characters or more (#11130)
+            "client_secret=abcDEF123456",
+            "mytoken=s3cr3tRealValue",
         ];
         for cred in credentials {
             let note = format!("---\ndescription: Cred\n---\n\n{cred}\n");
@@ -528,6 +553,56 @@ mod hook_behaviour {
                 result.output().contains("contains secret-like content"),
                 "expected secret error for {cred}"
             );
+            assert!(
+                !crate::sync::scan_secret_like_material(cred).is_empty(),
+                "scanner should refuse credential: {cred}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_quoted_assignment_values_when_committed_then_hook_and_screen_agree() {
+        let (_tmp, dir) = create_repo();
+        for (line, refused, class) in [
+            (
+                "apiKey: \"!op read example\"",
+                true,
+                "credential_assignment",
+            ),
+            ("password: 'hunter2Abrx9'", true, "credential_assignment"),
+            (
+                "client_secret: 'abcDEF123456'",
+                true,
+                "split_credential_assignment",
+            ),
+            ("token: \"example\"", false, ""),
+            ("password: 'null'", false, ""),
+            ("secret: \"$GITHUB_TOKEN\"", false, ""),
+            ("client_secret: 'abcd'", false, ""),
+        ] {
+            let note = format!("---\ndescription: Q\n---\n\n{line}\n");
+            let result = commit(&dir, &[("reference/q.md", &note)], "quoted write", &[]);
+            if refused {
+                assert_ne!(result.code, 0, "should refuse quoted: {line}");
+                assert!(
+                    result
+                        .output()
+                        .contains(&format!("secret-like content ({class})")),
+                    "quoted class for {line}: {}",
+                    result.output()
+                );
+                assert!(
+                    !crate::sync::scan_secret_like_material(line).is_empty(),
+                    "scanner should refuse quoted: {line}"
+                );
+            } else {
+                assert_eq!(result.code, 0, "should accept quoted: {line}");
+                assert_eq!(
+                    crate::sync::scan_secret_like_material(line),
+                    Vec::<crate::sync::SecretMatch>::new(),
+                    "scanner should accept quoted: {line}"
+                );
+            }
         }
     }
 
@@ -717,5 +792,91 @@ mod hook_behaviour {
         for hook in ["pre-commit", "commit-msg", "post-commit"] {
             assert_eq!(run(&["sh", "-n", hook], tmp.path(), &[]).code, 0, "{hook}");
         }
+    }
+}
+
+#[test]
+fn hook_table_classes_match_scanner_order_plus_split() {
+    let classes: Vec<&str> = super::super::hook_secret_patterns()
+        .iter()
+        .map(|pattern| pattern.class)
+        .collect();
+    let mut expected: Vec<&str> = crate::sync::SECRET_PATTERN_SOURCES
+        .iter()
+        .map(|(class, _, _)| match class {
+            crate::sync::SecretPatternClass::AwsAccessKey => "aws_access_key",
+            crate::sync::SecretPatternClass::CredentialAssignment => "credential_assignment",
+            crate::sync::SecretPatternClass::AuthorizationHeader => "authorization_header",
+            crate::sync::SecretPatternClass::OpenaiKey => "openai_key",
+            crate::sync::SecretPatternClass::VendorToken => "vendor_token",
+            crate::sync::SecretPatternClass::PemBlock => "pem_block",
+            crate::sync::SecretPatternClass::SplitCredentialAssignment => {
+                "split_credential_assignment"
+            }
+        })
+        .collect();
+    expected.push("split_credential_assignment");
+    assert_eq!(classes, expected);
+    for pattern in super::super::hook_secret_patterns() {
+        assert!(
+            super::super::PRE_COMMIT_HOOK_SCRIPT.contains(&pattern.ere),
+            "script should embed the {} ERE verbatim",
+            pattern.class
+        );
+        if let Some(exclude) = &pattern.exclude {
+            assert!(
+                super::super::PRE_COMMIT_HOOK_SCRIPT.contains(exclude),
+                "script should embed the {} exclusion verbatim",
+                pattern.class
+            );
+        }
+    }
+}
+
+#[test]
+fn hook_ere_table_flags_positives_and_passes_prose() {
+    for pattern in super::super::hook_secret_patterns() {
+        let (positive, prose) = match pattern.class {
+            "aws_access_key" => ("AKIA1234567890ABCDEF", "the key id format"),
+            "credential_assignment" => ("password: hunter2Abrx9", "password policy"),
+            "authorization_header" => {
+                ("Authorization: Bearer abcdef123456", "authorization policy")
+            }
+            "openai_key" => ("sk-proj-AAAABBBBCCCC", "sk- alone is not a key"),
+            "vendor_token" => ("xoxb-1234567890abcdefghij", "ghp without separator"),
+            "split_credential_assignment" => ("client_secret=abcDEF123456", "secrets are rotated"),
+            _ => continue,
+        };
+        let pos = run(
+            &["grep", "-E", "-q", "-e", &pattern.ere, "positive.txt"],
+            &std::env::temp_dir(),
+            &[],
+        );
+        let _ = pos;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("positive.txt"), positive).unwrap();
+        std::fs::write(dir.path().join("prose.txt"), prose).unwrap();
+        assert_eq!(
+            run(
+                &["grep", "-E", "-q", "-e", &pattern.ere, "positive.txt"],
+                dir.path(),
+                &[]
+            )
+            .code,
+            0,
+            "positive for {}",
+            pattern.class
+        );
+        assert_ne!(
+            run(
+                &["grep", "-E", "-q", "-e", &pattern.ere, "prose.txt"],
+                dir.path(),
+                &[]
+            )
+            .code,
+            0,
+            "prose for {}",
+            pattern.class
+        );
     }
 }
