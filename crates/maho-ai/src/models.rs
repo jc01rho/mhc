@@ -3237,6 +3237,7 @@ mod models_api_audit_tests {
                     headers
                 })
             })),
+            slot_name: None,
         };
         // When the provider fails after observing the resolved request.
         let result = models

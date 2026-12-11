@@ -875,6 +875,7 @@ mod tests {
             code: Some(code.to_owned()),
             evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredCode,
             resets_at,
+            account_pool: None,
         }
     }
 

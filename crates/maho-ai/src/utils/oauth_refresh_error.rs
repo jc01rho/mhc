@@ -70,12 +70,6 @@ impl OAuthReauthorizationRequiredError {
     }
 }
 
-impl std::error::Error for OAuthReauthorizationRequiredError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        None
-    }
-}
-
 /// An error carrying a transport `code` (`ECONNREFUSED`, `UND_ERR_SOCKET`, ...), the shape senpi
 /// reads from Bun/Node/undici errors.
 #[derive(Debug, thiserror::Error)]

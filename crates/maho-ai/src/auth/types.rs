@@ -525,7 +525,6 @@ pub struct LoginOptions {
     pub plan_usage_consent: bool,
 }
 
-#[derive(Debug, Clone)]
 #[async_trait]
 pub trait OAuthAuth: Send + Sync {
     fn name(&self) -> &str;

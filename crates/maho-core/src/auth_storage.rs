@@ -1442,6 +1442,9 @@ impl AuthStorage {
                             maho_ai::auth::pool::slots::LoginSlotOrigin::Provider => {
                                 AccountLoginOrigin::Provider
                             }
+                            maho_ai::auth::pool::slots::LoginSlotOrigin::Replaced => {
+                                AccountLoginOrigin::Replaced
+                            }
                         },
                     });
                 })?;

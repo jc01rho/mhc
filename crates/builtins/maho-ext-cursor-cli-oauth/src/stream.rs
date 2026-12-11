@@ -670,6 +670,7 @@ mod tests {
         let reset = 1_800_000_000_000.0;
         let rate = cursor_cli_diagnostic(&crate::affinity::AllCursorAccountsBlockedError {
             soonest_unblock_at: Some(reset),
+            accounts: Vec::new(),
         })
         .expect("rate limit diagnostic");
         assert_eq!(rate.code.as_deref(), Some("account_pool_blocked"));

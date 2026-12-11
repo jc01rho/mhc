@@ -30,7 +30,6 @@ pub mod models_store;
 pub mod node;
 pub mod oauth;
 pub mod openai_responses_compat;
-pub mod provider_diagnostic;
 pub mod provider_diagnostic_account_pool;
 pub mod providers;
 pub mod session_resources;

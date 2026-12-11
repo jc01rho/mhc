@@ -474,6 +474,7 @@ async fn serialize_exchange(
         let next_identity = Arc::new(Mutex::new(None));
         let retry = next_identity.clone();
         let locked_identity = identity.clone();
+        let stale_owned = request.stale.clone();
         let result = request
             .credentials
             .with_refresh_lock(
@@ -502,7 +503,7 @@ async fn serialize_exchange(
                             if slot_name.is_none() {
                                 assert_account_continuity(
                                     &provider_id,
-                                    &request.stale,
+                                    &stale_owned,
                                     current,
                                     Some(&|access| oauth.account_identity(access)),
                                 )?;
@@ -516,7 +517,7 @@ async fn serialize_exchange(
                             &is_stale,
                             &lock_signal,
                             latest,
-                            &request.stale.clone(),
+                            &stale_owned,
                         )
                         .await
                     })
@@ -603,8 +604,8 @@ async fn exchange_and_store(
                 let discarded = discarded.clone();
                 let account_changed = account_changed.clone();
                 let stale_for_compare = stale.clone();
-                let identity_fn = move |access: &str| oauth.account_identity(access);
-                let signal = signal.clone();
+                let oauth_for_identity = oauth.clone();
+                let identity_fn = move |access: &str| oauth_for_identity.account_identity(access);
                 move |stored: Option<Credential>| {
                     Box::pin(async move {
                         let slot = refresh_view(stored.as_ref(), slot_name.as_deref());

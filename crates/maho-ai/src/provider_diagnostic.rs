@@ -11,7 +11,7 @@ pub fn sanitize_provider_diagnostic(value: &serde_json::Value) -> Option<Provide
 pub fn read_provider_diagnostic(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<ProviderDiagnostic> {
-    let diagnostic = super::provider_diagnostic_carrier::peek_provider_diagnostic(error)?;
+    let diagnostic = crate::utils::provider_diagnostic_carrier::peek_provider_diagnostic(error)?;
     crate::types::sanitize_provider_diagnostic(diagnostic)
 }
 

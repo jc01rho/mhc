@@ -67,6 +67,7 @@ pub async fn revoke_stored_oauth(
             provider_id,
             Box::new({
                 let captured = targets.clone();
+                let provider_id_owned = provider_id.to_owned();
                 move |current| {
                     Box::pin(async move {
                         let Some(current @ Credential::OAuth(_)) = current else {
@@ -96,7 +97,7 @@ pub async fn revoke_stored_oauth(
                         if slots.is_empty() {
                             if let Some(slot_id) = &slot_id {
                                 return Err(UnknownCredentialAccountError::new(
-                                    provider_id.to_owned(),
+                                    provider_id_owned.clone(),
                                     slot_id.clone(),
                                 )
                                 .into());
