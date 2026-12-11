@@ -157,6 +157,7 @@ pub mod host_successor_profile;
 pub mod host_supersession;
 pub mod host_supervisor_log;
 pub mod host_supervisor_poll;
+pub mod host_tui_session_record;
 pub mod host_warm;
 pub mod host_watchdog;
 pub mod host_zero_session_trim;
