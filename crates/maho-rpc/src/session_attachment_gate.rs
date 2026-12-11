@@ -29,6 +29,8 @@ pub const ATTACH_GATE_EXEMPT: &[&str] = &[
     "get_loaded_surfaces",
     "get_available_models",
     "get_available_thinking_levels",
+    // senpi#4171: the per-model level, an observing read like the available levels (method class `observe`).
+    "get_model_thinking_level",
     "get_fast_mode",
     "get_session_stats",
     "get_pending_inputs",
@@ -137,5 +139,23 @@ mod tests {
             attachment_gate(Some("c"), "prompt", Some("s"), false, || env.clone()),
             AttachmentGate::Refuse
         );
+    }
+
+    // senpi#4171: get_model_thinking_level is an observing read (method class `observe`) like its sibling
+    // get_available_thinking_levels, so an observer that does not hold the session is served it.
+    #[test]
+    fn serves_an_unattached_observer_both_thinking_level_reads() {
+        let env = HashMap::new();
+        for read in ["get_available_thinking_levels", "get_model_thinking_level"] {
+            assert!(
+                ATTACH_GATE_EXEMPT.contains(&read),
+                "{read} must stay exempt from the attach gate"
+            );
+            assert_eq!(
+                attachment_gate(Some("stranger"), read, Some("s"), false, || env.clone()),
+                AttachmentGate::Pass,
+                "{read} must reach an unattached observer"
+            );
+        }
     }
 }
