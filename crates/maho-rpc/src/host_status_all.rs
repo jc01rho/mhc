@@ -102,15 +102,21 @@ async fn endpoint_status(
                 .filter(|record| crate::host_crash_record::is_host_crash(record))
                 .count();
             (
-                json!({"reachable":false,"lifecycle":null,"socket":null,"pid":null,"processStartTime":null,"instanceId":null,"generation":null,"engineVersion":null,"capabilities":[],"launchProfile":null,"runtimeBuildId":null,"handover":null,"sessions":{"total":0,"interactive":0,"worker":0,"retained":0,"foreign_attached":0,"foreign_retained":0},"zombies":null,"rss_mb":null,"host_rss_mb":null,"host_footprint_mb":null,"open_fds":null,"memory_pressure":null,"env_keys":[],"generations":generations,"pointer":pointer,"crashes":crashes,"shard":null,"session_rows":[],"claims_live":claims_live,"claims":[]}),
+                json!({"reachable":false,"refusal":null,"lifecycle":null,"socket":null,"pid":null,"processStartTime":null,"instanceId":null,"generation":null,"engineVersion":null,"capabilities":[],"launchProfile":null,"runtimeBuildId":null,"handover":null,"sessions":{"total":0,"interactive":0,"worker":0,"retained":0,"foreign_attached":0,"foreign_retained":0},"zombies":null,"rss_mb":null,"host_rss_mb":null,"host_footprint_mb":null,"open_fds":null,"memory_pressure":null,"env_keys":[],"generations":generations,"pointer":pointer,"crashes":crashes,"shard":null,"session_rows":[],"claims_live":claims_live,"claims":[]}),
                 None,
                 Vec::new(),
             )
         }
     };
+    // A host that answered but could not be proven is alive, never `dead`; it named no instance anyone could trust
+    // (senpi#7568).
     let verdict = judge_endpoint_liveness(
         &paths,
-        answered.as_ref().map(|host| host.instance_id.as_deref()),
+        if report["refusal"].is_null() {
+            answered.as_ref().map(|host| host.instance_id.as_deref())
+        } else {
+            Some(None)
+        },
     );
     let tui = endpoint.endpoint_kind == EndpointKind::Tui;
     let owner = if tui {
@@ -385,6 +391,46 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// senpi#7568: a host that answered but could not be proven is `reachable` with its `refusal`, judged alive
+    /// (`live_unresponsive`), never `dead`; a handoff of it is a typed refusal, never a thrown error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unproven_host_reports_its_refusal_and_is_judged_alive() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket_path = temp.path().join("rpc.sock");
+        let (serve, _) = crate::host_probe::tests::challenging_host(
+            tokio::net::UnixListener::bind(&socket_path).unwrap(),
+            crate::host_probe::tests::CHALLENGE_LAUNCH,
+        );
+        let socket = socket_path.to_string_lossy().into_owned();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        let key_root = temp.path().join("no-keys-here");
+        let rows = crate::host_probe::with_rpc_key_root(
+            key_root.clone(),
+            read_all_host_status(temp.path(), false, Some(2_000)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["reachable"], true);
+        assert_eq!(rows[0]["refusal"]["code"], "host_identity_unproven");
+        assert_eq!(rows[0]["alive"], false);
+        assert_eq!(rows[0]["reason"], "live_unresponsive");
+        let handoff = crate::host_probe::with_rpc_key_root(
+            key_root,
+            crate::host_handoff::prepare_handoff(&socket, temp.path(), "linux"),
+        )
+        .await
+        .unwrap();
+        let Err(refusal) = handoff else {
+            panic!("an unproven host is refused");
+        };
+        assert_eq!(refusal.reason, "host_identity_unproven");
+        assert!(!refusal.upgradeable);
+        serve.abort();
     }
 
     #[cfg(unix)]

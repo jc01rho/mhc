@@ -396,11 +396,15 @@ async fn stop_if_stale(
             .await?;
             Ok(match outcome {
                 crate::host_stop::StopHostOutcome::Stopped { pid } => Judged::Stopped { pid },
+                // Only a host with work open is kept for its sessions; one whose owner or identity cannot be proven
+                // is kept as unproven (senpi#7568).
                 crate::host_stop::StopHostOutcome::Refuse {
-                    reason: "unknown_owner",
-                } => Judged::Kept("stale_unproven_owner"),
-                crate::host_stop::StopHostOutcome::Refuse { .. }
+                    reason: "sessions_live",
+                }
                 | crate::host_stop::StopHostOutcome::Drain(_) => Judged::Kept("stale_sessions"),
+                crate::host_stop::StopHostOutcome::Refuse { .. } => {
+                    Judged::Kept("stale_unproven_owner")
+                }
             })
         }
     }
