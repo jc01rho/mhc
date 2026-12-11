@@ -249,7 +249,7 @@ struct SeamPattern {
 static SEAM_PATTERNS: LazyLock<Vec<SeamPattern>> = LazyLock::new(|| {
     SECRET_PATTERN_SOURCES
         .iter()
-        .map(|(_, source, flags)| {
+        .map(|(class, source, flags)| {
             let trailing = source.ends_with(r"\b");
             let body = &source[2..source.len() - if trailing { 2 } else { 0 }];
             let compile = |source: &str| {

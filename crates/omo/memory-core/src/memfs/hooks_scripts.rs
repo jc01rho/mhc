@@ -95,7 +95,7 @@ fn authorization_header_ere() -> String {
 
 fn authorization_header_exclude() -> String {
     format!(
-        "{MATCH_START}authorization[[:space:]]*:[[:space:]]*bearer[[:space:]]+([]\"'<>,})]|{REFERENCE_TOKEN}$)"
+        "{MATCH_START}authorization[[:space:]]*:[[:space:]]*bearer[[:space:]]+([]\"'<>,}})]|{REFERENCE_TOKEN}$)"
     )
 }
 
