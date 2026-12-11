@@ -260,12 +260,14 @@ fn load_skills_from_dir_internal(
     let entries = match crate::utils::read_dir_sorted(dir) {
         Ok(entries) => entries,
         Err(error) => {
-            diagnostics.push(classified(
-                ResourceDiagnosticKind::ReadError,
-                error.to_string(),
-                dir,
-                None,
-            ));
+            if error.kind() != std::io::ErrorKind::NotFound {
+                diagnostics.push(classified(
+                    ResourceDiagnosticKind::ReadError,
+                    error.to_string(),
+                    dir,
+                    None,
+                ));
+            }
             return LoadSkillsResult {
                 skills,
                 diagnostics,

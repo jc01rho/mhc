@@ -82,6 +82,44 @@ fn drop_job(registered: &Mutex<Registered>, turn_id: &str, id: u64) {
     }
 }
 
+/// Clears a job's `stopping` mark when a stop attempt ends without success, including a dropped or
+/// panicking stop future, so a later stop retries it instead of skipping it forever.
+struct StoppingGuard {
+    registered: Arc<Mutex<Registered>>,
+    turn_id: String,
+    entry_id: u64,
+}
+
+impl StoppingGuard {
+    fn settled(registered: Arc<Mutex<Registered>>) -> Self {
+        Self {
+            registered,
+            turn_id: String::new(),
+            entry_id: 0,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.entry_id = 0;
+    }
+}
+
+impl Drop for StoppingGuard {
+    fn drop(&mut self) {
+        if self.entry_id == 0 {
+            return;
+        }
+        let mut registered = lock(&self.registered);
+        if let Some(entries) = registered.by_turn.get_mut(&self.turn_id) {
+            for (id, _, stopping) in entries.iter_mut() {
+                if *id == self.entry_id {
+                    *stopping = false;
+                }
+            }
+        }
+    }
+}
+
 /// The background jobs each turn started (senpi `RunBackgroundJobs`).
 #[derive(Clone, Default)]
 pub struct RunBackgroundJobs {
@@ -125,26 +163,33 @@ impl RunBackgroundJobs {
             picked
         };
         let mut outcome = RunBackgroundStopOutcome::default();
-        for (entry_id, job) in jobs {
+        let mut pending: Vec<StoppingGuard> = jobs
+            .iter()
+            .map(|(entry_id, _)| StoppingGuard {
+                registered: Arc::clone(&self.registered),
+                turn_id: turn_id.to_owned(),
+                entry_id: *entry_id,
+            })
+            .collect();
+        for (index, (entry_id, job)) in jobs.into_iter().enumerate() {
             let named = StoppedRunBackgroundJob {
                 kind: job.kind,
                 id: job.id.clone(),
                 description: job.description.clone(),
             };
-            match (job.stop)(turn_id.to_owned()).await {
+            let result = (job.stop)(turn_id.to_owned()).await;
+            let guard = std::mem::replace(
+                &mut pending[index],
+                StoppingGuard::settled(Arc::clone(&self.registered)),
+            );
+            match result {
                 Ok(()) => {
+                    guard.disarm();
                     drop_job(&self.registered, turn_id, entry_id);
                     outcome.stopped.push(named);
                 }
                 Err(failure) => {
-                    let mut registered = lock(&self.registered);
-                    if let Some(entries) = registered.by_turn.get_mut(turn_id) {
-                        for (id, _, stopping) in entries.iter_mut() {
-                            if *id == entry_id {
-                                *stopping = false;
-                            }
-                        }
-                    }
+                    drop(guard);
                     outcome.failed.push(FailedRunBackgroundJob {
                         job: named,
                         reason: failure.message,
@@ -346,6 +391,58 @@ mod tests {
             assert!(retry.failed.is_empty());
             assert_eq!(jobs.stop("7").await, RunBackgroundStopOutcome::default());
         });
+    }
+
+    #[test]
+    fn a_stop_dropped_midway_leaves_the_job_retryable() {
+        let jobs = RunBackgroundJobs::default();
+        let entered = Arc::new(Mutex::new(0u32));
+        let seen = Arc::clone(&entered);
+        let _stuck = jobs.register(
+            "9",
+            RunBackgroundJob {
+                kind: RunBackgroundJobKind::Bash,
+                id: "slow".into(),
+                description: None,
+                stop: Arc::new(move |_turn: String| {
+                    let seen = Arc::clone(&seen);
+                    boxed(async move {
+                        let first = {
+                            let mut n = seen.lock().unwrap();
+                            *n += 1;
+                            *n == 1
+                        };
+                        if first {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut first = Box::pin(jobs.stop("9"));
+            assert!(futures_poll_once(first.as_mut()).is_none());
+            drop(first);
+            let retried = jobs.stop("9").await;
+            assert_eq!(retried.stopped.len(), 1);
+            assert_eq!(retried.stopped[0].id, "slow");
+        });
+        assert_eq!(*entered.lock().unwrap(), 2);
+    }
+
+    fn futures_poll_once<F: std::future::Future>(
+        mut future: std::pin::Pin<&mut F>,
+    ) -> Option<F::Output> {
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(value) => Some(value),
+            std::task::Poll::Pending => None,
+        }
     }
 
     #[test]

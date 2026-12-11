@@ -216,6 +216,7 @@ impl RepetitiveTurnsLane {
     pub fn note_tool_work(&mut self) {
         self.state = create_repetitive_turns_state();
         self.last_completed_turn_grams = None;
+        self.committed = CommittedTurnPrefix::default();
     }
     pub fn record_completed_turn(&mut self, text: &str) {
         self.last_completed_turn_grams = Some(turn_trigrams(&normalize_turn_text(text)));
@@ -345,6 +346,23 @@ mod tests {
         lane.reset_session();
         let result = lane.observe_text_delta(TEXT, true);
         assert!(!result);
+    }
+    #[test]
+    fn persisted_history_drops_aborted_and_errored_text_but_keeps_earlier_history() {
+        let entries = vec![
+            serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"kept"}]}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"aborted","content":[{"type":"text","text":"cut"}]}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"error","content":[{"type":"text","text":"boom"},{"type":"toolCall","name":"z"}]}}),
+        ];
+        assert_eq!(read_persisted_assistant_texts(&entries), vec!["kept"]);
+    }
+    #[test]
+    fn note_tool_work_clears_the_committed_prefix_and_the_baseline() {
+        let mut lane = RepetitiveTurnsLane::default();
+        lane.record_completed_turn(TEXT);
+        lane.note_tool_work();
+        lane.reset_turn();
+        assert!(!lane.observe_text_delta(TEXT, true));
     }
     #[test]
     fn persisted_history_skips_aborted_replies_and_resets_at_tool_work() {

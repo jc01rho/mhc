@@ -144,12 +144,32 @@ pub fn build_wake_message(
         };
     }
     let marker = "\n[Shortened; full text in session message details.fullWakeText.]";
+    let notices_text = notices
+        .iter()
+        .map(String::as_str)
+        .filter(|notice| !notice.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let notices_suffix = if notices_text.is_empty() {
+        String::new()
+    } else {
+        format!("\n{notices_text}")
+    };
+    let reserved = fixed + utf16_len(marker) + utf16_len(&notices_suffix);
+    let (body, suffix) = if reserved <= max_chars {
+        (events_text.as_str(), notices_suffix.as_str())
+    } else {
+        (full_wake_text.as_str(), "")
+    };
     let available = max_chars
         .saturating_sub(fixed)
-        .saturating_sub(utf16_len(marker));
-    let prefix = take_units(&full_wake_text, available);
+        .saturating_sub(utf16_len(marker))
+        .saturating_sub(utf16_len(suffix));
+    let prefix = take_units(body, available);
     BuiltWakeMessage {
-        content: format!("{SYSTEM_REMINDER_OPEN}{prefix}{marker}{pause}{SYSTEM_REMINDER_CLOSE}"),
+        content: format!(
+            "{SYSTEM_REMINDER_OPEN}{prefix}{marker}{suffix}{pause}{SYSTEM_REMINDER_CLOSE}"
+        ),
         full_wake_text: Some(full_wake_text),
     }
 }
@@ -219,6 +239,7 @@ mod tests {
                 .contains("[Shortened; full text in session message details.fullWakeText.]")
         );
         assert!(built.content.ends_with("paced</system-reminder>"));
+        assert!(built.content.contains("[3 more]"));
         assert!(
             built
                 .full_wake_text

@@ -625,6 +625,7 @@ async fn nested_ids_stay_unique_after_the_caller_record_is_taken() {
         .await
         .expect("first nested");
     assert_eq!(first.tool_call.id, "call/1");
+    lock(&session.inner.nested_host_calls).remove("call");
     let late = session
         .execute_nested_tool_call("call", "echo", serde_json::json!({}), signal)
         .await
