@@ -365,11 +365,12 @@ fn resolve_kernel_bash(
     is_file: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> Option<KernelBash> {
     let system_root = env_value_ci(env, "SystemRoot").or_else(|| env_value_ci(env, "windir"));
+    let system_root_str = system_root.map(String::as_str);
     if let Some(path) = configured {
         let normalized = normalize_configured_bash_path(path);
         return (is_local_drive_path(&normalized)
             && is_bash_like(&normalized)
-            && usable(&normalized, system_root.as_deref(), is_file))
+            && usable(&normalized, system_root_str, is_file))
         .then(|| KernelBash {
             path: normalized,
             promotable: true,
@@ -381,13 +382,13 @@ fn resolve_kernel_bash(
         .filter(|dir| is_local_drive_path(dir))
         .map(|dir| join_windows(&join_windows(dir, "Git"), "bin"))
         .collect();
-    if let Some(path) = first_usable(&install_dirs, system_root.as_deref(), is_file) {
+    if let Some(path) = first_usable(&install_dirs, system_root_str, is_file) {
         return Some(KernelBash {
             path,
             promotable: true,
         });
     }
-    first_usable(&path_entries(env), system_root.as_deref(), is_file).map(|path| KernelBash {
+    first_usable(&path_entries(env), system_root_str, is_file).map(|path| KernelBash {
         path,
         promotable: false,
     })
