@@ -208,26 +208,6 @@ impl PauseRegistry {
             self.request_resume(id, ledger.pause_seq, &resume_id)?;
             record = self.require(id)?;
         }
-        // A root restored Open after a released Resume keeps a live released credential for
-        // post-release retries (d3076fc909): same-process restores keep the barrier's own,
-        // a rebuilt-after-restart root revives it from the persisted resume identity. A
-        // superseded or stale-sequence ledger never revives one.
-        if !ledger.superseded
-            && record.pause_seq == ledger.pause_seq
-            && record.barrier == AdmissionState::Open
-            && let Some(resume) = &record.resume
-        {
-            if self
-                .barrier
-                .released_credential(id, ledger.pause_seq, &resume.resume_id)
-                .is_none()
-            {
-                self.barrier.revive_released_credential(
-                    id,
-                    ResumeCredential::restored(ledger.pause_seq, resume.resume_id.clone()),
-                );
-            }
-        }
         let state = self.barrier.state(id);
         if record.barrier != state {
             record.barrier = state;
