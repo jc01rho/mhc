@@ -441,6 +441,50 @@ impl Extension for ModelProfileComponent {
         let load_config: LoadConfig = self.options.load_config.clone().unwrap_or_else(move || {
             Arc::new(move |cwd: &Path| default_load_config(cwd, env.as_ref()))
         });
+        // The folder `model_profile` RPC (#13188): both verbs act on the session's folder and trust, bound at
+        // session_start; before any session starts they answer `no_session`.
+        let rpc_session: Arc<
+            Mutex<Option<crate::project_model_profile_rpc::ProjectModelProfileSession>>,
+        > = Arc::new(Mutex::new(None));
+        {
+            let get_session = Arc::clone(&rpc_session);
+            let get_env = env.clone();
+            let _ = api.rpc_handle(
+                crate::project_model_profile_rpc::PROJECT_MODEL_PROFILE_GET,
+                Arc::new(move |request| {
+                    let session = get_session
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    let env = get_env.clone();
+                    Box::pin(async move {
+                        Ok(crate::project_model_profile_rpc::get_project_model_profile(
+                            session.as_ref(),
+                            env.as_deref(),
+                        ))
+                    })
+                }),
+            );
+            let set_session = Arc::clone(&rpc_session);
+            let set_env = env.clone();
+            let _ = api.rpc_handle(
+                crate::project_model_profile_rpc::PROJECT_MODEL_PROFILE_SET,
+                Arc::new(move |request| {
+                    let session = set_session
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    let env = set_env.clone();
+                    Box::pin(async move {
+                        Ok(crate::project_model_profile_rpc::set_project_model_profile(
+                            session.as_ref(),
+                            &request,
+                            env.as_deref(),
+                        ))
+                    })
+                }),
+            );
+        }
         // One apply per session id; a host that reports no id gets exactly one apply per extension
         // instance, which is the conservative reading of "never clobber twice".
         let applied_sessions: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
@@ -453,10 +497,20 @@ impl Extension for ModelProfileComponent {
                 let load_config = Arc::clone(&load_config);
                 let applied_sessions = Arc::clone(&applied_sessions);
                 let logged_retired_profiles = Arc::clone(&logged_retired_profiles);
+                let rpc_session = Arc::clone(&rpc_session);
                 Box::pin(async move {
                     let ExtensionEvent::SessionStart(start) = event else {
                         return Ok(EventResult::None);
                     };
+                    {
+                        let mut bound = rpc_session
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        *bound = Some(crate::project_model_profile_rpc::ProjectModelProfileSession {
+                            cwd: ctx.cwd.clone(),
+                            is_project_trusted: (ctx.is_project_trusted_fn)(),
+                        });
+                    }
                     if is_tui_session(ctx.mode)
                         || !is_fresh_session_without_explicit_model(
                             start.reason,
