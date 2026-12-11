@@ -1,45 +1,59 @@
 //! Port of senpi `modes/interactive/components/after-first-render.ts` (senpi#3499).
 //!
-//! Renders nothing and runs `effect` once, after the first frame that composed it. The TUI
-//! writes a frame in the same synchronous pass that renders its components, so the effect
-//! runs once that frame is out: the credential notices are seen only once a frame holding
-//! them was written.
+//! Renders nothing and pends `effect` for the TUI loop to run once the first frame that
+//! composed it has actually been written. The effect must not run from within `render`:
+//! a spawned task can run during the synchronous render pass on another thread (or inline
+//! with no runtime), marking the credential notices seen before they were painted. The
+//! owner (the interactive mode) drains the pended effects after a successful frame
+//! write and asks for a re-render when one of them queued a follow-up (a failed notice
+//! record shown as a warning).
 use maho_tui::tui::Component;
+use std::sync::{Arc, Mutex};
 
-/// senpi `afterFirstRender`: a component whose first `render` schedules `effect` once.
-pub fn after_first_render(effect: Box<dyn FnOnce() + Send>) -> AfterFirstRender {
-    AfterFirstRender {
-        pending: Some(effect),
+/// senpi `afterFirstRender`: a component whose first `render` pends `effect` for the loop
+/// to run after that frame. Returns the component and the shared drain queue.
+pub fn after_first_render(
+    effect: Box<dyn FnOnce() + Send>,
+) -> (AfterFirstRender, Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>) {
+    let queue: Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(Vec::new()));
+    (
+        AfterFirstRender {
+            pending: Some((effect, Arc::clone(&queue))),
+        },
+        queue,
+    )
+}
+
+/// Run every pended after-first-render effect in order. Called by the TUI loop owner
+/// after a frame was successfully written; effects must not run during `render`.
+pub fn run_after_first_render_effects(queue: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>) {
+    let effects: Vec<Box<dyn FnOnce() + Send>> = std::mem::take(
+        &mut *queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for effect in effects {
+        effect();
     }
 }
 
 /// The `afterFirstRender` component.
 pub struct AfterFirstRender {
-    pending: Option<Box<dyn FnOnce() + Send>>,
+    pending: Option<(
+        Box<dyn FnOnce() + Send>,
+        Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
+    )>,
 }
 
 impl Component for AfterFirstRender {
     fn render(&mut self, _width: usize) -> Vec<String> {
-        if let Some(effect) = self.pending.take() {
-            // The frame holding the notices is being composed right now; the effect runs
-            // after this synchronous render pass returns (senpi's `queueMicrotask`).
-            spawn_after_render(effect);
+        if let Some((effect, queue)) = self.pending.take() {
+            queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(effect);
         }
         Vec::new()
-    }
-}
-
-/// Run `effect` after the current synchronous render pass: on the current runtime's next
-/// task turn when there is one, inline otherwise (unit tests without a runtime).
-fn spawn_after_render(effect: Box<dyn FnOnce() + Send>) {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            handle.spawn(async move {
-                tokio::task::yield_now().await;
-                effect();
-            });
-        }
-        Err(_) => effect(),
     }
 }
 
@@ -49,16 +63,20 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn the_effect_runs_once_on_the_first_render_only() {
-        let calls = std::sync::Arc::new(AtomicUsize::new(0));
-        let seen = std::sync::Arc::clone(&calls);
-        let mut component = after_first_render(Box::new(move || {
+    fn the_effect_is_pended_by_render_and_runs_only_when_the_loop_drains_it() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let (mut component, queue) = after_first_render(Box::new(move || {
             seen.fetch_add(1, Ordering::SeqCst);
         }));
         assert!(component.render(80).is_empty());
-        // Outside a runtime the deferred effect ran inline during that first render.
+        // Render only pends: the effect has not run yet.
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        run_after_first_render_effects(&queue);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // A second render pends nothing more; draining again is a no-op.
         assert!(component.render(80).is_empty());
+        run_after_first_render_effects(&queue);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

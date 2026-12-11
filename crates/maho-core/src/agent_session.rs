@@ -6000,6 +6000,39 @@ impl AgentSession {
         }
     }
 
+    /// `admit_external_message` with an atomic admission-time ownership gate (senpi#6074):
+    /// (error code `session_moved_away` when the gate refuses; see CODE_OWNERSHIP_REFUSED)
+    /// `accept` runs under the admission ledger lock together with the reservation, so a
+    /// seal landing between the caller's ownership read and delivery cannot admit input
+    /// into an already-moved session. `accept` returning `false` refuses with `Err(code)`.
+    /// Error code `admit_external_message_guarded` returns when the ownership gate refuses.
+    pub const CODE_OWNERSHIP_REFUSED: &str = "session_moved_away";
+
+    pub fn admit_external_message_guarded(
+        &self,
+        input: &Value,
+        editor: &Value,
+        accept: impl FnOnce() -> bool,
+    ) -> Result<Value, String> {
+        let delivery_id = input["delivery_id"]
+            .as_str()
+            .ok_or_else(|| "missing delivery id".to_owned())?
+            .to_owned();
+        if !self
+            .external_admission
+            .reserve_admission(&delivery_id, accept)
+        {
+            return Err(Self::CODE_OWNERSHIP_REFUSED.to_owned());
+        }
+        match self.admit_external_message(input, editor) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.external_admission.release_reservation(&delivery_id);
+                Err(error)
+            }
+        }
+    }
+
     pub fn admit_external_message(&self, input: &Value, editor: &Value) -> Result<Value, String> {
         let held_by = crate::peer_delivery_hold::holds_keeping_peer_delivery(
             &self.holds(),

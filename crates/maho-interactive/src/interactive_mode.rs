@@ -194,6 +194,13 @@ const SHARE_REVIEW: &str = "Review the exact file first";
 const SHARE_EXCLUDE: &str = "Leave tool outputs out";
 const SHARE_CANCEL: &str = "Cancel";
 
+/// Whether this terminal has a presenter surface (senpi#5782): MCP presenter enforcement
+/// is on and a local presenter factory was injected. Single source for both the control
+/// endpoint's advertised presenter frames and the private-forms presenter gate.
+pub fn has_presenter_surface(enforcement: bool, factory_injected: bool) -> bool {
+    enforcement && factory_injected
+}
+
 /// senpi `InteractiveModeOptions.authNotices`: credential notices shown once at startup.
 #[derive(Default)]
 pub struct AuthNotices {
@@ -1040,9 +1047,14 @@ pub struct InteractiveMode {
     startup_migrated_providers: Vec<String>,
     startup_model_fallback_message: Option<String>,
     startup_auth_notices: Option<AuthNotices>,
-    /// Failures from recording credential notices as seen, left by the after-first-render
-    /// effect and shown once by `render_document` (senpi#3499).
-    pending_notice_failures: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    /// The after-first-render queue plus the outcome cell for recording credential notices
+    /// as seen (senpi#3499): the loop runs the pended effect after a frame was written,
+    /// then drains the failures. `done` marks completion so a success clears the pending
+    /// state instead of locking the cell on every frame.
+    pending_notice_failures: Option<(
+        std::sync::Arc<std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
+        std::sync::Arc<std::sync::Mutex<(bool, Vec<String>)>>,
+    )>,
     share_requests: Option<tokio::sync::mpsc::UnboundedReceiver<ShareUiRequest>>,
     /// senpi `this.autoTrustOnReloadCwd`.
     auto_trust_on_reload_cwd: Option<String>,
@@ -2932,8 +2944,10 @@ impl InteractiveMode {
         let control_surface = control_surface_slot.clone();
         // senpi#5782: the endpoint advertises the presenter frames only when enforcement is on
         // and a local presenter factory was injected (the same gate as the private forms).
-        let presenter_surface =
-            options.mcp_presenter_enforcement && options.local_mcp_presenter.is_some();
+        let presenter_surface = has_presenter_surface(
+            options.mcp_presenter_enforcement,
+            options.local_mcp_presenter.is_some(),
+        );
         let session_control_host =
             crate::session_control_host::TuiSessionControlHost::new(Arc::new(move || {
                 // Set right after the host is built, before any extension can register.
@@ -5490,7 +5504,7 @@ impl InteractiveMode {
         let presenter = self
             .local_mcp_presenter
             .as_ref()
-            .filter(|_| self.mcp_presenter_enforcement);
+            .filter(|_| has_presenter_surface(self.mcp_presenter_enforcement, true));
         let private_forms = presenter.map(|register_local_mcp_presenter| {
             let session = self.session.clone();
             register_local_mcp_presenter(
@@ -6001,22 +6015,22 @@ impl InteractiveMode {
                 self.show_warning(message);
             }
             if let Some(mark_seen) = notices.mark_seen {
-                // Seen only once a frame holding the notices was written; a failed record is
-                // shown as well (senpi#3499). The deferred effect cannot borrow the mode
-                // during render, so it leaves the failures in a shared cell that
-                // `render_document` drains right after the chat pass.
-                let failures = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-                let cell = std::sync::Arc::clone(&failures);
-                self.chat.add_component(Rc::new(RefCell::new(
-                    crate::components::after_first_render::after_first_render(Box::new(
-                        move || {
-                            *cell
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = mark_seen();
-                        },
-                    )),
-                )));
-                self.pending_notice_failures = Some(failures);
+                // Seen only once a frame holding the notices was written (senpi#3499): the
+                // effect is pended by the first render and run by `render_split`'s owner
+                // after the frame lines come back, never during render itself. The outcome
+                // cell records completion plus any failures to show.
+                let outcome = std::sync::Arc::new(std::sync::Mutex::new((false, Vec::new())));
+                let cell = std::sync::Arc::clone(&outcome);
+                let (component, queue) = crate::components::after_first_render::after_first_render(
+                    Box::new(move || {
+                        let failures = mark_seen();
+                        *cell
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = (true, failures);
+                    }),
+                );
+                self.chat.add_component(Rc::new(RefCell::new(component)));
+                self.pending_notice_failures = Some((queue, outcome));
             }
         }
         if let Some(message) = self.startup_model_fallback_message.take() {
@@ -16053,6 +16067,9 @@ impl InteractiveMode {
         self.drain_events();
         self.tick(self.clock.elapsed().as_secs_f64() * 1000.0);
         let rendered = (self.render_document(width), self.render_dock(width));
+        // The frame lines are composed; the loop writes them next, so credential notices
+        // may now be recorded as seen (senpi#3499).
+        self.run_after_first_render();
         // senpi `renderNow(); markMcpFormPresented(opts)`: the private form's selector is on screen.
         if let Some(presented) = self.pending_mcp_form_presented.take()
             && self.ui_reply.borrow().is_some()
@@ -16069,23 +16086,35 @@ impl InteractiveMode {
         let mut lines = self.header_container.render(width);
         lines.extend(self.loaded_resources_container.render(width));
         lines.extend(self.chat.render(width));
-        // The after-first-render effect ran during the chat pass above (senpi#3499): show
-        // any failure to record the credential notices as seen. Showing appends to the
-        // chat, so it paints on the next frame.
-        if let Some(cell) = &self.pending_notice_failures {
-            let failures: Vec<String> = std::mem::take(
-                &mut *cell
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+        lines
+    }
+
+    /// Run the pended after-first-render effects (senpi#3499) and show any credential-notice
+    /// recording failures. Called by `render_split` after the frame lines were composed:
+    /// the TUI loop writes them before the next frame, so the notices are seen only once a
+    /// frame holding them exists. Showing a failure appends to the chat and marks the frame
+    /// dirty so the loop re-renders it.
+    pub(crate) fn run_after_first_render(&mut self) {
+        let Some((queue, outcome)) = &self.pending_notice_failures else {
+            return;
+        };
+        crate::components::after_first_render::run_after_first_render_effects(queue);
+        let (done, failures) = {
+            let mut guard = outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.0, std::mem::take(&mut guard.1))
+        };
+        if done {
+            self.pending_notice_failures = None;
             if !failures.is_empty() {
-                self.pending_notice_failures = None;
                 for failure in &failures {
                     self.show_warning(failure);
                 }
+                self.frame_dirty = true;
+                self.editor_host.request_render();
             }
         }
-        lines
     }
     pub(crate) fn render_dock(&mut self, width: usize) -> Vec<String> {
         let mut lines = Vec::new();

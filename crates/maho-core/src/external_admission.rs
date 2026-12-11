@@ -237,7 +237,10 @@ impl ExternalAdmission {
         }
         let id = input["delivery_id"].as_str().ok_or("missing delivery id")?;
         let result = |kind: &str, epoch: u64| json!({"kind":kind,"turn_epoch":epoch});
-        if l.holds(id) {
+        // A placeholder lane is this caller's own atomic reservation (see
+        // `reserve_admission`): proceed and overwrite it with the real lane below.
+        let reserved_here = l.pending.get(id).is_some_and(|lane| lane.is_empty());
+        if l.holds(id) && !reserved_here {
             return Ok(result("already_admitted", l.epoch));
         }
         if gate["can_admit"] != true {
@@ -280,6 +283,45 @@ impl ExternalAdmission {
             Ok(result(kind, epoch))
         }
     }
+    /// Atomically reserve `delivery_id` in the ledger when `accept` approves it (senpi#6074):
+    /// the moved-away check and the reservation happen under one ledger lock, so a seal that
+    /// lands between the caller's ownership read and this reservation refuses the input
+    /// instead of admitting it. Returns `None` when `accept` refuses; the caller then
+    /// releases it with `release_reservation` and never delivers.
+    pub fn reserve_admission(&self, delivery_id: &str, accept: impl FnOnce() -> bool) -> bool {
+        let mut l = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if l.closed.is_some()
+            || l.pending.contains_key(delivery_id)
+            || l.restored.contains_key(delivery_id)
+            || l.emitted.contains(delivery_id)
+        {
+            return false;
+        }
+        if !accept() {
+            return false;
+        }
+        // Lane placeholder: `admit_with_holds` replaces it below with the real lane.
+        l.pending.insert(delivery_id.to_owned(), String::new());
+        true
+    }
+
+    /// Undo `reserve_admission` when admission did not proceed to delivery.
+    pub fn release_reservation(&self, delivery_id: &str) {
+        let mut l = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if l.pending
+            .get(delivery_id)
+            .is_some_and(|lane| lane.is_empty())
+        {
+            l.pending.shift_remove(delivery_id);
+        }
+    }
+
     pub fn list(&self) -> Value {
         self.release_restored();
         let l = self

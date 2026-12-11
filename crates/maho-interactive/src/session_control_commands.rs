@@ -116,8 +116,19 @@ pub const TUI_CONTROL_COMMANDS: &[&str] = &[
     "mcp_presenter_secret_answer",
 ];
 
+// Checked mirror of `tui_control_commands()` (see the equality test): the exported
+// literal cannot compose other consts, so drift is caught by test, not by type.
+
 fn tui_control_commands() -> Vec<&'static str> {
-    TUI_CONTROL_COMMANDS.to_vec()
+    // Single source of truth: base set + session controls + host drive set + presenter
+    // frames. `TUI_CONTROL_COMMANDS` is the same composition, exported for consumers.
+    TUI_CONTROL_BASE_COMMANDS
+        .iter()
+        .chain(SESSION_CONTROL_COMMANDS.iter())
+        .chain(TUI_RPC_COMMANDS.iter())
+        .chain(crate::terminal_presenter_surface::TERMINAL_PRESENTER_COMMANDS.iter())
+        .copied()
+        .collect()
 }
 
 /// `TUI_CONTROL_COMMANDS` as `get_protocol_info` advertises it (senpi#5782): the presenter

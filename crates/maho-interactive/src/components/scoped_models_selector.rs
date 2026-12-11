@@ -23,6 +23,16 @@ use maho_tui::{
 };
 use std::sync::Arc;
 
+/// Every line of a multi-line status (one row per failed provider) keeps the status
+/// indent (senpi#839 follow-up); shared by the constructor's initial status and the setter.
+fn indent_status_lines(message: &str) -> String {
+    message
+        .split('\n')
+        .map(|line| format!("  {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub type EnabledIds = Option<Vec<String>>;
 pub type ModelsChange = Box<dyn FnMut(EnabledIds)>;
 pub struct ModelsConfig {
@@ -76,7 +86,7 @@ impl ScopedModelsSelectorComponent {
             dirty: false,
             refresh_status: config
                 .refresh_status
-                .map(|text| (format!("  {text}"), ThemeColor::Muted)),
+                .map(|text| (indent_status_lines(&text), ThemeColor::Muted)),
         }
     }
     fn model(&self, id: &str) -> Option<&Model> {
@@ -126,14 +136,7 @@ impl ScopedModelsSelectorComponent {
     }
     pub fn set_refresh_status(&mut self, message: &str, color: ThemeColor) {
         if let Some(status) = &mut self.refresh_status {
-            // Every line of a multi-line status (one row per failed provider) keeps the
-            // status indent (senpi#839 follow-up).
-            let indented = message
-                .split('\n')
-                .map(|line| format!("  {line}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            *status = (indented, color);
+            *status = (indent_status_lines(message), color);
         }
     }
     pub fn search_input_mut(&mut self) -> &mut Input {
@@ -453,15 +456,19 @@ mod tests {
         Theme::builtin("dark", crate::theme::ColorMode::Truecolor).expect("builtin dark")
     }
 
-    fn selector_with_status() -> ScopedModelsSelectorComponent {
-        let model: Model = serde_json::from_value(serde_json::json!({
+    fn test_model() -> Model {
+        serde_json::from_value(serde_json::json!({
             "id": "model-a", "name": "Model A", "provider": "test",
             "api": "anthropic-messages", "baseUrl": "https://example.test",
             "reasoning": false, "input": ["text"],
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
             "contextWindow": 200000, "maxTokens": 8192
         }))
-        .expect("model");
+        .expect("model")
+    }
+
+    fn selector_with_status() -> ScopedModelsSelectorComponent {
+        let model = test_model();
         ScopedModelsSelectorComponent::new(
             &test_theme(),
             Arc::new(maho_tui::keybindings::KeybindingsManager::new(
@@ -479,6 +486,48 @@ mod tests {
                 on_cancel: Box::new(|| {}),
             },
         )
+    }
+
+    #[test]
+    fn a_multiline_initial_refresh_status_keeps_the_indent_on_every_line() {
+        // Build directly with a multi-line initial status (as the constructor receives it).
+        let selector = ScopedModelsSelectorComponent::new(
+            &test_theme(),
+            Arc::new(maho_tui::keybindings::KeybindingsManager::new(
+                maho_core::keybindings::keybindings().clone(),
+                Default::default(),
+            )),
+            ModelsConfig {
+                all_models: vec![test_model()],
+                enabled_model_ids: None,
+                refresh_status: Some(
+                    "Could not refresh 2 model catalogs:\n  openai: timeout\nShowing cached models; reopen /scoped-models to retry."
+                        .to_owned(),
+                ),
+            },
+            ModelsCallbacks {
+                on_change: Box::new(|_| {}),
+                on_persist: Box::new(|_| {}),
+                on_cancel: Box::new(|| {}),
+            },
+        );
+        let rendered = selector
+            .render(120)
+            .iter()
+            .map(|line| strip_terminal_sequences(line).trim_end().to_owned())
+            .collect::<Vec<_>>();
+        let start = rendered
+            .iter()
+            .position(|line| line == "  Could not refresh 2 model catalogs:")
+            .expect("status head line");
+        assert_eq!(
+            rendered[start..start + 3],
+            [
+                "  Could not refresh 2 model catalogs:",
+                "    openai: timeout",
+                "  Showing cached models; reopen /scoped-models to retry.",
+            ]
+        );
     }
 
     #[test]

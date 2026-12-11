@@ -664,19 +664,10 @@ fn admit_input(
             }),
         );
     }
-    // A session this process no longer owns refuses new input before it enters admission
-    // (senpi#6074); a receipt above was admitted while the file was writable, so its replay stays.
-    {
-        let ownership = session.with_session_manager(|manager| {
-            maho_core::session_move::ownership::session_ownership(&manager.entries())
-        });
-        if let Some(moved_away) = maho_core::session_move::ownership::moved_away_error(
-            ownership,
-            session.session_file().as_deref(),
-        ) {
-            return moved_away_refusal(id, kind, &moved_away);
-        }
-    }
+    // A session this process no longer owns refuses new input (senpi#6074); a receipt above
+    // was admitted while the file was writable, so its replay stays. The ownership verdict
+    // is re-read under the admission reservation below (atomic with the reservation), so a
+    // seal landing after this early check still refuses instead of admitting.
     let expected = command["expected_turn_id"]
         .as_u64()
         .unwrap_or_else(|| admission.turn_epoch());
@@ -685,7 +676,8 @@ fn admit_input(
         str::to_owned,
     );
     let editor = (context.editor_hold)();
-    let result = session.admit_external_message(
+    let ownership_session = session.clone();
+    let result = session.admit_external_message_guarded(
         &json!({
             "delivery_id": delivery_id,
             "text": message,
@@ -695,7 +687,31 @@ fn admit_input(
             "whenIdle": if when_idle == "start" { "start" } else { "queue" },
         }),
         &editor,
+        move || {
+            let ownership = ownership_session.with_session_manager(|manager| {
+                maho_core::session_move::ownership::session_ownership(&manager.entries())
+            });
+            maho_core::session_move::ownership::moved_away_error(
+                ownership,
+                ownership_session.session_file().as_deref(),
+            )
+            .is_none()
+        },
     );
+    let ownership_refused = matches!(&result, Err(error) if error == maho_core::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED);
+    if ownership_refused {
+        let ownership = session.with_session_manager(|manager| {
+            maho_core::session_move::ownership::session_ownership(&manager.entries())
+        });
+        if let Some(moved_away) = maho_core::session_move::ownership::moved_away_error(
+            ownership,
+            session.session_file().as_deref(),
+        ) {
+            return moved_away_refusal(id, kind, &moved_away);
+        }
+        let error_text = result.as_ref().err().cloned().unwrap_or_default();
+        return failure(command.get("id"), kind, &error_text);
+    }
     let result = match result {
         Ok(result) => result,
         Err(error) => return failure(command.get("id"), kind, &error),

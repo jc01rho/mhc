@@ -212,6 +212,10 @@ pub fn describe_refresh_result_errors(
     describe_model_refresh_errors(&entries, reopen_command)
 }
 
+fn strip_control_chars(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// Name each provider that failed to refresh together with its last error, so the cause is
 /// visible. `reopen_command` is the command that opens the picker showing the message, which is
 /// how the user retries (senpi#839).
@@ -222,9 +226,17 @@ pub fn describe_model_refresh_errors(
     if errors.is_empty() {
         return None;
     }
+    // Provider error text can be network-derived: strip control characters so ESC/newlines
+    // in it cannot reach the terminal display.
     let lines: Vec<String> = errors
         .iter()
-        .map(|(provider, error)| format!("{provider}: {}", error.message))
+        .map(|(provider, error)| {
+            format!(
+                "{}: {}",
+                strip_control_chars(provider),
+                strip_control_chars(&error.message)
+            )
+        })
         .collect();
     let head = if errors.len() == 1 {
         format!("Could not refresh {}", lines[0])
@@ -447,14 +459,27 @@ mod tests {
         assert!(two.contains("openai: timeout"), "{two}");
         assert!(two.contains("ollama: 401 Unauthorized"), "{two}");
         assert!(two.ends_with("reopen /scoped-models to retry."), "{two}");
+
+        // Control characters (ESC, newline) in provider/error text are stripped.
+        let dirty = describe_model_refresh_errors(
+            &[(
+                "o\u{1b}[31mllama".to_owned(),
+                err("401\nUnauthorized\u{1b}[0m"),
+            )],
+            "/model",
+        )
+        .expect("dirty failure described");
+        assert!(!dirty.contains('\u{1b}'), "{dirty:?}");
+        assert_eq!(dirty.matches('\n').count(), 1, "{dirty:?}");
+        assert!(dirty.contains("ollama: 401Unauthorized"), "{dirty}");
     }
 
     #[tokio::test]
     async fn an_explicit_refresh_does_not_join_an_inflight_offline_refresh() {
-        // senpi#839 follow-up: network and offline coordinators are separate, so an explicit
-        // request starts its own operation instead of riding the startup refresh.
-        let offline = Arc::new(ModelCatalogRefreshCoordinator::new());
-        let network = Arc::new(ModelCatalogRefreshCoordinator::new());
+        // senpi#839 follow-up exercised through `refresh_model_catalogs_on_request`: the
+        // startup (offline) refresh runs on the offline pool; an explicit request with no
+        // OFFLINE env must start its own operation on the network pool, not join it.
+        // Unique runtime keys keep the global pools test-isolated.
         let calls = Arc::new(AtomicUsize::new(0));
         let (started_tx, started_rx) = gate();
         let (release_tx, release_rx) = gate();
@@ -475,24 +500,99 @@ mod tests {
                 }
             }
         };
+
+        let key = 910_001_u64;
         let first = {
-            let coordinator = Arc::clone(&offline);
             let signal = signal.clone();
             let make = make.clone();
-            tokio::spawn(async move { coordinator.refresh(21, &signal, make).await })
+            tokio::spawn(async move { refresh_model_catalogs(key, &signal, make).await })
         };
         opened(started_rx).await;
+
+        let online_env: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let second = {
-            let coordinator = Arc::clone(&network);
             let signal = signal.clone();
             let make = make.clone();
-            tokio::spawn(async move { coordinator.refresh(21, &signal, make).await })
+            tokio::spawn(async move {
+                refresh_model_catalogs_on_request(key, &signal, &online_env, make).await
+            })
         };
-        wait_for_waiters(&network, 21, 1).await;
+        // The explicit request joined nothing: it is the network pool's sole waiter now.
+        for _ in 0..1_000_000 {
+            if network_coordinator().active_waiters(key) >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(network_coordinator().active_waiters(key), 1);
+        assert_eq!(offline_coordinator().active_waiters(key), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
         release_tx.send_replace(true);
         assert!(first.await.expect("join").is_ok());
         assert!(second.await.expect("join").is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_offline_request_joins_the_offline_pool() {
+        // With OFFLINE set, an explicit request routes to the offline pool and joins the
+        // in-flight startup refresh there (one shared operation).
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = gate();
+        let (release_tx, release_rx) = gate();
+        let signal = AbortController::new().signal();
+        let make = {
+            let calls = Arc::clone(&calls);
+            let started_tx = started_tx.clone();
+            let release_rx = release_rx.clone();
+            move |_shared: AbortSignal| {
+                let calls = Arc::clone(&calls);
+                let started_tx = started_tx.clone();
+                let release_rx = release_rx.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send_replace(true);
+                    let _ = release_rx.clone().wait_for(|open| *open).await;
+                    ModelsRefreshResult::default()
+                }
+            }
+        };
+
+        let key = 910_002_u64;
+        let first = {
+            let signal = signal.clone();
+            let make = make.clone();
+            tokio::spawn(async move { refresh_model_catalogs(key, &signal, make).await })
+        };
+        opened(started_rx).await;
+
+        let offline_env: std::collections::HashMap<String, String> =
+            [("MAHO_OFFLINE".to_owned(), "1".to_owned())]
+                .into_iter()
+                .collect();
+        let second = {
+            let signal = signal.clone();
+            let make = make.clone();
+            tokio::spawn(async move {
+                refresh_model_catalogs_on_request(key, &signal, &offline_env, make).await
+            })
+        };
+        for _ in 0..1_000_000 {
+            if offline_coordinator().active_waiters(key) >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(offline_coordinator().active_waiters(key), 2);
+        assert_eq!(network_coordinator().active_waiters(key), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        release_tx.send_replace(true);
+        assert!(first.await.expect("join").is_ok());
+        assert!(second.await.expect("join").is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

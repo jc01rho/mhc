@@ -296,10 +296,13 @@ async fn answer(
         }
     };
     // `internal_error_answer` reads only the id and type, so capture them before the move.
-    let error_reply: Value = json!({
-        "id": command.get("id"),
+    // A null/absent id stays absent: normal responses omit it rather than sending null.
+    let mut error_reply = json!({
         "type": command["type"].as_str().unwrap_or_default(),
     });
+    if let Some(id) = command.get("id").filter(|id| !id.is_null()) {
+        error_reply["id"] = id.clone();
+    }
     let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
         handlers.command(connection.clone(), command),
     ))
@@ -386,6 +389,118 @@ mod tests {
         assert_eq!(answer["errorData"], json!({"detail": "custody refused"}));
         assert_eq!(panic_reason(&"nope"), "nope");
         assert_eq!(panic_reason(&42_i32), "command handler panicked");
+    }
+
+    struct PanicOnceHandlers {
+        panicked: std::sync::atomic::AtomicBool,
+    }
+
+    impl ControlServerHandlers for PanicOnceHandlers {
+        fn command(
+            &self,
+            connection: ControlConnection,
+            command: ControlCommand,
+        ) -> BoxFuture<'static, Option<Value>> {
+            if command["type"] == "steer"
+                && !self
+                    .panicked
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    panic!("custody refused");
+                });
+            }
+            let _ = connection;
+            Box::pin(async move {
+                Some(json!({
+                    "type": "response",
+                    "command": command["type"].as_str().unwrap_or_default(),
+                    "success": true,
+                }))
+            })
+        }
+
+        fn closed(&self, _connection: &ControlConnection) {}
+
+        fn listener_error(&self, _error: String) {}
+    }
+
+    fn test_connection(sent: Arc<Mutex<Vec<Value>>>) -> ControlConnection {
+        ControlConnection {
+            id: 1,
+            send: Arc::new(move |record| {
+                sent.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(record);
+            }),
+            transport: Arc::new(Mutex::new(None)),
+            close: Arc::new(|| {}),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handler_panicking_after_an_await_is_answered_and_the_next_command_still_answers() {
+        // senpi#6074/#6483 through the real `answer()` path (not just the reply builder):
+        // the panicking steer is answered internal_error, and the following prompt answers
+        // normally because the handler future was caught, not the connection dropped.
+        let sent: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let handlers: Arc<dyn ControlServerHandlers> = Arc::new(PanicOnceHandlers {
+            panicked: std::sync::atomic::AtomicBool::new(false),
+        });
+        let connection = test_connection(Arc::clone(&sent));
+
+        answer(
+            connection.clone(),
+            r#"{"id":"thrown","type":"steer","message":"into a failing admission"}"#,
+            Arc::clone(&handlers),
+        )
+        .await;
+        answer(
+            connection.clone(),
+            r#"{"id":"next","type":"prompt","message":"still here"}"#,
+            handlers,
+        )
+        .await;
+
+        let sent = sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["id"], "thrown");
+        assert_eq!(sent[0]["command"], "steer");
+        assert_eq!(sent[0]["success"], false);
+        assert_eq!(sent[0]["errorCode"], "internal_error");
+        assert_eq!(sent[0]["errorData"]["detail"], "custody refused");
+        assert_eq!(sent[1]["id"], "next");
+        assert_eq!(sent[1]["success"], true);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_id_less_command_omits_the_id_key() {
+        // LOW: a null/absent id must be omitted, not sent as JSON null.
+        let sent: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let handlers: Arc<dyn ControlServerHandlers> = Arc::new(PanicOnceHandlers {
+            panicked: std::sync::atomic::AtomicBool::new(false),
+        });
+        let connection = test_connection(Arc::clone(&sent));
+
+        answer(
+            connection,
+            r#"{"type":"steer","message":"no id here"}"#,
+            handlers,
+        )
+        .await;
+
+        let sent = sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["errorCode"], "internal_error");
+        assert!(
+            !sent[0].as_object().expect("object").contains_key("id"),
+            "{sent:?}"
+        );
     }
 
     #[test]
