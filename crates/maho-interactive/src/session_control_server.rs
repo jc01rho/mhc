@@ -304,22 +304,21 @@ async fn answer(
         error_reply["id"] = id.clone();
     }
     // A handler that throws still owes the request its answer, as on a host (senpi#6483,
-    // senpi#6074): dropped, the client waited forever. The handler future runs on its own
-    // task so a panic after an await is contained (`catch_unwind` on the polling future
-    // does not stop between polls in the same shape senpi's try/catch guarantees).
+    // senpi#6074): dropped, the client waited forever. The handler future is moved into its
+    // own task before it is ever polled, so a panic at any await point ends that task and
+    // comes back here as a `JoinError` instead of unwinding through this connection.
     let handler_future = handlers.command(connection.clone(), command);
-    let outcome = tokio::spawn(handler_future).await;
-    let answer = match outcome {
+    let joined = tokio::spawn(handler_future).await;
+    let answer = match joined {
         Ok(answer) => answer,
-        Err(join_error) => {
-            let detail = if join_error.is_panic() {
-                let panic = join_error.into_panic();
-                panic_reason(panic.as_ref())
-            } else {
-                "command handler panicked".to_owned()
-            };
-            Some(internal_error_answer(&error_reply, &detail))
-        }
+        Err(error) if error.is_panic() => Some(internal_error_answer(
+            &error_reply,
+            &panic_reason(error.into_panic().as_ref()),
+        )),
+        Err(_) => Some(internal_error_answer(
+            &error_reply,
+            "command handler was cancelled",
+        )),
     };
     if let Some(answer) = answer {
         connection.send(answer);
@@ -403,7 +402,7 @@ mod tests {
     impl ControlServerHandlers for PanicOnceHandlers {
         fn command(
             &self,
-            connection: ControlConnection,
+            _connection: ControlConnection,
             command: ControlCommand,
         ) -> BoxFuture<'static, Option<Value>> {
             if command["type"] == "steer"
@@ -416,13 +415,13 @@ mod tests {
                     panic!("custody refused");
                 });
             }
-            let _ = connection;
+            // Echo the request id the way the real dispatcher does (`success(id, ...)`).
             Box::pin(async move {
-                Some(json!({
-                    "type": "response",
-                    "command": command["type"].as_str().unwrap_or_default(),
-                    "success": true,
-                }))
+                Some(success(
+                    command.get("id"),
+                    command["type"].as_str().unwrap_or_default(),
+                    None,
+                ))
             })
         }
 

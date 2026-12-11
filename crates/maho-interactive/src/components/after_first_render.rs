@@ -14,6 +14,10 @@ use std::sync::{Arc, Mutex};
 pub type AfterFirstRenderEffect = Box<dyn FnOnce() + Send>;
 /// The shared drain queue the loop owner runs after a frame was written.
 pub type EffectQueue = Arc<Mutex<Vec<AfterFirstRenderEffect>>>;
+/// Whether the credential-notice record ran, and the failures it returned (senpi#3499).
+pub type NoticeOutcome = Arc<Mutex<(bool, Vec<String>)>>;
+/// The pended notice effect's queue and its outcome cell, held by the interactive mode.
+pub type PendingNoticeFailures = (EffectQueue, NoticeOutcome);
 
 /// senpi `afterFirstRender`: a component whose first `render` pends `effect` for the loop
 /// to run after that frame. Returns the component and the shared drain queue.

@@ -1051,10 +1051,7 @@ pub struct InteractiveMode {
     /// as seen (senpi#3499): the loop runs the pended effect after a frame was written,
     /// then drains the failures. `done` marks completion so a success clears the pending
     /// state instead of locking the cell on every frame.
-    pending_notice_failures: Option<(
-        crate::components::after_first_render::EffectQueue,
-        std::sync::Arc<std::sync::Mutex<(bool, Vec<String>)>>,
-    )>,
+    pending_notice_failures: Option<crate::components::after_first_render::PendingNoticeFailures>,
     share_requests: Option<tokio::sync::mpsc::UnboundedReceiver<ShareUiRequest>>,
     /// senpi `this.autoTrustOnReloadCwd`.
     auto_trust_on_reload_cwd: Option<String>,
