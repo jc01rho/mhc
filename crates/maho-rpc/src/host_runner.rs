@@ -236,6 +236,21 @@ pub async fn ensure_outcome(
                 ]),
             ));
         }
+        crate::host_ensure::EnsuredHost::Stopping {
+            detail,
+            retry_after_ms,
+        } => {
+            return Ok(refusal(
+                false,
+                before.as_ref(),
+                serde_json::Map::from_iter([
+                    ("reason".into(), "host_stopping".into()),
+                    ("socket".into(), socket.into()),
+                    ("detail".into(), detail.into()),
+                    ("retry_after_ms".into(), retry_after_ms.into()),
+                ]),
+            ));
+        }
         crate::host_ensure::EnsuredHost::ForeignWriter(holder) => {
             let error = crate::host_decision::HostEnsureRefusedError::new(
                 socket,
