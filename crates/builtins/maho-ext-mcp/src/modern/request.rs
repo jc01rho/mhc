@@ -103,6 +103,10 @@ impl ModernProtocolState {
 pub fn is_modern_mcp_client(client: &McpClient) -> bool {
     client.protocol.version().is_some()
 }
+/// `is_modern_mcp_client` for a shared client handle.
+pub fn is_modern_mcp_client_arc(client: &std::sync::Arc<McpClient>) -> bool {
+    is_modern_mcp_client(client)
+}
 pub fn legacy_mcp_forms_advertised(client: &McpClient) -> Option<bool> {
     client.protocol.legacy_form_eligible()
 }

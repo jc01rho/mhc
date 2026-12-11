@@ -258,7 +258,7 @@ impl McpHealthState {
             }
         }
         // A modern connection has no session to validate; a failed request reports a dead server by itself.
-        if crate::modern::request::is_modern_mcp_client(&connection.client()?) {
+        if crate::modern::request::is_modern_mcp_client_arc(&connection.client()?) {
             return Ok(());
         }
         // A request on the wire is itself the liveness evidence; a single-threaded server could not answer a probe now.
