@@ -1131,6 +1131,12 @@ pub struct RpcHostSuccessor {
 )]
 pub enum RpcSessionLifecycleEvent {
     SessionReplaced {
+        /// The previous durable identity; hosts before `session_replaced_origin` omit this pair (senpi#6505).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_session_id: Option<String>,
+        /// The previous backing file, if the session had one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_session_file: Option<String>,
         durable_session_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         session_file: Option<String>,

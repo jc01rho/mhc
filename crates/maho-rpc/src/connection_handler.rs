@@ -2488,7 +2488,10 @@ impl RpcConnectionHandler {
                 if data["reason"] != "reload"
                     && rebind_local.load(std::sync::atomic::Ordering::SeqCst) == 0
                 {
+                    let previous = |key: &str| data[key].as_str().map(str::to_owned);
                     let event = crate::rpc_types::RpcSessionLifecycleEvent::SessionReplaced {
+                        replaced_session_id: previous("previousSessionId"),
+                        replaced_session_file: previous("previousSessionFile"),
                         durable_session_id: session.session_id(),
                         session_file: session.session_file(),
                         cwd: session.with_session_manager(|manager| manager.cwd().to_owned()),
@@ -5265,6 +5268,7 @@ mod connection_events_tests {
             .expect("response");
         assert!(response.contains("\"success\":true"));
         assert!(of_type(&records, "session_replaced").is_empty());
+        let outgoing = (session.session_id(), session.session_file());
         assert!(
             session
                 .new_session(None)
@@ -5274,6 +5278,16 @@ mod connection_events_tests {
         let replaced = of_type(&records, "session_replaced");
         assert_eq!(replaced.len(), 1);
         assert_eq!(replaced[0]["durableSessionId"], session.session_id());
+        // senpi#6505: the announcement also names the session it replaced, so a client can match it.
+        assert_eq!(replaced[0]["replacedSessionId"], outgoing.0);
+        assert_eq!(
+            replaced[0]["replacedSessionFile"],
+            serde_json::json!(outgoing.1)
+        );
+        assert_ne!(
+            replaced[0]["replacedSessionId"],
+            replaced[0]["durableSessionId"]
+        );
         assert_eq!(
             replaced[0]["cwd"],
             if cfg!(windows) { "\\tmp" } else { "/tmp" }

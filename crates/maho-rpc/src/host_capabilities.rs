@@ -136,6 +136,8 @@ pub fn multi_session_host_capabilities(
         "session_lifecycle",
         "expected_host_instance",
         ATTACH_SESSION_CAPABILITY,
+        // `session_replaced` names the replaced session too (senpi#6505).
+        "session_replaced_origin",
         RELEASE_ATTACHMENT_CAPABILITY,
         RELEASE_CALLER_AWARE_CAPABILITY,
         RECLAIM_SESSION_CAPABILITY,
@@ -316,6 +318,7 @@ mod tests {
         );
         for wanted in [
             "attach_session",
+            "session_replaced_origin",
             "release_attachment",
             "release_caller_aware",
             "reclaim_session",

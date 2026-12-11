@@ -12863,7 +12863,11 @@ impl AgentSession {
         &self,
         reason: maho_ext_api::SessionReason,
         previous: Option<String>,
+        previous_id: String,
     ) -> Result<(), String> {
+        // The outgoing identity as it was before the switch: an in-memory fork already reads the new one here, and a
+        // replacement announcement names both so a client can match it to the session it was bound to (senpi#6505).
+        let previous_file = previous.clone();
         self.clear_queue(false);
         *lock(&self.work_obligations) = Some(crate::work_obligations::SessionWorkObligations::new(
             Box::new(SessionCustodyStore(Arc::downgrade(&self.inner))),
@@ -12895,7 +12899,11 @@ impl AgentSession {
         };
         self.event_bus.emit(
             SESSION_REBIND_CHANNEL,
-            &serde_json::json!({"reason": reason}),
+            &serde_json::json!({
+                "reason": reason,
+                "previousSessionId": previous_id,
+                "previousSessionFile": previous_file,
+            }),
         );
         self.resume_parked_engine_wakes();
         Ok(())
@@ -12920,12 +12928,13 @@ impl AgentSession {
         self.ensure_extension_recreation().await?;
         self.abort().await;
         let previous = self.session_file();
+        let previous_id = self.session_id();
         self.emit_session_shutdown(maho_ext_api::SessionReason::New)
             .await;
         self.run_before_session_replace();
         self.invalidate_extension_runtime().await;
         self.with_session_manager_mut(|manager| manager.new_session(options));
-        self.finish_session_replacement(maho_ext_api::SessionReason::New, previous)
+        self.finish_session_replacement(maho_ext_api::SessionReason::New, previous, previous_id)
             .await?;
         Ok(true)
     }
@@ -12990,6 +12999,7 @@ impl AgentSession {
         self.ensure_extension_recreation().await?;
         self.abort().await;
         let previous = self.session_file();
+        let previous_id = self.session_id();
         let previous_cwd = self.cwd();
         self.emit_session_shutdown(maho_ext_api::SessionReason::Resume)
             .await;
@@ -13019,7 +13029,7 @@ impl AgentSession {
                 self.load_resources().await?;
             }
         }
-        self.finish_session_replacement(maho_ext_api::SessionReason::Resume, previous)
+        self.finish_session_replacement(maho_ext_api::SessionReason::Resume, previous, previous_id)
             .await?;
         if cwd_changed {
             self.extend_resources_from_extensions(maho_ext_api::SessionReason::Resume)
@@ -13357,6 +13367,7 @@ impl AgentSession {
             }
         });
         let previous = self.session_file();
+        let previous_id = self.session_id();
         let forked_from_leaf_id = leaf.map(str::to_owned).or_else(|| {
             entries
                 .last()
@@ -13378,7 +13389,7 @@ impl AgentSession {
                 manager.append_entry_raw(entry);
             }
         });
-        self.finish_session_replacement(maho_ext_api::SessionReason::Fork, previous)
+        self.finish_session_replacement(maho_ext_api::SessionReason::Fork, previous, previous_id)
             .await?;
         Ok(AssistantEditResult {
             editor_text: (!include_entry)
