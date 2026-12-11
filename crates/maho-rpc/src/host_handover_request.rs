@@ -478,11 +478,12 @@ mod tests {
         let build = format!("sha256:{}", "a".repeat(64));
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let host_seen = seen.clone();
+        let host_build = build.clone();
         let host = tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
             while let Ok((stream, _)) = listener.accept().await {
                 let seen = host_seen.clone();
-                let reply_data = json!({"protocolVersion":1,"serverVersion":"v","capabilities":[RUNTIME_IDENTITY_HANDOVER_CAPABILITY],"instanceId":"host-a","generation":0,"runtimeBuildId":build,"installPresent":false});
+                let reply_data = json!({"protocolVersion":1,"serverVersion":"v","capabilities":[RUNTIME_IDENTITY_HANDOVER_CAPABILITY],"instanceId":"host-a","generation":0,"runtimeBuildId":host_build,"installPresent":false});
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = tokio::io::BufReader::new(read).lines();
