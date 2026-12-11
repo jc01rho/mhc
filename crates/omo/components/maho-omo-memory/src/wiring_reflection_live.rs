@@ -736,7 +736,7 @@ mod tests {
         wiring.shutdown(Some("agent"));
         assert!(!wiring.active_runs.lock().unwrap().is_active("agent"));
         let before = ui.0.len();
-        wiring.footer.tick_session("session", &mut ui);
+        wiring.footer.tick_session_at("session", &mut ui, 90);
         assert_eq!(before, ui.0.len());
     }
     #[test]
@@ -795,7 +795,7 @@ mod tests {
             .unwrap();
         assert!(wiring.footer.is_animating());
         assert_eq!(ui.0.last().unwrap(), "mem:agent ⠋ reflecting");
-        wiring.footer.tick_session("two", &mut ui);
+        wiring.footer.tick_session_at("two", &mut ui, 90);
         assert_eq!(ui.0.last().unwrap(), "mem:agent ⠙ reflecting");
     }
     #[test]

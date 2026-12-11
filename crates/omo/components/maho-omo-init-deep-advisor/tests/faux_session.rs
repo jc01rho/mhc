@@ -272,6 +272,12 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
     use maho_ext_api::{ComponentFactory, ExtensionUiDialogOptions, WidgetContent};
 
     let state = tempfile::tempdir().expect("state");
+    // Real git repo so the preflight actually reaches the marker read.
+    let repo = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(state.path())
+        .status();
+    assert!(matches!(repo, Ok(status) if status.success()));
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
     let counting = InitDeepAdvisorComponent {
@@ -280,9 +286,14 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
         process_start: 2.0,
         marker_mtime: Arc::new(move |_| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            None
+            Some(1.0)
         }),
     };
+    // Captured defer hook: drain runs the deferred preflight synchronously
+    // so the marker count is observable right after dispatch (no sleeping).
+    let deferred: Arc<std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deferred_for_hook = Arc::clone(&deferred);
     let mut api = ExtensionApi::new(
         maho_ext_api::LoadedExtension::new("advisor", "/fixture".into(), SourceInfo::default()),
         ExtensionSessionProfile {
@@ -307,7 +318,7 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
     let ctx = ExtensionContext {
         ui: Arc::new(TestUi),
         mode: ExtensionMode::Tui,
-        has_ui: false,
+        has_ui: true,
         cwd: state.path().into(),
         agent_dir: state.path().into(),
         session_manager: Arc::new(TestSession),
@@ -331,7 +342,9 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
         update_tool_hook_status: None,
         idle_coordinator: None,
         logger: None,
-        defer_macrotask: None,
+        defer_macrotask: Some(Arc::new(move |task: Box<dyn FnOnce() + Send>| {
+            deferred_for_hook.lock().expect("deferred").push(task);
+        })),
         compaction_signal: Default::default(),
     };
     let mk = |trigger: &str, preview: bool| {
@@ -344,17 +357,31 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
             system_prompt_options: BuildSystemPromptOptions::default(),
         })
     };
-    // Preview and non-prompt triggers never arm (marker untouched synchronously).
+    let run_deferrals = |deferred: &Arc<std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>>| {
+        let tasks: Vec<_> = std::mem::take(&mut *deferred.lock().expect("deferred"));
+        for task in tasks {
+            task();
+        }
+    };
+    // Preview and non-prompt triggers never arm, not even a deferred preflight.
     for (trigger, preview) in [("prompt", true), ("extension", false), ("delivery", false)] {
         let mut event = mk(trigger, preview);
         let result = handlers[0](&mut event, &ctx).await.expect("handler");
         assert!(matches!(result, EventResult::None));
     }
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    // First real prompt still arms afterwards (preview consumed nothing).
-    let mut event = mk("prompt", false);
-    let _ = handlers[0](&mut event, &ctx).await.expect("handler");
+    assert!(deferred.lock().expect("deferred").is_empty());
+    // First real prompt arms exactly once, and the deferred preflight runs.
     let mut event = mk("prompt", false);
     let result = handlers[0](&mut event, &ctx).await.expect("handler");
     assert!(matches!(result, EventResult::None));
+    run_deferrals(&deferred);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A second real prompt in the same session never re-arms.
+    let mut event = mk("prompt", false);
+    let result = handlers[0](&mut event, &ctx).await.expect("handler");
+    assert!(matches!(result, EventResult::None));
+    run_deferrals(&deferred);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(deferred.lock().expect("deferred").is_empty());
 }

@@ -28,15 +28,16 @@ pub const fn resolve_surface(
     mode: ExtensionMode,
     surface: PromptSurface,
 ) -> Option<ConfigApplySurface> {
+    // The prompt surface decides first (omo fa01619240): an OmO app/chat
+    // session must never be told to type the terminal UI's /reload, even
+    // when the host reports the session through the Tui mode. Upstream's
+    // resolveSurface checks the surface before the mode for the same reason.
+    if matches!(surface, PromptSurface::App | PromptSurface::Chat) {
+        return Some(ConfigApplySurface::App);
+    }
     match mode {
         ExtensionMode::Tui => Some(ConfigApplySurface::TerminalUi),
-        ExtensionMode::Rpc => Some(
-            if matches!(surface, PromptSurface::App | PromptSurface::Chat) {
-                ConfigApplySurface::App
-            } else {
-                ConfigApplySurface::RpcClient
-            },
-        ),
+        ExtensionMode::Rpc => Some(ConfigApplySurface::RpcClient),
         ExtensionMode::Print | ExtensionMode::Json => Some(ConfigApplySurface::OneShot),
     }
 }

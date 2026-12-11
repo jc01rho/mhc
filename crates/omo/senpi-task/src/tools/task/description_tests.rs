@@ -64,6 +64,18 @@ fn given_loaded_agents_when_built_then_it_lists_available_agent_types() {
 }
 
 #[test]
+fn given_guidelines_when_read_then_background_spawn_is_qualified() {
+    let guideline = TASK_PROMPT_GUIDELINES
+        .iter()
+        .find(|guideline| guideline.contains("run_in_background"))
+        .expect("background guideline");
+    assert!(
+        guideline.contains("only for parallel independent work"),
+        "{guideline}"
+    );
+}
+
+#[test]
 fn given_guidelines_when_read_then_task_summary_usage_is_advertised() {
     assert!(
         TASK_PROMPT_GUIDELINES

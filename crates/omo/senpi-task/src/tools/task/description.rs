@@ -12,7 +12,7 @@ pub const TASK_PROMPT_SNIPPET: &str =
     "Spawn one child or fan out a batch; use task_send to continue an existing child.";
 
 pub const TASK_PROMPT_GUIDELINES: [&str; 3] = [
-    "Spawn children with run_in_background=true.",
+    "Use run_in_background=true only for parallel independent work; the default (false) waits and returns the result.",
     "task_output: one midpoint status or transcript peek. task_cancel ends a child.",
     "Every spawn: task_summary, one line <=80 chars, says WHAT was delegated (the user's UI shows it instead of the prompt).",
 ];

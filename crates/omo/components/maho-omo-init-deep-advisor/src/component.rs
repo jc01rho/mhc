@@ -88,21 +88,22 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
             EventKind::BeforeAgentStart,
             std::sync::Arc::new(move |event, ctx| {
                 let is_first_real_prompt = matches!(event, ExtensionEvent::BeforeAgentStart(started) if started.trigger == "prompt" && !started.preview);
-                let session_key = {
-                    let id = ctx.session_manager.session_id();
-                    if id.is_empty() {
-                        ctx.cwd.to_string_lossy().into_owned()
-                    } else {
-                        id.to_owned()
-                    }
+                let session_id = ctx.session_manager.session_id().to_owned();
+                // Empty session ids fall back to cwd, exactly like upstream's
+                // advisorSessionKey; distinct empty-id sessions sharing a cwd
+                // share the one attempt, matching upstream behavior.
+                let session_key = if session_id.is_empty() {
+                    ctx.cwd.to_string_lossy().into_owned()
+                } else {
+                    session_id.clone()
                 };
-                let should_run = is_first_real_prompt && {
-                    let mut seen = attempted
+                let already_attempted = is_first_real_prompt && {
+                    let seen = attempted
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    seen.insert(session_key)
+                    seen.contains(&session_key)
                 };
-                if should_run {
+                if is_first_real_prompt && !already_attempted {
                     let deferred = ctx.defer_macrotask.clone();
                     let ctx = ctx.clone();
                     let runtime = runtime.clone();
@@ -112,6 +113,7 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                     let state_dir = state_dir.clone();
                     let skills = skills.clone();
                     let marker = std::sync::Arc::clone(&marker);
+                    let attempted = Arc::clone(&attempted);
                     let run = move || {
                         let preflight = advisor_preflight(
                             ctx.has_ui,
@@ -125,6 +127,15 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                         );
                         match preflight {
                             Ok(Some(preflight)) => {
+                                // Record the attempt only once the preflight
+                                // passes, so a gated first prompt (no UI, wrong
+                                // session kind, disabled, not a repo) or a
+                                // transient git failure does not burn the
+                                // session's one advisor run (review LOW 3).
+                                attempted
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .insert(session_key.clone());
                                 let mut api = maho_ext_api::ExtensionApi::new(
                                     registered.clone(),
                                     profile.clone(),
@@ -190,6 +201,25 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                 preview_safe: true,
                 mutates_messages: None,
             },
+        );
+        // Drop the session's attempt marker on shutdown so the set does not
+        // grow for the life of the process (review LOW 3).
+        let attempted = Arc::clone(&attempted);
+        api.on(
+            EventKind::SessionShutdown,
+            std::sync::Arc::new(move |_event, ctx| {
+                let id = ctx.session_manager.session_id().to_owned();
+                let key = if id.is_empty() {
+                    ctx.cwd.to_string_lossy().into_owned()
+                } else {
+                    id
+                };
+                attempted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                Box::pin(async { Ok(EventResult::None) })
+            }),
         );
     }
 }

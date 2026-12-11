@@ -123,6 +123,12 @@ fn plain_bun_check_is_typecheck_only_without_a_check_script() {
         invoked_kinds_with("bun run check", with_script, 0)
     );
     assert!(!invoked_kinds_with("bun check", with_script, 0).contains(&InvokedKind::Typecheck));
+    // ssh recursion must not inherit the local project's check script: the
+    // remote host's project is unknown, so remote `bun check` is a typecheck.
+    assert_eq!(
+        invoked_kinds_with("ssh host bun check", with_script, 0),
+        vec![InvokedKind::Typecheck]
+    );
 }
 
 /// omo aad1face3c: the session project's manifest decides the receipt.

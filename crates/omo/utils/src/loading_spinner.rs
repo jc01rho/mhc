@@ -31,6 +31,17 @@ mod tests {
 
     #[test]
     fn frame_at_epoch_and_boundaries() {
+        // Full 10-frame cycle + negative wrap, mirrored verbatim in
+        // `maho-cli::startup_loading_indicator` so a drift in either copy
+        // fails one of the two tests.
+        let cycle: Vec<&str> = (0..10)
+            .map(|index| loading_spinner_frame(index * LOADING_SPINNER_FRAME_MS))
+            .collect();
+        assert_eq!(cycle, ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]);
+        let wrapped: Vec<&str> = (-10..0)
+            .map(|index| loading_spinner_frame(index * LOADING_SPINNER_FRAME_MS))
+            .collect();
+        assert_eq!(wrapped, ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]);
         assert_eq!(loading_spinner_frame(0), "⠋");
         assert_eq!(loading_spinner_frame(89), "⠋");
         assert_eq!(loading_spinner_frame(90), "⠙");

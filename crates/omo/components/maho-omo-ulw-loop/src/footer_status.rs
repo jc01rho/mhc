@@ -194,11 +194,12 @@ impl FooterStatus {
         if self.running {
             return;
         }
+        self.now_ms = wall_now_ms();
         self.publish();
         self.running = true;
     }
     pub fn tick(&mut self) {
-        self.tick_at(self.now_ms + i64::try_from(FRAME_INTERVAL_MS).unwrap_or(90));
+        self.tick_at(wall_now_ms());
     }
     /// Repaint at an explicit wall-clock instant: the glyph is the shared
     /// epoch phase, so staggered footers align (omo 53bda65e39).
@@ -247,5 +248,6 @@ impl FooterStatus {
             runtime.ui.set_status("ulw-loop", None);
         }
         self.published = false;
+        self.now_ms = 0;
     }
 }

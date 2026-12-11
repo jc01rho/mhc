@@ -67,6 +67,19 @@ fn guidance_surfaces_match_upstream_contract() {
             .expect("tui")
             .contains("/reload")
     );
+    // The app surface wins over the host mode: a Tui-mode session rendering
+    // in the OmO app must never be told to run /reload (omo fa01619240).
+    for mode in [
+        ExtensionMode::Tui,
+        ExtensionMode::Rpc,
+        ExtensionMode::Print,
+        ExtensionMode::Json,
+    ] {
+        let prompt =
+            append_config_apply_guidance("BASE", mode, PromptSurface::App).expect("app guidance");
+        assert!(!prompt.contains("/reload"), "{mode:?} app: {prompt}");
+        assert!(prompt.contains("OmO app"), "{mode:?} app: {prompt}");
+    }
     for mode in [
         ExtensionMode::Rpc,
         ExtensionMode::Print,

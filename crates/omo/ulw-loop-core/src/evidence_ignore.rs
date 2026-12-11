@@ -25,6 +25,14 @@ fn ensure_evidence_ignored_inner(repo_root: &Path) -> std::io::Result<()> {
     // Upstream order (fd7d1d8f2e): lstat `.omo`, mkdir `evidence` tolerating
     // EEXIST, lstat `evidence`, then a `wx` write tolerating EEXIST.
     // symlink_metadata is lstat: a symlinked segment is never followed.
+    //
+    // Threat model (review LOW 9): upstream is intentionally path-based with
+    // no fd-relative openat/O_NOFOLLOW, and this port keeps that contract.
+    // The lstat + `wx` (create_new) sequence ensures an existing symlink or
+    // file at `.omo/evidence` or a pre-existing `.gitignore` is never
+    // written through; a hostile actor racing the directory between the
+    // lstat and the open could still redirect creation, which matches the
+    // accepted upstream residual risk in the user's own working tree.
     if !fs::symlink_metadata(&workspace)?.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

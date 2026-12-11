@@ -361,7 +361,11 @@ fn wrapped_kinds(
     if exe == "ssh" {
         let remote = ssh_remote_command(rest);
         return Some(match remote {
-            Some(remote) if depth < MAX_DEPTH => invoked_kinds_with(&remote, project, depth + 1),
+            // The remote host's project is unknown, so its `bun check` must
+            // not be classified by the local project's check script.
+            Some(remote) if depth < MAX_DEPTH => {
+                invoked_kinds_with(&remote, NO_CHECK_SCRIPT, depth + 1)
+            }
             _ => Vec::new(),
         });
     }

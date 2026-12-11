@@ -73,18 +73,58 @@ struct State {
     paused: bool,
     stopped: bool,
     next: Option<Instant>,
+    /// Wall offset captured once at start: `wall_origin_ms` is the epoch
+    /// millisecond reading paired with `monotonic_origin`. Every glyph and
+    /// deadline derives from this pair, so a later wall-clock step moves
+    /// neither (omo f892a2ae05).
+    monotonic_origin: Option<Instant>,
+    wall_origin_ms: i64,
 }
 impl State {
+    /// Whether this indicator rides the shared 90ms epoch profile: the
+    /// default braille frame set at the shared cadence. Any custom frame set
+    /// or custom `interval_ms` keeps the counter sequence and the fixed
+    /// interval schedule.
+    fn rides_shared_profile(&self) -> bool {
+        self.options.frames.len() == SHARED_FRAMES.len()
+            && self.options.interval_ms == SHARED_SPINNER_FRAME_MS
+    }
+    /// Epoch millisecond position implied by a monotonic instant, via the
+    /// offset captured at start. `None` before start / on a custom profile.
+    fn estimated_wall_ms(&self, now: Instant) -> Option<i64> {
+        if !self.rides_shared_profile() {
+            return None;
+        }
+        let origin = self.monotonic_origin?;
+        let elapsed = i64::try_from(now.duration_since(origin).as_millis()).unwrap_or(0);
+        Some(self.wall_origin_ms + elapsed)
+    }
+    /// Deadline after `anchor` (the fired deadline, not the wake time): the
+    /// next shared boundary on the shared profile, else the fixed interval.
+    /// `advance()` recomputes `next` only through here, and `resume()` arms
+    /// the very same deadline, so the test helper and the production loop
+    /// cannot drift apart.
+    fn next_deadline(&self, anchor: Instant) -> Instant {
+        match self.estimated_wall_ms(anchor) {
+            Some(wall_ms) => {
+                anchor + Duration::from_millis(delay_to_next_shared_frame(wall_ms).max(1))
+            }
+            None => anchor + Duration::from_millis(self.options.interval_ms.max(1)),
+        }
+    }
     fn draw(&mut self, hide_cursor: bool) {
+        self.draw_at(Instant::now(), hide_cursor);
+    }
+    fn draw_at(&mut self, now: Instant, hide_cursor: bool) {
         // Epoch-anchored phase (omo f4f14bb344): every surface repaints on the
-        // same 90ms boundaries, so the glyph is a function of wall time, not
-        // of how many ticks this indicator has seen. The monotonic `Instant`
-        // schedule still governs when frames fire, so a wall-clock step
-        // cannot shorten or extend the window (omo f892a2ae05).
-        // Custom frame sets keep their counter sequence; the shared braille
-        // set (10 frames) takes the epoch phase so surfaces align.
-        let frame = if self.options.frames.len() == SHARED_FRAMES.len() {
-            let phase = shared_spinner_phase(wall_now_ms());
+        // same 90ms boundaries. The wall position comes from the offset
+        // captured at start, never re-read, so a wall-clock step cannot
+        // change the glyph either (omo f892a2ae05). Custom frame sets keep
+        // their counter sequence.
+        let frame = if self.rides_shared_profile() {
+            let phase = self
+                .estimated_wall_ms(now)
+                .map_or(self.frame, shared_spinner_phase);
             self.options
                 .frames
                 .get(phase)
@@ -121,14 +161,14 @@ impl State {
         while let Some(next) = self.next.filter(|next| *next <= now) {
             if self.grace_elapsed {
                 self.frame = (self.frame + 1) % self.options.frames.len();
-                self.draw(false);
+                self.draw_at(next, false);
             } else {
                 self.grace_elapsed = true;
                 if !self.drawn {
-                    self.draw(true);
+                    self.draw_at(next, true);
                 }
             }
-            self.next = Some(next + Duration::from_millis(self.options.interval_ms.max(1)));
+            self.next = Some(self.next_deadline(next));
         }
     }
 }
@@ -155,6 +195,8 @@ impl StartupLoadingIndicator {
                 paused: false,
                 stopped: false,
                 next: None,
+                monotonic_origin: None,
+                wall_origin_ms: 0,
             })),
             timer: None,
         }
@@ -189,8 +231,11 @@ impl StartupLoadingIndicator {
                 return;
             }
             state.started = true;
-            state.draw(true);
-            state.next = Some(Instant::now() + Duration::from_millis(state.options.grace_ms));
+            let origin = Instant::now();
+            state.monotonic_origin = Some(origin);
+            state.wall_origin_ms = wall_now_ms();
+            state.draw_at(origin, true);
+            state.next = Some(origin + Duration::from_millis(state.options.grace_ms));
         }
         self.arm();
     }
@@ -221,16 +266,15 @@ impl StartupLoadingIndicator {
             }
             state.paused = false;
             state.draw(true);
-            // Shared-boundary scheduling (omo f4f14bb344): after the grace
-            // window the next repaint lands on the next 90ms epoch boundary
-            // like every other spinner surface; the wait itself rides the
-            // monotonic Instant, so wall-clock steps cannot extend it.
-            let delay = if state.grace_elapsed {
-                delay_to_next_shared_frame(wall_now_ms()).max(1)
+            // Same deadline computation advance() uses: the next shared
+            // boundary derived from the start offset (never the live wall
+            // clock), or the fixed interval on a custom profile.
+            let now = Instant::now();
+            state.next = Some(if state.grace_elapsed {
+                state.next_deadline(now)
             } else {
-                state.options.grace_ms
-            };
-            state.next = Some(Instant::now() + Duration::from_millis(delay));
+                now + Duration::from_millis(state.options.grace_ms)
+            });
         }
         self.arm();
     }
