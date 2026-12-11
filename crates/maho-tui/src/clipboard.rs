@@ -11,28 +11,24 @@ pub trait ClipboardTty {
     fn close(&mut self);
 }
 
+/// Fallback stdout writer for one delivery (senpi's `write` option).
+pub type ClipboardWriteFn<'a> = dyn FnMut(&str) + 'a;
+
+/// Factory for one controlling-tty handle (senpi's `openTty` option).
+pub type ClipboardOpenTtyFn<'a> = dyn FnMut() -> std::io::Result<Box<dyn ClipboardTty>> + 'a;
+
 /// Delivery options mirroring senpi's `ClipboardOsc52Options`. The closures may borrow for the
 /// duration of one `write_clipboard_osc52` call; they are never stored beyond it.
+#[derive(Default)]
 pub struct ClipboardOsc52Options<'a> {
     /// Fallback writer for stdout (senpi's `write`); defaults to `process_stdio::stdout_write`.
-    pub write: Option<Box<dyn FnMut(&str) + 'a>>,
+    pub write: Option<Box<ClipboardWriteFn<'a>>>,
     /// Factory for the controlling-tty handle; defaults to opening `/dev/tty` on non-Windows.
-    pub open_tty: Option<Box<dyn FnMut() -> std::io::Result<Box<dyn ClipboardTty>> + 'a>>,
+    pub open_tty: Option<Box<ClipboardOpenTtyFn<'a>>>,
     /// Node platform name (`win32` skips the tty entirely); defaults to `native_platform::node_platform`.
     pub platform: Option<String>,
     /// Environment consulted for `TMUX`; defaults to `process_env::var("TMUX")`.
     pub tmux: Option<bool>,
-}
-
-impl<'a> Default for ClipboardOsc52Options<'a> {
-    fn default() -> Self {
-        Self {
-            write: None,
-            open_tty: None,
-            platform: None,
-            tmux: None,
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -148,7 +144,7 @@ mod tests {
         writes: Rc<RefCell<Vec<String>>>,
         closed: Rc<RefCell<u32>>,
         fail_write: bool,
-    ) -> Box<dyn FnMut() -> std::io::Result<Box<dyn ClipboardTty>>> {
+    ) -> Box<ClipboardOpenTtyFn<'static>> {
         Box::new(move || {
             Ok(Box::new(RecordingTty {
                 writes: Rc::clone(&writes),
