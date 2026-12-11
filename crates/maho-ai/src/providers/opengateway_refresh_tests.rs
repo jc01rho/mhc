@@ -102,3 +102,61 @@ fn applies_the_openai_input_cap_to_added_gpt_models() {
     let overlay = overlay_open_gateway_catalog(&[], &[item], &vec![priced("openai/gpt-5.5")]);
     assert_eq!(overlay[0].context_window, 272_000);
 }
+
+fn refresh_context(stored: ModelsStoreEntry) -> RefreshModelsContext {
+    RefreshModelsContext {
+        credential: None,
+        stored: Some(stored),
+        publish: std::sync::Arc::new(|publication| {
+            Box::pin(async move {
+                if let Some(update) = publication.update {
+                    update();
+                }
+                Ok(true)
+            })
+        }),
+        allow_network: false,
+        force: None,
+        signal: crate::utils::abort::AbortController::new().signal(),
+    }
+}
+
+#[tokio::test]
+async fn keeps_the_shipped_catalog_when_the_stored_list_is_empty() {
+    let shipped = vec![shipped("z-ai/glm-5.3", 200_000, 64_000)];
+    let catalog = create_open_gateway_catalog(shipped.clone(), None);
+    let stored = ModelsStoreEntry {
+        models: Vec::new(),
+        checked_at: Some(now_ms()),
+        ..ModelsStoreEntry::default()
+    };
+    catalog
+        .refresh(refresh_context(stored))
+        .await
+        .expect("refresh");
+    assert_eq!(catalog.models(), shipped);
+}
+
+#[tokio::test]
+async fn restores_snapshot_only_ids_without_downgrading_shipped_vision_metadata() {
+    let mut vision = shipped("z-ai/glm-5.3", 200_000, 64_000);
+    vision.input = vec![InputModality::Text, InputModality::Image];
+    let catalog = create_open_gateway_catalog(vec![vision.clone()], None);
+    let mut downgraded = vision.clone();
+    downgraded.input = vec![InputModality::Text];
+    let mut snapshot_only = vision.clone();
+    snapshot_only.id = "o/new".into();
+    let stored = ModelsStoreEntry {
+        models: vec![downgraded, snapshot_only.clone()],
+        checked_at: Some(now_ms()),
+        ..ModelsStoreEntry::default()
+    };
+    catalog
+        .refresh(refresh_context(stored))
+        .await
+        .expect("refresh");
+    let models = catalog.models();
+    assert_eq!(models[0].input, vision.input);
+    assert_eq!(models[1].id, "o/new");
+    assert_eq!(models[1].input, snapshot_only.input);
+}
