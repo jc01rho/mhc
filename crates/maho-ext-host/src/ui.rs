@@ -182,10 +182,11 @@ impl ExtensionUi for LifecycleUi {
         &'a self,
         title: &'a str,
         prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
     ) -> ExtensionFuture<'a, Option<String>> {
         Box::pin(async move {
             let _guard = self.begin(UiPromptKind::Editor, Some(title))?;
-            let result = self.inner.editor(title, prefill).await?;
+            let result = self.inner.editor(title, prefill, opts).await?;
             self.runtime.assert_active()?;
             Ok(result)
         })
@@ -322,8 +323,9 @@ impl ExtensionUiActions for LifecycleUi {
         &'a self,
         title: &'a str,
         prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
     ) -> ExtensionFuture<'a, Option<String>> {
-        ExtensionUi::editor(self, title, prefill)
+        ExtensionUi::editor_with_opts(self, title, prefill, opts)
     }
     fn on_terminal_input(&self, handler: TerminalInputHandler) -> UiUnsubscribe {
         self.active();
