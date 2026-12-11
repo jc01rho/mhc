@@ -114,7 +114,7 @@ impl WorkerPort {
     ) -> crate::session_worker_signals::WorkerSignal {
         let (code, signal) = self.request_bounded(
             build,
-            crate::session_worker_protocol::SESSION_WORKER_LIMITS.credit_deadlock_ms,
+            crate::session_worker_credit::CreditWaitSite::WorkerExchange.bound_ms(),
         );
         if code == crate::session_worker_protocol::WORKER_CREDIT_CODES.conflict {
             self.fail(denied);

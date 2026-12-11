@@ -11,8 +11,9 @@ pub struct SessionWorkerLimits {
     pub open_ms: u64,
     pub control_ms: u64,
     /// senpi#4696: a worker waiting for host credit keeps waiting while the host lives: a host stall (GC, CPU
-    /// starvation) only delays the answer, and a host that ends the worker interrupts the wait with the thread. This
-    /// is only the deadlock backstop, far past any real stall, and it fails as `session_worker_credit_deadlock`.
+    /// starvation) only delays the answer. This is only the deadlock backstop, far past any real stall, and it fails as
+    /// `session_worker_credit_deadlock`. It is also the only Rust-side interruption: a host that ends the worker ends
+    /// its thread under the wait, while a host that merely stalls is cut off at this bound.
     pub credit_deadlock_ms: u64,
 }
 pub const SESSION_WORKER_LIMITS: SessionWorkerLimits = SessionWorkerLimits {

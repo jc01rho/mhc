@@ -14,17 +14,34 @@ static BINDING: OnceLock<Option<HostWatchdogConfig>> = OnceLock::new();
 pub fn host_watchdog_binding() -> Option<HostWatchdogConfig> {
     BINDING
         .get_or_init(|| {
-            let mut env: HashMap<String, String> = std::env::vars().collect();
-            let inherited = crate::host_watchdog::consume_host_watchdog_env(&mut env);
-            // The CLI entry should have run the bootstrap first; running it here, once, is equivalent when it has
-            // not, and a host launched without the marker reads nothing.
-            let _ = crate::internal_bootstrap::init_internal_host_bootstrap(&env);
-            supervisor_binding(
-                inherited,
-                crate::internal_bootstrap::get_internal_host_bootstrap().is_some(),
+            let snapshot: HashMap<String, String> = std::env::vars().collect();
+            resolve_binding(
+                snapshot,
+                |env| {
+                    let _ = crate::internal_bootstrap::init_internal_host_bootstrap(env);
+                },
+                || crate::internal_bootstrap::get_internal_host_bootstrap().is_some(),
             )
         })
         .clone()
+}
+
+/// The body of `hostWatchdogBinding` (senpi#4176 review): the watchdog variables are consumed from a copy so the
+/// bootstrap still sees them in the snapshot it reads, and a process that inherited no watchdog variable is not a
+/// supervised host, so it runs no stdin bootstrap at all - a caller that is not a host never reads the supervisor's
+/// stdin. The proof flag is a closure so the whole path is exercised without touching the process environment.
+fn resolve_binding(
+    snapshot: HashMap<String, String>,
+    bootstrap: impl FnOnce(&HashMap<String, String>),
+    bootstrapped: impl FnOnce() -> bool,
+) -> Option<HostWatchdogConfig> {
+    let mut consumed = snapshot.clone();
+    let inherited = crate::host_watchdog::consume_host_watchdog_env(&mut consumed);
+    if inherited.is_none() {
+        return None;
+    }
+    bootstrap(&snapshot);
+    supervisor_binding(inherited, bootstrapped())
 }
 
 /// senpi `supervisorBinding` (senpi#4176): on POSIX the binding belongs only to a host its supervisor bootstrapped
@@ -221,6 +238,37 @@ mod tests {
         let (hop, client) = tokio::join!(transport.admit(socket), client);
         assert!(hop.is_none());
         assert_eq!(client.err().expect("refused").0, "host_identity_unproven");
+    }
+
+    /// senpi#4176 review: the getter consumes the watchdog variables from a copy, so the stdin bootstrap still reads
+    /// them in its snapshot; and a process without them is not a host, so no bootstrap runs for it.
+    #[test]
+    fn the_watchdog_binding_bootstraps_off_the_unconsumed_snapshot_only_for_a_host() {
+        let mut snapshot = HashMap::new();
+        snapshot.insert(
+            crate::host_watchdog::HOST_WATCH_PPID_ENV.to_owned(),
+            "7".to_owned(),
+        );
+        let seen = std::cell::RefCell::new(Vec::new());
+        let bound = resolve_binding(
+            snapshot,
+            |env| {
+                seen.borrow_mut()
+                    .push(env.get(crate::host_watchdog::HOST_WATCH_PPID_ENV).cloned());
+            },
+            || true,
+        );
+        assert_eq!(bound.and_then(|config| config.ppid), Some(7));
+        assert_eq!(seen.borrow().as_slice(), [Some("7".to_owned())]);
+
+        let mut ran = false;
+        let none = resolve_binding(
+            HashMap::new(),
+            |_| ran = true,
+            || panic!("a process with no watchdog variable is not a host"),
+        );
+        assert_eq!(none, None);
+        assert!(!ran, "no bootstrap for a process that is not a host");
     }
 
     /// senpi#4176: on POSIX only a host its supervisor bootstrapped with the internal key takes the

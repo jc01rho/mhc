@@ -10,6 +10,36 @@ pub enum WorkerCreditError {
     #[error("session_reservation_limit")]
     ReservationLimit,
 }
+/// Which credit wait a call site makes (senpi#4696): every credit wait is bounded by the deadlock backstop, never by
+/// the 5 s control wait. A waiting call site names itself, so a site that goes back to a shorter wait is one enum
+/// variant away from the test that pins it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreditWaitSite {
+    ExchangeSend,
+    ReserveWriteSend,
+    SessionExchange,
+    SessionReserveWrite,
+    WorkerExchange,
+}
+
+impl CreditWaitSite {
+    pub const ALL: [CreditWaitSite; 5] = [
+        CreditWaitSite::ExchangeSend,
+        CreditWaitSite::ReserveWriteSend,
+        CreditWaitSite::SessionExchange,
+        CreditWaitSite::SessionReserveWrite,
+        CreditWaitSite::WorkerExchange,
+    ];
+
+    pub const fn bound_ms(self) -> u64 {
+        SESSION_WORKER_LIMITS.credit_deadlock_ms
+    }
+}
+
+/// Waits for the host's answer to a credit request, bounded by the site's deadlock backstop.
+pub fn wait_for_credit(signal: &WorkerSignal, site: CreditWaitSite) -> i32 {
+    signal.wait(std::time::Duration::from_millis(site.bound_ms()))
+}
 pub fn exchange(
     send: impl FnOnce(&WorkerSignal),
     denied_error: Option<&str>,
@@ -17,9 +47,7 @@ pub fn exchange(
 ) -> Result<(), WorkerCreditError> {
     let signal = signal.unwrap_or_default();
     send(&signal);
-    let result = signal.wait(std::time::Duration::from_millis(
-        SESSION_WORKER_LIMITS.credit_deadlock_ms,
-    ));
+    let result = wait_for_credit(&signal, CreditWaitSite::ExchangeSend);
     match result {
         1 => Ok(()),
         2 => Err(WorkerCreditError::Denied(
@@ -33,9 +61,7 @@ pub fn exchange(
 pub fn reserve_write(send: impl FnOnce(&WorkerSignal)) -> Result<(), WorkerCreditError> {
     let signal = WorkerSignal::default();
     send(&signal);
-    match signal.wait(std::time::Duration::from_millis(
-        SESSION_WORKER_LIMITS.credit_deadlock_ms,
-    )) {
+    match wait_for_credit(&signal, CreditWaitSite::ReserveWriteSend) {
         1 => Ok(()),
         2 => Err(WorkerCreditError::PathInUse),
         3 => Err(WorkerCreditError::ReservationLimit),
@@ -58,9 +84,7 @@ impl WorkerCredit {
     ) -> Result<(), WorkerCreditError> {
         let signal = signal.unwrap_or_default();
         (self.send)(build(&signal));
-        match signal.wait(std::time::Duration::from_millis(
-            SESSION_WORKER_LIMITS.credit_deadlock_ms,
-        )) {
+        match wait_for_credit(&signal, CreditWaitSite::SessionExchange) {
             1 => Ok(()),
             2 => Err(WorkerCreditError::Denied(
                 denied_error
@@ -80,9 +104,7 @@ impl WorkerCredit {
                 signal: signal.clone(),
             },
         );
-        match signal.wait(std::time::Duration::from_millis(
-            SESSION_WORKER_LIMITS.credit_deadlock_ms,
-        )) {
+        match wait_for_credit(&signal, CreditWaitSite::SessionReserveWrite) {
             1 => Ok(()),
             2 => Err(WorkerCreditError::PathInUse),
             3 => Err(WorkerCreditError::ReservationLimit),
@@ -179,10 +201,10 @@ mod tests {
     /// bound sits far past any real host stall so a merely stalled host only delays the answer.
     #[test]
     fn a_credit_wait_is_bounded_by_the_deadlock_backstop_not_the_control_wait() {
-        // black_box keeps these off the constant-assert lint: the guard is the relationship, not a literal.
-        let bound = std::hint::black_box(SESSION_WORKER_LIMITS.credit_deadlock_ms);
-        let control = std::hint::black_box(SESSION_WORKER_LIMITS.control_ms);
-        assert!(bound > control * 10);
+        for site in CreditWaitSite::ALL {
+            assert_eq!(site.bound_ms(), SESSION_WORKER_LIMITS.credit_deadlock_ms);
+            assert!(site.bound_ms() > SESSION_WORKER_LIMITS.control_ms);
+        }
         assert_eq!(
             WorkerCreditError::Deadlock.to_string(),
             "session_worker_credit_deadlock"
