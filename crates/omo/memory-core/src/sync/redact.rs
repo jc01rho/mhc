@@ -43,7 +43,7 @@ pub const SECRET_PATTERN_SOURCES: [(SecretPatternClass, &str, &str); 5] = [
     ),
     (
         SecretPatternClass::AuthorizationHeader,
-        r#"\bAuthorization\s*:\s*Bearer\s+(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{1,256}"#,
+        r#"\bAuthorization\s*:\s*Bearer\s+["']?(?!(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}\n]*\}\}|\[(?:redacted|filtered)\]|(?:redacted|filtered)|(?:bearer|changeme|placeholder|example|none|null|undefined|true|false))(?![^\s"'<>,}\])]))[^\s"'<>,}\])]{1,256}"#,
         "i",
     ),
     (
@@ -806,6 +806,10 @@ mod reference_value_tests {
             r#"secret: os.environ["SECRET"]"#,
             "api_key: env.API_KEY",
             "token: {{ secrets.TOKEN }}",
+            "Authorization: Bearer \"example\"",
+            "Authorization: Bearer \"$TOKEN\"",
+            "token: \"\"",
+            "token: \"",
         ] {
             assert!(
                 !contains_secret_like_material(text),
@@ -832,6 +836,9 @@ mod reference_value_tests {
             "api_key=env.FOO.realtail9xQ",
             "token: ${FOO}realsecret",
             "token: [FILTERED]realsecret",
+            // a quoted Bearer value is screened like an unquoted one
+            "Authorization: Bearer \"hunter2Abrx9\"",
+            "Authorization: Bearer 'hunter2Abrx9'",
         ] {
             assert!(
                 contains_secret_like_material(text),

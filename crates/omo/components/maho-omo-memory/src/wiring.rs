@@ -1035,7 +1035,7 @@ impl MemoryWiring {
         match (settle_result, live_result) {
             (Ok(()), live) => live,
             (Err(error), Ok(())) => Err(error),
-            (Err(error), Err(_)) => Err(error),
+            (Err(error), Err(live_error)) => Err(format!("{error}; {live_error}")),
         }
     }
     pub fn shutdown(&mut self, session: &str) {
@@ -1048,8 +1048,10 @@ impl MemoryWiring {
     /// Drops the session's bound context so later settles resolve nothing (pin `wiring-runtime.ts:51-52`).
     pub fn unbind(&mut self, session: &str) {
         let bound = self.runtime.resolve_context(session).cloned();
-        if let Some(context) = &bound {
-            self.runtime.journal_wiring_for(context).release(session);
+        if let Some(context) = &bound
+            && let Some(journal_wiring) = self.runtime.existing_journal_wiring(&context.identity)
+        {
+            journal_wiring.release(session);
         }
         let identity = bound.map(|context| context.identity);
         if let Some(identity) = identity
@@ -1116,8 +1118,6 @@ impl MemoryWiring {
                 drain.register_evaluator(evaluator);
             }
             drain.run(reason, session, deadline, now, warn).await;
-            // The last settle has been raced: the session's detached-step record can go (#11696).
-            drain.release_detached(session);
             std::mem::take(&mut drain.evaluators)
         };
         if !denied {

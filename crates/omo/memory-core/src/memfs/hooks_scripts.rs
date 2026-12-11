@@ -20,7 +20,7 @@ pub struct HookSecretPattern {
 const VALUE_TAIL_ERE: &str = "[^]\"'<>,})[:space:]]";
 const BALANCED_REFERENCE: &str =
     "(\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}|\\{\\{[^}]*\\}\\}|\\[[A-Za-z]+\\])";
-const VALUE: &str = "([^[:space:]]INTERPOLATED_BALANCED?|INTERPOLATED_BALANCED)VALUE_TAIL{0,255}";
+const VALUE: &str = "(([^[:space:]\"'<>,})]INTERPOLATED_BALANCED?|INTERPOLATED_BALANCED)VALUE_TAIL{0,255}|[\"']VALUE_TAIL{1,255})";
 const REFERENCE_TOKEN: &str = "(process\\.env\\.[A-Za-z_][A-Za-z0-9_]*|os\\.environ(\\.get\\(|\\[)?|env\\.[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}|\\$[A-Za-z_][A-Za-z0-9_]*|\\{\\{[^}]*\\}\\}|\\[(redacted|filtered)\\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))";
 const MATCH_START: &str = "^[^A-Za-z0-9_]?";
 
@@ -96,7 +96,7 @@ fn authorization_header_ere() -> String {
 
 fn authorization_header_exclude() -> String {
     format!(
-        "{MATCH_START}authorization[[:space:]]*:[[:space:]]*bearer[[:space:]]+([]\"'<>,}})]|{REFERENCE_TOKEN}$)"
+        r#"{MATCH_START}authorization[[:space:]]*:[[:space:]]*bearer[[:space:]]+(([]"'<>,}}]|["']?{REFERENCE_TOKEN})$)"#
     )
 }
 
@@ -349,10 +349,10 @@ secret_failed=$(
       if printf '%s' "$blob" | grep -E -q -e '(^|[^A-Za-z0-9_])AKIA[0-9A-Z]{16}([^A-Za-z0-9_]|$)'; then
         printf 'memory pre-commit: %s contains secret-like content (aws_access_key)\n' "$p"
       fi
-      if printf '%s' "$blob" | grep -E -o -e '(^|[^A-Za-z0-9_])([Bb][Ee][Aa][Rr][Ee][Rr]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])[[:space:]]*[=:][[:space:]]*([^[:space:]](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}' | grep -E -v -i -e '^[^A-Za-z0-9_]?[A-Za-z_-]+[[:space:]]*[=:][[:space:]]*["'\'']?(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))$' | grep -q .; then
+      if printf '%s' "$blob" | grep -E -o -e '(^|[^A-Za-z0-9_])([Bb][Ee][Aa][Rr][Ee][Rr]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])[[:space:]]*[=:][[:space:]]*(([^[:space:]"'\''<>,}](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}|["'\''][^]"'\''<>,})[:space:]]{1,255})' | grep -E -v -i -e '^[^A-Za-z0-9_]?[A-Za-z_-]+[[:space:]]*[=:][[:space:]]*["'\'']?(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))$' | grep -q .; then
         printf 'memory pre-commit: %s contains secret-like content (credential_assignment)\n' "$p"
       fi
-      if printf '%s' "$blob" | grep -E -o -e '(^|[^A-Za-z0-9_])[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][[:space:]]*:[[:space:]]*[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+([^[:space:]](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}' | grep -E -v -i -e '^[^A-Za-z0-9_]?authorization[[:space:]]*:[[:space:]]*bearer[[:space:]]+([]"'\''<>,})]|(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))$)' | grep -q .; then
+      if printf '%s' "$blob" | grep -E -o -e '(^|[^A-Za-z0-9_])[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][[:space:]]*:[[:space:]]*[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+(([^[:space:]"'\''<>,}](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}|["'\''][^]"'\''<>,})[:space:]]{1,255})' | grep -E -v -i -e '^[^A-Za-z0-9_]?authorization[[:space:]]*:[[:space:]]*bearer[[:space:]]+(([]"'\''<>,})]|["'\'']?(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false)))$)' | grep -q .; then
         printf 'memory pre-commit: %s contains secret-like content (authorization_header)\n' "$p"
       fi
       if printf '%s' "$blob" | grep -E -q -e '(^|[^A-Za-z0-9_])sk-(proj-)?[-_A-Za-z0-9]+([^A-Za-z0-9_-]|$)'; then
@@ -361,7 +361,7 @@ secret_failed=$(
       if printf '%s' "$blob" | grep -E -q -e '(^|[^A-Za-z0-9_])(ghp|github_pat|glpat|xox[baprs])[-_][-_A-Za-z0-9]+([^A-Za-z0-9_-]|$)'; then
         printf 'memory pre-commit: %s contains secret-like content (vendor_token)\n' "$p"
       fi
-      if printf '%s' "$blob" | grep -E -o -e '([Aa][[:space:]]*[Uu][[:space:]]*[Tt][[:space:]]*[Hh][[:space:]]*[Oo][[:space:]]*[Rr][[:space:]]*[Ii][[:space:]]*[Zz][[:space:]]*[Aa][[:space:]]*[Tt][[:space:]]*[Ii][[:space:]]*[Oo][[:space:]]*[Nn]|[Pp][[:space:]]*[Aa][[:space:]]*[Ss][[:space:]]*[Ss][[:space:]]*[Ww][[:space:]]*([Oo][[:space:]]*[Rr][[:space:]]*)?[Dd]|[Ss][[:space:]]*[Ee][[:space:]]*[Cc][[:space:]]*[Rr][[:space:]]*[Ee][[:space:]]*[Tt]|[Tt][[:space:]]*[Oo][[:space:]]*[Kk][[:space:]]*[Ee][[:space:]]*[Nn]|[Aa][[:space:]]*[Pp][[:space:]]*[Ii][[:space:]]*[-_]?[[:space:]]*[Kk][[:space:]]*[Ee][[:space:]]*[Yy])[[:space:]]*[=:][[:space:]]*([^[:space:]](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}' | grep -E -v -i -e '^[A-Za-z_[:space:]-]+[=:][[:space:]]*(["'\'']?(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))$|[^[:space:]]{1,5}$)' | grep -q .; then
+      if printf '%s' "$blob" | grep -E -o -e '([Aa][[:space:]]*[Uu][[:space:]]*[Tt][[:space:]]*[Hh][[:space:]]*[Oo][[:space:]]*[Rr][[:space:]]*[Ii][[:space:]]*[Zz][[:space:]]*[Aa][[:space:]]*[Tt][[:space:]]*[Ii][[:space:]]*[Oo][[:space:]]*[Nn]|[Pp][[:space:]]*[Aa][[:space:]]*[Ss][[:space:]]*[Ss][[:space:]]*[Ww][[:space:]]*([Oo][[:space:]]*[Rr][[:space:]]*)?[Dd]|[Ss][[:space:]]*[Ee][[:space:]]*[Cc][[:space:]]*[Rr][[:space:]]*[Ee][[:space:]]*[Tt]|[Tt][[:space:]]*[Oo][[:space:]]*[Kk][[:space:]]*[Ee][[:space:]]*[Nn]|[Aa][[:space:]]*[Pp][[:space:]]*[Ii][[:space:]]*[-_]?[[:space:]]*[Kk][[:space:]]*[Ee][[:space:]]*[Yy])[[:space:]]*[=:][[:space:]]*(([^[:space:]"'\''<>,}](\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\])?|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[^}]*\}\}|\[[A-Za-z]+\]))[^]"'\''<>,})[:space:]]{0,255}|["'\''][^]"'\''<>,})[:space:]]{1,255})' | grep -E -v -i -e '^[A-Za-z_[:space:]-]+[=:][[:space:]]*(["'\'']?(process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(\.get\(|\[)?|env\.[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]*\}\}|\[(redacted|filtered)\]|(redacted|filtered)|(bearer|changeme|placeholder|example|none|null|undefined|true|false))$|[^[:space:]]{1,5}$)' | grep -q .; then
         printf 'memory pre-commit: %s contains secret-like content (split_credential_assignment)\n' "$p"
       fi
     done

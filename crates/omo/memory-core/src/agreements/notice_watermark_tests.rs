@@ -207,41 +207,32 @@ fn a_failed_publication_surfaces_its_error_and_leaves_no_temporary() {
 
 #[test]
 fn cleanup_failure_is_reported_and_original_error_surfaces() {
-    // Given: the target name is taken by a non-empty directory (rename fails) and the temp path
-    // is itself a non-empty directory, so the cleanup remove fails too.
+    // Given: the target name is taken by a non-empty directory (rename fails), and the
+    // cleanup-removal seam is armed so removing the temporary also fails deterministically.
     let root = TempDir::new().expect("tempdir");
     let notices_dir = root.path().join("notices");
     let target = notices_dir.join(AGREEMENTS_NOTICE_WATERMARK_FILENAME);
     std::fs::create_dir_all(target.join("occupied")).expect("occupy target");
     let warnings = std::cell::RefCell::new(Vec::<(String, Option<String>)>::new());
-    let mut captured: Vec<String> = Vec::new();
-    {
-        let warnings = &warnings;
-        let result = super::write_watermark(
-            &notices_dir,
-            &["cccccccccc".to_string()],
-            &|message, detail| {
-                warnings
-                    .borrow_mut()
-                    .push((message.to_string(), detail.map(str::to_string)));
-            },
-        );
-        assert!(matches!(result, Err(super::AgreementsNoticeError::Io(_))));
-        // The temp write target cannot be pre-created (its name is random); a rename failure
-        // whose cleanup also fails needs the temp path to be a directory by the time cleanup
-        // runs, which the rename itself guarantees to remain a plain file when removable. So
-        // the observable contract here is: rename error surfaces and no warning is fabricated
-        // for a successful cleanup.
-        drop(result);
-    }
-    let recorded = warnings.into_inner();
-    assert!(
-        recorded.is_empty()
-            || recorded
-                .iter()
-                .any(|(message, _)| message.contains("temporary-file cleanup failed")),
-        "{recorded:?}"
+    crate::support::test_hooks::arm_watermark_remove_failure();
+    let result = super::write_watermark(
+        &notices_dir,
+        &["cccccccccc".to_string()],
+        &|message, detail| {
+            warnings
+                .borrow_mut()
+                .push((message.to_string(), detail.map(str::to_string)));
+        },
     );
-    captured.extend(recorded.into_iter().map(|(message, _)| message));
-    let _ = captured;
+    crate::support::test_hooks::disarm_watermark_remove_failure();
+    // Then: the original rename error surfaces and the cleanup failure reaches on_warn exactly.
+    let error = result.expect_err("rename must fail");
+    assert!(matches!(error, super::AgreementsNoticeError::Io(_)));
+    assert_eq!(
+        warnings.into_inner(),
+        vec![(
+            "[memory] Agreements watermark temporary-file cleanup failed:".to_string(),
+            Some("EACCES".to_string())
+        )]
+    );
 }

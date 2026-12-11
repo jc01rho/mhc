@@ -511,6 +511,8 @@ mod hook_behaviour {
             "TOKEN=\"$GITHUB_TOKEN\"",
             "token=$FOO,api_key=$BAR",
             "Authorization: Bearer '$TOKEN'",
+            "Authorization: Bearer \"example\"",
+            "Authorization: Bearer \"$TOKEN\"",
             // a reference ends at a closing bracket, so what follows it is not part of the value (#11130)
             "token: $FOO}realsecret",
             "token: ${FOO}}realsecret",
@@ -532,6 +534,9 @@ mod hook_behaviour {
             "password: hunter2Abrx9",
             "token=nullable-9fQ2xK7",
             "Authorization: Bearer abcdef123456",
+            // a quoted Bearer value is screened like an unquoted one (MEDIUM parity)
+            "Authorization: Bearer \"hunter2Abrx9\"",
+            "Authorization: Bearer 'hunter2Abrx9'",
             "password=hunter2Xyz9Qreal:true",
             "password=process.env.X||hunter2real",
             "token: ${FOO}realsecret",

@@ -3,6 +3,11 @@
 //! sessions (senpi#8168), so a journal idle this long drops its rows and reloads them from disk
 //! on its next settle. Sessions settling in the same mass wake stay well inside the window and
 //! keep answering from the cache (#14351).
+//!
+//! Eviction is lazy, driven by the next `journal_for` call: if no session ever opens a journal
+//! again, idle rows stay resident until the process exits or a later settle triggers the sweep.
+//! That is deliberate — the hot path is a mass wake (`journal_for` runs constantly), and a
+//! background timer would add a wakeup source for a bounded leak the next settle reclaims.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,8 +22,8 @@ pub(crate) struct Resident {
     pub(crate) last_used_at: i64,
 }
 
-/// The resident set: last-used ordering in a `BTreeMap` keyed by session keeps the
-/// least-recently-used first, and eviction walks that order.
+/// The resident set in session-id order (`BTreeMap`): eviction scans every entry and drops
+/// each whose last use is at or past the idle window, so ordering never decides who survives.
 pub struct JournalResidency {
     transcripts: PathBuf,
     pub(crate) resident: BTreeMap<String, Resident>,

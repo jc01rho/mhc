@@ -190,10 +190,20 @@ fn write_watermark(
     let json = serde_json::json!({ "version": 1, "announced": announced });
     let published = write_private_file(&temporary, format!("{json}\n").as_bytes())
         .and_then(|()| crate::fs::resilient::rename(&temporary, &target));
+    #[cfg(test)]
+    let remove_temp = |path: &Path| -> std::io::Result<()> {
+        if crate::support::test_hooks::watermark_remove_failure_armed() {
+            Err(crate::support::test_hooks::watermark_cleanup_error())
+        } else {
+            crate::fs::resilient::remove_file(path)
+        }
+    };
+    #[cfg(not(test))]
+    let remove_temp = |path: &Path| crate::fs::resilient::remove_file(path);
     if let Err(error) = published {
         // Cleanup is best-effort: a failing remove must not replace the original error, but its
         // own failure is reported (#11353) before the original error propagates.
-        if let Err(cleanup_error) = crate::fs::resilient::remove_file(&temporary) {
+        if let Err(cleanup_error) = remove_temp(&temporary) {
             on_warn(
                 "[memory] Agreements watermark temporary-file cleanup failed:",
                 Some(&crate::support::errno::io_error_code(&cleanup_error)),
