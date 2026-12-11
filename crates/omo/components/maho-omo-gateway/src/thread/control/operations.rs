@@ -11,11 +11,10 @@ use crate::thread::contracts_results::{
 };
 use crate::thread::contracts_state::ThreadModel;
 use crate::thread::errors::{ThreadToolFailure, thread_tool_failure};
-use crate::thread::model_match::model_pattern_failure;
 
 use super::port::{
     CloseOptions, CloseOutcome, ControlError, ControlResult, SessionControl, SessionModelState,
-    control_identity, refuse,
+    control_identity,
 };
 
 /// Whether two models name the same provider/id (the set-model classifier's comparisons).
@@ -309,6 +308,7 @@ mod tests {
     use super::super::port::{CloseAnswer, CloseGraceful, CloseOutcome, ModelCatalog};
     use super::super::set_model::set_model_on;
     use super::*;
+    use crate::thread::model_match::ModelChoice;
 
     type StateReply = ControlResult<Option<SessionModelState>>;
     type SetModelReply = ControlResult<ThreadModel>;

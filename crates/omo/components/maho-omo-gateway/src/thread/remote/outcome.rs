@@ -947,7 +947,7 @@ mod tests {
         let failure = relay_outcome_failure(&updating_outcome(), "b");
         assert_eq!(failure.code.as_str(), "overloaded");
         assert_eq!(
-            failure.details.expect("details"),
+            failure.details.clone().expect("details"),
             json!({
                 "device": "b",
                 "reason": "draining",

@@ -7,7 +7,7 @@
 
 use super::constants::QUEUED_TTL_MS;
 use super::store_ops::{
-    SqlExecutor, StoreContext, StoreError, row_i64, transaction, v_i64, v_opt_str, v_str,
+    SqlAccess, StoreContext, StoreError, row_i64, transaction, v_i64, v_opt_str, v_str,
 };
 
 /// The upsert that records a session's issued id: it writes only when the id rises, so a pass that learns nothing new

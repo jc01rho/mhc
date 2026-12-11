@@ -225,7 +225,7 @@ pub(crate) fn js_number_text(value: f64) -> String {
 
 fn format_status_model(resolved: Option<&ResolvedModelRecord>) -> Option<String> {
     format_model_fields(
-        resolved.map(|model| (&model.provider, &model.model_id)),
+        resolved.map(|model| (model.provider.as_str(), model.model_id.as_str())),
         resolved.and_then(|model| {
             model
                 .reasoning
@@ -238,7 +238,7 @@ fn format_status_model(resolved: Option<&ResolvedModelRecord>) -> Option<String>
 
 fn format_effective_model(effective: Option<&EffectiveModelRecord>) -> Option<String> {
     format_model_fields(
-        effective.map(|model| (&model.provider, &model.model_id)),
+        effective.map(|model| (model.provider.as_str(), model.model_id.as_str())),
         effective.and_then(|model| {
             model
                 .reasoning

@@ -39,6 +39,11 @@ pub struct ProjectModelProfileState {
     pub parse_error: Option<String>,
 }
 
+/// The environment to read and write with: the caller's map when given, else the process environment.
+fn env_or_process(env: Option<&OmoConfigEnv>) -> OmoConfigEnv {
+    env.cloned().unwrap_or_else(process_env)
+}
+
 fn refused(code: &str, message: impl Into<String>) -> Value {
     json!({ "kind": "refused", "code": code, "message": message.into() })
 }
@@ -64,7 +69,7 @@ fn project_config_path(cwd: &Path) -> PathBuf {
 }
 
 fn load_senpi_view(cwd: &Path, env: Option<&OmoConfigEnv>) -> Value {
-    let mut options = LoadOmoConfigOptions {
+    let options = LoadOmoConfigOptions {
         cwd: Some(cwd.to_string_lossy().into_owned()),
         env: env.cloned(),
         ..Default::default()
@@ -119,7 +124,7 @@ fn read_state(
 
 fn has_invisible(value: &str) -> bool {
     value.chars().any(|character| {
-        matches!(character, '\u{0000}'..='\u{001f}' | '\u{007f}' | '\u{0085}' | '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff0}'..='\u{ffff}' | '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}')
+        matches!(character, '\u{0000}'..='\u{001f}' | '\u{007f}' | '\u{0085}' | '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff0}'..='\u{ffff}' | '\u{2028}' | '\u{2029}')
     })
 }
 
@@ -158,11 +163,8 @@ pub fn get_project_model_profile(
     let Some(session) = session else {
         return refused("no_session", "No session is bound to answer for a folder.");
     };
-    let env_owned;
-    let env = env.unwrap_or_else(|| {
-        env_owned = process_env();
-        &env_owned
-    });
+    let env_owned = env_or_process(None);
+    let env = env.unwrap_or(&env_owned);
     if is_home_folder(&session.cwd, env) {
         return refused(
             "home_folder",
@@ -191,11 +193,8 @@ pub fn set_project_model_profile(
             "modelProfile must be a string or null.",
         );
     }
-    let env_owned;
-    let env = env.unwrap_or_else(|| {
-        env_owned = process_env();
-        &env_owned
-    });
+    let env_owned = env_or_process(None);
+    let env = env.unwrap_or(&env_owned);
     if is_home_folder(&session.cwd, env) {
         return refused(
             "home_folder",

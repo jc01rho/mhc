@@ -92,8 +92,8 @@ mod tests {
                 origin: EnvelopeOrigin::Session {
                     session: "sender".into(),
                 },
-                actor: None,
-                via: None,
+                actor: String::new(),
+                via: Vec::new(),
                 root_id: "r-1".into(),
                 hop: 0,
                 delivery_id: format!("d-{seq}"),

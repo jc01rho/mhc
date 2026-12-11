@@ -89,7 +89,6 @@ mod tests {
             }),
             waiting: None,
             engine_version: Some("2026.11.1".into()),
-            engine_outdated: None,
             created_at: Some("2026-11-01T00:00:00.000Z".into()),
             updated_at: Some("2026-11-02T00:00:00.000Z".into()),
             endpoint_kind: GatewayEndpointKind::RpcHost,

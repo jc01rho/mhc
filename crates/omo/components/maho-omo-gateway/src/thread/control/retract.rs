@@ -4,7 +4,6 @@
 //! same claim (`refuse_queued` refuses only a row still queued), so exactly one of them gets it: a turn that started
 //! first answers `too_late` with its status. Only the follow-up's own sender may withdraw it.
 
-use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::thread::contracts_results::ThreadRetractOk;

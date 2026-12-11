@@ -826,6 +826,7 @@ mod tests {
                     GatewayDeliveryDelivery::FollowUp {
                         queue_position: 1,
                         waiting_on: Some(wait),
+                        ..
                     },
                 ..
             } => assert_eq!(wait.kind, "hold"),

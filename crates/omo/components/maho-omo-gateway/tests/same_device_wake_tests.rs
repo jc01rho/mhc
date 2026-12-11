@@ -181,6 +181,7 @@ fn same_device_switch_controls_wake_request_and_offline_reason() {
                                 kind: "wake".into(),
                                 device: None,
                             }),
+                            turn_id: None,
                         }
                     );
                 } else {
@@ -189,6 +190,7 @@ fn same_device_switch_controls_wake_request_and_offline_reason() {
                         GatewayDeliveryDelivery::QueuedOffline {
                             queue_position: 1,
                             reason: expect_reason.map(str::to_owned),
+                            turn_id: None,
                         }
                     );
                 }
@@ -360,6 +362,7 @@ fn queued_waiting_order_and_held_result_from_row_follow_upstream_precedence() {
             delivery: GatewayDeliveryDelivery::FollowUp {
                 queue_position: 1,
                 waiting_on: Some(ref w),
+                ..
             },
             ..
         } if w.kind == "hold"

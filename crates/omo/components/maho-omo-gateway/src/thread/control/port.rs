@@ -37,7 +37,9 @@ pub fn session_model_state(state: &Value) -> Option<SessionModelState> {
     Some(SessionModelState {
         model,
         thinking_level,
-        pending_model: state.get("pendingModel").and_then(thread_model),
+        pending_model: state
+            .get("pendingModel")
+            .and_then(|value| thread_model(Some(value))),
     })
 }
 

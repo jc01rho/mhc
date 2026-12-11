@@ -460,7 +460,7 @@ impl Extension for ModelProfileComponent {
                     Box::pin(async move {
                         Ok(crate::project_model_profile_rpc::get_project_model_profile(
                             session.as_ref(),
-                            env.as_deref(),
+                            env.as_ref(),
                         ))
                     })
                 }),
@@ -479,7 +479,7 @@ impl Extension for ModelProfileComponent {
                         Ok(crate::project_model_profile_rpc::set_project_model_profile(
                             session.as_ref(),
                             &request,
-                            env.as_deref(),
+                            env.as_ref(),
                         ))
                     })
                 }),

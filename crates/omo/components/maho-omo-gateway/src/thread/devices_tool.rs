@@ -6,8 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::remote::RemoteThreadSurface;
-use super::remote::ports::RemoteDevice;
+use super::remote::ports::RemoteThreadSurface;
 use super::remote::remote_ops::remote_ready;
 
 // The name this device carries when the account does not name it: never the host name, which the answer must not carry.
@@ -76,7 +75,7 @@ pub async fn omo_devices(remote: Option<&RemoteThreadSurface>) -> DevicesOk {
     };
     let ready = match remote_ready(remote).await {
         Ok(ready) => ready,
-        Err(refusal) => return here_only(&refusal.code),
+        Err(refusal) => return here_only(&refusal.code.to_string()),
     };
     let here_name = remote.sessions.this_device_name().await;
     let roster = remote.sessions.devices().await;
@@ -137,13 +136,13 @@ mod tests {
 
     #[test]
     fn entry_carries_name_state_and_relay_without_ids() {
-        let device = RemoteDevice {
+        let device = super::super::remote::ports::RemoteDevice {
             device: "dev-secret-id".to_owned(),
             label: "studio".to_owned(),
             online: false,
             platform: Some("darwin".to_owned()),
             kind: None,
-            last_seen_ms: 0,
+            last_seen_ms: Some(0),
         };
         let listed = entry(
             &device.label,

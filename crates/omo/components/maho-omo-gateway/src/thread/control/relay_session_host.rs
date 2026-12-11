@@ -481,7 +481,6 @@ impl RelaySessionHost {
             model: None,
             waiting: None,
             engine_version: None,
-            engine_outdated: None,
             created_at: non_empty(state.get("createdAt"))
                 .or_else(|| non_empty(state.get("created_at"))),
             updated_at: non_empty(state.get("updatedAt"))

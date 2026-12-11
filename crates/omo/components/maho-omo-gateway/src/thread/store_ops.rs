@@ -2125,7 +2125,6 @@ pub fn intake(ctx: &StoreContext, request: &IntakeRequest) -> Result<IntakeOutco
         },
         endpoint_kind: None,
         collapse_key: None,
-        reserved_turn_epoch: None,
     };
     // A repeat whose receipt expired but whose row is still stored answers from that row: the receipt's argument hash
     // would have answered the same, so the ledger key alone decides it.

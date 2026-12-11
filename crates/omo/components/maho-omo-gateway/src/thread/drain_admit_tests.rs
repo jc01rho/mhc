@@ -185,7 +185,6 @@ fn send(
             },
             endpoint_kind: None,
             collapse_key: None,
-            reserved_turn_epoch: None,
         })
         .expect("enqueue");
     assert!(
