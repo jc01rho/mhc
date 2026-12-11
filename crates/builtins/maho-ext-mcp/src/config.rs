@@ -520,6 +520,19 @@ fn stable_stringify(value: &Value) -> String {
     }
 }
 // config-interpolation.ts
+/// pi runs a whole `!command` value of an env variable or header; this client never runs one, and sending it as
+/// literal text (an Authorization header holding a command line) would fail silently. Everywhere else `!` and `$(`
+/// are plain text.
+fn is_command_value_path(path: &str) -> bool {
+    let path = path.strip_prefix("mcp.").unwrap_or(path);
+    let path = path
+        .strip_prefix("mcpServers.")
+        .and_then(|rest| rest.split_once('.'))
+        .map_or(path, |(_, field)| field);
+    path.split_once('.').is_some_and(|(slot, key)| {
+        matches!(slot, "env" | "headers") && !key.is_empty() && !key.contains('.')
+    })
+}
 /// A reference is one opaque leaf, including its literal concat parts and path.
 pub fn interpolate_value(
     value: &Value,
@@ -531,9 +544,9 @@ pub fn interpolate_value(
     }
     match value {
         Value::String(s) => {
-            if s.trim_start().starts_with('!') || s.contains("$(") {
+            if is_command_value_path(path) && s.trim_start().starts_with('!') {
                 return Err(McpConfigValidationError(format!(
-                    "MCP config interpolation rejected command substitution at {}: config values may reference only environment variables for security; shell commands are never executed.",
+                    "{}: a value starting with \"!\" would run a command, which is never done; use ${{VAR}}, {{\"$env\": \"VAR\"}} or {{\"$file\": \"path\"}}.",
                     path.strip_prefix("mcp.").unwrap_or(path)
                 )));
             }

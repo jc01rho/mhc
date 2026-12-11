@@ -402,13 +402,45 @@ fn skill_server_starts_with_zero_active_tools() {
     assert_eq!(config.exposure, Some(Exposure::Search));
     assert_eq!(config.direct_tools, Some(DirectTools::Patterns(Vec::new())));
 }
+// config-security.test.ts (audit D-57): nothing in config is executed; only a whole-value '!' in env or headers is
+// refused, and `$(` and `!` elsewhere are passed as written.
 #[test]
-fn command_substitution_is_rejected() {
-    for value in [" !curl example", "$(touch forbidden)"] {
-        assert!(
-            interpolate_value(&json!(value), "mcp.mcpServers.x.command", &BTreeMap::new()).is_err()
+fn only_a_whole_bang_env_or_header_value_is_refused() {
+    for path in [
+        "mcp.mcpServers.x.env.TOKEN",
+        "mcp.mcpServers.x.headers.Authorization",
+    ] {
+        let error = interpolate_value(&json!(" !curl example"), path, &BTreeMap::new())
+            .expect_err("a whole ! value is refused");
+        assert!(error.0.contains(path.trim_start_matches("mcp.")));
+        assert!(!error.0.contains("curl"));
+    }
+    for (value, path) in [
+        (" !curl example", "mcp.mcpServers.x.command"),
+        ("echo $(date)", "mcp.mcpServers.x.args.1"),
+        ("$(touch forbidden)", "mcp.mcpServers.x.env.TOKEN"),
+        ("Bearer x!", "mcp.mcpServers.x.headers.Authorization"),
+    ] {
+        assert_eq!(
+            interpolate_value(&json!(value), path, &BTreeMap::new()).unwrap(),
+            json!(value)
         );
     }
+}
+// config-security.test.ts "loads a literal $( argument as written".
+#[test]
+fn a_literal_command_substitution_argument_loads_as_written() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"a":{"command":"sh","args":["-c","echo $(date)"]}}}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["a"].state, McpServerState::Enabled);
+    assert_eq!(
+        result.servers["a"].config.as_ref().unwrap().args,
+        Some(vec!["-c".to_owned(), "echo $(date)".to_owned()])
+    );
 }
 #[test]
 fn missing_endpoints_are_rejected() {
