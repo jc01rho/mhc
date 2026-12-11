@@ -151,9 +151,9 @@ async fn process_entry_worker_comes_from_the_cjs_object() {
     let differ = cell(
         &kernel,
         "builtin-namespace",
-        "const differ=[]; for (const [name,keys] of Object.entries({'node:worker_threads':['Worker','isMainThread','parentPort']})) { const ns=await import(name); const live=process.getBuiltinModule(name); for (const k of keys) if (ns[k]!==live[k]) differ.push(name+'.'+k); } differ",
+        "const differ=[]; for (const [name,keys] of Object.entries({'node:worker_threads':['Worker','isMainThread','parentPort']})) { const ns=await import(name); const live=process.getBuiltinModule(name); for (const k of keys) if (ns[k]!==live[k]) differ.push(name+'.'+k); } JSON.stringify(differ)",
     )
     .await;
     kernel.close().await.expect("close");
-    assert_eq!(differ, json!([]));
+    assert_eq!(differ, json!("[]"));
 }

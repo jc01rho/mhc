@@ -483,8 +483,7 @@ fn is_local_drive_path(path: &str) -> bool {
 /// paths are rejected so a promoted directory or a startup probe never waits on the network.
 fn normalize_configured_bash_path(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("file:///") {
-        let drive_path = format!("/{rest}");
-        return normalize_windows_shell_path(&drive_path);
+        return normalize_windows_shell_path(&format!("/{rest}"));
     }
     if let Some(rest) = path.strip_prefix("file://") {
         return normalize_windows_shell_path(&format!("/{rest}"));
