@@ -1,4 +1,5 @@
 use crate::abort::AbortController;
+use crate::abort::AbortListenerId;
 use crate::abort::AbortSignal;
 use crate::lsp::errors::LspError;
 use crate::lsp::transport::LspClientTimeoutOptions;
@@ -8,6 +9,7 @@ use crate::lsp::types::Diagnostic;
 use crate::lsp::types::FormattingOptions;
 use crate::lsp::types::ResolvedServer;
 use crate::lsp::types::TextEdit;
+use crate::lsp::workspace_document_state::DiagnosticSnapshot;
 use crate::lsp::workspace_document_state::PullDiagnosticsReport;
 use crate::lsp::workspace_document_state::PushDiagnosticsResolution;
 use crate::lsp::workspace_document_state::WorkspaceDocumentState;
@@ -415,19 +417,25 @@ impl LspClient {
     ) -> Result<bool, LspError> {
         let race = AbortController::new();
         let combined = AbortController::new();
-        let mut linked: Vec<AbortSignal> = Vec::new();
+        let mut linked: Vec<(AbortSignal, AbortListenerId)> = Vec::new();
         if let Some(source) = signal {
             if let Some(reason) = source.reason() {
                 combined.abort_with(reason);
             } else {
                 let target = combined.clone();
-                linked.push(source.on_abort(move |reason| target.abort_with(reason.clone())));
+                linked.push((
+                    source.clone(),
+                    source.on_abort(move |reason| target.abort_with(reason.clone())),
+                ));
             }
         }
         {
             let target = combined.clone();
             let race_signal = race.signal();
-            linked.push(race_signal.on_abort(move |reason| target.abort_with(reason.clone())));
+            linked.push((
+                race_signal.clone(),
+                race_signal.on_abort(move |reason| target.abort_with(reason.clone())),
+            ));
         }
         let combined_signal = combined.signal();
         let wait_ms = remaining_ms().max(0.0);
@@ -445,9 +453,9 @@ impl LspClient {
         race.abort();
         if let Some(source) = signal {
             throw_if_aborted(Some(source))?;
-            for id in linked {
-                source.remove_listener(id);
-            }
+        }
+        for (linked_signal, id) in linked {
+            linked_signal.remove_listener(id);
         }
         result
     }
