@@ -3572,44 +3572,21 @@ impl Inner {
                         if Some(registration.name.as_str()) != claimed.name.as_deref() {
                             lock(&self.names).release(&spec.parent_session_id, &registration.name);
                         }
-                        lock(&self.state).background.remove(&claimed.task_id);
                         let message = format!("isolation_unavailable: {reason}");
-                        let timestamp = self.now_iso();
-                        let started = self.transition(
-                            &claimed.task_id,
-                            &TaskTransition::Start {
-                                timestamp: timestamp.clone(),
-                                pid: None,
-                                child_session_id: None,
-                            },
-                        );
-                        let failed = self.transition(
-                            &claimed.task_id,
-                            &TaskTransition::Fail {
-                                timestamp,
-                                error_message: message.clone(),
-                                killed: false,
-                                run_stats: None,
-                            },
-                        );
-                        assert!(
-                            started && failed,
-                            "isolation refusal transitions were not applied"
-                        );
                         if let Some(lease) = &admission_lease {
                             lease.release();
                         }
-                        return StartResult::StartFailed(StartFailure {
-                            task_id: claimed.task_id.clone(),
-                            name: registration.name.clone(),
-                            category: claimed.category.clone(),
-                            subagent_type: claimed.agent_type.clone(),
+                        // Same spawn-refusal bookkeeping as a failed spawn write (upstream
+                        // #failSpawn): start->fail through persist_spawn_refusal, with the
+                        // sidecar fallback if the transitions themselves are refused. The
+                        // isolation message is preserved as the failure message.
+                        return self.bookkeeping_failed_with_message(
+                            spec,
+                            &claimed,
+                            &registration.name,
                             execution_mode,
-                            model: claimed.model.clone(),
-                            resolved_model: claimed.resolved_model.clone(),
-                            run_in_background: spec.run_in_background,
-                            error_message: message,
-                        });
+                            &message,
+                        );
                     }
                 }
             } else {
@@ -3791,14 +3768,15 @@ impl Inner {
         claim_marked(&self.state, self.saver.as_ref(), &claim_draft, &options)
     }
 
-    fn bookkeeping_failed(
+    fn bookkeeping_failed_with_message(
         &self,
         spec: &ManagerStartSpec,
         claimed: &TaskRecord,
         name: &str,
         execution_mode: ExecutionMode,
+        message: &str,
     ) -> StartResult {
-        self.bookkeeping_failed_with_cause(spec, claimed, name, execution_mode, None)
+        self.bookkeeping_failed_inner(spec, claimed, name, execution_mode, None, Some(message))
     }
 
     fn bookkeeping_failed_with_cause(
@@ -3809,15 +3787,28 @@ impl Inner {
         execution_mode: ExecutionMode,
         cause: Option<&crate::store::StoreError>,
     ) -> StartResult {
+        self.bookkeeping_failed_inner(spec, claimed, name, execution_mode, cause, None)
+    }
+
+    fn bookkeeping_failed_inner(
+        &self,
+        spec: &ManagerStartSpec,
+        claimed: &TaskRecord,
+        name: &str,
+        execution_mode: ExecutionMode,
+        cause: Option<&crate::store::StoreError>,
+        message_override: Option<&str>,
+    ) -> StartResult {
         if Some(name) != claimed.name.as_deref() {
             lock(&self.names).release(&spec.parent_session_id, name);
         }
         lock(&self.state).background.remove(&claimed.task_id);
         let timestamp = self.now_iso();
-        let message = cause.map_or_else(
-            || SPAWN_BOOKKEEPING_FAILED.to_string(),
-            |cause| crate::manager::spawn_failure::spawn_failure_message(cause),
-        );
+        let message = match (message_override, cause) {
+            (Some(message), _) => message.to_string(),
+            (None, Some(cause)) => crate::manager::spawn_failure::spawn_failure_message(cause),
+            (None, None) => SPAWN_BOOKKEEPING_FAILED.to_string(),
+        };
         let error_message = crate::manager::spawn_failure::persist_spawn_refusal(
             &self.store,
             claimed,
@@ -3952,11 +3943,8 @@ impl Inner {
         let applied = match &start_result {
             Ok(result) => result.applied,
             Err(error) => {
-                let failed = crate::manager::spawn_failure::record_spawn_failure(
-                    &self.store,
-                    &record,
-                    error,
-                );
+                let failed =
+                    crate::manager::spawn_failure::record_spawn_failure(&self.store, record, error);
                 self.release_slot(&record.task_id, &context.model, epoch);
                 let message = crate::manager::spawn_failure::spawn_failure_message(error);
                 if failed.as_ref().is_some_and(is_terminal_record) {

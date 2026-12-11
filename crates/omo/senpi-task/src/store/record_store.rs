@@ -981,17 +981,17 @@ fn write_atomic_at(path: &Path, payload: &str) -> Result<(), StoreError> {
                 }
             })
         });
-    if let Err(error) = with_windows_retry(&mut || std::fs::remove_file(&tmp)) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            // Cleanup must never replace the write's cause. A held tmp is ignored by readers.
-            utils::logger::log(
-                "senpi-task temporary record cleanup failed",
-                Some(&serde_json::json!({
-                    "file": tmp.file_name().map(|name| name.to_string_lossy().into_owned()),
-                    "error": describe_io_error(&error, Some(&tmp)),
-                })),
-            );
-        }
+    if let Err(error) = with_windows_retry(&mut || std::fs::remove_file(&tmp))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        // Cleanup must never replace the write's cause. A held tmp is ignored by readers.
+        utils::logger::log(
+            "senpi-task temporary record cleanup failed",
+            Some(&serde_json::json!({
+                "file": tmp.file_name().map(|name| name.to_string_lossy().into_owned()),
+                "error": describe_io_error(&error, Some(&tmp)),
+            })),
+        );
     }
     write
 }

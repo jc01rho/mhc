@@ -785,11 +785,10 @@ async fn retry_lost_drops_a_queued_admission_without_a_credential() {
         vec![]
     );
     assert!(
-        registry
+        !registry
             .require("root")
             .expect("ledger")
             .participants
-            .get("a")
-            .is_none()
+            .contains_key("a")
     );
 }

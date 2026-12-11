@@ -117,9 +117,11 @@ impl RpcProcessRunner {
                 Arc::new(|descriptor| Arc::new(RpcChildProcess::spawn(descriptor)))
             }),
             build_spawn: options.build_spawn.unwrap_or_else(|| {
-                let mut runtime = RpcSpawnRuntime::default();
                 // Spawn diagnostics reach this runner's warning sink (07f062a8a2).
-                runtime.on_warning = options.on_warning.clone();
+                let runtime = RpcSpawnRuntime {
+                    on_warning: options.on_warning.clone(),
+                    ..Default::default()
+                };
                 Arc::new(move |spec| build_rpc_spawn(spec, &runtime))
             }),
             heartbeat_interval_ms: options

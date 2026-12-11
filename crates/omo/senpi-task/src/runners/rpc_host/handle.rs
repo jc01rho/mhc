@@ -437,7 +437,6 @@ impl HostSessionHandle {
                     &self.task_id,
                     &error.message,
                 );
-                return;
             }
             Ok(Ok(())) => {
                 *pending = None;

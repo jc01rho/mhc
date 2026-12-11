@@ -417,6 +417,7 @@ mod tests {
         let _transition = ObservingStore::transition_with::<
             fn(&TaskRecordStore) -> Result<TaskTransitionResult, StoreError>,
         >;
+        let _mark_spawn_failed = ObservingStore::mark_spawn_failed;
         assert!(
             lock_observations(&observing.observations)
                 .breaches
