@@ -27,6 +27,7 @@ pub mod respawn;
 pub mod run_pause;
 pub mod runner;
 pub mod runtime_fallback_event;
+pub mod spawn_failure;
 pub mod start_admission;
 pub mod start_credentials_refusal;
 pub mod start_failure_cause;

@@ -2116,8 +2116,14 @@ fn handle_event(
                     .pointer("/incomplete_details/reason")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown reason");
+                // senpi#5107: a cut-off SIWC answer says how to recover.
+                let recovery = if reason == "max_output_tokens" {
+                    ". The answer was cut off at the output token limit; ask the model to continue, or raise the output token limit."
+                } else {
+                    ""
+                };
                 return Err(ResponsesStreamError::new(format!(
-                    "Response incomplete: {reason}"
+                    "Response incomplete: {reason}{recovery}"
                 )));
             }
         }

@@ -39,7 +39,13 @@ pub struct RpcSpawnRuntime {
     pub parent_env: BTreeMap<String, String>,
     pub resolve_rpc_entry: Arc<dyn Fn() -> String + Send + Sync>,
     pub resolve_senpi_executable: Option<ExecutableResolver>,
+    /// Diagnostics for a dropped `--spawned-by` (07f062a8a2). `RpcProcessRunner` routes them to
+    /// its own warning sink; when none is wired they go to the debug log ([`SPAWN_WARNING_LOG`]).
+    pub on_warning: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
+
+/// The debug-log message a spawn warning is written under when no sink is wired.
+pub const SPAWN_WARNING_LOG: &str = "senpi-task spawn warning";
 
 impl Default for RpcSpawnRuntime {
     /// The Rust host is not a Node process, so the `execPath + rpc-entry` fallback launches `node`
@@ -52,6 +58,7 @@ impl Default for RpcSpawnRuntime {
             parent_env: std::env::vars().collect(),
             resolve_rpc_entry: Arc::new(default_rpc_entry),
             resolve_senpi_executable: None,
+            on_warning: None,
         }
     }
 }
@@ -388,19 +395,48 @@ pub fn build_rpc_spawn_for_engine(
     let child_args = build_child_args(&profiled);
     let target = resolve_senpi_launch_target(runtime, running_version);
     // Only an engine that proves it accepts the flag receives it; an older one may refuse to boot on it.
-    let ancestry_args = match crate::runners::child_ancestry::rpc_child_ancestry(spec) {
-        Some(spawned_by)
-            if crate::runners::engine_spawned_by::engine_accepts_spawned_by(
-                target.engine_version.as_deref(),
-            ) =>
-        {
-            vec![
+    let accepts = crate::runners::engine_spawned_by::engine_accepts_spawned_by(
+        target.engine_version.as_deref(),
+    );
+    let spawned_by = crate::runners::child_ancestry::rpc_child_ancestry(spec);
+    let ancestry_args = if accepts {
+        match &spawned_by {
+            Some(spawned_by) => vec![
                 "--spawned-by".to_string(),
-                serde_json::to_string(&spawned_by).expect("ancestry serializes"),
-            ]
+                serde_json::to_string(spawned_by).expect("ancestry serializes"),
+            ],
+            None => Vec::new(),
         }
-        _ => Vec::new(),
+    } else {
+        Vec::new()
     };
+    // The host path logs its drop; this one names the launch target so a dropped ancestry is
+    // diagnosable (#11352, 234e7d30b6). A Windows npm shim launches Node with the Senpi CLI as
+    // its first prefix arg: name the CLI, whose version this is (07f062a8a2).
+    if !accepts && spawned_by.is_some() {
+        let target_name = match &target.launcher {
+            Some(launcher) => launcher
+                .prefix_args
+                .first()
+                .cloned()
+                .unwrap_or_else(|| launcher.command.clone()),
+            None => (runtime.resolve_rpc_entry)(),
+        };
+        let warning = format!(
+            "senpi-task: launching {} without --spawned-by: its engine version ({}) does not accept it",
+            target_name,
+            target.engine_version.as_deref().unwrap_or("unknown")
+        );
+        match &runtime.on_warning {
+            Some(on_warning) => on_warning(warning),
+            // No sink wired (the CLI's native builder, a runner built without one): the warning
+            // still reaches the debug log, as upstream 234e7d30b6's default runtime does.
+            None => utils::logger::log(
+                SPAWN_WARNING_LOG,
+                Some(&serde_json::json!({ "message": warning })),
+            ),
+        }
+    }
     if let Some(launcher) = target.launcher {
         let mut args = launcher.prefix_args;
         args.extend(["--mode".to_string(), "rpc".to_string()]);

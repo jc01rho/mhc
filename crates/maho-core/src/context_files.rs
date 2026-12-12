@@ -121,6 +121,8 @@ fn open_fence(prefix: &str) -> Option<String> {
 fn size_warning(path: &str, message: String) -> ResourceDiagnostic {
     ResourceDiagnostic {
         diagnostic_type: ResourceDiagnosticType::Warning,
+        kind: None,
+        hint: None,
         category: Some("size-limit".to_owned()),
         message,
         path: Some(path.to_owned()),
