@@ -601,7 +601,8 @@ mod tests {
             .expect("admitted");
         admitted.check(Some("retirement-control"));
         admitted.consume().unwrap();
-        admitted.rollback().unwrap();
+        // The successful open only releases its lock: a rollback would put the consumed marker back.
+        admitted.release().unwrap();
         assert_eq!(
             read_session_retirement(&agent_dir, "retirement-control").unwrap(),
             None
