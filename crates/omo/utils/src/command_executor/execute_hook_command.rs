@@ -122,12 +122,41 @@ fn signal_group(child_pid: u32, signal: libc::c_int) {
 
 #[cfg(not(unix))]
 fn kill_windows_tree(child_pid: u32) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &child_pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    // The owned root is always ended through the held Child handle (TerminateProcess on the
+    // exact process we spawned — no PID-reuse hazard), independent of any listing. The
+    // creation-checked planner then ends descendants best-effort on its own thread so the
+    // listing never blocks the caller that already has its timeout result (62d945611f);
+    // a failed or empty plan is diagnosed, never silently swallowed.
+    std::thread::spawn(move || {
+        match crate::windows_taskkill_args::windows_taskkill_args(child_pid, true) {
+            Ok(args) if !args.is_empty() => {
+                match Command::new("taskkill")
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(mut killer) => {
+                        if let Err(error) = killer.wait() {
+                            eprintln!("taskkill for hook pid {child_pid} failed: {error}");
+                        }
+                    }
+                    Err(error) => eprintln!("taskkill for hook pid {child_pid} failed: {error}"),
+                }
+            }
+            Ok(_) => {
+                eprintln!(
+                    "hook pid {child_pid}: process tree could not be listed; only the root was signalled"
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "hook pid {child_pid}: process listing failed ({error}); only the root was signalled"
+                );
+            }
+        }
+    });
 }
 
 fn spawn_reader(
@@ -239,6 +268,18 @@ pub fn execute_hook_command(
     #[cfg(not(unix))]
     {
         let _ = kill_grace_ms;
+        // Always end the owned root first (single-PID taskkill, no /T): the waiter thread
+        // still owns the Child handle, and PID reuse cannot bite because this runs inside
+        // the timeout window of the process we just spawned. Descendants follow best-effort.
+        if let Err(error) = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            eprintln!("hook pid {pid}: root kill failed: {error}");
+        }
         kill_windows_tree(pid);
     }
     let mut stderr_text = text_of(&stderr);
