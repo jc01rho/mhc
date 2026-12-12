@@ -169,6 +169,9 @@ pub enum InterventionWatch {
     Off,
     /// No request has read or acted on an app yet.
     NotStarted,
+    /// A state a newer engine sends that this host does not know (omo e31061d420, e4eeae0d81):
+    /// the host reads it as the `UNKNOWN_AUDIT_VALUE` sentinel, never as a known state.
+    Unknown,
 }
 
 impl DesktopCapabilities {

@@ -338,20 +338,38 @@ pub async fn resolve_and_discover(
     let selection =
         super::default_extensions::BuiltinExtensionSelection::from_settings(settings_manager);
     let (sources, builtins) = split_builtin_specifiers(cli_extension_paths);
-    let manager = DefaultPackageManager::new(PackageManagerOptions {
-        cwd,
-        agent_dir,
-        settings_manager,
-    });
     // senpi resource-loader.ts:701-703: `noExtensions` loads only the CLI extension paths.
+    // Reuse the host memoized package resolution when enabled so `session.load_resources()` hits
+    // the warm memo instead of rescanning packages and auto-resource directories.
     let mut paths = if no_extensions {
-        ResolvedPaths::default()
+        let manager = DefaultPackageManager::new(PackageManagerOptions {
+            cwd,
+            agent_dir,
+            settings_manager,
+        });
+        let mut paths = ResolvedPaths::default();
+        paths
+            .extensions
+            .extend(resolve_cli_extension_paths(&manager, &sources).await?);
+        paths
     } else {
-        manager.resolve(None).await?
+        let (mut resolved, cli) = maho_core::resource_loader::resolve_package_paths_memoized(
+            cwd,
+            agent_dir,
+            settings_manager,
+            &sources,
+            false,
+        )
+        .await
+        .map_err(PackageManagerError::Message)?;
+        resolved
+            .extensions
+            .extend(cli.extensions.into_iter().map(|mut resource| {
+                resource.metadata.source = "cli".into();
+                resource
+            }));
+        resolved
     };
-    paths
-        .extensions
-        .extend(resolve_cli_extension_paths(&manager, &sources).await?);
     shadow_vendored_builtin_extensions(&mut paths.extensions, &selection);
     let mut discovery = discover(&paths);
     // `builtin:<id>` specifiers are linked entries, not filesystem paths.

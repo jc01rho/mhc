@@ -539,6 +539,7 @@ pub fn wrap_stream_with_invoke_recovery(
                                                 message: message.clone(),
                                             },
                                             capture: source_capture.clone(),
+                                            usage_at_push: None,
                                         },
                                         CaptureHint::default(),
                                     );
@@ -556,6 +557,7 @@ pub fn wrap_stream_with_invoke_recovery(
                                             error: error.clone(),
                                         },
                                         capture: source_capture.clone(),
+                                        usage_at_push: None,
                                     },
                                     CaptureHint::default(),
                                 );

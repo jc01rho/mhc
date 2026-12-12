@@ -281,8 +281,7 @@ fn metis_uses_fable_5_2_max_then_fable_5_1_max_then_opus_5_5_max_then_kimi_k3_1_
 }
 
 #[test]
-fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_gpt_6_astra_before_copilot_and_opencode_rungs()
-{
+fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_high_then_opus_with_no_gpt_6_astra_rung() {
     let chain = chain("momus");
 
     assert!(chain.len() > 1);
@@ -297,33 +296,13 @@ fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_gpt_6_astra_before_copilot_a
     assert_eq!(
         chain[1],
         entry(
-            &["openai", "chatgpt-subscription"],
-            "gpt-6-astra",
-            Some("xhigh")
-        )
-    );
-    assert_eq!(
-        chain[2],
-        entry(&["github-copilot"], "gpt-6-astra", Some("high"))
-    );
-    assert_eq!(
-        chain[3],
-        entry(
             &["openai", "chatgpt-subscription", "opencode"],
             "gpt-6.2-astra",
             Some("high")
         )
     );
     assert_eq!(
-        chain[4],
-        entry(
-            &["openai", "chatgpt-subscription", "opencode"],
-            "gpt-6-astra",
-            Some("high")
-        )
-    );
-    assert_eq!(
-        chain[5],
+        chain[2],
         entry(
             &["anthropic", "github-copilot", "opencode"],
             "claude-opus-5-5",
@@ -331,26 +310,28 @@ fn momus_leads_with_native_gpt_6_2_astra_xhigh_then_gpt_6_astra_before_copilot_a
         )
     );
     assert_eq!(
-        chain[7],
-        entry(
-            &["google", "github-copilot", "opencode"],
-            "gemini-3.1-pro",
-            Some("high")
-        )
-    );
-    assert_eq!(
-        chain[6],
+        chain[3],
         entry(
             &["google", "google-vertex", "opencode"],
             "gemini-4-argon",
             Some("high")
         )
     );
-    assert_eq!(chain[8], entry(&["opencode-go"], "glm-5.2", None));
+    assert_eq!(
+        chain[4],
+        entry(
+            &["google", "github-copilot", "opencode"],
+            "gemini-3.1-pro",
+            Some("high")
+        )
+    );
+    assert_eq!(chain[5], entry(&["opencode-go"], "glm-5.2", None));
+    assert_eq!(chain.len(), 6);
+    assert!(chain.iter().all(|entry| entry.model != "gpt-6-astra"));
     assert!(
-        !chain
+        chain
             .iter()
-            .any(|entry| entry.model.starts_with("gpt-5.6-"))
+            .all(|entry| !entry.model.starts_with("gpt-5.6-"))
     );
 }
 

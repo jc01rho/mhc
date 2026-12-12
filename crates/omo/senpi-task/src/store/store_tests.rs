@@ -1680,3 +1680,223 @@ fn cancel_requested_serializes_and_reloads_through_the_store() {
     let loaded = store.load("st_02000104").expect("load").expect("record");
     assert_eq!(loaded.cancel_requested, record.cancel_requested);
 }
+
+#[test]
+fn mark_spawn_failed_commits_a_terminal_sidecar_readers_resolve() {
+    // omo#11269 (195df63521, 33d3e94b3d, 844cc01d4c): the held primary stays untouched;
+    // load/list resolve the sidecar, a re-save collides, and removal clears both.
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000001");
+    store.save(&record).expect("save");
+    let primary = tasks_dir(root.path()).join("st_00000001.json");
+    let primary_before = std::fs::read_to_string(&primary).expect("primary");
+    let failed = store
+        .mark_spawn_failed(
+            &record,
+            Some("spawn bookkeeping failed: EPERM file=st_00000001.json: denied"),
+            MARKED_AT,
+        )
+        .expect("mark")
+        .expect("failed record");
+    assert_eq!(failed.status, TaskStatus::Error);
+    assert_eq!(
+        failed.residency_state,
+        crate::state::ResidencyState::Disposed
+    );
+    assert_eq!(failed.terminal_at.as_deref(), Some(MARKED_AT));
+    assert_eq!(failed.updated_at, MARKED_AT);
+    assert_eq!(
+        std::fs::read_to_string(&primary).expect("primary after"),
+        primary_before
+    );
+    // Readers resolve the sidecar even before any new write.
+    assert_eq!(
+        store.load("st_00000001").expect("load"),
+        Some(failed.clone())
+    );
+    assert_eq!(store.list().expect("list").records, vec![failed.clone()]);
+    assert!(matches!(
+        store.save(&record),
+        Err(StoreError::Collision { .. })
+    ));
+    // Guards: a stale owner/epoch or an already-terminal record is returned unchanged.
+    let mut stale = record.clone();
+    stale.notification.run_epoch += 1;
+    assert_eq!(
+        store
+            .mark_spawn_failed(&stale, None, MARKED_AT)
+            .expect("stale"),
+        Some(failed.clone())
+    );
+    // Removal clears the sidecar too.
+    store.remove("st_00000001").expect("remove");
+    assert!(!primary.exists());
+    assert!(
+        !tasks_dir(root.path())
+            .join("st_00000001.json.spawn-failed")
+            .exists()
+    );
+    assert_eq!(store.load("st_00000001").expect("load gone"), None);
+    store.save(&record).expect("save after removal");
+}
+
+#[test]
+fn mark_spawn_failed_without_a_record_is_none() {
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000009");
+    assert_eq!(
+        store
+            .mark_spawn_failed(&record, None, MARKED_AT)
+            .expect("mark"),
+        None
+    );
+}
+
+const MARKED_AT: &str = "2026-12-12T00:00:00.000Z";
+
+#[test]
+fn mark_spawn_failed_notifies_the_terminal_edge_once_with_the_status_it_replaced() {
+    // The production parent notice is the write listener's terminal edge (previous status not
+    // terminal, new status terminal): it must fire exactly once, from the real previous status,
+    // and a refused second marker on the now-terminal record must not repeat it.
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000011");
+    store.save(&record).expect("save");
+    let edges = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&edges);
+    store.set_write_listener(Some(Arc::new(move |written, previous| {
+        seen.lock().expect("edges").push((previous, written.status));
+    })));
+    store
+        .mark_spawn_failed(&record, None, MARKED_AT)
+        .expect("mark")
+        .expect("failed");
+    let again = store
+        .mark_spawn_failed(&record, None, MARKED_AT)
+        .expect("second mark")
+        .expect("record");
+    store.set_write_listener(None);
+    assert_eq!(again.status, TaskStatus::Error);
+    assert_eq!(
+        *edges.lock().expect("edges"),
+        vec![(Some(TaskStatus::Pending), TaskStatus::Error)]
+    );
+}
+
+#[test]
+fn a_committed_transition_survives_a_failed_audit_append() {
+    // The record is written before its audit event (omo 33d3e94b3d). When only the append
+    // fails, the transition stays committed and is reported applied, so no caller retries into
+    // `applied = false`; a transition that was not applied still reports the failure.
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000012");
+    store.save(&record).expect("save");
+    // A file where the event-log directory belongs makes every append fail.
+    std::fs::write(store.state_dir().join("logs"), "").expect("block the event log");
+    let start = TaskTransition::Start {
+        timestamp: MARKED_AT.into(),
+        pid: None,
+        child_session_id: None,
+    };
+    let result = store
+        .transition(&record.task_id, &start)
+        .expect("a committed transition is not reported as failed");
+    assert!(result.applied);
+    assert_eq!(
+        store
+            .load(&record.task_id)
+            .expect("load")
+            .expect("record")
+            .status,
+        TaskStatus::Running
+    );
+    assert!(store.transition(&record.task_id, &start).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_first_tasks_directory_is_private() {
+    // c69e4b886a: whichever writer creates the tasks directory first, it is created 0700.
+    use std::os::unix::fs::PermissionsExt;
+    let root = project();
+    let store = store_for(root.path());
+    store.save(&base_record("st_00000013")).expect("save");
+    let mode = std::fs::metadata(tasks_dir(root.path()))
+        .expect("tasks dir")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn an_orphan_sidecar_is_never_read_and_does_not_block_its_id() {
+    // A crash between the primary and the sidecar removal leaves an orphan sidecar. load and
+    // save use the same rule as every reader: no primary, no sidecar.
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000031");
+    store.save(&record).expect("save");
+    store
+        .mark_spawn_failed(&record, None, MARKED_AT)
+        .expect("mark")
+        .expect("failed");
+    let primary = tasks_dir(root.path()).join("st_00000031.json");
+    let sidecar = tasks_dir(root.path()).join("st_00000031.json.spawn-failed");
+    std::fs::remove_file(&primary).expect("interrupted removal");
+    assert!(sidecar.exists());
+    assert_eq!(store.load("st_00000031").expect("load"), None);
+    assert!(
+        store
+            .list()
+            .expect("list")
+            .records
+            .iter()
+            .all(|listed| listed.task_id != "st_00000031")
+    );
+    store
+        .save(&record)
+        .expect("an orphan sidecar does not block the id");
+    assert!(
+        !sidecar.exists(),
+        "the orphan is cleared, not left to shadow the new record"
+    );
+    assert_eq!(
+        store
+            .load("st_00000031")
+            .expect("load")
+            .expect("record")
+            .status,
+        TaskStatus::Pending
+    );
+}
+
+#[test]
+fn a_tombstoned_records_sidecar_is_not_read_until_the_record_is_restored() {
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000032");
+    store.save(&record).expect("save");
+    let failed = store
+        .mark_spawn_failed(&record, None, MARKED_AT)
+        .expect("mark")
+        .expect("failed");
+    assert!(matches!(
+        store
+            .tombstone_if_expired("st_00000032", |_| false)
+            .expect("tombstone"),
+        TombstoneResult::Tombstoned(_)
+    ));
+    // Mid-expunge the task is gone for readers, and its id stays taken.
+    assert_eq!(store.load("st_00000032").expect("load"), None);
+    assert!(matches!(
+        store.save(&record),
+        Err(StoreError::Collision { .. })
+    ));
+    // A restored record resolves its spawn-failure sidecar again.
+    store.restore_expunging("st_00000032").expect("restore");
+    assert_eq!(store.load("st_00000032").expect("load"), Some(failed));
+}

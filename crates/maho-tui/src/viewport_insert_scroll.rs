@@ -1,7 +1,7 @@
 //! Port of senpi `packages/tui/src/viewport-insert-scroll.ts`.
 
 use crate::terminal_image::is_image_line;
-use crate::viewport_shift::shifted_block_moved;
+use crate::viewport_shift::shifted_block_check;
 
 // Keep scroll-region wins cheap when a few visible rows mutate during append streaming.
 const MAX_SCROLL_DIFF_ROWS: usize = 4;
@@ -32,13 +32,14 @@ fn viewport_rows(lines: &[String], viewport_top: usize, height: usize) -> Vec<St
 /// they are, so the plan only holds when the new frame keeps exactly those rows there. Rows inserted at or
 /// above the viewport top break that (senpi#3649), so such a frame takes the general repaint paths instead.
 /// Identical rows can make the departing rows equal the new ones by coincidence, so a frame that reads as
-/// rows moved down from above (`shifted_block_moved`) is refused too.
+/// rows moved down from above (`shifted_block_check`) is refused too.
 pub fn plan_viewport_insert_scroll(
     previous_lines: &[String],
     new_lines: &[String],
     prev_viewport_top: usize,
     height: usize,
     line_count_delta: isize,
+    first_changed: usize,
 ) -> Option<ViewportInsertScrollPlan> {
     if line_count_delta <= 0 || line_count_delta as usize >= height {
         return None;
@@ -65,13 +66,14 @@ pub fn plan_viewport_insert_scroll(
             return None;
         }
     }
-    if shifted_block_moved(
+    if shifted_block_check(
         previous_lines,
         new_lines,
         prev_viewport_top,
+        first_changed,
         scrolled_out,
-        height,
-    ) {
+    )(scrolled_out)
+    {
         return None;
     }
 
@@ -121,7 +123,7 @@ mod tests {
     fn plans_a_scroll_for_an_append_above_a_stable_footer() {
         let previous = lines(&["a", "b", "c", "footer"]);
         let next = lines(&["a", "b", "c", "d", "footer"]);
-        let plan = plan_viewport_insert_scroll(&previous, &next, 1, 3, 1).unwrap();
+        let plan = plan_viewport_insert_scroll(&previous, &next, 1, 3, 1, 3).unwrap();
         assert_eq!(plan.viewport_top, 2);
         assert_eq!(plan.region_bottom, 1);
         assert_eq!(plan.inserted_rows, lines(&["d"]));
@@ -132,18 +134,21 @@ mod tests {
     fn refuses_rows_inserted_above_the_viewport() {
         let previous = lines(&["a", "b", "c", "d", "footer"]);
         let next = lines(&["a", "X", "b", "c", "d", "footer"]);
-        assert_eq!(plan_viewport_insert_scroll(&previous, &next, 2, 3, 1), None);
+        assert_eq!(
+            plan_viewport_insert_scroll(&previous, &next, 2, 3, 1, 1),
+            None
+        );
     }
 
     #[test]
     fn refuses_non_growth_and_full_screen_growth() {
         let previous = lines(&["a", "b"]);
         assert_eq!(
-            plan_viewport_insert_scroll(&previous, &previous, 0, 2, 0),
+            plan_viewport_insert_scroll(&previous, &previous, 0, 2, 0, 0),
             None
         );
         assert_eq!(
-            plan_viewport_insert_scroll(&previous, &previous, 0, 2, 2),
+            plan_viewport_insert_scroll(&previous, &previous, 0, 2, 2, 0),
             None
         );
     }

@@ -199,6 +199,9 @@ pub struct AuthResolutionOverrides {
     pub env: Option<ProviderEnv>,
     pub min_oauth_validity_ms: Option<u64>,
     pub slot_name: Option<String>,
+    /// The environment slot (`env`, `env-2`, ...) an environment-lane key came from, so its limit readings stay its
+    /// own (senpi#5100).
+    pub env_slot_name: Option<String>,
     pub signal: Option<AbortSignal>,
 }
 
@@ -522,6 +525,9 @@ impl ModelsAuth for ProviderModelsAuth {
                                             LoginSlotOrigin::Provider => {
                                                 AccountLoginOrigin::Provider
                                             }
+                                            LoginSlotOrigin::Replaced => {
+                                                AccountLoginOrigin::Replaced
+                                            }
                                         },
                                     ));
                                 },
@@ -625,6 +631,13 @@ impl ModelsAuth for ProviderModelsAuth {
                 )
                 .await
                 .map_err(|error| {
+                    if error.is::<crate::auth::credential_store::UnknownCredentialAccountError>() {
+                        return ModelsError::with_cause(
+                            ModelsErrorCode::Auth,
+                            error.to_string(),
+                            "",
+                        );
+                    }
                     ModelsError::with_cause(
                         ModelsErrorCode::Auth,
                         format!("Credential store delete failed for {provider_id}"),
@@ -864,6 +877,10 @@ pub type TransformHeaders =
 #[derive(Clone, Default)]
 pub struct ModelsRequestTransforms {
     pub transform_headers: Option<TransformHeaders>,
+    /// Authenticate as this account of a pooled credential (`AuthResolutionOverrides::slot_name`). A
+    /// sign-out of another account neither refuses nor interrupts the request (senpi#5025). Never sent
+    /// to the provider.
+    pub slot_name: Option<String>,
 }
 
 /// A provider held by a `Models` collection.
@@ -1384,6 +1401,9 @@ struct ModelsInner {
 #[derive(Default)]
 struct OAuthLogoutState {
     controller: AbortController,
+    /// Unnamed requests resolve through the provider's default projection, which any slot sign-out may
+    /// rewrite, so every sign-out aborts this scope too (senpi#5025 / SignOutGate).
+    unnamed: AbortController,
     provider_in_progress: usize,
     slots: HashMap<String, AbortController>,
     slots_in_progress: HashMap<String, usize>,
@@ -1419,6 +1439,9 @@ impl Drop for SigningOut<'_> {
                         }
                     }
                 }
+            }
+            if state.provider_in_progress == 0 && state.slots_in_progress.is_empty() {
+                state.unnamed = AbortController::new();
             }
         }
     }
@@ -2053,6 +2076,19 @@ impl Models {
             for controller in controllers {
                 controller.abort(Some(AbortReason::new("Error", "Account signed out")));
             }
+            // senpi#5025: unnamed requests use the default projection this sign-out may rewrite.
+            {
+                let mut states = self
+                    .inner
+                    .oauth_logout
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(state) = states.get_mut(provider_id) {
+                    state
+                        .unnamed
+                        .abort(Some(AbortReason::new("Error", "Account signed out")));
+                }
+            }
             SigningOut {
                 states: &self.inner.oauth_logout,
                 provider_id,
@@ -2114,7 +2150,10 @@ impl Models {
         })?;
         let overrides = AuthResolutionOverrides {
             api_key: request.api_key.clone(),
-            slot_name: (request.auth_slots.len() == 1).then(|| request.auth_slots[0].clone()),
+            slot_name: transforms
+                .slot_name
+                .clone()
+                .or_else(|| (request.auth_slots.len() == 1).then(|| request.auth_slots[0].clone())),
             env: request.env.clone(),
             signal: request.signal.clone(),
             ..AuthResolutionOverrides::default()
@@ -2189,7 +2228,11 @@ impl Models {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let state = states.entry(provider_id.to_owned()).or_default();
+            let slot_ids: Vec<&str> = slot_ids.into_iter().collect();
             signals.push(Some(state.controller.signal()));
+            if slot_ids.is_empty() {
+                signals.push(Some(state.unnamed.signal()));
+            }
             for slot in slot_ids {
                 signals.push(Some(
                     state.slots.entry(slot.to_owned()).or_default().signal(),
@@ -3217,6 +3260,7 @@ mod models_api_audit_tests {
                     headers
                 })
             })),
+            slot_name: None,
         };
         // When the provider fails after observing the resolved request.
         let result = models

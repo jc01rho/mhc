@@ -11,7 +11,7 @@ const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "
 type Efforts = (Vec<String>, Option<String>, Vec<String>);
 type ModelEfforts = (String, Vec<String>, Option<String>, Vec<String>);
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct DiscoveryReport {
     pub provider: String,
     pub url: String,
@@ -76,6 +76,21 @@ fn with_efforts(model: &mut Value, advertised: &Value) -> Option<Efforts> {
     Some((levels, default, unmapped))
 }
 
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// A positive integer a JSON number carries exactly, whether written `4096` or `4096.0`.
+fn positive_safe_integer(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|number| number.fract() == 0.0 && *number >= 1.0)
+                .map(|number| number as u64)
+        })
+        .filter(|number| (1..=MAX_SAFE_INTEGER).contains(number))
+}
+
 fn merge(provider: &mut Value, payload: Value, report: &mut DiscoveryReport) -> Result<(), String> {
     let listing = payload
         .as_array()
@@ -104,6 +119,18 @@ fn merge(provider: &mut Value, payload: Value, report: &mut DiscoveryReport) -> 
             .iter()
             .position(|model| model.get("id").and_then(Value::as_str) == Some(id));
         let mut next = index.map_or_else(|| json!({"id":id}), |index| configured[index].clone());
+        // A valid advertised context length is saved apart from the user's own `contextWindow`, so a later discovery
+        // refreshes it without replacing what the user wrote.
+        let advertised_window = ["context_length", "max_context_tokens"]
+            .iter()
+            .filter_map(|key| entry.get(*key))
+            .find_map(positive_safe_integer);
+        if let Some(object) = next.as_object_mut() {
+            object.remove("discoveredContextWindow");
+            if let Some(window) = advertised_window {
+                object.insert("discoveredContextWindow".into(), json!(window));
+            }
+        }
         let efforts = entry.get("reasoning_efforts").unwrap_or(&Value::Null);
         if honor {
             if let Some((levels, default, unmapped)) = with_efforts(&mut next, efforts) {
@@ -194,13 +221,55 @@ fn write_with_backup(path: &Path, original: &str, next: &str) -> Result<PathBuf,
     Ok(backup)
 }
 
+/// The guidance a missing or empty models.json (or one without the provider) ends in: declare the provider first.
+fn not_declared(provider_id: &str, path: &Path, file_missing: bool) -> String {
+    let example = serde_json::json!({
+        "providers": {
+            (provider_id): {
+                "baseUrl": "https://your-endpoint.example/v1",
+                "api": "openai-completions",
+                "apiKey": "$MY_API_KEY",
+            }
+        }
+    });
+    [
+        format!(
+            "Provider \"{provider_id}\" is not declared in {}{}.",
+            path.display(),
+            if file_missing {
+                " (the file does not exist yet)"
+            } else {
+                ""
+            }
+        ),
+        "models discover fills the \"models\" list of an OpenAI-compatible provider declared there, for example:"
+            .to_owned(),
+        serde_json::to_string_pretty(&example).unwrap_or_default(),
+        "Built-in providers need no discovery: their catalogs refresh automatically.".to_owned(),
+    ]
+    .join("\n")
+}
+
 pub async fn discover_provider_models(
     path: &Path,
     provider_id: &str,
 ) -> Result<DiscoveryReport, String> {
-    let original =
-        fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    let mut document = Value::Object(maho_core::settings_manager::parse_settings_json(&original)?);
+    let original = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_declared(provider_id, path, true));
+        }
+        Err(error) => return Err(format!("Cannot read {}: {error}", path.display())),
+    };
+    // An empty models.json declares no providers, like a missing one (oh-my-openagent#14414).
+    let mut document = if maho_core::model_config::is_blank_jsonc(&original) {
+        Value::Object(serde_json::Map::new())
+    } else {
+        Value::Object(
+            maho_core::settings_manager::parse_settings_json(&original)
+                .map_err(|error| format!("Cannot parse {}: {error}", path.display()))?,
+        )
+    };
     let wanted = maho_ai::legacy_provider_ids::normalize_provider_id(provider_id);
     let key = document
         .get("providers")
@@ -211,12 +280,7 @@ pub async fn discover_provider_models(
                 .find(|key| maho_ai::legacy_provider_ids::normalize_provider_id(key) == wanted)
         })
         .cloned()
-        .ok_or_else(|| {
-            format!(
-                "Provider \"{provider_id}\" is not defined in {}",
-                path.display()
-            )
-        })?;
+        .ok_or_else(|| not_declared(provider_id, path, false))?;
     let provider = &document["providers"][&key];
     if !provider.is_object() {
         return Err(format!("Provider \"{provider_id}\" is not an object"));
@@ -368,6 +432,33 @@ fn contains_comments(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// oh-my-openagent#14414: a missing or empty models.json ends in the same "declare it first" guidance.
+    #[tokio::test]
+    async fn a_missing_or_empty_models_json_ends_in_declare_the_provider_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let missing = discover_provider_models(&path, "my-gateway")
+            .await
+            .unwrap_err();
+        assert!(missing.contains("the file does not exist yet"), "{missing}");
+        assert!(missing.contains("\"my-gateway\""), "{missing}");
+        assert!(missing.contains("\"baseUrl\""), "{missing}");
+        fs::write(&path, "  \n").unwrap();
+        let empty = discover_provider_models(&path, "my-gateway")
+            .await
+            .unwrap_err();
+        assert!(empty.contains("is not declared in"), "{empty}");
+        assert!(!empty.contains("does not exist yet"), "{empty}");
+        fs::write(&path, "{").unwrap();
+        let malformed = discover_provider_models(&path, "my-gateway")
+            .await
+            .unwrap_err();
+        assert!(malformed.contains("Cannot parse"), "{malformed}");
+        assert!(
+            malformed.contains(&path.display().to_string()),
+            "{malformed}"
+        );
+    }
     #[test]
     fn merge_preserves_unlisted_models_and_maps_advertised_efforts() {
         // Given configured custom fields and an unlisted model.
@@ -386,6 +477,35 @@ mod tests {
         assert_eq!(report.added, ["new"]);
         assert_eq!(report.updated, ["a"]);
         assert_eq!(report.unlisted, ["kept"]);
+    }
+    /// Valid advertised context lengths are saved as `discoveredContextWindow`, apart from the user's `contextWindow`.
+    #[test]
+    fn advertised_context_lengths_refresh_apart_from_the_users_own_window() {
+        let mut provider = json!({"models":[
+            {"id":"kept","contextWindow":50000,"discoveredContextWindow":1000},
+            {"id":"stale","discoveredContextWindow":1000}
+        ]});
+        let listing = json!({"data":[
+            {"id":"kept","context_length":128000},
+            {"id":"stale"},
+            {"id":"alt","max_context_tokens":32768.0},
+            {"id":"bad","context_length":-5,"max_context_tokens":"big"}
+        ]});
+        let mut report = DiscoveryReport::default();
+        merge(&mut provider, listing, &mut report).unwrap();
+        assert_eq!(provider["models"][0]["contextWindow"], 50000);
+        assert_eq!(provider["models"][0]["discoveredContextWindow"], 128000);
+        assert!(
+            provider["models"][1]
+                .get("discoveredContextWindow")
+                .is_none()
+        );
+        assert_eq!(provider["models"][2]["discoveredContextWindow"], 32768);
+        assert!(
+            provider["models"][3]
+                .get("discoveredContextWindow")
+                .is_none()
+        );
     }
     #[test]
     fn empty_advertised_ladder_clears_stale_reasoning_controls() {

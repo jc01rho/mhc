@@ -1,7 +1,7 @@
 //! Port of cli/args.ts. Unknown long flags remain available to native extensions.
 use std::collections::BTreeMap;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlagValue {
     Boolean(bool),
     String(String),
@@ -138,6 +138,16 @@ fn positional(result: &mut Args, value: &str) {
     } else {
         result.messages.push(value.to_owned());
     }
+}
+
+/// senpi `isKnownBooleanExtensionFlag` (#3521): `no-` 접두사, `-disabled` 접미사, 또는 등록된
+/// boolean 확장 플래그는 다음 positional을 값으로 삼지 않는다.
+fn is_known_boolean_extension_flag(name: &str, options: ParseArgsOptions<'_>) -> bool {
+    name.starts_with("no-")
+        || name.ends_with("-disabled")
+        || options
+            .boolean_extension_flags
+            .is_some_and(|flags| flags.contains(name))
 }
 
 fn string_option(arg: &str) -> bool {
@@ -490,9 +500,7 @@ pub fn parse_args_with_options(
                     result
                         .unknown_flags
                         .insert(name.to_owned(), FlagValue::String(value.to_owned()));
-                } else if !options
-                    .boolean_extension_flags
-                    .is_some_and(|flags| flags.contains(name))
+                } else if !is_known_boolean_extension_flag(name, options)
                     && let Some(value) = next.filter(|v| !v.starts_with('-') && !v.starts_with('@'))
                 {
                     result

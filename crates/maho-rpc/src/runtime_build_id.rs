@@ -61,6 +61,25 @@ impl RuntimeBuildIdInput {
     }
 }
 
+/// This process's runtime build id over its own launch profile, or `None` when unreadable
+/// (omo b9a4f146d5): a `host ensure` that reused a stale host asks for the idle handover to it.
+pub fn client_runtime_build_id() -> Option<String> {
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let cwd = std::env::current_dir()
+        .map(|cwd| cwd.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    client_runtime_build_id_for(&argv, &cwd)
+}
+
+/// Pure form of [`client_runtime_build_id`]: the build id for launch argv `argv` run in `cwd`.
+pub fn client_runtime_build_id_for(argv: &[String], cwd: &str) -> Option<String> {
+    let profile = crate::protocol_identity::host_launch_profile(argv, cwd).ok()?;
+    compute_runtime_build_id(&RuntimeBuildIdInput::from_profile(&profile.core)).ok()
+}
+
 /// A well-formed id, or `None`: anything else proves nothing.
 pub fn parse_runtime_build_id(value: &serde_json::Value) -> Option<&str> {
     let text = value.as_str()?;
@@ -355,6 +374,28 @@ mod tests {
         assert_eq!(
             compute_runtime_build_id(&input(root.path(), vec![])).expect("id"),
             first
+        );
+    }
+}
+
+#[cfg(test)]
+mod client_build_id_tests {
+    use super::*;
+
+    #[test]
+    fn ensure_argv_yields_a_nonempty_build_id() {
+        let argv: Vec<String> = vec![
+            "__supervisor".into(),
+            "--socket".into(),
+            "/tmp/rpc.sock".into(),
+            "--agent-dir".into(),
+            "/tmp/agent".into(),
+        ];
+        let id = client_runtime_build_id_for(&argv, "/tmp").expect("ensure argv yields a build id");
+        assert!(!id.is_empty(), "build id must be non-empty");
+        assert!(
+            parse_runtime_build_id(&serde_json::Value::String(id.clone())).is_some(),
+            "build id must be well-formed: {id}"
         );
     }
 }

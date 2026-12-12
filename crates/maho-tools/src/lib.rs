@@ -35,6 +35,7 @@ pub mod tail_window;
 pub mod tool_definition_wrapper;
 pub mod truncate;
 pub mod unified_diff;
+pub mod windows_nul_redirect;
 pub mod write;
 pub use definition::{
     KernelPrelude, ToolContext, ToolDefinition, ToolError, ToolPermissionParser,

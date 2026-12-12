@@ -50,24 +50,62 @@ fn owner_name(owner: DetectionOwner) -> &'static str {
         DetectionOwner::ControlTokenLeak => "control-token-leak",
     }
 }
+/// Which stream a detector fired in, its own explanation of the hit and its scalar measurements, so a false
+/// positive can be told from a real loop in the rule-activation entry.
+fn detection_hit(pending: &StreamRemediationInput) -> serde_json::Value {
+    let detection = &pending.resolution.detection;
+    let detail: serde_json::Map<String, serde_json::Value> = detection
+        .detail
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                DetailValue::String(text) => serde_json::json!(text),
+                DetailValue::Boolean(flag) => serde_json::json!(flag),
+                DetailValue::Number(number)
+                    if number.fract() == 0.0 && number.abs() < 9_007_199_254_740_992.0 =>
+                {
+                    serde_json::json!(*number as i64)
+                }
+                DetailValue::Number(number) => serde_json::json!(number),
+            };
+            (key.clone(), value)
+        })
+        .collect();
+    let mut hit = serde_json::json!({
+        "stream": match pending.stream_kind {
+            TtsrStreamSource::Text => "text",
+            TtsrStreamSource::Thinking => "thinking",
+            TtsrStreamSource::Tool => "tool",
+        },
+        "reason": detection.reason,
+    });
+    if !detail.is_empty() {
+        hit["detail"] = serde_json::Value::Object(detail);
+    }
+    hit
+}
 fn record_injection(
     api: &ExtensionApi,
     owner: &str,
     rules: &[String],
     mode: &str,
+    hit: Option<serde_json::Value>,
 ) -> Result<(), ExtensionFailure> {
-    api.append_entry(
-        "rule-activation",
-        Some(serde_json::json!({"kind":"ttsr","owner":owner,"rules":rules,"remediation":mode})),
-    )
+    let mut data =
+        serde_json::json!({"kind":"ttsr","owner":owner,"rules":rules,"remediation":mode});
+    if let (Some(serde_json::Value::Object(hit)), Some(object)) = (hit, data.as_object_mut()) {
+        object.extend(hit);
+    }
+    api.append_entry("rule-activation", Some(data))
 }
 fn record_remediation_injection(
     api: &ExtensionApi,
     owner: &str,
     rules: &[String],
     mode: &str,
+    hit: Option<serde_json::Value>,
 ) -> Result<bool, ExtensionFailure> {
-    if let Err(error) = record_injection(api, owner, rules, mode) {
+    if let Err(error) = record_injection(api, owner, rules, mode, hit) {
         api.append_entry(
             "ttsr-remediation-error",
             Some(serde_json::json!({"message":error.message,"at":now()})),
@@ -309,7 +347,7 @@ fn handle(
                 if let Some(watcher) = &mut state.watcher {
                     watcher.manager.mark_injected_by_names(&names);
                 }
-                record_injection(api, REPETITIVE_TURNS_RULE_NAME, &names, "nudge")?;
+                record_injection(api, REPETITIVE_TURNS_RULE_NAME, &names, "nudge", None)?;
                 state.pending_nudge = Some(build_nudge_message(
                     REPETITIVE_TURNS_RULE_NAME,
                     REPETITIVE_TURNS_RULE_CONTENT,
@@ -319,12 +357,13 @@ fn handle(
                 if let Some(watcher) = &mut state.watcher {
                     watcher.manager.mark_injected_by_names(&names);
                 }
-                record_injection(api, &rule.name, &names, "nudge")?;
+                record_injection(api, &rule.name, &names, "nudge", None)?;
                 state.pending_nudge = Some(build_nudge_message(&rule.name, &rule.content));
             } else if let Some(pending) = state.pending_remediation.take() {
                 if let Some(text) = &text {
                     state.repetitive_turns.record_completed_turn(text);
                 }
+                let hit = detection_hit(&pending);
                 let outcome = build_stream_remediation(pending, assistant.clone());
                 if !record_remediation_injection(
                     api,
@@ -335,6 +374,7 @@ fn handle(
                         .map(|owner| owner_name(owner).into())
                         .collect::<Vec<_>>(),
                     outcome.retry_mode,
+                    Some(hit),
                 )? {
                     return Ok(EventResult::None);
                 }
@@ -356,6 +396,17 @@ fn handle(
                         std::sync::Arc::new(replacement),
                     ))),
                 });
+            } else if assistant.stop_reason == maho_ai::types::StopReason::Aborted
+                || assistant.stop_reason == maho_ai::types::StopReason::Error
+            {
+                return Ok(EventResult::None);
+            } else if assistant
+                .content
+                .iter()
+                .any(|block| matches!(block, maho_ai::types::ContentBlock::ToolCall(_)))
+            {
+                state.repetitive_turns.note_tool_work();
+                return Ok(EventResult::None);
             } else if let Some(text) = text {
                 state.repetitive_turns.record_completed_turn(&text);
             }
@@ -580,7 +631,8 @@ mod tests {
                 &api,
                 "collapse-repetition",
                 &["collapse-repetition".into()],
-                "nudge"
+                "nudge",
+                None
             )
             .unwrap()
         );

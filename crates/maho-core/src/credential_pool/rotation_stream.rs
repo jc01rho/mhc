@@ -212,7 +212,10 @@ pub async fn list_rotation_slots(
         // A slot of the other kind cannot project, so a session must never be handed it (senpi#3486).
         for slot in slots_of_own_kind(credential) {
             // senpi v2026.11.19-5 rotation-slots.ts: a signed-out registration keeps its metadata but never serves.
-            if slot.extra.get("signedOut") == Some(&serde_json::Value::Bool(true)) {
+            // senpi#5107: an account without plan usage cannot authenticate either.
+            if slot.extra.get("signedOut") == Some(&serde_json::Value::Bool(true))
+                || slot.extra.get("planUsageEnabled") == Some(&serde_json::Value::Bool(false))
+            {
                 continue;
             }
             let revisions = repository
@@ -508,6 +511,7 @@ fn with_pool_retry_at_event(
                 let diagnostic = match own {
                     Some(own) if limit => sanitize_provider_diagnostic(&ProviderDiagnostic {
                         resets_at: own.resets_at.or(resets_at),
+                        account_pool: None,
                         ..own.clone()
                     })
                     .or(Some(own)),
@@ -746,6 +750,51 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
         }
     }
 
+    /// senpi#5894: a probe lease the listing took for a slot this request did not select goes back, so the slot is not
+    /// stranded until the reservation expires.
+    async fn release_slot(&mut self, slot: &RunSlot) {
+        let Some(held) = slot.lease.as_ref().map(|lease| lease.id.clone()) else {
+            return;
+        };
+        // Match the slot by name and lease id: the id is unique per acquisition, so a same-named candidate in
+        // another lane cannot take this lease's release.
+        let Some(rotation) = self.slots.iter().find(|candidate| {
+            candidate.slot.name == slot.name
+                && candidate
+                    .slot
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.id == held)
+        }) else {
+            return;
+        };
+        if let Err(error) = self
+            .sources
+            .repository
+            .mutate_slot_state(
+                &self.sources.provider_id,
+                rotation.lane.as_str(),
+                &slot.name,
+                |current| {
+                    current.map(|current| match &current.lease {
+                        Some(lease) if lease.id == held => CredentialSlotState {
+                            lease: None,
+                            ..current.clone()
+                        },
+                        _ => current.clone(),
+                    })
+                },
+            )
+            .await
+        {
+            // Swallowing the failure would strand the lease until its expiry with no trace; surface it.
+            maho_ext_api::diagnostic(&format!(
+                "credential pool: could not release the probe lease of {}: {error}",
+                slot.name
+            ));
+        }
+    }
+
     fn with_pool_retry_at(&self, event: Self::Event, retry_at: u64) -> Self::Event {
         with_pool_retry_at_event(event, retry_at)
     }
@@ -871,6 +920,7 @@ mod tests {
             code: Some(code.to_owned()),
             evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredCode,
             resets_at,
+            account_pool: None,
         }
     }
 
@@ -894,6 +944,7 @@ mod tests {
             code: None,
             evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredStatus,
             resets_at: None,
+            account_pool: None,
         };
         let diagnostic = diagnostic_of(with_pool_retry_at_event(
             error_event(Some(unclassified)),

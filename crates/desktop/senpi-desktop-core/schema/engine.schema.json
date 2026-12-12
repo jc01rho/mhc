@@ -1106,6 +1106,11 @@
           "type": "string",
           "const": "not_started",
           "description": "No request has read or acted on an app yet."
+        },
+        {
+          "type": "string",
+          "const": "unknown",
+          "description": "A state a newer engine sends that this host does not know (omo e31061d420, e4eeae0d81):\nthe host reads it as the `UNKNOWN_AUDIT_VALUE` sentinel, never as a known state."
         }
       ],
       "description": "The state of the backend's watch of the user's own input (macOS: a\nlisten-only event tap). It starts with the session's first request that\nreads or acts on an app."

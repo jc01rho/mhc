@@ -467,6 +467,7 @@ impl RuntimeAuth {
             env: (!env.is_empty()).then_some(env),
             min_oauth_validity_ms: overrides.min_oauth_validity_ms,
             slot_name: None,
+            env_slot_name: None,
             signal: overrides.signal.clone(),
         }))
     }
@@ -1266,11 +1267,12 @@ impl ModelRuntime {
         }
     }
     pub fn get_warnings(&self) -> Vec<String> {
-        self.config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_warnings()
-            .to_vec()
+        let config = self.config.read().unwrap_or_else(|p| p.into_inner());
+        let mut warnings = config.get_warnings().to_vec();
+        warnings.extend(crate::provider_composer::unknown_context_window_warnings(
+            &config,
+        ));
+        warnings
     }
     pub fn get_models(&self, provider: Option<&str>) -> Vec<Model> {
         self.models.get_models(provider)
@@ -2317,7 +2319,7 @@ impl ModelRuntime {
             let request = crate::subscription_limits::limit_store::with_limit_capture(
                 request,
                 &model.provider,
-                &crate::subscription_limits::limit_store::limit_account_of(None, None),
+                &crate::subscription_limits::limit_store::limit_account_of(None, None, None),
             );
             semaphores
                 .bracket(&model.provider, signal.as_ref(), || {
@@ -2353,6 +2355,7 @@ impl ModelRuntime {
             code: Some(crate::provider_consent::CONSENT_REQUIRED_CODE.to_owned()),
             evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredCode,
             resets_at: None,
+            account_pool: None,
         });
         let stream = AssistantMessageEventStream::assistant();
         stream.push(maho_ai::types::AssistantMessageEvent::Error {
@@ -2480,6 +2483,14 @@ impl ModelRuntime {
             options.stream.request.auth_slots = self
                 .stored_oauth_request_slots(model, &options.stream.request)
                 .unwrap_or_default();
+        }
+        // senpi#5025 (via ModelsRequestTransforms.slot_name): a rotation request resolved to one
+        // account authenticates as that account, so another account's sign-out cannot refuse it.
+        let mut transforms = transforms;
+        if transforms.slot_name.is_none()
+            && let [only] = options.stream.request.auth_slots.as_slice()
+        {
+            transforms.slot_name = Some(only.clone());
         }
         let models = self.models.clone();
         let context = context.clone();
@@ -2784,6 +2795,7 @@ async fn prepare_slot_request(
             .then(|| slot.env_key.clone())
             .flatten(),
         slot_name: (slot.lane == RotationLane::Stored).then(|| slot.slot.name.clone()),
+        env_slot_name: (slot.lane == RotationLane::Env).then(|| slot.slot.name.clone()),
         env: request.env.clone(),
         signal: request.signal.clone(),
         ..Default::default()
@@ -2816,6 +2828,7 @@ async fn prepare_slot_request(
     // senpi `attemptWithTokenRecovery`: the slot's account names the windows its response reports.
     let account = crate::subscription_limits::limit_store::limit_account_of(
         overrides.slot_name.as_deref(),
+        overrides.env_slot_name.as_deref(),
         overrides.api_key.as_deref(),
     );
     request.api_key = overrides.api_key.or(resolution.auth.api_key);

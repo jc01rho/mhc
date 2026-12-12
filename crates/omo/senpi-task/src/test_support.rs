@@ -203,3 +203,37 @@ impl CompletionNotifierStore for MemoryStore {
         Ok(format!("{task_id}.jsonl"))
     }
 }
+
+/// Serializes every test in this crate that installs the process-wide `utils::logger` hook.
+/// The hook is global, so under a parallel `cargo test` two such tests would overwrite (or clear)
+/// each other's capture; holding this lock for the whole capture makes them take turns.
+static SHARED_LOGGER_HOOK: Mutex<()> = Mutex::new(());
+
+/// Runs `run` with the shared logger hook capturing the data of every `message` entry, then
+/// removes the hook, and returns `run`'s result with the captured entries (in emission order).
+pub(crate) fn capture_shared_log<T>(
+    message: &'static str,
+    run: impl FnOnce() -> T,
+) -> (T, Vec<serde_json::Value>) {
+    let _serialized = SHARED_LOGGER_HOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    utils::logger::configure_shared_subunit_logger(Some(Arc::new(
+        move |logged: &str, data: Option<&serde_json::Value>| {
+            if logged == message {
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(data.cloned().unwrap_or(serde_json::Value::Null));
+            }
+        },
+    )));
+    let result = run();
+    utils::logger::configure_shared_subunit_logger(None);
+    let captured = captured
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    (result, captured)
+}
