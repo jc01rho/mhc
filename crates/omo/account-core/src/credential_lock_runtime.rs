@@ -307,15 +307,16 @@ async fn acquire(
             Reclaim::Removed | Reclaim::Absent => continue,
             Reclaim::Changed | Reclaim::Busy => {
                 let poll_ms = u64::try_from(IN_PROCESS_POLL_MS).map_err(std::io::Error::other)?;
-                // Always yield the runtime while waiting: a blocking sleep here starved
-                // contenders sharing a current-thread runtime (process tests). An injected
-                // clock additionally advances its own counter, so its deadline is carried
-                // entirely by the waiter's own retries; an injected clock must therefore be a
-                // test clock (or another clock whose `sleep` does not block for real time).
-                tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                // Advance an injected clock's counter first so its deadline is carried by the
+                // waiter's own retries even if the runtime yield below takes real time; then
+                // always yield so a current-thread runtime keeps polling other tasks (a
+                // blocking sleep here starved contenders sharing the runtime in process tests).
+                // An injected clock must therefore be a test clock (or another clock whose
+                // `sleep` does not block for real time).
                 if !is_real_time {
                     clock.sleep(poll_ms);
                 }
+                tokio::time::sleep(Duration::from_millis(poll_ms)).await;
             }
         }
     }

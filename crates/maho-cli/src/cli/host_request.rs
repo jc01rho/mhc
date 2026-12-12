@@ -356,14 +356,15 @@ pub async fn run_with<F>(
     transport: F,
 ) -> Result<HostOutcome, HostCommandError>
 where
-    F: Fn(
+    F: FnOnce(
         HostRequest,
         RunHostRequestOptions,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send>,
+        Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
     >,
 {
     let request = build_host_request(parsed, socket, agent_dir)?;
+    let mut transport = transport;
     let outcome = transport(request, request_options(parsed))
         .await
         .map_err(|error| HostCommandError::Host(error.to_string()))?;
@@ -709,53 +710,52 @@ mod run_handover_wiring_tests {
     }
 
     fn recording_transport(
-        ensure: HostOutcome,
-        handover_result: std::io::Result<HostOutcome>,
+        outcomes: Vec<std::io::Result<HostOutcome>>,
     ) -> (
-        impl Fn(
+        impl FnOnce(
             HostRequest,
             RunHostRequestOptions,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send>,
+            Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
         >,
         Arc<Mutex<Vec<&'static str>>>,
     ) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&calls);
-        let ensure = Arc::new(ensure);
-        let handover_result = Arc::new(handover_result);
         let transport = move |request: HostRequest, _options: RunHostRequestOptions| {
             let calls = Arc::clone(&seen);
-            let ensure = Arc::clone(&ensure);
-            let handover_result = Arc::clone(&handover_result);
-            Box::pin(async move {
-                match request {
-                    HostRequest::Ensure { .. } => {
-                        calls.lock().expect("calls").push("ensure");
-                        Ok(HostOutcome {
-                            exit_code: ensure.exit_code,
-                            payload: ensure.payload.clone(),
+            let outcomes = outcomes.clone();
+            let pinned: std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static,
+                >,
+            > = Box::pin(async move {
+                let index = {
+                    let mut locked = calls.lock().expect("calls");
+                    locked.push(match request {
+                        HostRequest::Ensure { .. } => "ensure",
+                        HostRequest::Handoff { .. } => "handoff",
+                        _ => "other",
+                    });
+                    locked.len() - 1
+                };
+                outcomes
+                    .get(index)
+                    .map(|outcome| {
+                        outcome.as_ref().map(|value| HostOutcome {
+                            exit_code: value.exit_code,
+                            payload: value.payload.clone(),
                         })
-                    }
-                    HostRequest::Handoff { .. } => {
-                        calls.lock().expect("calls").push("handoff");
-                        handover_result
-                            .as_ref()
-                            .map(|outcome| HostOutcome {
-                                exit_code: outcome.exit_code,
-                                payload: outcome.payload.clone(),
-                            })
-                            .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
-                    }
-                    _ => {
-                        calls.lock().expect("calls").push("other");
+                    })
+                    .unwrap_or_else(|| {
                         Ok(HostOutcome {
                             exit_code: HOST_EXIT_OK,
                             payload: serde_json::json!({}),
                         })
-                    }
-                }
-            })
+                    })
+                    .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
+            });
+            pinned
         };
         (transport, calls)
     }
@@ -771,13 +771,16 @@ mod run_handover_wiring_tests {
             exit_code: HOST_EXIT_OK,
             payload: reuse_payload(),
         };
-        let (transport, calls) = recording_transport(
-            ensure.clone(),
+        let (transport, calls) = recording_transport(vec![
+            Ok(HostOutcome {
+                exit_code: HOST_EXIT_OK,
+                payload: ensure.payload.clone(),
+            }),
             Ok(HostOutcome {
                 exit_code: HOST_EXIT_OK,
                 payload: serde_json::json!({"action": "handover_pending"}),
             }),
-        );
+        ]);
         let outcome = run_with(
             &parsed(&["ensure"]),
             "/s.sock",
@@ -797,10 +800,13 @@ mod run_handover_wiring_tests {
             exit_code: HOST_EXIT_OK,
             payload: reuse_payload(),
         };
-        let (transport, calls) = recording_transport(
-            ensure.clone(),
+        let (transport, calls) = recording_transport(vec![
+            Ok(HostOutcome {
+                exit_code: HOST_EXIT_OK,
+                payload: ensure.payload.clone(),
+            }),
             Err(std::io::Error::other("handover transport down")),
-        );
+        ]);
         let outcome = run_with(
             &parsed(&["ensure"]),
             "/s.sock",
@@ -825,13 +831,10 @@ mod run_handover_wiring_tests {
                 exit_code,
                 payload: reuse_payload(),
             };
-            let (transport, calls) = recording_transport(
-                ensure,
-                Ok(HostOutcome {
-                    exit_code: HOST_EXIT_OK,
-                    payload: serde_json::json!({}),
-                }),
-            );
+            let (transport, calls) = recording_transport(vec![Ok(HostOutcome {
+                exit_code,
+                payload: ensure.payload.clone(),
+            })]);
             let outcome = run_with(
                 &parsed(args),
                 "/s.sock",
