@@ -244,6 +244,29 @@ impl ExtensionSessionActions for Host {
     ) -> ExtensionFuture<'a, ExecResult> {
         Box::pin(async { panic!("unexpected host exec") })
     }
+    fn relocation_offered(&self) -> bool {
+        false
+    }
+    fn relocation_targets(&self, _: AbortSignal) -> ExtensionFuture<'_, RelocationTargetsResult> {
+        Box::pin(async {
+            Ok(RelocationTargetsResult::Unavailable {
+                reason: "test fixture".into(),
+                detail: "no app connected".into(),
+            })
+        })
+    }
+    fn request_relocation(
+        &self,
+        _: RelocationRequest,
+        _: AbortSignal,
+    ) -> ExtensionFuture<'_, RelocationRequestResult> {
+        Box::pin(async {
+            Ok(RelocationRequestResult::Unavailable {
+                reason: "not_offered".into(),
+                detail: "no app connected".into(),
+            })
+        })
+    }
 }
 
 fn context(root: &Path, agent_dir: &Path, trusted: bool) -> ExtensionContext {
@@ -295,10 +318,10 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
     let agent = root.path().join("agent");
-    std::fs::create_dir(project.join(".omo")).unwrap();
+    std::fs::create_dir_all(project.join(".omo")).unwrap();
     write_settings(&agent, r"C:\global\bash.exe");
     write_settings(&project.join(".omo"), r"C:\project\bash.exe");
-    std::fs::create_dir(root.path().join(".omo")).unwrap();
+    std::fs::create_dir_all(root.path().join(".omo")).unwrap();
     std::fs::write(
         root.path().join(".omo/codemode.json"),
         r#"{"languages":{"js":true}}"#,
