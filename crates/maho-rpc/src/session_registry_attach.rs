@@ -164,23 +164,38 @@ pub fn apply_attached_profile(entry: &mut RpcSessionEntry, profile: &RpcSessionL
     // drifted from it (senpi#2842 for the preset, senpi#2852 for the surface and engine).
     if let Some(surface) = &profile.prompt_surface {
         entry.profile.prompt_surface = Some(surface.clone());
-        if let Some(runtime) = &entry.runtime
-            && let Some(surface) = prompt_surface(surface)
-        {
-            runtime.session().set_prompt_surface(surface);
-        }
     }
     if let Some(engine) = &profile.browser_engine {
         entry.profile.browser_engine = Some(engine.clone());
-        if let Some(runtime) = &entry.runtime {
-            runtime.session().set_browser_engine(engine.clone());
-        }
+    }
+    if let Some(runtime) = &entry.runtime {
+        let session = runtime.session();
+        reapply_live(
+            profile,
+            |surface| session.set_prompt_surface(surface),
+            |engine| session.set_browser_engine(engine),
+        );
     }
     // The preset is recorded even when the record already names it (senpi#2842).
     // NATIVE-DIVERGENCE(senpi `entry.runtime?.setPermissionPreset`): maho-core exposes no live preset seam, so
     // only the record moves.
     if let Some(preset) = &profile.runtime.permission_preset {
         entry.profile.runtime.permission_preset = Some(preset.clone());
+    }
+}
+
+/// Calls the live session's setters for the surface and engine an attach names, whether or not the record
+/// already holds them.
+fn reapply_live(
+    profile: &RpcSessionLaunchProfile,
+    set_surface: impl FnOnce(maho_ext_api::PromptSurface),
+    set_engine: impl FnOnce(String),
+) {
+    if let Some(surface) = profile.prompt_surface.as_deref().and_then(prompt_surface) {
+        set_surface(surface);
+    }
+    if let Some(engine) = &profile.browser_engine {
+        set_engine(engine.clone());
     }
 }
 
@@ -276,9 +291,33 @@ mod tests {
         assert_eq!(entry.profile.prompt_surface.as_deref(), Some("app"));
         assert_eq!(entry.profile.browser_engine.as_deref(), Some("webkit"));
     }
+    /// A resent attach calls the live session's setters again with the same surface and engine, and one that
+    /// names neither calls none.
+    #[test]
+    fn a_resent_attach_calls_the_live_setters_again() {
+        let same = RpcSessionLaunchProfile {
+            prompt_surface: Some("app".into()),
+            browser_engine: Some("webkit".into()),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let (mut surfaces, mut engines) = (Vec::new(), Vec::new());
+            reapply_live(&same, |s| surfaces.push(s), |e| engines.push(e));
+            assert!(matches!(
+                surfaces.as_slice(),
+                [maho_ext_api::PromptSurface::App]
+            ));
+            assert_eq!(engines, ["webkit".to_owned()]);
+        }
+        let (mut surfaces, mut engines) = (Vec::new(), Vec::<String>::new());
+        reapply_live(
+            &RpcSessionLaunchProfile::default(),
+            |s| surfaces.push(s),
+            |e| engines.push(e),
+        );
+        assert!(surfaces.is_empty() && engines.is_empty());
+    }
     /// An attach that names no surface or engine leaves both as the session already has them (senpi#2852).
-    /// What a resent attach re-applies beyond the record (the live session's setters) has no seam here, see
-    /// `apply_attached_profile`.
     #[test]
     fn an_attach_without_a_surface_or_engine_keeps_both() {
         let mut entry = open_entry("/s/a.jsonl");

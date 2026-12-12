@@ -1796,19 +1796,6 @@ impl ExtensionRunner {
                 || self.runtime.has_live_handlers(&e.identity.path, kind)
         })
     }
-    /// Paths of the extensions that registered at least one handler for `kind`, in load order.
-    pub fn handler_extension_paths(&self, kind: EventKind) -> Vec<String> {
-        self.extensions
-            .iter()
-            .filter(|e| {
-                e.handlers
-                    .get(&kind)
-                    .is_some_and(|handlers| !handlers.is_empty())
-                    || self.runtime.has_live_handlers(&e.identity.path, kind)
-            })
-            .map(|e| e.identity.path.clone())
-            .collect()
-    }
     pub fn set_lifecycle_attention_observer(&self, observer: Arc<dyn Fn() + Send + Sync>) {
         *self
             .lifecycle_attention

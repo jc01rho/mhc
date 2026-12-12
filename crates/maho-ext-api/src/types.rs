@@ -3253,8 +3253,6 @@ pub type SessionBeforeSwitchResult = SessionBeforeEventResult;
 pub type SessionBeforeForkResult = SessionBeforeEventResult;
 pub type SessionBeforeReloadResult = SessionBeforeEventResult;
 pub type SessionBeforeCompactResult = SessionBeforeEventResult;
-/// Result of a `session_compact_requested` handler: the first handler returning `compaction` serves the request.
-/// Carried by `EventResult::SessionBefore` (the handler loop's first non-empty result wins, as upstream).
 pub type SessionBeforeTreeResult = SessionBeforeEventResult;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactionReason {
