@@ -82,6 +82,10 @@ pub const RPC_ERROR_RELEASE_UNSUPPORTED: &str = "release_unsupported";
 pub const RPC_ERROR_RELEASE_FAILED: &str = "release_failed";
 /// A draining host parks every session itself; `release_session` and `open_session` are refused meanwhile.
 pub const RPC_ERROR_HOST_DRAINING: &str = "host_draining";
+/// `release_session.expectSessionId` names another session than the one behind the route now (it was replaced):
+/// nothing was released. `errorData.expected` repeats the caller's id; after an interrupt, `taken_from` says the input
+/// in `dropped` came out of that session, which the handle no longer names (senpi#6484).
+pub const RPC_ERROR_SESSION_MISMATCH: &str = "session_mismatch";
 /// Wire contract v1.1 identity-fenced attachment refusals (senpi `rpc-error-types.ts`).
 pub const RPC_ERROR_SESSION_IDENTITY_MISMATCH: &str = "session_identity_mismatch";
 pub const RPC_ERROR_SESSION_BUSY_LIFECYCLE: &str = "session_busy_lifecycle";
@@ -745,6 +749,14 @@ pub enum RpcCommandBody {
         interrupt: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         force: Option<bool>,
+        /// The DURABLE id of the session the caller means (`get_state`'s `sessionId`), never the handle. Raw so a
+        /// malformed value is refused `invalid_session_id`; only an absent field means no expectation (senpi#6484).
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expect_session_id: Option<Value>,
     },
     /// Frees a session this host keeps loaded, keeping its transcript for a later reopen (senpi `unload_session`,
     /// senpi#3225). The session id travels in the routing envelope; the flags are validated before parsing.
@@ -1407,6 +1419,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn release_session_keeps_a_malformed_expect_session_id_for_the_refusal_and_omits_an_absent_one()
+    {
+        let base = json!({"type":"release_session","sessionId":"h1","reason":"takeover"});
+        let absent: RpcCommand = serde_json::from_value(base.clone()).unwrap();
+        assert!(matches!(
+            &absent.body,
+            RpcCommandBody::ReleaseSession {
+                expect_session_id: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(absent).unwrap(), base);
+        for expected in [json!("s-1"), json!(""), json!(42), Value::Null] {
+            let mut value = base.clone();
+            value["expectSessionId"] = expected.clone();
+            let command: RpcCommand = serde_json::from_value(value.clone()).unwrap();
+            assert!(matches!(
+                &command.body,
+                RpcCommandBody::ReleaseSession {
+                    expect_session_id: Some(kept),
+                    ..
+                } if *kept == expected
+            ));
+            assert_eq!(serde_json::to_value(command).unwrap(), value);
+        }
     }
     #[test]
     fn open_session_carries_unattended_flag() {
