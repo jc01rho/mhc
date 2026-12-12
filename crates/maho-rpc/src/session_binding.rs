@@ -619,8 +619,9 @@ pub struct RpcSessionBinding {
     /// senpi#7572: this run's designated-answerer registry, shared with the host that binds it.
     answerers: Option<std::sync::Arc<crate::prompt_answerer::PromptAnswerers>>,
     /// Whether `connection` is attached to this session (senpi `sessionsByConnection`).
-    attached_to: Option<std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
+    attached_to: Option<AttachmentPredicate>,
 }
+pub type AttachmentPredicate = std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
 /// Writes one private `mcp_form_reply` raw to the sending connection, outside every session queue.
 pub type PresenterReply = std::sync::Arc<dyn Fn(Option<&str>, &serde_json::Value) + Send + Sync>;
 /// The connection roles one host (or one worker isolate) keeps, shared with every binding it creates (senpi#3811).
@@ -750,7 +751,7 @@ impl RpcSessionBinding {
     pub fn with_answerers(
         self,
         answerers: std::sync::Arc<crate::prompt_answerer::PromptAnswerers>,
-        attached_to: std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>,
+        attached_to: AttachmentPredicate,
     ) -> Self {
         Self {
             answerers: Some(answerers),

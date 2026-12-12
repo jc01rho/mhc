@@ -2113,10 +2113,9 @@ impl HostCore {
             } => {
                 let session_id = command.session_id.clone().unwrap_or_default();
                 match self
-                    .attach_session_answerer(
+                    .attach_session(
                         connection,
                         &session_id,
-                        answer_key.as_deref(),
                         durable_session_id,
                         expected_host_instance,
                         takeover,
@@ -2124,13 +2123,22 @@ impl HostCore {
                     )
                     .await
                 {
-                    Ok(reply) => self.success(
-                        connection,
-                        command.id.clone(),
-                        "attach_session",
-                        Some(reply),
-                        Some(session_id),
-                    ),
+                    Ok(mut reply) => {
+                        if let Some(object) = reply.as_object_mut() {
+                            object.extend(self.answerer_fields(
+                                &session_id,
+                                connection,
+                                answer_key.as_deref(),
+                            ));
+                        }
+                        self.success(
+                            connection,
+                            command.id.clone(),
+                            "attach_session",
+                            Some(reply),
+                            Some(session_id),
+                        )
+                    }
                     Err((code, data)) => self.refuse(
                         connection,
                         command.id.clone(),
@@ -4553,12 +4561,12 @@ impl HostCore {
             && capabilities.iter().any(|capability| {
                 capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY
             })
+            && let Some(runtime) = runtime.as_ref()
         {
-            if let Some(runtime) = runtime.as_ref() {
-                let fanout = std::sync::Arc::clone(&self.fanout);
-                let replay_session_id = session_id.to_owned();
-                let replay_connection = connection.to_owned();
-                runtime
+            let fanout = std::sync::Arc::clone(&self.fanout);
+            let replay_session_id = session_id.to_owned();
+            let replay_connection = connection.to_owned();
+            runtime
                     .session()
                     .replay_extension_events(std::sync::Arc::new(move |name, data| {
                         let record = serde_json::json!({
@@ -4570,7 +4578,6 @@ impl HostCore {
                             .enqueue_for_attachment(&replay_session_id, &replay_connection, &record);
                         let _enqueued = enqueued;
                     }));
-            }
         }
         let Some(runtime) = runtime else {
             return Ok(());
@@ -5322,34 +5329,6 @@ impl HostCore {
         }
         Ok(())
     }
-    /// `attach_session`: a caller presenting the run's key becomes its answerer; the reply says whether it is one
-    /// (senpi#7572 `attachAnswerer`).
-    async fn attach_session_answerer(
-        self: &std::sync::Arc<Self>,
-        connection: Option<&str>,
-        session_id: &str,
-        answer_key: Option<&str>,
-        durable_session_id: &serde_json::Value,
-        expected_host_instance: &serde_json::Value,
-        takeover: &serde_json::Value,
-        holder: &serde_json::Value,
-    ) -> Result<serde_json::Value, (&'static str, serde_json::Value)> {
-        let mut reply = self
-            .attach_session(
-                connection,
-                session_id,
-                durable_session_id,
-                expected_host_instance,
-                takeover,
-                holder,
-            )
-            .await?;
-        if let Some(object) = reply.as_object_mut() {
-            object.extend(self.answerer_fields(session_id, connection, answer_key));
-        }
-        Ok(reply)
-    }
-
     /// The answerer fields of an open or attach reply; a run that did not ask stays byte for byte as before.
     fn answerer_fields(
         &self,
@@ -5420,10 +5399,10 @@ impl HostCore {
         {
             binding.set_answerer_presence(present);
         }
-        if let Some(workers) = &self.workers {
-            if let Some(worker) = workers.worker(session_id) {
-                worker.set_answerer_presence(present);
-            }
+        if let Some(workers) = &self.workers
+            && let Some(worker) = workers.worker(session_id)
+        {
+            worker.set_answerer_presence(present);
         }
     }
 
@@ -6268,9 +6247,7 @@ struct AnsweredWatch<'a> {
 impl AnsweredRequests {
     /// Watches one request; a request sent without an id is owed no answer and is not watched.
     fn watch(&self, connection: Option<&str>, id: Option<&str>) -> Option<AnsweredWatch<'_>> {
-        let Some(id) = id else {
-            return None;
-        };
+        let id = id?;
         let connection = connection.unwrap_or_default().to_owned();
         lock(&self.watching).push((connection.clone(), id.to_owned(), false));
         Some(AnsweredWatch {

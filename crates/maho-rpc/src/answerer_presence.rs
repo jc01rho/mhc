@@ -64,8 +64,9 @@ impl AnswererPresence {
         }
         state.absent = true;
         let settle = self.settle_raised.clone();
+        let grace = self.grace;
         let handle = tokio::task::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(ANSWERER_GRACE_MS)).await;
+            tokio::time::sleep(grace).await;
             settle();
         });
         state.cancel = Some(handle.abort_handle());
