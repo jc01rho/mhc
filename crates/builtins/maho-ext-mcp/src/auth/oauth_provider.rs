@@ -178,7 +178,7 @@ impl McpOAuthProvider {
     ) -> Result<Option<Value>, crate::auth::oauth_errors::OAuthFlowError> {
         use crate::config_schema::ClientRegistration;
         if let Some(id) = &self.client_id {
-            if let Some(secret) = &self.client_secret {
+            if self.client_secret.is_some() {
                 let supported = metadata
                     .and_then(|m| m.get("token_endpoint_auth_methods_supported"))
                     .and_then(Value::as_array);
