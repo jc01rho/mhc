@@ -10,55 +10,7 @@ use maho_tui::components::text::Text;
 use maho_tui::terminal::{InputHandler, ResizeHandler, Terminal, TerminalError};
 use maho_tui::tui::{Container, ScrollbackReplayHold, TuiBase};
 
-#[derive(Default)]
-struct CountingTerminal {
-    columns: u16,
-    rows: u16,
-    out: String,
-    scrollback_clears: usize,
-}
-
-impl CountingTerminal {
-    fn new(columns: u16, rows: u16) -> Self {
-        Self {
-            columns,
-            rows,
-            out: String::new(),
-            scrollback_clears: 0,
-        }
-    }
-}
-
-impl Terminal for CountingTerminal {
-    fn start(&mut self, _on_input: InputHandler, _on_resize: ResizeHandler) {}
-    fn stop(&mut self) -> Result<(), TerminalError> {
-        Ok(())
-    }
-    fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
-    fn write(&mut self, data: &str) {
-        self.scrollback_clears += data.matches("\x1b[3J").count();
-        self.out.push_str(data);
-    }
-    fn columns(&self) -> u16 {
-        self.columns
-    }
-    fn rows(&self) -> u16 {
-        self.rows
-    }
-    fn kitty_protocol_active(&self) -> bool {
-        true
-    }
-    fn move_by(&mut self, _lines: i64) {}
-    fn hide_cursor(&mut self) {}
-    fn show_cursor(&mut self) {}
-    fn clear_line(&mut self) {}
-    fn clear_from_cursor(&mut self) {}
-    fn clear_screen(&mut self) {
-        self.write("\x1b[2J\x1b[H");
-    }
-    fn set_title(&mut self, _title: &str) {}
-    fn set_progress(&mut self, _active: bool) {}
-}
+use crate::common::CountingTerminal;
 
 /// A streamed table whose column width grows with each row, so every earlier row re-renders wider.
 fn growing_table(rows: usize) -> String {

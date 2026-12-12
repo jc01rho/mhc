@@ -101,18 +101,6 @@ pub fn shifted_block_check<'a>(
     }
 }
 
-/// Backward-compatible alias: the pre-#3669 bounded walk now delegates to the
-/// unbounded `shifted_block_check` with no first-changed floor.
-pub fn shifted_block_moved(
-    previous_lines: &[String],
-    new_lines: &[String],
-    prev_viewport_top: usize,
-    shift: usize,
-    _height: usize,
-) -> bool {
-    shifted_block_check(previous_lines, new_lines, prev_viewport_top, 0, shift)(shift)
-}
-
 fn shared_prefix_length(left: &str, right: &str) -> usize {
     let mut length = 0;
     for (a, b) in left.chars().zip(right.chars()) {
@@ -144,25 +132,6 @@ pub fn moved_above_viewport(
     new_lines: &[String],
     prev_viewport_top: usize,
     height: usize,
-) -> usize {
-    moved_above_viewport_bounded(
-        previous_lines,
-        new_lines,
-        prev_viewport_top,
-        height,
-        usize::MAX,
-    )
-}
-
-/// Row 46 bound: a row that moved up across the viewport top lands on a row above it that changed;
-/// an unchanged row there is still the scrollback copy of itself, so an offset reaching it would
-/// push that row into the scrollback again. The search stops at the first unchanged row above.
-pub fn moved_above_viewport_bounded(
-    previous_lines: &[String],
-    new_lines: &[String],
-    prev_viewport_top: usize,
-    height: usize,
-    _bound: usize,
 ) -> usize {
     if new_lines.get(prev_viewport_top) == previous_lines.get(prev_viewport_top) {
         return 0;
@@ -280,7 +249,7 @@ mod tests {
     fn detects_rows_inserted_above_the_viewport() {
         let previous = lines(&["a", "b", "c", "d", "e"]);
         let next = lines(&["a", "b", "X", "c", "d", "e"]);
-        assert!(shifted_block_moved(&previous, &next, 3, 1, 2));
+        assert!(shifted_block_check(&previous, &next, 3, 2, 1)(1));
         assert_eq!(inserted_above_viewport(&previous, &next, 3, 2, 1, 2), 1);
     }
 
@@ -288,7 +257,7 @@ mod tests {
     fn identical_rows_prove_nothing() {
         let previous = lines(&["a", "a", "a", "a"]);
         let next = lines(&["a", "a", "a", "a", "a"]);
-        assert!(!shifted_block_moved(&previous, &next, 2, 1, 2));
+        assert!(!shifted_block_check(&previous, &next, 2, 0, 1)(1));
     }
 
     #[test]
@@ -296,6 +265,15 @@ mod tests {
         let previous = lines(&["a", "b", "c", "d"]);
         let next = lines(&["a", "b", "c", "d", "e"]);
         assert_eq!(inserted_above_viewport(&previous, &next, 2, 2, 1, 3), 0);
+    }
+
+    #[test]
+    fn moved_above_detects_rows_that_moved_up_across_the_top() {
+        // The old top row ("row 0 wwww") reappears one row up, re-laid wider, above a changed
+        // row above the viewport: the offset must score strictly above staying in place.
+        let previous = lines(&["card header 0", "row 0 wwww", "row 1 wwww", "live"]);
+        let next = lines(&["row 0 wwwwxx", "card header 0", "row 1 wwww", "live"]);
+        assert_eq!(moved_above_viewport(&previous, &next, 1, 3), 1);
     }
 
     #[test]

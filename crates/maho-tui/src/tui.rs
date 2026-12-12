@@ -987,13 +987,13 @@ pub struct TuiBaseState {
     pub mouse_external_write_pending: bool,
     pending_cursor_query: Option<(crate::terminal::CursorQueryTicket, MouseAnchorQueryContext)>,
     /// senpi `#holdScrollbackReplay` (#2836): while set, an above-viewport change repaints only the viewport.
-    pub hold_scrollback_replay: bool,
+    hold_scrollback_replay: bool,
     /// senpi `#releaseHoldOnInput`: drop the hold at the next key press.
-    pub release_hold_on_input: bool,
+    release_hold_on_input: bool,
     /// senpi `#scrollbackStale`: a held frame left rows above the viewport stale.
-    pub scrollback_stale: bool,
+    scrollback_stale: bool,
     /// senpi `#scrollbackCatchUpPending`: the next render performs one catch-up replay.
-    pub scrollback_catchup_pending: bool,
+    scrollback_catchup_pending: bool,
 }
 
 /// senpi `setScrollbackReplayHold(true | false | "until-input")` (#2836).
@@ -1002,31 +1002,6 @@ pub enum ScrollbackReplayHold {
     Off,
     On,
     UntilInput,
-}
-
-impl From<bool> for ScrollbackReplayHold {
-    fn from(value: bool) -> Self {
-        if value { Self::On } else { Self::Off }
-    }
-}
-
-impl From<&str> for ScrollbackReplayHold {
-    fn from(value: &str) -> Self {
-        if value == "until-input" {
-            Self::UntilInput
-        } else {
-            Self::Off
-        }
-    }
-}
-
-impl<T> From<Option<T>> for ScrollbackReplayHold
-where
-    T: Into<ScrollbackReplayHold>,
-{
-    fn from(value: Option<T>) -> Self {
-        value.map_or(Self::Off, Into::into)
-    }
 }
 
 /// Input that the terminal sends on its own rather than the user typing: mouse reports,
@@ -2706,8 +2681,7 @@ impl TuiBase {
     /// catch up at `AgentStart`).
     ///
     /// senpi `setScrollbackReplayHold(hold: boolean | "until-input")`.
-    pub fn set_scrollback_replay_hold(&mut self, hold: impl Into<ScrollbackReplayHold>) {
-        let hold = hold.into();
+    pub fn set_scrollback_replay_hold(&mut self, hold: ScrollbackReplayHold) {
         let mut state = self.state.borrow_mut();
         state.hold_scrollback_replay = hold != ScrollbackReplayHold::Off;
         state.release_hold_on_input = hold == ScrollbackReplayHold::UntilInput;
@@ -3931,8 +3905,12 @@ impl TuiBase {
                 return;
             }
 
-            // Held: a visible-row diff would overwrite rows that moved up across the viewport top
-            // (senpi#3669). Compute the decision and end the state borrow before the &mut self call.
+            first_changed = viewport_top + first_visible_changed;
+            last_changed =
+                (viewport_top + last_visible_changed).min(new_lines.len().saturating_sub(1));
+
+            // Held: a visible-row diff would overwrite rows that moved up across the viewport
+            // top (senpi#3669). Compute the decision and end the state borrow before the call.
             let held_moved_above = {
                 let state = self.state.borrow();
                 state.hold_scrollback_replay
@@ -3958,13 +3936,10 @@ impl TuiBase {
                 ) {
                     Ok(()) => return,
                     Err((returned_new, returned_raw)) => {
-                        // Image row involved: continue to the visible-row diff with the
+                        // Image row involved: continue to the visible-row diff below with the
                         // restored frame under fresh shadow bindings.
                         let new_lines = returned_new;
                         let raw_lines = returned_raw;
-                        first_changed = viewport_top + first_visible_changed;
-                        last_changed = (viewport_top + last_visible_changed)
-                            .min(new_lines.len().saturating_sub(1));
                         self.render_changed_range(
                             terminal,
                             new_lines,
@@ -3984,10 +3959,6 @@ impl TuiBase {
                     }
                 }
             }
-
-            first_changed = viewport_top + first_visible_changed;
-            last_changed =
-                (viewport_top + last_visible_changed).min(new_lines.len().saturating_sub(1));
         }
 
         self.render_changed_range(
