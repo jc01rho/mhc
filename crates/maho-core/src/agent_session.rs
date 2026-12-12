@@ -22752,6 +22752,22 @@ impl AgentSession {
     }
 
     /// Whether extensions registered handlers for an event kind.
+    /// Whether a non-builtin extension owns compaction through `session_before_compact`. Such a session
+    /// can still compact with `compaction.enabled: false`, so resume admission treats it as compaction-capable
+    /// (senpi#3121). The builtin compaction and hooks handlers do not count: they are always registered.
+    pub async fn has_compaction_owner(&self) -> bool {
+        self.extension_runner
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|runner| {
+                runner
+                    .handler_extension_paths(maho_ext_api::EventKind::SessionBeforeCompact)
+                    .iter()
+                    .any(|path| !path.starts_with("<builtin:"))
+            })
+    }
+
     pub async fn has_extension_handlers(&self, kind: maho_ext_api::EventKind) -> bool {
         self.extension_runner
             .lock()
