@@ -675,6 +675,27 @@ async fn refresh_rechecks_plan_permission_in_both_directions_and_requires_a_refr
 }
 
 #[tokio::test]
+async fn refuses_to_renew_a_session_whose_refresh_token_was_cleared_without_a_token_request() {
+    // senpi#5033 (oauth-refresh-rejection.test.ts): a refused grant's token is cleared from storage; only
+    // a new sign-in renews it, so an empty refresh token never reaches the token endpoint.
+    let transport = Arc::new(ScriptedTransport::new(vec![]));
+    let flow = OpenAIChatGPTOAuth::new(transport.clone());
+    let mut cleared = saved();
+    cleared.refresh = String::new();
+    let error = flow
+        .refresh(&cleared, &AbortController::new().signal())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<OAuthReauthorizationRequiredError>()
+            .map(|error| error.code.as_str()),
+        Some("invalid_grant")
+    );
+    assert!(transport.requests().is_empty());
+}
+
+#[tokio::test]
 async fn classifies_refresh_failure_only_from_terminal_machine_codes() {
     for (status, body, expected) in [
         (400, r#"{"error":"invalid_grant"}"#, "invalid_grant"),
