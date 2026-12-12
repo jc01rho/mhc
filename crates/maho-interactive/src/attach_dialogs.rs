@@ -689,10 +689,13 @@ mod tests {
         fixture.dialogs.accept(&request);
         let text = fixture.dialogs.render(80).join("\n");
         assert!(text.contains("Requested from Pho[31mne"), "{text}");
+        // LOW 5: a name-only origin displays (no deviceId gate); the name still wins
+        // over the id, and both are trimmed with control characters stripped.
         assert_eq!(
-            remote_origin_label(&json!({"remoteOrigin": {"deviceName": "x"}})),
-            None
+            remote_origin_label(&json!({"remoteOrigin": {"deviceName": " x "}})).as_deref(),
+            Some("Requested from x")
         );
+        assert_eq!(remote_origin_label(&json!({"remoteOrigin": {}})), None);
         assert_eq!(
             remote_origin_label(&json!({"remoteOrigin": {"deviceId": " id9 "}})).as_deref(),
             Some("Requested from id9")
