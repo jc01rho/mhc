@@ -414,6 +414,7 @@ pub async fn resolve_stored_oauth(
         auth,
         env: effective_env,
         source: Some("OAuth".into()),
+        request_time_auth: false,
     }))
 }
 
