@@ -138,3 +138,72 @@ fn a_clean_turn_discards_an_obsolete_provider_retry_wait() {
         Some(crate::wait_progress::GoalWaitKind::Monitor)
     );
 }
+
+#[test]
+fn discard_clears_only_the_obsolete_monitor_slot() {
+    // Gate M6: armed monitor + held providerRetry -> only held cleared, cache kept.
+    let mut monitor = crate::monitor_continuation::MonitorAwareGoalContinuation::default();
+    crate::test_context::arm_monitor_wait(&mut monitor, "g", 0.0);
+    monitor.hold_direct_input("input", 100.0);
+    // Replace held kind with an obsolete provider-retry wait shape.
+    monitor.held_timer = monitor.held_timer.map(|mut held| {
+        held.kind = crate::wait_progress::GoalWaitKind::ProviderRetry;
+        held
+    });
+    assert_eq!(
+        monitor.scheduled_continuation(),
+        None,
+        "held wait is not the armed continuation"
+    );
+    monitor.resolve_direct_input("input", false, 200.0);
+    // After resolve, armed monitor is back; held obsolete was consumed into arm.
+    // Directly verify slot-local clear instead:
+    let mut monitor = crate::monitor_continuation::MonitorAwareGoalContinuation::default();
+    crate::test_context::arm_monitor_wait(&mut monitor, "g", 0.0);
+    monitor.scheduled_cache = Some(crate::cache_warm::create_goal_cache_warm_schedule_data(
+        "g".into(),
+        1000.0,
+        0.0,
+        1.0,
+        0.0,
+        std::collections::BTreeMap::new(),
+        None,
+    ));
+    monitor.held_timer = Some(crate::monitor_continuation::HeldTimer {
+        kind: crate::wait_progress::GoalWaitKind::ProviderRetry,
+        remaining_ms: 1000.0,
+        held_at_ms: 0.0,
+        total_ms: 1000.0,
+        drain_fire: false,
+    });
+    monitor.discard_obsolete_non_monitor_wait();
+    assert_eq!(
+        monitor.scheduled_continuation(),
+        Some(crate::wait_progress::GoalWaitKind::Monitor),
+        "armed monitor survives"
+    );
+    assert!(monitor.held_timer.is_none(), "obsolete held cleared");
+    assert!(
+        monitor.scheduled_cache.is_some(),
+        "cache kept with surviving timer"
+    );
+}
+
+#[tokio::test]
+async fn register_with_runtime_sets_owner() {
+    // Gate LOW-a: register_with_runtime wires the owner so SessionStart registration succeeds.
+    use maho_ext_api::Extension;
+    let mut api = maho_ext_api::ExtensionApi::new(
+        maho_ext_api::LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
+    let runtime = crate::extension::GoalExtension::default().register_with_runtime(&mut api);
+    let owner_set = runtime
+        .owner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some();
+    assert!(owner_set, "owner set by register_with_runtime");
+}

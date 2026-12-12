@@ -19215,3 +19215,119 @@ fn keep_queued_session(hold_first: Option<tokio::sync::mpsc::UnboundedSender<()>
         }));
     session
 }
+
+#[tokio::test]
+async fn extension_ctx_abort_user_delivers_queued_follow_up_exactly_once() {
+    // Gate M8: ExtensionContext::abort(User) without a bound handler must keep-queued deliver.
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let context = test_extension_context(&session);
+    let interrupt = async {
+        starts.recv().await.expect("first request started");
+        session
+            .follow_up("ctx abort queued", None, QueuedInputOptions::default())
+            .await
+            .expect("follow up");
+        context
+            .abort(Some(maho_ext_api::AbortSource::User))
+            .expect("ctx abort");
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), interrupt)
+    })
+    .await
+    .expect("bounded ctx abort delivery");
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(session.get_follow_up_messages().is_empty());
+    let queued_starts = session
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "user")
+        .filter(|message| format!("{:?}", message).contains("ctx abort queued"))
+        .count();
+    assert_eq!(queued_starts, 1, "queued follow-up delivered exactly once");
+}
+
+#[tokio::test]
+async fn extension_ctx_abort_user_routes_through_bound_handler() {
+    // Gate M8: with a bound abort_handler, ctx.abort(User) must invoke it (TUI path).
+    let session = keep_queued_session(None);
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = called.clone();
+    session
+        .bind_extensions(maho_core::agent_session::ExtensionBindings {
+            abort_handler: Some(Arc::new(move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            })),
+            ..Default::default()
+        })
+        .await;
+    let context = test_extension_context(&session);
+    context
+        .abort(Some(maho_ext_api::AbortSource::User))
+        .expect("ctx abort");
+    assert!(
+        called.load(std::sync::atomic::Ordering::SeqCst),
+        "bound handler invoked"
+    );
+}
+
+#[test]
+fn extension_ctx_abort_user_off_runtime_retains_pending_finish() {
+    // Gate M1/M8: off-runtime begin must retain the finish step, never drop it.
+    // Runs on a plain thread (no tokio runtime entered).
+    let session = keep_queued_session(None);
+    let context = test_extension_context(&session);
+    context
+        .abort(Some(maho_ext_api::AbortSource::User))
+        .expect("off-runtime ctx abort");
+    let retained =
+        lock(&session.pending_user_abort_finish).is_some() || session.state().user_aborted;
+    assert!(retained, "pending abort retained or begun synchronously");
+}
+
+#[tokio::test]
+async fn normal_abort_after_keep_queued_still_suppresses_drain() {
+    // Gate M2: a normal abort after a keep-queued abort must suppress drain (no sticky flag).
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let keep_abort = async {
+        starts.recv().await.expect("first request started");
+        session
+            .follow_up(
+                "held after normal abort",
+                None,
+                QueuedInputOptions::default(),
+            )
+            .await
+            .expect("follow up");
+        session.abort_keep_queued().await;
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), keep_abort)
+    })
+    .await
+    .expect("bounded keep-queued abort");
+    // Queue was delivered by keep-queued; a subsequent normal abort must not resurrect it.
+    session.abort().await;
+    assert!(session.get_follow_up_messages().is_empty());
+}
+
+#[tokio::test]
+async fn forced_continuation_failure_preserves_the_queue() {
+    // Gate M7: a refused continuation after keep-queued abort keeps queued input waiting.
+    let session = keep_queued_session(None);
+    session
+        .follow_up("must survive refusal", None, QueuedInputOptions::default())
+        .await
+        .expect("follow up");
+    session.stop_for_run();
+    session.abort_keep_queued().await;
+    assert_eq!(
+        session.get_follow_up_messages(),
+        ["must survive refusal"],
+        "queue preserved when continuation is refused under a hold"
+    );
+}
