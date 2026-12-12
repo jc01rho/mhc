@@ -953,7 +953,7 @@ mod tests {
         let view = build_loaded_resources(&resources, true, true, false, false, &theme);
         let mut text = String::new();
         for child in &view.children {
-            text.push_str(&child.borrow_mut().render(120));
+            text.push_str(&child.borrow_mut().render(120).join("\n"));
             text.push('\n');
         }
         assert!(text.contains("Skill conflicts"), "{text}");

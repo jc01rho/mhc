@@ -402,7 +402,8 @@ mod tests {
         runtime.block_on(async move {
             let pending = tokio::spawn(async move { leader.stop("7").await });
             entered_signal.notified().await;
-            let mut concurrent = Box::pin(jobs.stop("7"));
+            let follower = jobs.clone();
+            let mut concurrent = Box::pin(async move { follower.stop("7").await });
             assert!(futures_poll_once(concurrent.as_mut()).is_none());
             let concurrent = tokio::spawn(async move { concurrent.await });
             let sender = gate.lock().unwrap().pop().expect("pending stop");
