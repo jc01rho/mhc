@@ -5632,7 +5632,7 @@ mod dialog_frame_tests {
             "pendingRejectCount": 2,
         });
         let unbound = maho_ext_api::ExtensionUiDialogOptions {
-            permission_request: Some(request.clone()),
+            permission_request: Some(Box::new(request.clone())),
             ..Default::default()
         };
         let mut frame = serde_json::json!({"type":"extension_ui_request"});
@@ -5641,7 +5641,7 @@ mod dialog_frame_tests {
         assert!(frame.get("toolCallId").is_none());
         let bound = maho_ext_api::ExtensionUiDialogOptions {
             tool_call_id: Some("call-1".into()),
-            permission_request: Some(request),
+            permission_request: Some(Box::new(request)),
             ..Default::default()
         };
         let mut frame = serde_json::json!({"type":"extension_ui_request"});

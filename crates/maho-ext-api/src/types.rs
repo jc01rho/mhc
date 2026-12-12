@@ -1935,7 +1935,8 @@ pub struct ExtensionUiDialogOptions {
     /// Set with `tool_call_id` when another tool (a codemode script) issued that call.
     pub parent_tool_call_id: Option<String>,
     /// A permission prompt's request as fields, sent to RPC clients as is so they never parse the title (senpi#2710).
-    pub permission_request: Option<PermissionPromptRequest>,
+    /// Boxed: these options ride inside UI request enums, and the request inline would make every variant that large.
+    pub permission_request: Option<Box<PermissionPromptRequest>>,
     /// The key a host hands `maho_core::mcp_form_types::mark_mcp_form_presented` once this dialog is
     /// actually on screen (senpi keys the callback by the dialog options object). Not an RPC field.
     pub presented: Option<DialogPresentedKey>,

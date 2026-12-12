@@ -196,7 +196,7 @@ pub async fn show_permission_prompt_with_pending(
             .tool
             .as_ref()
             .and_then(|tool| tool.parent_call_id.clone()),
-        permission_request: Some(permission_request),
+        permission_request: Some(Box::new(permission_request)),
         ..Default::default()
     };
     let choice = ctx.ui.select(&title, &labels, call.clone()).await;
