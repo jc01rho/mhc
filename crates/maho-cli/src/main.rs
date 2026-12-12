@@ -84,6 +84,12 @@ fn main() {
         std::process::exit(1);
     }
 }
+#[cfg(feature = "omo")]
+const SENPI_INSTALL_USAGE: &str = "Usage: mhc senpi-install <install|uninstall>
+  install    register the Senpi companion plugin
+  uninstall  remove it again
+";
+
 fn output(text: &str) -> Result<(), String> {
     use std::io::Write;
     match std::io::stdout().lock().write_all(text.as_bytes()) {
@@ -131,9 +137,11 @@ fn root_metadata_output(argv: &[String], grok: bool) -> Result<Option<String>, S
             )
         )));
     }
-    if argv
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    // A command listed in help answers its own `--help`; only the root and chat argv get the top-level help.
+    if maho_cli::cli::command_words::leading_command_phrase(argv).is_none()
+        && argv
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         let agent = std::path::PathBuf::from(maho_core::config::get_agent_dir());
@@ -348,6 +356,9 @@ fn run() -> Result<(), String> {
     }
     #[cfg(feature = "omo")]
     if argv.first().is_some_and(|arg| arg == "senpi-install") {
+        if argv[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
+            return output(SENPI_INSTALL_USAGE);
+        }
         let action = argv
             .get(1)
             .map(String::as_str)
@@ -771,13 +782,24 @@ fn run() -> Result<(), String> {
         if let Some(flags) = help_fast_path::cached_help_flags(&argv, grok, &cwd, &agent, version) {
             return output(&help_text(grok, &extension_flags_text(&flags)));
         }
+        // senpi #6560: 캐시 없는 help는 확장을 로딩하므로, 리소스 로딩이 agent dir 아래에 쓰기 전에
+        // 0700으로 만든다. 만들 수 없으면 경고만 남기고 help는 계속 답한다(진단은 디렉터리 없이도 읽을 수 있다).
+        if let Err(error) = maho_core::config::ensure_agent_dir(&maho_core::config::get_agent_dir())
+        {
+            eprintln!(
+                "Warning: could not create agent dir {}: {error}",
+                maho_core::config::get_agent_dir()
+            );
+        }
         // senpi main.ts:1030: migrations run before the help answer that main.ts produces.
-        maho_cli::migrations::run_migrations(
+        // 마이그레이션은 agent dir를 만들려 하므로 실패해도 help를 막지 않는다(LOW 1).
+        if let Err(error) = maho_cli::migrations::run_migrations(
             &cwd,
             std::path::Path::new(&maho_core::config::home_dir()),
             &agent,
-        )
-        .map_err(|error| error.to_string())?;
+        ) {
+            eprintln!("Warning: migrations failed: {error}");
+        }
         report_startup_settings_diagnostics(&cwd)?;
         let trusted = help_fast_path::resolve_help_project_trust(
             &parsed,
@@ -1086,7 +1108,10 @@ fn run_omo_entry(argv: &[String]) -> Option<Result<(), String>> {
     if memory_role == Some(maho_omo_memory::mcp_memory_server::MEMORY_MCP_ENTRY_FLAG) {
         return Some(maho_omo_memory::mcp_memory_server::run_memory_mcp_stdio_entry());
     }
-    if memory_role == Some("--memory-supervisor") || memory_role == Some("--child-bootstrap") {
+    if memory_role == Some("--memory-supervisor")
+        || memory_role == Some("--child-bootstrap")
+        || memory_role == Some("--group-guard")
+    {
         return Some((|| {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1155,7 +1180,7 @@ fn omo_entry_unavailable(argv: &[String]) -> Option<i32> {
         "account" => "mhc account",
         "sync" => "mhc sync",
         "login" | "whoami" | "logout" => "mhc login, whoami and logout",
-        "--memory-supervisor" | "--child-bootstrap" => "the memory supervisor",
+        "--memory-supervisor" | "--child-bootstrap" | "--group-guard" => "the memory supervisor",
         _ => return None,
     };
     maho_core::output_guard::maho_write_stderr(&format!(
@@ -1260,6 +1285,23 @@ fn run_rpc_session_worker_entry() -> Result<(), String> {
 #[cfg(test)]
 mod metadata_tests {
     use super::root_metadata_output;
+
+    #[test]
+    fn command_help_belongs_to_the_command_handler() {
+        // Given help requests for listed commands, including one whose handler comes later in main.
+        for argv in [
+            vec!["doctor", "--help"],
+            vec!["host", "-h"],
+            vec!["models", "discover", "--help"],
+            vec!["schedule", "--help"],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(str::to_owned).collect();
+            // When considering the root metadata fast path.
+            let text = root_metadata_output(&argv, false).expect("metadata response");
+            // Then the top-level help does not answer them.
+            assert!(text.is_none(), "{argv:?}");
+        }
+    }
 
     #[test]
     fn version_when_unrelated_startup_flags_are_present() {

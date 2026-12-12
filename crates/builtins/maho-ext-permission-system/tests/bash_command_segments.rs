@@ -68,6 +68,7 @@ async fn decide(
         if !pending.is_empty() {
             for entry in pending {
                 service.reply(ReplyInput {
+                    refusal: None,
                     request_id: entry.id,
                     reply: Reply::Reject,
                     message: None,

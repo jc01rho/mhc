@@ -170,27 +170,14 @@ pub static AGENT_FALLBACK_CHAINS: LazyLock<Vec<(&'static str, Vec<DelegateFallba
             (
                 "plan-reviewer",
                 vec![
-                    // GPT-6 Astra stays behind each GPT-6.2 Astra rung for a registry without 6.2;
-                    // Copilot does not serve 6.2.
                     entry(
                         &["chatgpt-subscription", "openai"],
                         "gpt-6.2-astra",
                         Some("xhigh"),
                     ),
                     entry(
-                        &["chatgpt-subscription", "openai"],
-                        "gpt-6-astra",
-                        Some("xhigh"),
-                    ),
-                    entry(&["github-copilot"], "gpt-6-astra", Some("high")),
-                    entry(
                         &["chatgpt-subscription", "openai", "opencode"],
                         "gpt-6.2-astra",
-                        Some("high"),
-                    ),
-                    entry(
-                        &["chatgpt-subscription", "openai", "opencode"],
-                        "gpt-6-astra",
                         Some("high"),
                     ),
                     entry(&claude, "claude-opus-5-5", Some("max")),

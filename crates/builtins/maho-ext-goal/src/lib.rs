@@ -49,6 +49,7 @@ pub mod turn_usage;
 pub mod types;
 pub mod ui;
 pub mod validation;
+pub mod wait_interrupt;
 pub mod wait_progress;
 pub mod wait_ticker;
 pub use errors::GoalError;

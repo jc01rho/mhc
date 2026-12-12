@@ -4,8 +4,11 @@
 
 use serde_json::Value;
 
+use std::path::Path;
+
 use crate::classify::classify_claims;
-use crate::evidence::{build_timeline, content_text};
+use crate::evidence::{build_timeline_with, content_text};
+use crate::invocations::{NO_CHECK_SCRIPT, ProjectScripts};
 use crate::r#match::{ClaimVerdict, is_flagged, match_claims};
 
 /// Every verdict for the answer plus the unsupported ones.
@@ -23,17 +26,56 @@ pub fn evaluate_answer(
     answer_at: f64,
     content: &Value,
 ) -> Option<AnswerVerdicts> {
+    evaluate_answer_with(branch, answer_at, content, NO_CHECK_SCRIPT)
+}
+
+/// [`evaluate_answer`] with project script knowledge (omo aad1face3c).
+#[must_use]
+pub fn evaluate_answer_with(
+    branch: &[Value],
+    answer_at: f64,
+    content: &Value,
+    project: ProjectScripts,
+) -> Option<AnswerVerdicts> {
     let claims = classify_claims(&content_text(content));
     if claims.is_empty() {
         return None;
     }
-    let verdicts = match_claims(&build_timeline(branch), &claims, answer_at);
+    let verdicts = match_claims(&build_timeline_with(branch, project), &claims, answer_at);
     let flagged = verdicts
         .iter()
         .filter(|verdict| is_flagged(verdict))
         .cloned()
         .collect();
     Some(AnswerVerdicts { verdicts, flagged })
+}
+
+/// Whether the nearest `package.json` at or above `cwd` defines a `check`
+/// script, which a plain `bun check` runs instead of the type checker
+/// (omo aad1face3c). No readable manifest means no script.
+#[must_use]
+pub fn project_scripts(cwd: impl AsRef<Path>) -> ProjectScripts {
+    let cwd = cwd.as_ref();
+    let mut dir = Some(cwd);
+    while let Some(current) = dir {
+        let manifest = current.join("package.json");
+        if let Ok(text) = std::fs::read_to_string(&manifest) {
+            let has = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|doc| {
+                    doc.get("scripts")
+                        .and_then(Value::as_object)
+                        .and_then(|scripts| scripts.get("check"))
+                        .cloned()
+                })
+                .is_some_and(|check| check.is_string());
+            return ProjectScripts {
+                has_check_script: has,
+            };
+        }
+        dir = current.parent();
+    }
+    NO_CHECK_SCRIPT
 }
 
 #[cfg(test)]

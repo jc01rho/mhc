@@ -169,6 +169,7 @@ fn completion_detail_lines(detail: &CompletionDetails, width: Option<usize>) -> 
         category: detail.category.as_deref(),
         agent_type: detail.agent_type.as_deref(),
         resolved_model: detail.resolved_model.as_ref(),
+        effective_model: None,
         model: Some(&detail.model),
         fallback_count: None,
     });

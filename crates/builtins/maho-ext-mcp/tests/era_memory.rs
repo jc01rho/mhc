@@ -126,10 +126,9 @@ async fn protocol_2026_07_28_refuses_a_legacy_server() {
     let (url, methods, server) = peer(false).await;
     let root = tempfile::tempdir().unwrap();
     let connection = http_connection(url, Some(ProtocolSetting::Modern), root.path());
-    let error = connection
-        .connect()
-        .await
-        .expect_err("a legacy server fails");
+    let Err(error) = connection.connect().await else {
+        panic!("a legacy server fails");
+    };
     assert!(
         error.message.contains("requires the 2026-07-28 revision"),
         "{}",

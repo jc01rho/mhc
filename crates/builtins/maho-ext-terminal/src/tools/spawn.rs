@@ -1,4 +1,33 @@
 use maho_pty::PtyExit;
+
+/// Inside the PTY: wait for the go-line, then exec, so the real command keeps the PTY's pid and group. The terminal's
+/// echo settings are left alone: the go-line's echo can only lead the output, where `GoLineEchoFilter` drops it.
+pub const PTY_GO_SHIM: &str = "IFS= read -r _go || exit 127; exec \"$0\" \"$@\"";
+
+/// Where a session-spawn record can be written (`readKernelProcessIdentity`), and so where a command waits for it.
+pub fn attesting_platform() -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos"))
+}
+
+/// Puts the launch behind the go-line shim and returns the go-line: the PTY runs `/bin/sh -c PTY_GO_SHIM <command>
+/// <args>`, so the command starts only once the go-line is written (senpi#7120: a command that proves its session the
+/// moment it starts must find its session-spawn record). The go-line is a random token, so its echo, which a native
+/// PTY emits ahead of anything the command prints, is recognised and dropped from the output (`GoLineEchoFilter`).
+pub fn gate_options(options: &mut maho_pty::PtySessionOptions) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let token = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let mut args = vec![
+        "-c".to_owned(),
+        PTY_GO_SHIM.to_owned(),
+        std::mem::take(&mut options.command),
+    ];
+    args.append(&mut options.args);
+    options.command = "/bin/sh".to_owned();
+    options.args = args;
+    format!("~senpi-go-{token:016x}")
+}
 /// `spawnCommandSession` shell resolution: `getShellConfig(ctx.shellPath)` picks the shell and its
 /// kind-specific args; stdin-transport shells (legacy WSL bash `-s`) get the command written after start.
 pub fn command_options(
@@ -115,6 +144,20 @@ mod tests {
         }
         assert_eq!(stdin, None);
         Ok(())
+    }
+    #[test]
+    fn gating_puts_the_command_behind_the_go_line_shim() {
+        let mut options = maho_pty::PtySessionOptions::new("/bin/bash".to_owned());
+        options.args = vec!["-c".to_owned(), "echo ready".to_owned()];
+        let go_line = gate_options(&mut options);
+        assert_eq!(options.command, "/bin/sh");
+        assert_eq!(
+            options.args,
+            ["-c", PTY_GO_SHIM, "/bin/bash", "-c", "echo ready"]
+        );
+        assert!(go_line.starts_with("~senpi-go-"), "{go_line}");
+        assert_eq!(go_line.len(), "~senpi-go-".len() + 16);
+        assert_ne!(gate_options(&mut options), go_line);
     }
     #[test]
     fn exit_priority() {

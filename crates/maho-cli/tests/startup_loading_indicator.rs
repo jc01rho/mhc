@@ -34,7 +34,7 @@ async fn grace_then_interval_advances_frames() {
     let (mut indicator, writes) = fixture(true);
     let now = tokio::time::Instant::now();
     indicator.start();
-    indicator.advance(now + Duration::from_millis(280));
+    indicator.advance(now + Duration::from_millis(300));
     assert_eq!(writes.lock().unwrap().len(), 3);
     assert!(writes.lock().unwrap()[1].contains('B'));
     assert!(writes.lock().unwrap()[2].contains('C'));
@@ -156,4 +156,89 @@ async fn surface_writes_run_when_the_indicator_is_inert() {
     let (mut indicator, writes) = fixture(false);
     assert_eq!(indicator.during_surface_write(|| 7), 7);
     assert!(writes.lock().expect("writes").is_empty());
+}
+
+#[test]
+fn shared_profile_is_90ms_epoch_aligned() {
+    // omo abb79507f4/f4f14bb344: one 90ms profile; boundary waits a full frame.
+    // Full 10-frame cycle + negative wrap. Each of the two duplicated
+    // profiles (this crate and `maho-utils::loading_spinner`) pins the same
+    // literal vectors here, so drift in either copy fails its own test; the
+    // two tests do not import each other.
+    assert_eq!(SHARED_SPINNER_FRAME_MS, 90);
+    let cycle: Vec<&str> = (0..10)
+        .map(|index| shared_spinner_frame(index * 90))
+        .collect();
+    assert_eq!(cycle, ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]);
+    let wrapped: Vec<&str> = (-10..0)
+        .map(|index| shared_spinner_frame(index * 90))
+        .collect();
+    assert_eq!(wrapped, ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]);
+    assert_eq!(shared_spinner_frame(100), "⠙");
+    assert_eq!(delay_to_next_shared_frame(0), 90);
+    assert_eq!(delay_to_next_shared_frame(100), 80);
+    // omo f4f14bb344: a toast starting at 20ms repaints at 90/180ms boundaries.
+    assert_eq!(delay_to_next_shared_frame(20), 70);
+    assert_eq!(shared_spinner_frame(90), "⠙");
+    assert_eq!(shared_spinner_frame(180), "⠹");
+}
+
+/// omo f892a2ae05: the animation window rides the monotonic clock, so a
+/// wall-clock step neither shortens nor extends it. The wall offset is
+/// injected (20ms at start) so the boundary grid is deterministic: grace
+/// ends at wall 140ms, the first repaint lands on the next shared boundary
+/// (wall 180ms = start+160ms), and every later gap is exactly 90ms.
+/// Advancing the paused clock drives the same `next` deadlines the
+/// production timer loop sleeps on (both go through `next_deadline`).
+#[tokio::test(start_paused = true)]
+async fn monotonic_schedule_ignores_wall_clock_steps() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let output = writes.clone();
+    let mut options = StartupLoadingIndicatorOptions::new(
+        move |chunk| output.lock().expect("writes").push(chunk.to_owned()),
+        true,
+    );
+    options.wall_origin_ms_override = Some(20);
+    let mut indicator = StartupLoadingIndicator::new(options);
+    let now = tokio::time::Instant::now();
+    indicator.start();
+    // Before grace elapses: no new frame, whatever the wall clock does.
+    indicator.advance(now + Duration::from_millis(119));
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    // The grace boundary only arms the animation: the first frame was already
+    // drawn synchronously by start(), so +120 writes nothing new.
+    indicator.advance(now + Duration::from_millis(120));
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    // First repaint at wall 180ms (start+160), then every 90ms: 270, 360.
+    // Writes: 1 initial frame + one per repaint deadline reached.
+    let mut expected_writes = 1usize;
+    for expected_ms in [160usize, 250, 340] {
+        indicator.advance(now + Duration::from_millis(u64::try_from(expected_ms - 1).expect("ms")));
+        assert_eq!(writes.lock().unwrap().len(), expected_writes);
+        indicator.advance(now + Duration::from_millis(u64::try_from(expected_ms).expect("ms")));
+        expected_writes += 1;
+        assert_eq!(writes.lock().unwrap().len(), expected_writes);
+    }
+}
+
+/// Custom interval on a custom frame set: the fixed interval schedule is
+/// honored (no shared-boundary snapping), matching the pre-port behavior.
+#[tokio::test(start_paused = true)]
+async fn custom_interval_is_honored_on_custom_frames() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let output = writes.clone();
+    let mut options = StartupLoadingIndicatorOptions::new(
+        move |chunk| output.lock().expect("writes").push(chunk.to_owned()),
+        true,
+    );
+    options.frames = vec!["A".to_owned(), "B".to_owned()];
+    options.interval_ms = 200;
+    let mut indicator = StartupLoadingIndicator::new(options);
+    let now = tokio::time::Instant::now();
+    indicator.start();
+    indicator.advance(now + Duration::from_millis(319));
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    indicator.advance(now + Duration::from_millis(320));
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert!(writes.lock().unwrap()[1].contains('B'));
 }

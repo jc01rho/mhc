@@ -57,7 +57,7 @@ pub async fn proxy_public_client(
     client: tokio::net::UnixStream,
     options: PublicProxyOptions,
 ) -> std::io::Result<()> {
-    let hop = open_internal(&options).await?;
+    let hop = open_internal(&options).await;
     let client: BoxedHop = match &options.public_endpoint {
         Some(endpoint) => Box::new(crate::rpc_public_auth::public_rpc_stream(
             client,
@@ -66,7 +66,39 @@ pub async fn proxy_public_client(
         )),
         None => Box::new(client),
     };
-    crate::host_admission_proxy::proxy_with_admission(client, hop, options.admission.clone()).await;
+    match hop {
+        Ok(hop) => {
+            if hop.is_some()
+                && let Some(refused) = options.admission.hop_succeeded()
+            {
+                crate::host_supervisor_log::supervisor_log(&format!(
+                    "connections to the host succeed again after {refused} failed"
+                ));
+            }
+            crate::host_admission_proxy::proxy_with_admission(
+                client,
+                hop,
+                options.admission.clone(),
+            )
+            .await;
+        }
+        // The client never reached the host: say why, on stderr once per outage and to the client on every request,
+        // instead of a bare reset (senpi#7388).
+        Err(cause) => {
+            let detail = cause.to_string();
+            if options.admission.hop_failed() {
+                crate::host_supervisor_log::supervisor_log(&format!(
+                    "connection to the host failed: {detail}; refusing clients with host_unavailable until it succeeds again"
+                ));
+            }
+            crate::host_admission_proxy::proxy_with_hop_failure(
+                client,
+                options.admission.clone(),
+                detail,
+            )
+            .await;
+        }
+    }
     Ok(())
 }
 
@@ -511,6 +543,66 @@ mod tests {
             std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    /// One public client on a proxy whose hop fails: its reply to an open, as one JSON value.
+    async fn open_through(options: &PublicProxyOptions, id: &str) -> serde_json::Value {
+        let (mut client, accepted) = tokio::net::UnixStream::pair().expect("pair");
+        let proxy = tokio::spawn(proxy_public_client(accepted, options.clone()));
+        client
+            .write_all(
+                format!("{{\"id\":\"{id}\",\"type\":\"open_session\",\"cwd\":\"/\"}}\n").as_bytes(),
+            )
+            .await
+            .expect("write");
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut client)
+            .read_line(&mut line)
+            .await
+            .expect("reply");
+        drop(client);
+        proxy.await.expect("proxy").expect("proxied");
+        serde_json::from_str(&line).expect("json reply")
+    }
+
+    // senpi#7388: a client whose hop to the host fails (a keyed hop whose handshake the host drops, or a keyless hop
+    // nothing listens behind) is refused `host_unavailable` naming the cause instead of a bare reset, every client of
+    // the outage alike, and the outage is counted once so the supervisor logs it once.
+    #[tokio::test]
+    async fn a_failed_hop_refuses_every_client_with_host_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let internal = dir.path().join("i.sock");
+        let dropping = tokio::net::UnixListener::bind(&internal).expect("bind");
+        let host = tokio::spawn(async move {
+            while let Ok((peer, _)) = dropping.accept().await {
+                drop(peer);
+            }
+        });
+        for (internal_socket, internal_key) in [
+            (internal.clone(), Some([7u8; 32])),
+            (dir.path().join("nobody.sock"), None),
+        ] {
+            let admission = Arc::new(HostAdmission::new(serde_json::Map::new()));
+            let options = PublicProxyOptions {
+                internal_socket,
+                internal_key,
+                public_endpoint: None,
+                require_token: false,
+                admission: admission.clone(),
+            };
+            for id in ["open-1", "open-2"] {
+                let reply = open_through(&options, id).await;
+                assert_eq!(reply["id"], id);
+                assert_eq!(reply["command"], "open_session");
+                assert_eq!(reply["success"], false);
+                assert_eq!(reply["errorCode"], "host_unavailable");
+                assert_eq!(reply["errorData"]["reason"], "internal_connection_failed");
+            }
+            // Both refusals belong to one outage: the first one opened it, and a hop that connects ends it.
+            assert!(!admission.hop_failed());
+            assert_eq!(admission.hop_succeeded(), Some(3));
+        }
+        host.abort();
     }
 
     #[tokio::test]

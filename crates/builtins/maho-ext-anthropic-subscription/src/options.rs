@@ -120,6 +120,9 @@ pub fn disable_auto_memory(options: &mut Value) {
     if !options["env"].is_object() {
         options["env"] = json!({});
     }
+    if let Some(env) = options["env"].as_object_mut() {
+        env.retain(|name, _| !name.eq_ignore_ascii_case("CLAUDE_CODE_SIMPLE"));
+    }
     options["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = json!("1");
     if !options["settings"].is_string() {
         if !options["settings"].is_object() {

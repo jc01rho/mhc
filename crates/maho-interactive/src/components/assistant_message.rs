@@ -426,7 +426,7 @@ impl AssistantMessageComponent {
                 )));
                 self.wrap_thinking_toggle(text, descriptor)
             }
-            DescriptorKind::ErrorText => {
+            DescriptorKind::ErrorText | DescriptorKind::NoticeText => {
                 self.markdown_slots.push(None);
                 Rc::new(RefCell::new(Text::with_padding(
                     &descriptor.text,

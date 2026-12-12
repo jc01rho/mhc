@@ -557,6 +557,18 @@ impl TerminalManager {
         options: PtySessionOptions,
         redact_secrets_in_output: bool,
     ) -> Result<String, ManagerError> {
+        self.create_gated(command, id_command, options, redact_secrets_in_output, None)
+    }
+    /// `create_with_runtime_options` for a gated command: `go_line` is the token its PTY shim waits for, whose echo
+    /// is not output (senpi#7120).
+    pub fn create_gated(
+        &mut self,
+        command: &str,
+        id_command: &str,
+        options: PtySessionOptions,
+        redact_secrets_in_output: bool,
+        go_line: Option<&str>,
+    ) -> Result<String, ManagerError> {
         if self.active_size()? >= self.max_sessions {
             return Err(ManagerError::Capacity(self.max_sessions));
         }
@@ -580,11 +592,12 @@ impl TerminalManager {
             self.monitor_ids.retain(|_, runtime_id| runtime_id != &id);
         }
         let prefix = session_id_prefix(id_command);
-        let runtime = TerminalRuntimeSession::start_with_runtime_options(
+        let runtime = TerminalRuntimeSession::start_gated(
             command,
             options,
             self.scrollback,
             redact_secrets_in_output,
+            go_line,
         )?;
         let id = self.allocate_id(&prefix);
         let detached = SharedDetached::default();

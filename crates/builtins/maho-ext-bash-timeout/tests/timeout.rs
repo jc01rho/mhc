@@ -1,5 +1,6 @@
 use maho_ext_bash_timeout::{
-    apply_bash_timeout, build_bash_timeout_prompt, resolve_bash_timeout_defaults,
+    BashTimeoutDefaults, BashToolKind, apply_bash_timeout, bash_timeout_policy,
+    build_bash_timeout_prompt, resolve_bash_timeout_defaults,
 };
 use serde_json::json;
 
@@ -152,4 +153,32 @@ fn the_policy_keeps_its_defaults_and_detach_note_in_both_forms() {
         );
         assert!(prompt.contains("~30s window"), "{prompt}");
     }
+}
+
+/// The three handler branches: no bash tool attaches nothing, a handler-only host keeps the policy, and
+/// core bash describes no foreground window.
+#[test]
+fn bash_tool_kind_decides_the_policy_attachment() {
+    let defaults = BashTimeoutDefaults {
+        default_seconds: 1800,
+        max_seconds: 1800,
+    };
+    assert_eq!(
+        bash_timeout_policy(BashToolKind::Missing, defaults, false),
+        None
+    );
+    let unknown = bash_timeout_policy(BashToolKind::Unknown, defaults, false).expect("kept");
+    assert!(unknown.contains("Foreground blocking stops"));
+    let core = bash_timeout_policy(BashToolKind::Core, defaults, false).expect("core keeps policy");
+    assert!(!core.contains("Foreground blocking"));
+    let other = bash_timeout_policy(
+        BashToolKind::Other {
+            foreground_window_seconds: 45.,
+        },
+        defaults,
+        true,
+    )
+    .expect("other keeps policy");
+    assert!(other.contains("45s window"));
+    assert!(other.contains("tool.bash"));
 }
