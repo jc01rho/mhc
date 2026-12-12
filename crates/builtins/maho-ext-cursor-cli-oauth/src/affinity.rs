@@ -145,8 +145,11 @@ pub fn select_account(
     select_unblocked(accounts, options, now)
         .or_else(|| select_unblocked(&clear_expired_blocks(accounts, now), options, now))
         .ok_or_else(|| AllCursorAccountsBlockedError {
+            // A failed login never lifts on its own (`is_blocked` ignores its deadline), so its stored
+            // deadline is not a reset: counting it would turn a re-login pool into a "wait" (senpi#8286).
             soonest_unblock_at: accounts
                 .iter()
+                .filter(|a| a.block_reason != Some(BlockReason::AuthError))
                 .filter_map(|a| a.blocked_until)
                 .filter(|until| *until > now)
                 .min_by(f64::total_cmp),
@@ -172,6 +175,43 @@ pub fn select_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_failed_login_deadline_is_never_the_pools_soonest_reset() {
+        let slot = |name: &str, reason: BlockReason, until: f64| CursorCliAccountSlot {
+            name: name.into(),
+            display_name: None,
+            access: String::new(),
+            refresh: String::new(),
+            expires: 0.0,
+            source: crate::accounts::AccountSource::Login,
+            blocked_until: Some(until),
+            block_reason: Some(reason),
+        };
+        let options = CursorAffinityOptions::default();
+        // Every account needs a new login: no reset, whatever deadlines are stored.
+        let all_logins = select_account(
+            &[
+                slot("a", BlockReason::AuthError, 5_000.0),
+                slot("b", BlockReason::AuthError, 6_000.0),
+            ],
+            &options,
+            1_000.0,
+        )
+        .unwrap_err();
+        assert_eq!(all_logins.soonest_unblock_at, None);
+        // A rate limit is the only thing that comes back on its own, even when a login deadline is sooner.
+        let mixed = select_account(
+            &[
+                slot("a", BlockReason::AuthError, 2_000.0),
+                slot("b", BlockReason::RateLimit, 9_000.0),
+            ],
+            &options,
+            1_000.0,
+        )
+        .unwrap_err();
+        assert_eq!(mixed.soonest_unblock_at, Some(9_000.0));
+    }
+
     #[test]
     fn blocked_error_formats_numeric_timestamp() {
         let error = AllCursorAccountsBlockedError {
