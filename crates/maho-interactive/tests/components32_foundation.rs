@@ -85,7 +85,7 @@ fn the_turn_cache_bill_is_appended_when_the_result_reported_it() {
         }]
     });
     let theme = theme();
-    let text = strip(
+    let text = stripped(
         &ContinuityNoticeTracker::default()
             .notice_for(&message, &theme)
             .expect("notice"),
@@ -100,7 +100,7 @@ fn the_turn_cache_bill_is_appended_when_the_result_reported_it() {
             "details":{"kind":"flatten","reason":"registry_miss","payloadBytes":1024}
         }]
     });
-    let text = strip(
+    let text = stripped(
         &ContinuityNoticeTracker::default()
             .notice_for(&plain, &theme)
             .expect("notice"),
