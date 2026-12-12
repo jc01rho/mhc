@@ -17735,6 +17735,7 @@ impl AgentSession {
                                     as maho_ai::types::BoxFuture<'static, ProviderHeaders>
                             },
                         )),
+                        slot_name: None,
                     };
                     let previous_payload = options.simple.stream.request.async_on_payload.take();
                     let payload_session = Arc::downgrade(&session.inner);

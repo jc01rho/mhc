@@ -113,12 +113,10 @@ pub fn format_azure_openai_error(error: &ResponsesApiError) -> String {
         })),
         ResponsesApiError::Message(_)
         | ResponsesApiError::WebSocketClose(_)
-        | ResponsesApiError::Provider { .. } => {
-            ThrownProviderError::Error(Box::new(SdkErrorShape {
-                message: error.to_string(),
-                ..SdkErrorShape::default()
-            }))
-        }
+        | ResponsesApiError::Provider(_) => ThrownProviderError::Error(Box::new(SdkErrorShape {
+            message: error.to_string(),
+            ..SdkErrorShape::default()
+        })),
     };
     format_provider_error(
         &normalize_provider_error(&thrown),

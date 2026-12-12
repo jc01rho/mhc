@@ -3569,47 +3569,21 @@ impl Inner {
                         spec: isolation_spec,
                     } => Some((*handle, *baseline, isolation_spec)),
                     IsolationPreparation::Refused { reason } => {
-                        if Some(registration.name.as_str()) != claimed.name.as_deref() {
-                            lock(&self.names).release(&spec.parent_session_id, &registration.name);
-                        }
-                        lock(&self.state).background.remove(&claimed.task_id);
                         let message = format!("isolation_unavailable: {reason}");
-                        let timestamp = self.now_iso();
-                        let started = self.transition(
-                            &claimed.task_id,
-                            &TaskTransition::Start {
-                                timestamp: timestamp.clone(),
-                                pid: None,
-                                child_session_id: None,
-                            },
-                        );
-                        let failed = self.transition(
-                            &claimed.task_id,
-                            &TaskTransition::Fail {
-                                timestamp,
-                                error_message: message.clone(),
-                                killed: false,
-                                run_stats: None,
-                            },
-                        );
-                        assert!(
-                            started && failed,
-                            "isolation refusal transitions were not applied"
-                        );
                         if let Some(lease) = &admission_lease {
                             lease.release();
                         }
-                        return StartResult::StartFailed(StartFailure {
-                            task_id: claimed.task_id.clone(),
-                            name: registration.name.clone(),
-                            category: claimed.category.clone(),
-                            subagent_type: claimed.agent_type.clone(),
+                        // Same spawn-refusal bookkeeping as a failed spawn write (upstream
+                        // #failSpawn): start->fail through persist_spawn_refusal, with the
+                        // sidecar fallback if the transitions themselves are refused. The
+                        // isolation message is preserved as the failure message.
+                        return self.bookkeeping_failed_with_message(
+                            spec,
+                            &claimed,
+                            &registration.name,
                             execution_mode,
-                            model: claimed.model.clone(),
-                            resolved_model: claimed.resolved_model.clone(),
-                            run_in_background: spec.run_in_background,
-                            error_message: message,
-                        });
+                            &message,
+                        );
                     }
                 }
             } else {
@@ -3654,7 +3628,13 @@ impl Inner {
             if let Some(lease) = &admission_lease {
                 lease.release();
             }
-            return self.bookkeeping_failed(spec, &claimed, &registration.name, execution_mode);
+            return self.bookkeeping_failed_with_cause(
+                spec,
+                &claimed,
+                &registration.name,
+                execution_mode,
+                Some(&error),
+            );
         }
         if let Some(lease) = &admission_lease {
             lease.release();
@@ -3785,39 +3765,74 @@ impl Inner {
         claim_marked(&self.state, self.saver.as_ref(), &claim_draft, &options)
     }
 
-    fn bookkeeping_failed(
+    fn bookkeeping_failed_with_message(
         &self,
         spec: &ManagerStartSpec,
         claimed: &TaskRecord,
         name: &str,
         execution_mode: ExecutionMode,
+        message: &str,
     ) -> StartResult {
-        if Some(name) != claimed.name.as_deref() {
+        self.bookkeeping_failed_inner(spec, claimed, name, execution_mode, None, Some(message))
+    }
+
+    fn bookkeeping_failed_with_cause(
+        &self,
+        spec: &ManagerStartSpec,
+        claimed: &TaskRecord,
+        name: &str,
+        execution_mode: ExecutionMode,
+        cause: Option<&crate::store::StoreError>,
+    ) -> StartResult {
+        self.bookkeeping_failed_inner(spec, claimed, name, execution_mode, cause, None)
+    }
+
+    fn bookkeeping_failed_inner(
+        &self,
+        spec: &ManagerStartSpec,
+        claimed: &TaskRecord,
+        name: &str,
+        execution_mode: ExecutionMode,
+        cause: Option<&crate::store::StoreError>,
+        message_override: Option<&str>,
+    ) -> StartResult {
+        // The requested name is released at most once: the marker write below can take a
+        // Windows hold up to 1,270 ms, and releasing it again afterwards could delete another
+        // spawn that re-took the name in that window. `claimed.name` (the fallback name, still
+        // registered when the requested name won) is released only once the record is terminal.
+        let requested_released = Some(name) != claimed.name.as_deref();
+        if requested_released {
             lock(&self.names).release(&spec.parent_session_id, name);
         }
         lock(&self.state).background.remove(&claimed.task_id);
         let timestamp = self.now_iso();
-        let started = self.transition(
-            &claimed.task_id,
-            &TaskTransition::Start {
-                timestamp: timestamp.clone(),
-                pid: None,
-                child_session_id: None,
-            },
+        let message = match (message_override, cause) {
+            (Some(message), _) => message.to_string(),
+            (None, Some(cause)) => crate::manager::spawn_failure::spawn_failure_message(cause),
+            (None, None) => SPAWN_BOOKKEEPING_FAILED.to_string(),
+        };
+        let error_message = crate::manager::spawn_failure::persist_spawn_refusal(
+            &self.store,
+            claimed,
+            &timestamp,
+            &message,
+            cause,
         );
-        let failed = self.transition(
-            &claimed.task_id,
-            &TaskTransition::Fail {
-                timestamp,
-                error_message: SPAWN_BOOKKEEPING_FAILED.to_string(),
-                killed: false,
-                run_stats: None,
-            },
-        );
-        assert!(
-            started && failed,
-            "spawn bookkeeping failure transitions were not applied"
-        );
+        // A terminal record (sidecar or transitions) frees whichever name it ended up holding
+        // exactly once: the claimed (fallback) name still registered, and the requested name
+        // only if it was not already freed above.
+        if let Some(terminal) = self.try_load(&claimed.task_id)
+            && is_terminal_record(&terminal)
+        {
+            let mut names = lock(&self.names);
+            match terminal.name.as_deref() {
+                Some(held) => names.release(&spec.parent_session_id, held),
+                None => names.release(&spec.parent_session_id, &claimed.task_id),
+            }
+            if !requested_released && terminal.name.as_deref() != claimed.name.as_deref() {
+                names.release(&spec.parent_session_id, name);
+            }
+        }
         StartResult::StartFailed(StartFailure {
             task_id: claimed.task_id.clone(),
             name: name.to_string(),
@@ -3827,7 +3842,7 @@ impl Inner {
             model: claimed.model.clone(),
             resolved_model: claimed.resolved_model.clone(),
             run_in_background: spec.run_in_background,
-            error_message: SPAWN_BOOKKEEPING_FAILED.to_string(),
+            error_message,
         })
     }
 
@@ -3926,7 +3941,12 @@ impl Inner {
             }
             return Ok(());
         }
-        let applied = self.transition(
+        // The runner has not been called yet: a failed start write (a Windows-held target)
+        // commits the terminal sidecar instead of stranding the record pending (#11269). This
+        // calls the store directly instead of `Inner::transition`, which is a thin wrapper (it
+        // maps `Ok` to `applied` and only logs an `Err`): the `Err` branch here needs the error
+        // itself, and it logs through `record_spawn_failure` instead.
+        let start_result = self.store.transition(
             &record.task_id,
             &TaskTransition::Start {
                 timestamp: self.now_iso(),
@@ -3934,6 +3954,33 @@ impl Inner {
                 child_session_id: None,
             },
         );
+        let applied = match &start_result {
+            Ok(result) => result.applied,
+            Err(error) => {
+                let failed = crate::manager::spawn_failure::record_spawn_failure(
+                    &self.store,
+                    record,
+                    error,
+                    &self.now_iso(),
+                );
+                self.release_slot(&record.task_id, &context.model, epoch);
+                let message = crate::manager::spawn_failure::spawn_failure_message(error);
+                // The child never launches, so its queued steering can never be delivered: drop
+                // it, and settle waiters, whether or not the terminal marker could be written
+                // (like the refused-start branch below). Only a terminal record frees its name.
+                if let Some(terminal) = failed.as_ref().filter(|record| is_terminal_record(record))
+                {
+                    lock(&self.names).release(
+                        &terminal.parent_session_id,
+                        terminal.name.as_deref().unwrap_or(&record.task_id),
+                    );
+                }
+                lock(&self.state).background.remove(&record.task_id);
+                self.drop_pending(&record.task_id);
+                self.settle_waiters(&record.task_id);
+                return Err(message);
+            }
+        };
         if !applied {
             self.release_slot(&record.task_id, &context.model, epoch);
             self.drop_pending(&record.task_id);
@@ -4894,8 +4941,18 @@ impl Inner {
         const LIVENESS_NOTICE_DEBOUNCE: Duration = Duration::from_secs(30);
         let manager = self.this.clone();
         let id = task_id.to_string();
-        // (generation, noticed state): a newer status cancels a pending debounced notice.
-        let notice = Arc::new((Mutex::new((0_u64, "running")), std::sync::Condvar::new()));
+        // (generation, noticed text): a newer status cancels a pending debounced notice. Deduped
+        // by rendered text, not state: the one-time terminal-pending escalation (#11347) keeps the
+        // same state but must reach the parent exactly once.
+        let notice = Arc::new((
+            Mutex::new((
+                0_u64,
+                crate::state::host_liveness::host_liveness_text(
+                    crate::state::host_liveness::HostLivenessStatus::Running,
+                ),
+            )),
+            std::sync::Condvar::new(),
+        ));
         let cancel = Arc::clone(&notice);
         let unsubscribe = handle.on_liveness(Arc::new(move |status| {
             let Some(inner) = manager.upgrade() else {
@@ -4919,20 +4976,14 @@ impl Inner {
             {
                 log("senpi-task liveness steering drain failed", &id, &error);
             }
-            let state = match status {
-                crate::state::host_liveness::HostLivenessStatus::Running => "running",
-                crate::state::host_liveness::HostLivenessStatus::Unresponsive { .. } => {
-                    "unresponsive"
-                }
-                crate::state::host_liveness::HostLivenessStatus::TerminalPending { .. } => {
-                    "terminal-pending"
-                }
-            };
+            // Dedupe on the rendered text (an escalation keeps the state but changes the text);
+            // the immediate terminal-pending bypass below still branches on the status itself.
+            let noticed = crate::state::host_liveness::host_liveness_text(status);
             let generation = {
                 let mut slot = lock(&notice.0);
                 slot.0 += 1;
                 notice.1.notify_all();
-                if slot.1 == state {
+                if slot.1 == noticed {
                     return;
                 }
                 slot.0
@@ -4954,7 +5005,7 @@ impl Inner {
                                 callback(&current, status)
                             }));
                         match delivered {
-                            Ok(()) => lock(&notice.0).1 = state,
+                            Ok(()) => lock(&notice.0).1 = noticed,
                             Err(_) => utils::logger::log(
                                 "senpi-task host liveness notice failed",
                                 Some(&json!({ "taskId": id })),
