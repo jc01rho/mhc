@@ -18,7 +18,7 @@ pub struct SessionRegistry {
     /// `claude_sdk_oauth_checkpoint_recovered`: the rejected and the recovered boundary of the last recovery.
     pub checkpoint_recoveries: BTreeMap<String, (usize, usize)>,
     /// The idle-resident cap in place of the process environment's (`SENPI_CLAUDE_SDK_OAUTH_MAX_IDLE_SESSIONS`).
-    pub max_idle_entries: Option<usize>,
+    max_idle_entries: Option<usize>,
     generation: u64,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +72,10 @@ impl SessionRegistry {
             self.close(session).await?;
         }
         Ok(())
+    }
+    /// Caps the idle residents at `max` for this registry, in place of the process environment's.
+    pub fn set_max_idle_entries(&mut self, max: usize) {
+        self.max_idle_entries = Some(max);
     }
     /// The idle-resident cap: this registry's own, else the process environment's.
     fn max_idle(&self) -> usize {

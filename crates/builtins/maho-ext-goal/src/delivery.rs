@@ -1487,6 +1487,7 @@ mod tests {
             }
         }
         const LIMIT: usize = crate::continuation::GOAL_NO_PROGRESS_CONTINUATION_LIMIT as usize;
+        const IDLE_STREAK: usize = crate::continuation::GOAL_IDLE_REPLY_STREAK as usize;
         fn assert_blocked_no_progress(goal: &Goal) {
             assert_eq!(goal.status, GoalStatus::Blocked);
             assert_eq!(
@@ -1494,16 +1495,21 @@ mod tests {
                 Some(crate::continuation_recovery::NO_PROGRESS_BLOCKED_REASON)
             );
         }
+        /// #5160: varied tool-less narration stops at the idle-reply guard, long before the no-progress guard, and
+        /// pauses the goal (`continuation_stopped_at`) instead of blocking it.
         #[tokio::test]
-        async fn stops_a_varied_narration_loop_with_no_tool_use_at_the_guard() {
+        async fn stops_a_varied_narration_loop_with_no_tool_use_at_the_idle_reply_guard() {
             let harness = Harness::start().await;
             for index in 1..=LIMIT + 1 {
                 harness
                     .turn(narration(&format!("still thinking about it, take {index}")))
                     .await;
             }
-            assert_eq!(harness.sent(), LIMIT);
-            assert_blocked_no_progress(&harness.goal());
+            assert_eq!(harness.sent(), IDLE_STREAK - 1);
+            let goal = harness.goal();
+            assert_eq!(goal.status, GoalStatus::Active);
+            assert!(goal.continuation_stopped_at.is_some());
+            assert_eq!(goal.blocked_reason, None);
             harness.finish().await;
         }
         #[tokio::test]
@@ -1549,7 +1555,7 @@ mod tests {
         async fn human_input_monitor_delivery_resets_the_guard_and_machine_status_does_not() {
             let harness = Harness::start().await;
             for index in 1..LIMIT {
-                harness.turn(narration(&format!("waiting {index}"))).await;
+                harness.turn(same_failing_test_turn(index)).await;
             }
             assert_eq!(
                 harness.goal().no_progress_continuations,
@@ -1566,7 +1572,7 @@ mod tests {
 
             let harness = Harness::start().await;
             for index in 1..LIMIT {
-                harness.turn(narration(&format!("waiting {index}"))).await;
+                harness.turn(same_failing_test_turn(index)).await;
             }
             let mut machine = vec![monitor_notification(false)];
             machine.extend(narration("build is still running"));

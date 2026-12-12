@@ -691,10 +691,8 @@ async fn a_settled_turn_trims_idle_residents_beyond_the_cap() {
         .expect("permissions");
     let environment = BTreeMap::new();
     let custom = BTreeMap::new();
-    let mut registry = SessionRegistry {
-        max_idle_entries: Some(1),
-        ..SessionRegistry::default()
-    };
+    let mut registry = SessionRegistry::default();
+    registry.set_max_idle_entries(1);
     for (index, session) in ["first", "second"].into_iter().enumerate() {
         let context = json!({"messages":[{"role":"user","content":"turn"}]});
         let options = json!({"cwd":directory.path(),"systemPrompt":"original"});
