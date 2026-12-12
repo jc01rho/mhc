@@ -370,6 +370,7 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
             },
             env_passthrough: None,
             kernel_shell_windows: Some(true),
+            kernel_shell_is_file: Some(Arc::new(|_| true)),
         },
     )
     .expect("register codemode extension");

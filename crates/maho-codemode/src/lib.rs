@@ -52,6 +52,10 @@ pub struct CodemodeExtensionOptions {
     /// Forces the win32 kernel shell entry (senpi#3989) regardless of host; `None` follows
     /// the compile-time target. Tests use it to exercise the win32 path on any CI host.
     pub kernel_shell_windows: Option<bool>,
+    /// Forces the file probe `resolve_kernel_bash` uses to accept a configured bash;
+    /// `None` probes the real filesystem. Tests pass an always-true probe so fake Windows
+    /// paths resolve on any CI host.
+    pub kernel_shell_is_file: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 
 struct ExtensionState {
@@ -250,7 +254,7 @@ pub fn register(
                     kernels::session_env::session_environment_from_extension_context_opts(
                         &context,
                         options.kernel_shell_windows,
-                        None,
+                        options.kernel_shell_is_file.as_deref(),
                     ),
                 )?;
                 let runtime = extension::runtime_factory::create_runtime(prepared, runtime_host)

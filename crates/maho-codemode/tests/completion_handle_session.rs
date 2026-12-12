@@ -337,6 +337,7 @@ async fn real_eval_completion_handle_survives_cells_but_not_session_switch() {
             },
             env_passthrough: None,
             kernel_shell_windows: None,
+            kernel_shell_is_file: None,
         },
     )
     .unwrap();

@@ -1219,6 +1219,7 @@ impl Extension for Codemode {
                 ),
                 env_passthrough,
                 kernel_shell_windows: None,
+                kernel_shell_is_file: None,
             },
         ) {
             std::panic::panic_any(error);
