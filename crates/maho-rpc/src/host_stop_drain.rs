@@ -527,7 +527,10 @@ mod tests {
         reply: Value,
     ) -> (crate::host_daemon_paths::HostDaemonPaths, String) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        let socket_path = temp.join("host.sock");
+        // Each rig keeps its listener alive in a spawned accept loop, so every rig binds its own socket name.
+        static RIGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let rig = RIGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let socket_path = temp.join(format!("host-{rig}.sock"));
         let socket = socket_path.to_str().unwrap().to_owned();
         let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
         let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, temp);
