@@ -361,7 +361,9 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
             image_sdk: Arc::new(Images),
             complete: Arc::new(|_, _| Box::pin(async { panic!("unexpected completion") })),
             home_dir: root.path().into(),
-            environment: Default::default(),
+            environment: [("SENPI_CODEMODE_JS_ISOLATION".into(), "process".into())]
+                .into_iter()
+                .collect(),
             js_runtime: maho_codemode::tool::types::EvalRuntimeInfo {
                 name: "bun".into(),
                 version: "1.4.0".into(),
