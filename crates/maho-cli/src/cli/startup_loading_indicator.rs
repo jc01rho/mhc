@@ -47,6 +47,9 @@ pub struct StartupLoadingIndicatorOptions {
     pub grace_ms: u64,
     pub interval_ms: u64,
     pub frames: Vec<String>,
+    /// Test-only override for the wall offset captured at start. Production
+    /// code leaves this `None` and reads the real clock once in `start()`.
+    pub wall_origin_ms_override: Option<i64>,
 }
 impl StartupLoadingIndicatorOptions {
     pub fn new(writer: impl Fn(&str) + Send + Sync + 'static, is_tty: bool) -> Self {
@@ -60,6 +63,7 @@ impl StartupLoadingIndicatorOptions {
                 .chars()
                 .map(|frame| frame.to_string())
                 .collect(),
+            wall_origin_ms_override: None,
         }
     }
 }
@@ -86,8 +90,16 @@ impl State {
     /// or custom `interval_ms` keeps the counter sequence and the fixed
     /// interval schedule.
     fn rides_shared_profile(&self) -> bool {
-        self.options.frames.len() == SHARED_FRAMES.len()
-            && self.options.interval_ms == SHARED_SPINNER_FRAME_MS
+        // Exact frame-set equality, not just length: a custom 10-glyph set
+        // must keep its counter sequence instead of being epoch-snapped.
+        self.options.interval_ms == SHARED_SPINNER_FRAME_MS
+            && self.options.frames.len() == SHARED_FRAMES.len()
+            && self
+                .options
+                .frames
+                .iter()
+                .zip(SHARED_FRAMES.iter())
+                .all(|(frame, shared)| frame == shared)
     }
     /// Epoch millisecond position implied by a monotonic instant, via the
     /// offset captured at start. `None` before start / on a custom profile.
@@ -233,7 +245,10 @@ impl StartupLoadingIndicator {
             state.started = true;
             let origin = Instant::now();
             state.monotonic_origin = Some(origin);
-            state.wall_origin_ms = wall_now_ms();
+            state.wall_origin_ms = state
+                .options
+                .wall_origin_ms_override
+                .unwrap_or_else(wall_now_ms);
             state.draw_at(origin, true);
             state.next = Some(origin + Duration::from_millis(state.options.grace_ms));
         }

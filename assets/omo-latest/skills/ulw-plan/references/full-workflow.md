@@ -211,6 +211,7 @@ Every reviewer prompt must carry this intake contract with all angle-bracket val
     "tool": "provided_shell_tool",
     "run_from": "workspace_root",
     "precheck": "regular_file_not_symlink",
+    "precheck_commands": ["[ -f -- <literal-target> ] && [ ! -L -- <literal-target> ]", "if (-not (Test-Path -LiteralPath <literal-target> -PathType Leaf) -or (Get-Item -LiteralPath <literal-target> -Force).LinkType) { throw 'not a regular file' }"],
     "commands": ["sha256sum -- <literal-target>", "shasum -a 256 -- <literal-target>", "Get-FileHash -Algorithm SHA256 -LiteralPath <literal-target>"],
     "runs": ["before_dispatch", "on_completion"],
     "pass_requires": "live_sha256_equals_artifact_identity",

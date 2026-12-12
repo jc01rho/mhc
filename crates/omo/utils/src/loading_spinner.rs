@@ -31,9 +31,9 @@ mod tests {
 
     #[test]
     fn frame_at_epoch_and_boundaries() {
-        // Full 10-frame cycle + negative wrap, mirrored verbatim in
-        // `maho-cli::startup_loading_indicator` so a drift in either copy
-        // fails one of the two tests.
+        // Full 10-frame cycle + negative wrap. The duplicated profile in
+        // `maho-cli::startup_loading_indicator` pins the same literal
+        // vectors in its own test; the two tests do not import each other.
         let cycle: Vec<&str> = (0..10)
             .map(|index| loading_spinner_frame(index * LOADING_SPINNER_FRAME_MS))
             .collect();

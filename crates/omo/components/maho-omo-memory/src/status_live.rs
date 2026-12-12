@@ -58,10 +58,12 @@ pub struct MemoryFooterLive {
     fingerprints: std::collections::BTreeMap<String, Option<String>>,
     /// Per-session recompute generation (#14837): only the newest recompute records its fingerprint.
     generations: std::collections::BTreeMap<String, u64>,
-    /// Last painted epoch millisecond. The production driver reseeds it from
-    /// the wall clock via `tick_session_at`; the legacy `tick_session`
-    /// re-reads the wall clock instead of advancing this counter.
+    /// Last painted epoch millisecond. `activate()` reseeds it from the wall
+    /// clock so a first paint after idle shows the current shared phase
+    /// instead of a stale leftover; tests that pin exact glyphs call
+    /// `set_now_ms`/`tick_session_at` explicitly.
     now_ms: i64,
+    now_is_explicit: bool,
     disposed: bool,
 }
 impl MemoryFooterLive {
@@ -81,8 +83,14 @@ impl MemoryFooterLive {
             }
             frame.identity = identity.into();
             frame.run_id = run_id.into();
+            if !self.now_is_explicit {
+                self.now_ms = wall_now_ms();
+            }
             self.publish(session, ui);
             return;
+        }
+        if !self.now_is_explicit {
+            self.now_ms = wall_now_ms();
         }
         self.frames.insert(
             session.into(),
@@ -191,6 +199,7 @@ impl MemoryFooterLive {
     /// current phase on its next publish instead of restarting at ⠋).
     pub fn set_now_ms(&mut self, now_ms: i64) {
         self.now_ms = now_ms;
+        self.now_is_explicit = true;
     }
     pub fn now_ms(&self) -> i64 {
         self.now_ms
@@ -352,7 +361,13 @@ mod tests {
         let mut ui = Ui::default();
         let mut probe = Probe::default();
         live.activate("session", "agent", "run", &mut ui);
-        assert_eq!(ui.0, ["mem:agent ⠋ reflecting"]);
+        assert!(
+            ui.0.len() == 1
+                && ui.0[0].starts_with("mem:agent ")
+                && ui.0[0].ends_with(" reflecting"),
+            "{:?}",
+            ui.0
+        );
         live.settle("session", "agent", "run", &mut ui, &mut probe);
         assert_eq!(ui.0.last().unwrap(), "mem:agent 2h ago* (+4)");
         assert!(!live.is_animating());
@@ -390,7 +405,13 @@ mod tests {
         live.activate("session", "agent", "run", &mut ui);
         live.refresh("session", "agent", &mut ui, &mut probe);
         assert_eq!(probe.calls, 0);
-        assert_eq!(ui.0, ["mem:agent ⠋ reflecting"]);
+        assert!(
+            ui.0.len() == 1
+                && ui.0[0].starts_with("mem:agent ")
+                && ui.0[0].ends_with(" reflecting"),
+            "{:?}",
+            ui.0
+        );
     }
     #[test]
     fn probe_failure_emits_no_status() {
@@ -463,6 +484,7 @@ mod tests {
         let mut live = MemoryFooterLive::default();
         let mut first = Ui::default();
         let mut second = Ui::default();
+        live.set_now_ms(0);
         live.activate("one", "agent", "run", &mut first);
         assert_eq!(live.animating_sessions(), ["one"]);
         live.tick_session_at("two", &mut second, 90);
@@ -472,10 +494,18 @@ mod tests {
             first.0,
             ["mem:agent ⠋ reflecting", "mem:agent ⠙ reflecting"]
         );
-        assert_eq!(second.0, ["mem:agent ⠋ reflecting"]);
+        assert!(
+            second.0.len() == 1 && second.0[0].ends_with(" reflecting"),
+            "{:?}",
+            second.0
+        );
         live.settle("one", "agent", "run", &mut first, &mut Probe::default());
         assert_eq!(live.animating_sessions(), ["two"]);
-        assert_eq!(second.0, ["mem:agent ⠋ reflecting"]);
+        assert!(
+            second.0.len() == 1 && second.0[0].ends_with(" reflecting"),
+            "{:?}",
+            second.0
+        );
     }
     #[test]
     fn settle_of_another_run_keeps_the_spinner() {
@@ -485,7 +515,13 @@ mod tests {
         live.activate("session", "agent", "run-b", &mut ui);
         live.settle("session", "agent", "run-a", &mut ui, &mut probe);
         assert!(live.is_animating_session("session"));
-        assert_eq!(ui.0, ["mem:agent ⠋ reflecting"]);
+        assert!(
+            ui.0.len() == 1
+                && ui.0[0].starts_with("mem:agent ")
+                && ui.0[0].ends_with(" reflecting"),
+            "{:?}",
+            ui.0
+        );
         assert_eq!(probe.calls, 0);
     }
     #[test]
@@ -506,7 +542,11 @@ mod tests {
         live.stop_session("one");
         assert_eq!(live.animating_sessions(), ["two"]);
         live.tick_session_at("one", &mut first, 90);
-        assert_eq!(first.0, ["mem:agent ⠋ reflecting"]);
+        assert!(
+            first.0.len() == 1 && first.0[0].ends_with(" reflecting"),
+            "{:?}",
+            first.0
+        );
     }
     #[test]
     fn disposed_footer_ignores_activity_and_refresh() {
@@ -571,6 +611,7 @@ mod tests {
             seq2.as_ref(),
         );
 
+        live.set_now_ms(0);
         live.set_active("session", "agent", true, &mut ui, &mut probe);
         assert_eq!(
             published

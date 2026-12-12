@@ -99,13 +99,18 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                 } else {
                     session_id.clone()
                 };
-                let already_attempted = is_first_real_prompt && {
-                    let seen = attempted_before_agent_start
+                // Reserve the attempt synchronously at arm time: a second
+                // prompt arriving before the deferred preflight runs must
+                // not double-arm. The reservation is kept for deterministic
+                // suppressions (Ok(None)) and released only on a transient
+                // Err, preserving the LOW 3 gate/transient-failure intent.
+                let reserved = is_first_real_prompt && {
+                    let mut seen = attempted_before_agent_start
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    seen.contains(&session_key)
+                    seen.insert(session_key.clone())
                 };
-                if is_first_real_prompt && !already_attempted {
+                if reserved {
                     let deferred = ctx.defer_macrotask.clone();
                     let ctx = ctx.clone();
                     let runtime = runtime.clone();
@@ -129,15 +134,6 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                         );
                         match preflight {
                             Ok(Some(preflight)) => {
-                                // Record the attempt only once the preflight
-                                // passes, so a gated first prompt (no UI, wrong
-                                // session kind, disabled, not a repo) or a
-                                // transient git failure does not burn the
-                                // session's one advisor run (review LOW 3).
-                                attempted
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .insert(session_key.clone());
                                 let mut api = maho_ext_api::ExtensionApi::new(
                                     registered.clone(),
                                     profile.clone(),
@@ -170,15 +166,26 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                                     }
                                 });
                             }
+                            // Deterministic suppression (gated or not eligible):
+                            // keep the reservation so later prompts do not
+                            // re-spawn git every turn.
                             Ok(None) => {}
-                            Err(error) => match &ctx.logger {
+                            Err(error) => {
+                                // Transient failure: release the reservation so
+                                // the next real prompt can retry.
+                                attempted
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&session_key);
+                                match &ctx.logger {
                                 Some(logger) => {
                                     logger.warn(&format!("init-deep-advisor failed: {error}"), None)
                                 }
                                 None => maho_ext_api::diagnostic(&format!(
                                     "init-deep-advisor failed: {error}"
                                 )),
-                            },
+                                }
+                            }
                         }
                     };
                     // The preflight forks `git` twice; with no macrotask hook it would run inside this poll
