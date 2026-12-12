@@ -983,11 +983,11 @@ mod tests {
         let fired = std::sync::Arc::new(AtomicUsize::new(0));
         let slot = grace_slot();
         let counter = fired.clone();
+        let counter2 = counter.clone();
         GraceKill::arm(&slot, 20.0, move || {
             counter.fetch_add(1, Ordering::SeqCst);
         });
         // Idempotent second arm must not double-fire.
-        let counter2 = counter.clone();
         GraceKill::arm(&slot, 20.0, move || {
             counter2.fetch_add(100, Ordering::SeqCst);
         });

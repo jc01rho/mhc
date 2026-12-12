@@ -1152,6 +1152,9 @@ mod tests {
         };
         let (gate1_tx, gate1_rx) = tokio::sync::oneshot::channel();
         *recovery.release.lock().unwrap() = Some(gate1_rx);
+        // Flight 2 (the claimer's retry) parks on gate2 until released below.
+        let (gate2_tx, gate2_rx) = tokio::sync::oneshot::channel();
+        let gate2_pending = std::sync::Arc::new(std::sync::Mutex::new(Some(gate2_rx)));
         let owner = maho_ext_api::AbortSignal::default();
         let claimer = maho_ext_api::AbortSignal::default();
         let late = maho_ext_api::AbortSignal::default();
