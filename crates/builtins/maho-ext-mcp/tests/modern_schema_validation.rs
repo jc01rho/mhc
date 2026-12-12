@@ -503,6 +503,36 @@ async fn lists_and_validates_tools_that_declare_draft_07_draft_06_or_2019_09() {
     peer.close().await;
 }
 
+/// Tuple `items` (with `additionalItems`) and `dependencies` are draft-07/06 keywords: they compile and validate under
+/// a draft-07 or draft-06 declaration and are invalid under 2020-12, the default.
+#[test]
+fn tuple_items_and_dependencies_compile_only_under_draft_07_or_06() {
+    let tuple = json!({"type": "array", "items": [{"type": "integer"}], "additionalItems": false});
+    let dependencies = json!({
+        "type": "object",
+        "properties": {"card": {"type": "string"}, "billing": {"type": "string"}},
+        "dependencies": {"card": ["billing"]},
+    });
+    for dialect in [
+        "http://json-schema.org/draft-07/schema#",
+        "http://json-schema.org/draft-06/schema#",
+    ] {
+        let mut declared = tuple.clone();
+        declared["$schema"] = json!(dialect);
+        let validator = compile_modern_schema(&declared).expect("a draft tuple compiles");
+        assert!(validator.validate(&json!([1])), "{dialect}");
+        assert!(!validator.validate(&json!(["x"])), "{dialect}");
+        assert!(!validator.validate(&json!([1, 2])), "{dialect}");
+        let mut declared = dependencies.clone();
+        declared["$schema"] = json!(dialect);
+        assert!(compile_modern_schema(&declared).is_ok(), "{dialect}");
+    }
+    for schema in [&tuple, &dependencies] {
+        let error = compile_modern_schema(schema).expect_err("2020-12 has neither");
+        assert_eq!(error.code, SchemaErrorCode::Invalid, "{schema}");
+    }
+}
+
 /// 4191-modern-schema-validation.test.ts: "drops only the unsupported definition at discovery: $code"
 /// (unknown $schema, MCP_SCHEMA_UNSUPPORTED_DIALECT)
 #[tokio::test]

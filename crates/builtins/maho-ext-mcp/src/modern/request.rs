@@ -103,10 +103,6 @@ impl ModernProtocolState {
 pub fn is_modern_mcp_client(client: &McpClient) -> bool {
     client.protocol.version().is_some()
 }
-/// `is_modern_mcp_client` for a shared client handle.
-pub fn is_modern_mcp_client_arc(client: &std::sync::Arc<McpClient>) -> bool {
-    is_modern_mcp_client(client)
-}
 pub fn legacy_mcp_forms_advertised(client: &McpClient) -> Option<bool> {
     client.protocol.legacy_form_eligible()
 }
@@ -823,8 +819,9 @@ pub async fn mcp_request_with_clock(
                 {
                     Err(error)
                 }
-                // A server JSON-RPC error keeps its code and, for an open operation, its bounded text.
-                Fail::Other(error) if !private && read_modern_server_error(&error).is_some() => {
+                // A server JSON-RPC error keeps its code and, for an open operation, its bounded text: after a private
+                // answer the sanitizer has already dropped the text, so the class and code stay and the message is none.
+                Fail::Other(error) if read_modern_server_error(&error).is_some() => {
                     let (remote_code, remote_message) =
                         read_modern_server_error(&error).unwrap_or_default();
                     Err(McpMrtrError::with_details(
