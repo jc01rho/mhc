@@ -79,6 +79,7 @@ fn bundled_resource_reads_are_auto_approved_but_still_deniable() {
                 auto_approve_ask: read.auto_approve_ask,
                 rule_aliases: read.rule_aliases.clone(),
                 preset_bound: false,
+                ..Default::default()
             },
         ));
         (result, service.list().len())

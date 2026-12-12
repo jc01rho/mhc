@@ -86,9 +86,9 @@ async fn authorize_tool_call(
 ) -> Result<Option<ToolCallEventResult>, ExtensionFailure> {
     let home = home_dir()?;
     // The parser may call back into the host (definition resolver, custom permission parsers): run it unlocked.
-    let Some(registry) = lock_state(state)
+    let Some((registry, preset_bound)) = lock_state(state)
         .as_ref()
-        .map(|policy| policy.registry.clone())
+        .map(|policy| (policy.registry.clone(), policy.preset_bound))
     else {
         return Ok(None);
     };
@@ -142,6 +142,10 @@ async fn authorize_tool_call(
             call_id: event.tool_call_id.clone(),
             parent_call_id: event.parent_tool_call_id.clone(),
         });
+        let approve_blanket_ask = preset_bound
+            && crate::auto_policy::decide_auto(&event.tool_name, &event.input, &parsed, &ctx.cwd)
+                .await
+                .approve_blanket_ask;
         let (future, pending, preset_bound) = {
             let mut guard = lock_state(state);
             let Some(policy) = guard.as_mut() else {
@@ -151,6 +155,7 @@ async fn authorize_tool_call(
                 auto_approve_ask: parsed.auto_approve_ask,
                 rule_aliases: parsed.rule_aliases,
                 preset_bound: policy.preset_bound,
+                approve_blanket_ask,
             };
             let future = policy.service.ask_with(request.clone(), ask);
             let pending = policy

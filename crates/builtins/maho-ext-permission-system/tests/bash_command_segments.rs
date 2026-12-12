@@ -63,6 +63,7 @@ async fn decide(
                 auto_approve_ask: parsed.auto_approve_ask,
                 rule_aliases: None,
                 preset_bound: false,
+                ..Default::default()
             },
         );
         let pending = service.list();

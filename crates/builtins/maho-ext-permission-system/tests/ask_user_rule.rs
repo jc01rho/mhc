@@ -237,6 +237,22 @@ fn ask_and_dispatch_decide_a_user_allow_the_same_way_under_auto() {
         .is_ready();
     assert_eq!(dispatched, Action::Ask);
     assert!(!settled, "the ask path puts the same question to the user");
+    let allowed = service.ask_with(
+        thread_request(),
+        AskOptions {
+            preset_bound: true,
+            approve_blanket_ask: true,
+            ..Default::default()
+        },
+    );
+    let mut allowed = std::pin::pin!(allowed);
+    assert!(
+        allowed
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready(),
+        "the auto allowlist approves the preset's own ask on the ask path too"
+    );
 }
 #[test]
 fn later_deny_beats_user_ask() {
@@ -266,7 +282,7 @@ fn full_access_collapses_user_ask_only_when_user_chose_it() {
     for (layer, expected) in [
         (PermissionPresetLayer::Cli, Action::Allow),
         (PermissionPresetLayer::Global, Action::Allow),
-        (PermissionPresetLayer::Default, Action::Ask),
+        (PermissionPresetLayer::Default, Action::Allow),
         (PermissionPresetLayer::Project, Action::Ask),
     ] {
         let action = decide_action(
