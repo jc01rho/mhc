@@ -135,12 +135,12 @@ fn a_target_nobody_runs_frees_a_backlog_slot_as_its_oldest_queued_row_expires() 
 }
 
 #[test]
-fn an_abandoned_receipt_retry_is_a_fresh_send_that_writes_one_new_row() {
+fn an_abandoned_receipt_refuses_its_retry_instead_of_sending_twice() {
     // The engine settles an undispatched refusal by abandoning its prepared receipt (#15004) instead of completing
-    // it. The abandon marks the receipt `uncertain`, and `classify_receipt` answers only completed/prepared
-    // receipts from that row: an `uncertain` receipt falls through to the refusal below, so the advised retry
-    // under the same key is taken as a fresh send -- exactly one new row, never a replay of the refusal. (The
-    // engine's abandon branch has no producing path today; see the engine settle note.)
+    // it. The abandon marks that receipt `uncertain`; on a retry under the same key and delivery id,
+    // `classify_receipt` finds the uncertain receipt and refusing it is the only outcome that cannot send the
+    // earlier queued row twice. (The engine's abandon branch has no producing path today; see the engine settle
+    // note.)
     let dir = tempfile::tempdir().expect("temp dir");
     let store = open(&dir);
     let first = store
@@ -156,32 +156,18 @@ fn an_abandoned_receipt_retry_is_a_fresh_send_that_writes_one_new_row() {
             .expect("abandon"),
         "the prepared receipt was abandoned"
     );
-    let retried = store
-        .enqueue(&send_keyed("d-2", "retry-key", 1_002))
-        .expect("retry enqueue");
-    match retried {
-        EnqueueOutcome::Inserted {
-            row,
-            queue_position,
-        } => {
-            assert_eq!(row.delivery_id.as_str(), "d-2");
-            assert_eq!(queue_position, 2);
+    match store
+        .enqueue(&send_keyed("d-1", "retry-key", 1_002))
+        .expect("retry enqueue")
+    {
+        EnqueueOutcome::Refused { code, .. } => {
+            assert_eq!(code.as_str(), "idempotency_uncertain");
         }
-        other => panic!("expected the retry taken as a fresh send, got {other:?}"),
+        other => panic!("expected the retry refused uncertain, got {other:?}"),
     }
     let rows = store.list(Some("lead"), None).expect("list");
-    assert_eq!(
-        rows.len(),
-        2,
-        "the first row plus the retry's one row: {rows:?}"
-    );
-    assert_eq!(
-        rows.iter()
-            .filter(|row| row.state == DeliveryState::Queued)
-            .count(),
-        2,
-        "both rows still wait unsent: {rows:?}"
-    );
+    assert_eq!(rows.len(), 1, "no second delivery row: {rows:?}");
+    assert_eq!(rows[0].delivery_id.as_str(), "d-1");
 }
 
 fn keyed(delivery_id: &str, now: i64, collapse_key: &str) -> EnqueueRequest {

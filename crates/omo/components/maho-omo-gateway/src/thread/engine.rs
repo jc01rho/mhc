@@ -293,8 +293,9 @@ impl GatewayEngine {
             // under the same key is a fresh send that delivers once instead of replaying the refusal (#15004).
             // No result this settle can receive is undispatched today: every `Error` it is handed is a row-read
             // refusal or an internal failure, none of which `undispatched()` admits, so this branch is inert until
-            // an undispatched answer reaches this settle. When one does, the abandon marks the receipt uncertain
-            // and `classify_receipt` lets the retry land as a fresh send (see the store test for that contract).
+            // an undispatched answer reaches this settle. When one does, the abandon marks the receipt uncertain;
+            // `classify_receipt` then refuses a same-key retry uncertain rather than sending twice, so no
+            // undispatched refusal is replayed from the completed receipt (see the store test).
             let undispatched = matches!(&result, GatewayDeliveryResult::Error { error }
                 if crate::thread::remote::outcome::undispatched(error));
             if undispatched {
