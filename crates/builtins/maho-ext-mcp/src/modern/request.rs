@@ -430,7 +430,15 @@ impl Operation {
                 answer
             };
             cancelled = !answer.accepted();
-            responses.insert(key, serde_json::to_value(&answer).unwrap_or(Value::Null));
+            let mut response = serde_json::to_value(&answer).unwrap_or(Value::Null);
+            // A URL-mode consent accepts without content.
+            if matches!(input.mode, McpMrtrInputMode::Url(_))
+                && answer.accepted()
+                && let Some(object) = response.as_object_mut()
+            {
+                object.remove("content");
+            }
+            responses.insert(key, response);
         }
         if serde_json::to_string(&responses).map_or(0, |text| text.len()) > 512 * 1024 {
             return Err(code(McpMrtrErrorCode::InputLimit));

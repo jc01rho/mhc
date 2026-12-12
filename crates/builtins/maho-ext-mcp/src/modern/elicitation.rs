@@ -8,13 +8,14 @@ use maho_core::mcp_mrtr_presentations::McpMrtrPresentation;
 use maho_ext_api::{AbortSignal, ExtensionUiDialogOptions};
 use serde_json::{Map, Value};
 
-/// `{action:"accept",content}` or `{action:"decline"|"cancel"}` on the wire. A URL-mode consent accepts with an
-/// empty (absent) content.
+/// `{action:"accept",content}` or `{action:"decline"|"cancel"}` on the wire. An accepted form always carries its
+/// `content` (an empty form accepts with `{}`; the presenter authority refuses an accept without it); a URL-mode
+/// consent accepts with an empty content, which its senders drop before the answer goes out.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum MrtrInputResponse {
     Accept {
-        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        #[serde(default)]
         content: Map<String, Value>,
     },
     Decline,

@@ -300,21 +300,12 @@ where
     let result = tokio::time::timeout(timeout, collect()).await;
     abort.abort();
     match result {
+        // URL-mode consent: an accept carries no content.
         Ok(answer) => Ok(match answer {
-            crate::modern::elicitation::MrtrInputResponse::Accept { content }
-                if content.is_empty() =>
-            {
-                ElicitationResponse {
-                    action: ElicitationAction::Accept,
-                    content: Some(content),
-                }
-            }
-            crate::modern::elicitation::MrtrInputResponse::Accept { content } => {
-                ElicitationResponse {
-                    action: ElicitationAction::Accept,
-                    content: Some(content),
-                }
-            }
+            crate::modern::elicitation::MrtrInputResponse::Accept { .. } => ElicitationResponse {
+                action: ElicitationAction::Accept,
+                content: None,
+            },
             crate::modern::elicitation::MrtrInputResponse::Decline => {
                 response(ElicitationAction::Decline)
             }
