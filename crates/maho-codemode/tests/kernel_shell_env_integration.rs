@@ -315,18 +315,18 @@ fn write_settings(dir: &Path, shell_path: &str) {
 /// JS cell through the registered eval tool and returns its JSON value. The cell code
 /// wraps its result in `JSON.stringify(...)`, mirroring extension_factory.rs's proof cell.
 async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().expect("tempdir");
     let project = root.path().join("project");
     let agent = root.path().join("agent");
-    std::fs::create_dir_all(project.join(".omo")).unwrap();
+    std::fs::create_dir_all(project.join(".omo")).expect("project config dir");
     write_settings(&agent, r"C:\global\bash.exe");
     write_settings(&project.join(".omo"), r"C:\project\bash.exe");
-    std::fs::create_dir_all(root.path().join(".omo")).unwrap();
+    std::fs::create_dir_all(root.path().join(".omo")).expect("codemode config dir");
     std::fs::write(
         root.path().join(".omo/codemode.json"),
         r#"{"languages":{"js":true}}"#,
     )
-    .unwrap();
+    .expect("codemode settings file");
     let host = Arc::new(Host::default());
     let runtime = ExtensionRuntime::default();
     runtime.bind(host.clone());
@@ -353,7 +353,7 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
             env_passthrough: None,
         },
     )
-    .unwrap();
+    .expect("register codemode extension");
     let ctx = context(&project, &agent, trusted);
     let mut start = ExtensionEvent::SessionStart(SessionStartEvent {
         sizes_only: false,
@@ -367,9 +367,12 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
         (api.registered.handlers[&EventKind::SessionStart][0])(&mut start, &ctx),
     )
     .await
-    .unwrap()
-    .unwrap();
-    let execute = host.tools.lock().unwrap()[0].definition.execute.clone();
+    .expect("bounded session start")
+    .expect("session start handler");
+    let execute = host.tools.lock().expect("host tools lock")[0]
+        .definition
+        .execute
+        .clone();
     let run = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         execute(maho_tools::definition::ToolCall {
@@ -392,21 +395,21 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
         (api.registered.handlers[&EventKind::SessionShutdown][0])(&mut shutdown, &ctx),
     )
     .await
-    .unwrap()
-    .unwrap();
-    let result = run.unwrap().unwrap();
+    .expect("bounded session shutdown")
+    .expect("session shutdown handler");
+    let result = run.expect("bounded cell").expect("cell execution");
     assert_ne!(
-        result.details.as_ref().unwrap()["cells"][0]["isError"],
+        result.details.as_ref().expect("cell details")["cells"][0]["isError"],
         true,
         "{result:?}"
     );
     let output: String = serde_json::from_str(
-        result.details.as_ref().unwrap()["cells"][0]["output"]
+        result.details.as_ref().expect("cell details")["cells"][0]["output"]
             .as_str()
-            .unwrap(),
+            .expect("cell output"),
     )
-    .unwrap();
-    serde_json::from_str(&output).unwrap()
+    .expect("cell output json");
+    serde_json::from_str(&output).expect("cell output value")
 }
 
 /// The inherited `SENPI_KERNEL_BASH` is set on the host process, so the kernel child (and
