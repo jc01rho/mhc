@@ -78,6 +78,28 @@ struct SilenceState {
     expiry_handle: Option<tokio::task::AbortHandle>,
     on_expire: ExpireListener,
     on_status: Option<TransportSilenceListener>,
+    /// Test-only gate: the notice task waits on it before deciding to show, forcing the race.
+    #[cfg(test)]
+    notice_gate: Option<Arc<NoticeGate>>,
+}
+
+/// Test-only gate that lets a test hold the notice task at its decision point.
+#[cfg(test)]
+struct NoticeGate {
+    release: tokio::sync::Notify,
+    entered: tokio::sync::Notify,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl NoticeGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            release: tokio::sync::Notify::new(),
+            entered: tokio::sync::Notify::new(),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        })
+    }
 }
 
 fn lock(state: &Mutex<SilenceState>) -> MutexGuard<'_, SilenceState> {
@@ -97,29 +119,28 @@ fn spawn_notice(state: Arc<Mutex<SilenceState>>, delay_ms: u64) {
     let deadline = Instant::now() + Duration::from_millis(delay_ms);
     let handle = tokio::spawn(async move {
         tokio::time::sleep_until(deadline).await;
-        let shown = {
-            let mut guard = lock(&task_state);
-            if guard.disposed {
-                return;
-            }
-            let silent = silent_ms(&guard);
-            if silent < TRANSPORT_SILENCE_NOTICE_MS {
-                drop(guard);
-                spawn_notice(task_state, TRANSPORT_SILENCE_NOTICE_MS - silent);
-                return;
-            }
-            guard.wait_shown = true;
-            guard.on_status.clone().map(|listener| {
-                (
-                    listener,
-                    TransportSilenceStatus {
-                        silent_since: Some(guard.last_activity_ms),
-                    },
-                )
-            })
-        };
-        if let Some((listener, status)) = shown {
-            listener(status);
+        #[cfg(test)]
+        if let Some(gate) = lock(&task_state).notice_gate.clone()
+            && gate.armed.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            gate.entered.notify_waiters();
+            gate.release.notified().await;
+        }
+        let mut guard = lock(&task_state);
+        if guard.disposed {
+            return;
+        }
+        let silent = silent_ms(&guard);
+        if silent < TRANSPORT_SILENCE_NOTICE_MS {
+            drop(guard);
+            spawn_notice(task_state, TRANSPORT_SILENCE_NOTICE_MS - silent);
+            return;
+        }
+        guard.wait_shown = true;
+        if let Some(listener) = guard.on_status.clone() {
+            listener(TransportSilenceStatus {
+                silent_since: Some(guard.last_activity_ms),
+            });
         }
     });
     lock(&state).notice_handle = Some(handle.abort_handle());
@@ -148,12 +169,13 @@ fn spawn_expiry(state: Arc<Mutex<SilenceState>>, bound: u64, delay_ms: u64) {
     lock(&state).expiry_handle = Some(handle.abort_handle());
 }
 
-/// Ends the watch: cancels both timers and returns the listener that must hear the wait clear,
-/// when one was shown.
-fn finish(state: &Mutex<SilenceState>) -> Option<TransportSilenceListener> {
+/// Ends the watch: cancels both timers and, when a wait was shown, clears it under the lock in
+/// transition order. A notice delivery already in progress runs first (it holds the lock), so this
+/// waits for it and no late notice follows the clear.
+fn finish(state: &Mutex<SilenceState>) {
     let mut guard = lock(state);
     if guard.disposed {
-        return None;
+        return;
     }
     guard.disposed = true;
     if let Some(handle) = guard.notice_handle.take() {
@@ -162,10 +184,12 @@ fn finish(state: &Mutex<SilenceState>) -> Option<TransportSilenceListener> {
     if let Some(handle) = guard.expiry_handle.take() {
         handle.abort();
     }
-    if guard.wait_shown {
-        guard.on_status.clone()
-    } else {
-        None
+    if !guard.wait_shown {
+        return;
+    }
+    guard.wait_shown = false;
+    if let Some(listener) = guard.on_status.clone() {
+        listener(TransportSilenceStatus { silent_since: None });
     }
 }
 
@@ -174,6 +198,16 @@ impl TransportSilenceWatch {
         timeout_ms: Option<u64>,
         on_expire: impl Fn(StreamTransportSilentError) + Send + Sync + 'static,
         on_status: Option<impl Fn(TransportSilenceStatus) + Send + Sync + 'static>,
+    ) -> Self {
+        Self::with_notice_gate(timeout_ms, on_expire, on_status, None)
+    }
+
+    #[cfg(test)]
+    fn with_notice_gate(
+        timeout_ms: Option<u64>,
+        on_expire: impl Fn(StreamTransportSilentError) + Send + Sync + 'static,
+        on_status: Option<impl Fn(TransportSilenceStatus) + Send + Sync + 'static>,
+        notice_gate: Option<Arc<NoticeGate>>,
     ) -> Self {
         let has_status = on_status.is_some();
         let state = Arc::new(Mutex::new(SilenceState {
@@ -185,6 +219,8 @@ impl TransportSilenceWatch {
             expiry_handle: None,
             on_expire: Arc::new(on_expire),
             on_status: on_status.map(|listener| Arc::new(listener) as TransportSilenceListener),
+            #[cfg(test)]
+            notice_gate,
         }));
         if has_status {
             spawn_notice(Arc::clone(&state), TRANSPORT_SILENCE_NOTICE_MS);
@@ -195,7 +231,8 @@ impl TransportSilenceWatch {
         Self { state }
     }
 
-    /// Record a received byte: re-arms both timers (lazily) and clears a shown wait.
+    /// Record a received byte: re-arms both timers (lazily) and clears a shown wait. The clear is
+    /// delivered under the lock, so notices and clears arrive in transition order.
     pub fn activity(&self) {
         let cleared = {
             let mut guard = lock(&self.state);
@@ -206,30 +243,29 @@ impl TransportSilenceWatch {
             guard.last_activity_ms = now_ms();
             if guard.wait_shown {
                 guard.wait_shown = false;
-                guard.on_status.clone()
+                let listener = guard.on_status.clone();
+                if let Some(listener) = &listener {
+                    listener(TransportSilenceStatus { silent_since: None });
+                }
+                listener
             } else {
                 None
             }
         };
-        if let Some(listener) = cleared {
-            listener(TransportSilenceStatus { silent_since: None });
+        if cleared.is_some() {
             spawn_notice(Arc::clone(&self.state), TRANSPORT_SILENCE_NOTICE_MS);
         }
     }
 
     /// End the watch: cancels timers and clears a shown wait.
     pub fn dispose(&self) {
-        if let Some(listener) = finish(&self.state) {
-            listener(TransportSilenceStatus { silent_since: None });
-        }
+        finish(&self.state);
     }
 }
 
 impl Drop for TransportSilenceWatch {
     fn drop(&mut self) {
-        if let Some(listener) = finish(&self.state) {
-            listener(TransportSilenceStatus { silent_since: None });
-        }
+        finish(&self.state);
     }
 }
 
@@ -260,6 +296,46 @@ mod tests {
             .iter()
             .map(Option::is_some)
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_notice_decided_before_a_byte_does_not_land_after_its_clear() {
+        let (statuses, on_status) = recorder();
+        let gate = NoticeGate::new();
+        let watch = TransportSilenceWatch::with_notice_gate(
+            None,
+            |_error: StreamTransportSilentError| {},
+            Some(on_status),
+            Some(Arc::clone(&gate)),
+        );
+        tokio::time::advance(Duration::from_millis(TRANSPORT_SILENCE_NOTICE_MS)).await;
+        settle_tasks().await;
+        gate.entered.notified().await;
+        // A byte arrives while the notice task is held at its decision point.
+        watch.activity();
+        gate.release.notify_waiters();
+        settle_tasks().await;
+        // The notice re-decides under the lock and sees the fresh byte: nothing is shown at all.
+        assert_eq!(seen(&statuses), Vec::<bool>::new());
+        drop(watch);
+        assert_eq!(seen(&statuses), Vec::<bool>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_clear_never_overtakes_a_notice_already_being_delivered() {
+        let (statuses, on_status) = recorder();
+        let watch = TransportSilenceWatch::new(
+            None,
+            |_error: StreamTransportSilentError| {},
+            Some(on_status),
+        );
+        tokio::time::advance(Duration::from_millis(TRANSPORT_SILENCE_NOTICE_MS)).await;
+        settle_tasks().await;
+        assert_eq!(seen(&statuses), vec![true]);
+        watch.activity();
+        assert_eq!(seen(&statuses), vec![true, false]);
+        drop(watch);
+        assert_eq!(seen(&statuses), vec![true, false]);
     }
 
     /// Lets the timer tasks the paused clock just woke run to their next await.
