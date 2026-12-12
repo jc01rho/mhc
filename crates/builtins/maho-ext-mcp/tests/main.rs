@@ -34,6 +34,8 @@ pub mod faux_session;
 pub mod health;
 #[path = "host_registry.rs"]
 pub mod host_registry;
+#[path = "http_retry.rs"]
+pub mod http_retry;
 #[path = "idle.rs"]
 pub mod idle;
 #[path = "index.rs"]
@@ -82,6 +84,8 @@ pub mod reconnect;
 pub mod register;
 #[path = "registration.rs"]
 pub mod registration;
+#[path = "request_timeout_progress.rs"]
+pub mod request_timeout_progress;
 #[path = "resources.rs"]
 pub mod resources;
 #[path = "schema_compat.rs"]
