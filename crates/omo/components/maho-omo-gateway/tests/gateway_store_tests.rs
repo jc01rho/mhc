@@ -444,6 +444,7 @@ fn a_row_taken_in_from_another_device_settles_and_is_continued_by_its_ledger_key
                 emitted: vec!["device:b/d-written".into()],
             },
             session_path: None,
+            turn_epoch: None,
         })
         .expect("reconcile");
     assert!(reconciled.queued.is_empty(), "{:?}", reconciled.queued);

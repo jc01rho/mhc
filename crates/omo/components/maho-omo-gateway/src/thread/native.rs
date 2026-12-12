@@ -100,6 +100,7 @@ fn unconnected_runtime() -> SessionRuntimePort {
             turn_epoch: 0,
         }),
         admit_external_message: Arc::new(|_| Err("native host admission is not connected".into())),
+        reserve_turns_through: None,
         list_admitted_deliveries: Arc::new(AdmissionLedger::default),
     }
 }
@@ -284,6 +285,9 @@ impl Extension for NativeThreadComponent {
                             remote: super::remote::agentd::locator_for_process(),
                             caller_reply_targets: Arc::new(Vec::new),
                             caller_reply_senders: Arc::new(Vec::new),
+                            installed_engine_version: Some(Arc::new(|| {
+                                Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+                            })),
                         },
                     )));
                     {

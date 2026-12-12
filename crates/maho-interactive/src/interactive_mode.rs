@@ -194,12 +194,20 @@ const SHARE_REVIEW: &str = "Review the exact file first";
 const SHARE_EXCLUDE: &str = "Leave tool outputs out";
 const SHARE_CANCEL: &str = "Cancel";
 
+/// Whether this terminal has a presenter surface (senpi#5782): MCP presenter enforcement
+/// is on and a local presenter factory was injected. Single source for both the control
+/// endpoint's advertised presenter frames and the private-forms presenter gate.
+pub fn has_presenter_surface(enforcement: bool, factory_injected: bool) -> bool {
+    enforcement && factory_injected
+}
+
 /// senpi `InteractiveModeOptions.authNotices`: credential notices shown once at startup.
 #[derive(Default)]
 pub struct AuthNotices {
     pub messages: Vec<String>,
-    /// Runs after the messages were shown.
-    pub mark_seen: Option<Box<dyn FnOnce()>>,
+    /// Runs after the first frame showing the messages was written; returns any failure to
+    /// record them as seen, which startup shows too (senpi#3499).
+    pub mark_seen: Option<Box<dyn FnOnce() -> Vec<String> + Send>>,
 }
 
 type AuthUiEvents = tokio::sync::mpsc::UnboundedReceiver<AuthUiEvent>;
@@ -1039,6 +1047,11 @@ pub struct InteractiveMode {
     startup_migrated_providers: Vec<String>,
     startup_model_fallback_message: Option<String>,
     startup_auth_notices: Option<AuthNotices>,
+    /// The after-first-render queue plus the outcome cell for recording credential notices
+    /// as seen (senpi#3499): the loop runs the pended effect after a frame was written,
+    /// then drains the failures. `done` marks completion so a success clears the pending
+    /// state instead of locking the cell on every frame.
+    pending_notice_failures: Option<crate::components::after_first_render::PendingNoticeFailures>,
     share_requests: Option<tokio::sync::mpsc::UnboundedReceiver<ShareUiRequest>>,
     /// senpi `this.autoTrustOnReloadCwd`.
     auto_trust_on_reload_cwd: Option<String>,
@@ -2926,6 +2939,10 @@ impl InteractiveMode {
         > = Arc::default();
         let control_session = session.clone();
         let control_surface = control_surface_slot.clone();
+        // senpi#5782: the endpoint advertises the presenter frames only when enforcement is on
+        // and a local presenter factory was injected (the same gate as the private forms).
+        let presenter_factory = options.local_mcp_presenter.clone();
+        let presenter_enforcement = options.mcp_presenter_enforcement;
         let session_control_host =
             crate::session_control_host::TuiSessionControlHost::new(Arc::new(move || {
                 // Set right after the host is built, before any extension can register.
@@ -2938,6 +2955,10 @@ impl InteractiveMode {
                     control_session.clone(),
                     control_session.agent_dir(),
                     surface,
+                    Arc::new({
+                        let factory = presenter_factory.clone();
+                        move || has_presenter_surface(presenter_enforcement, factory.is_some())
+                    }) as Arc<dyn Fn() -> bool + Send + Sync>,
                 )
             }));
         let in_flight_host = session_control_host.clone();
@@ -3286,6 +3307,7 @@ impl InteractiveMode {
             share: None,
             share_requests: None,
             startup_auth_notices: options.auth_notices,
+            pending_notice_failures: None,
             startup_migrated_providers: options.migrated_providers,
             startup_model_fallback_message: options.model_fallback_message,
             auto_trust_on_reload_cwd: options.auto_trust_on_reload_cwd,
@@ -3702,10 +3724,13 @@ impl InteractiveMode {
             async move {
                 let controller = maho_ai::utils::abort::AbortController::new();
                 let signal = controller.signal();
+                let env = maho_core::config::current_env();
+                let allow_network = crate::model_catalog_refresh::allow_network_for_request(&env);
                 let start = move |signal: maho_ai::utils::abort::AbortSignal| async move {
                     let mut runtime = runtime;
                     runtime
                         .refresh(maho_ai::models::ModelsRefreshOptions {
+                            allow_network: Some(allow_network),
                             signal: Some(signal),
                             ..Default::default()
                         })
@@ -3715,9 +3740,10 @@ impl InteractiveMode {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     controller.abort(None);
                 });
-                let outcome = crate::model_catalog_refresh::refresh_model_catalogs(
+                let outcome = crate::model_catalog_refresh::refresh_model_catalogs_on_request(
                     runtime_key,
                     &signal,
+                    &env,
                     start,
                 )
                 .await;
@@ -3743,10 +3769,15 @@ impl InteractiveMode {
             Ok(result) if result.aborted && timed_out => {
                 self.show_warning("Model refresh timed out; searching cached models.")
             }
-            Ok(result) if !result.errors.is_empty() => self.show_warning(&format!(
-                "Could not refresh {}; searching cached models.",
-                result.errors.keys().cloned().collect::<Vec<_>>().join(", ")
-            )),
+            Ok(result) if !result.errors.is_empty() => {
+                let described =
+                    crate::model_catalog_refresh::describe_refresh_result_errors(result, "/model")
+                        .unwrap_or_else(|| "Could not refresh model catalogs.".to_owned());
+                self.show_warning(&described.replace(
+                    "Showing cached models; reopen /model to retry.",
+                    "searching cached models.",
+                ))
+            }
             Ok(_) => {}
             Err(_) if timed_out => {
                 self.show_warning("Model refresh timed out; searching cached models.")
@@ -5480,7 +5511,7 @@ impl InteractiveMode {
         let presenter = self
             .local_mcp_presenter
             .as_ref()
-            .filter(|_| self.mcp_presenter_enforcement);
+            .filter(|_| has_presenter_surface(self.mcp_presenter_enforcement, true));
         let private_forms = presenter.map(|register_local_mcp_presenter| {
             let session = self.session.clone();
             register_local_mcp_presenter(
@@ -5991,7 +6022,22 @@ impl InteractiveMode {
                 self.show_warning(message);
             }
             if let Some(mark_seen) = notices.mark_seen {
-                mark_seen();
+                // Seen only once a frame holding the notices was written (senpi#3499): the
+                // effect is pended by the first render and run by `render_split`'s owner
+                // after the frame lines come back, never during render itself. The outcome
+                // cell records completion plus any failures to show.
+                let outcome = std::sync::Arc::new(std::sync::Mutex::new((false, Vec::new())));
+                let cell = std::sync::Arc::clone(&outcome);
+                let (component, queue) = crate::components::after_first_render::after_first_render(
+                    Box::new(move || {
+                        let failures = mark_seen();
+                        *cell
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = (true, failures);
+                    }),
+                );
+                self.chat.add_component(Rc::new(RefCell::new(component)));
+                self.pending_notice_failures = Some((queue, outcome));
             }
         }
         if let Some(message) = self.startup_model_fallback_message.take() {
@@ -6631,6 +6677,9 @@ impl InteractiveMode {
     /// Poll work parked so this frame could paint first, including the first poll of a turn started
     /// in this iteration. The production loop calls this after `do_render`.
     pub fn poll_after_paint(&mut self, waker: &std::task::Waker) {
+        // The frame was painted: pended after-first-render effects (credential notices
+        // seen-recording, senpi#3499) run now, never during render (LOW 3).
+        self.run_after_first_render();
         self.defer_turn_poll = false;
         self.drain_queued_settings_writes();
         for action in &mut self.parked_actions {
@@ -10703,21 +10752,27 @@ impl InteractiveMode {
                                 task_controller.abort(None);
                             })
                         };
+                        let env = maho_core::config::current_env();
+                        let allow_network =
+                            crate::model_catalog_refresh::allow_network_for_request(&env);
                         let start = move |signal: maho_ai::utils::abort::AbortSignal| async move {
                             let mut runtime = runtime;
                             runtime
                                 .refresh(maho_ai::models::ModelsRefreshOptions {
+                                    allow_network: Some(allow_network),
                                     signal: Some(signal),
                                     ..Default::default()
                                 })
                                 .await
                         };
-                        let outcome = crate::model_catalog_refresh::refresh_model_catalogs(
-                            runtime_key,
-                            &signal,
-                            start,
-                        )
-                        .await;
+                        let outcome =
+                            crate::model_catalog_refresh::refresh_model_catalogs_on_request(
+                                runtime_key,
+                                &signal,
+                                &env,
+                                start,
+                            )
+                            .await;
                         timer.abort();
                         let _ = sender.send((
                             outcome,
@@ -10740,7 +10795,7 @@ impl InteractiveMode {
                     }
                     let (message, color) = match outcome {
                         Ok(result) if result.aborted && timed_out => ("Model refresh timed out; showing cached models.".to_owned(), ThemeColor::Warning),
-                        Ok(result) if !result.errors.is_empty() => (format!("Could not refresh {}; showing cached models.", result.errors.keys().cloned().collect::<Vec<_>>().join(", ")), ThemeColor::Warning),
+                        Ok(result) if !result.errors.is_empty() => (crate::model_catalog_refresh::describe_refresh_result_errors(&result, "/scoped-models").unwrap_or_else(|| "Could not refresh model catalogs.".to_owned()), ThemeColor::Warning),
                         Ok(_) => ("Model catalogs refreshed.".to_owned(), ThemeColor::Success),
                         Err(_) if timed_out => ("Model refresh timed out; showing cached models.".to_owned(), ThemeColor::Warning),
                         Err(error) => (format!("Could not refresh model catalogs: {error}"), ThemeColor::Warning),
@@ -11066,7 +11121,7 @@ impl InteractiveMode {
                 label("Total:"),
                 count(tokens.total)
             );
-            if stats.cost > 0.0 || waste.missed_tokens > 0.0 {
+            if stats.cost > 0.0 || stats.cost_unknown || waste.missed_tokens > 0.0 {
                 let unpriced = if stats.cost_unknown {
                     format!(" {}", label("+ unpriced turns"))
                 } else {
@@ -16060,6 +16115,38 @@ impl InteractiveMode {
         lines.extend(self.loaded_resources_container.render(width));
         lines.extend(self.chat.render(width));
         lines
+    }
+
+    /// Run after the TUI loop has successfully written the frame lines composed by the
+    /// last `render` (LOW 3): only then were the credential notices actually painted, so
+    /// only then may they be recorded as seen (senpi#3499). The loop calls this after
+    /// `do_render`/`pump` succeeds; a failed or discarded write leaves the effects pended
+    /// for the next successful frame.
+    pub fn after_frame_written(&mut self) {
+        self.run_after_first_render();
+    }
+
+    pub(crate) fn run_after_first_render(&mut self) {
+        let Some((queue, outcome)) = &self.pending_notice_failures else {
+            return;
+        };
+        crate::components::after_first_render::run_after_first_render_effects(queue);
+        let (done, failures) = {
+            let mut guard = outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.0, std::mem::take(&mut guard.1))
+        };
+        if done {
+            self.pending_notice_failures = None;
+            if !failures.is_empty() {
+                for failure in &failures {
+                    self.show_warning(failure);
+                }
+                self.frame_dirty = true;
+                self.editor_host.request_render();
+            }
+        }
     }
     pub(crate) fn render_dock(&mut self, width: usize) -> Vec<String> {
         let mut lines = Vec::new();

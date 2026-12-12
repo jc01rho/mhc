@@ -60,12 +60,10 @@ impl EditorTuiHost for AttachEditorHost {
     }
 }
 
-/// "Requested from <device>" for a dialog raised by a remote device's turn (senpi#5480), read from the
-/// frame's `remoteOrigin`. Absent or malformed means a local turn: no label. The name is wire data, so
-/// control characters are dropped before it reaches the terminal.
-fn remote_origin_label(request: &Value) -> Option<String> {
-    let origin = request.get("remoteOrigin")?;
-    origin.get("deviceId")?;
+/// The device an origin object names, from its `deviceName`/`deviceId`. Absent or malformed
+/// means local: `None`. The name is wire data, so control characters are dropped before it
+/// reaches the terminal.
+fn origin_device(origin: &Value) -> Option<String> {
     let clean = |value: &Value| {
         value
             .as_str()
@@ -76,7 +74,14 @@ fn remote_origin_label(request: &Value) -> Option<String> {
     let name = clean(&origin["deviceName"]);
     let id = clean(&origin["deviceId"]);
     let device = if name.is_empty() { id } else { name };
-    (!device.is_empty()).then(|| format!("Requested from {device}"))
+    (!device.is_empty()).then_some(device)
+}
+
+/// "Requested from <device>" for a dialog raised by a remote device's turn (senpi#5480), read
+/// from the frame's `remoteOrigin`, and "Answered on <device>" for one another device answered
+/// (senpi#5638, the settle's `answeredBy`).
+fn remote_origin_label(request: &Value) -> Option<String> {
+    origin_device(request.get("remoteOrigin")?).map(|device| format!("Requested from {device}"))
 }
 
 type Respond = Rc<dyn Fn(Value)>;
@@ -234,21 +239,31 @@ impl AttachDialogs {
         self.show_next();
     }
 
-    /// The endpoint settled the request (another client answered it): it never comes back.
-    pub fn resolve(&mut self, id: &str) {
-        let is_current = {
+    /// The endpoint settled the request (another client answered it): it never comes back. A
+    /// request still waiting here that a device with a declared origin answered says which
+    /// device did (senpi#5638).
+    pub fn resolve(&mut self, id: &str, answered_by: Option<&Value>) {
+        let (waiting, is_current) = {
             let mut state = self.state.borrow_mut();
             state.settled.insert(id.to_owned());
+            let queued = state
+                .queue
+                .iter()
+                .any(|request| request["id"].as_str() == Some(id));
             state
                 .queue
                 .retain(|request| request["id"].as_str() != Some(id));
-            state
+            let current = state
                 .current
                 .as_ref()
-                .is_some_and(|current| current.request["id"].as_str() == Some(id))
+                .is_some_and(|current| current.request["id"].as_str() == Some(id));
+            (queued || current, current)
         };
         if is_current {
             self.dismiss();
+        }
+        if let Some(device) = answered_by.and_then(origin_device).filter(|_| waiting) {
+            (self.report)(format!("Answered on {device}"));
         }
     }
 
@@ -571,10 +586,42 @@ mod tests {
         let mut fixture = fixture();
         fixture.dialogs.accept(&select("r1"));
         fixture.dialogs.accept(&select("r2"));
-        fixture.dialogs.resolve("r2");
-        fixture.dialogs.resolve("r1");
+        fixture.dialogs.resolve("r2", None);
+        fixture.dialogs.resolve("r1", None);
         assert!(!fixture.dialogs.active());
         assert!(fixture.answers.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_dialog_answered_on_another_device_names_that_device() {
+        // senpi#5638.
+        let mut fixture = fixture();
+        fixture.dialogs.accept(&select("r1"));
+        assert!(fixture.dialogs.active());
+        fixture.dialogs.resolve(
+            "r1",
+            Some(&json!({"deviceId": "dev-1", "deviceName": "Work laptop"})),
+        );
+        assert!(!fixture.dialogs.active());
+        assert_eq!(
+            fixture.reports.borrow().as_slice(),
+            ["Answered on Work laptop"]
+        );
+    }
+
+    #[test]
+    fn a_dialog_settled_without_an_answering_device_names_none() {
+        let mut fixture = fixture();
+        fixture.dialogs.accept(&select("r1"));
+        fixture.dialogs.resolve("r1", None);
+        assert!(!fixture.dialogs.active());
+        assert!(fixture.reports.borrow().is_empty());
+        // A settle for a request never shown here names no device either.
+        fixture.dialogs.resolve(
+            "never-shown",
+            Some(&json!({"deviceId": "dev-1", "deviceName": "Work laptop"})),
+        );
+        assert!(fixture.reports.borrow().is_empty());
     }
 
     #[test]
@@ -642,10 +689,13 @@ mod tests {
         fixture.dialogs.accept(&request);
         let text = fixture.dialogs.render(80).join("\n");
         assert!(text.contains("Requested from Pho[31mne"), "{text}");
+        // LOW 5: a name-only origin displays (no deviceId gate); the name still wins
+        // over the id, and both are trimmed with control characters stripped.
         assert_eq!(
-            remote_origin_label(&json!({"remoteOrigin": {"deviceName": "x"}})),
-            None
+            remote_origin_label(&json!({"remoteOrigin": {"deviceName": " x "}})).as_deref(),
+            Some("Requested from x")
         );
+        assert_eq!(remote_origin_label(&json!({"remoteOrigin": {}})), None);
         assert_eq!(
             remote_origin_label(&json!({"remoteOrigin": {"deviceId": " id9 "}})).as_deref(),
             Some("Requested from id9")

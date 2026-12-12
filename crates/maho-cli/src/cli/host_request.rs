@@ -342,9 +342,310 @@ pub async fn run(
     agent_dir: &Path,
 ) -> Result<HostOutcome, HostCommandError> {
     let request = build_host_request(parsed, socket, agent_dir)?;
-    run_host_request_with(request, request_options(parsed))
+    let outcome = run_host_request_with(request, request_options(parsed))
         .await
-        .map_err(|error| HostCommandError::Host(error.to_string()))
+        .map_err(|error| HostCommandError::Host(error.to_string()))?;
+    // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build asks
+    // the host's conditional idle handover for the installed build. The host keeps serving, so
+    // the run's exit code does not change.
+    if let Some(handover_request) = stale_handover_request(parsed, socket, agent_dir, &outcome)
+        && let Err(error) = run_host_request_with(handover_request, request_options(parsed)).await
+    {
+        eprintln!("host handover for the stale host could not be asked: {error}");
+    }
+    Ok(outcome)
+}
+
+/// The idle-handover request a successful ensure outcome dictates, or `None` when the policy
+/// forbids touching the host (`never`), the ensure did not succeed, or the reused host already
+/// serves this build. Pure: the transport runs it, so policy/target/options are unit-testable.
+fn stale_handover_request(
+    parsed: &ParsedHostArgs,
+    socket: &str,
+    agent_dir: &Path,
+    outcome: &HostOutcome,
+) -> Option<HostRequest> {
+    if parsed.subcommand != HostSubcommand::Ensure
+        || outcome.exit_code != maho_rpc::host_runner::HOST_EXIT_OK
+        || parsed.policy == "never"
+    {
+        return None;
+    }
+    let stale = stale_handover_terms(&outcome.payload)?;
+    Some(HostRequest::Handoff {
+        target: host_target(socket, agent_dir),
+        options: Box::new(decoding_handoff_options(parsed, socket, agent_dir)),
+        env_keys: Vec::new(),
+        handover: Some(stale.terms),
+        client_runtime_build_id: stale.client_build,
+    })
+}
+
+fn decoding_handoff_options(
+    parsed: &ParsedHostArgs,
+    socket: &str,
+    agent_dir: &Path,
+) -> maho_rpc::host_handoff::HandoffOptions {
+    let spec = resolve_launch_spec(parsed.spec_path.as_deref()).unwrap_or_default();
+    let host_policy = maho_rpc::host_lifecycle::HostLifecyclePolicy {
+        cold_start: spec
+            .policy
+            .cold_start
+            .clone()
+            .unwrap_or_else(|| "transient".to_owned()),
+        idle_exit_ms: spec
+            .policy
+            .idle_exit_ms
+            .unwrap_or(DEFAULT_HOST_IDLE_EXIT_MS),
+    };
+    maho_rpc::host_handoff::HandoffOptions {
+        host_args: ensure_supervisor_args(socket, &agent_dir.to_string_lossy(), &spec.host_args),
+        policy: Some(host_policy),
+        env: daemon_env_overrides(&process_env(), &spec.env, platform())
+            .into_iter()
+            .collect(),
+        expected_runtime_build_id: None,
+        launch_profile_id: String::new(),
+        readiness_ms: DEFAULT_READINESS_MS,
+        launch: None,
+    }
+}
+
+struct StaleHandover {
+    terms: maho_rpc::host_handover_request::IdleHandoverTerms,
+    client_build: Option<String>,
+}
+
+/// The idle-handover terms an ensure outcome naming a stale host dictates, or `None` when the
+/// host already serves this build (or the outcome does not prove it).
+fn stale_handover_terms(payload: &serde_json::Value) -> Option<StaleHandover> {
+    if payload["action"].as_str() != Some("reuse") {
+        return None;
+    }
+    let host_build = payload["runtimeBuildId"].as_str()?;
+    let client_build = payload["clientRuntimeBuildId"].as_str()?;
+    if host_build == client_build {
+        return None;
+    }
+    // Only a host that advertises handover support (an object under `handover`) is asked; the
+    // host-side `begin_handover` would refuse the rest anyway, and an empty instance cannot be named.
+    if !payload["handover"].is_object() {
+        return None;
+    }
+    let instance_id = payload["instanceId"].as_str().filter(|id| !id.is_empty())?;
+    let generation_f64 = payload["generation"].as_f64()?;
+    if generation_f64.fract() != 0.0 || generation_f64 < 0.0 {
+        return None;
+    }
+    let generation = generation_f64 as u64;
+    Some(StaleHandover {
+        terms: maho_rpc::host_handover_request::IdleHandoverTerms {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            if_instance_id: instance_id.to_owned(),
+            if_generation: generation,
+            target_runtime_build_id: client_build.to_owned(),
+        },
+        client_build: Some(client_build.to_owned()),
+    })
+}
+
+#[cfg(test)]
+mod stale_handover_request_tests {
+    use super::*;
+    use crate::cli::host_command::parse_host_args;
+
+    fn ensure_parsed(policy: &str) -> ParsedHostArgs {
+        let mut parsed = parse_host_args(&["ensure".to_owned()]).expect("ensure args");
+        parsed.policy = policy.to_owned();
+        parsed
+    }
+
+    fn outcome(exit_code: i32, payload: serde_json::Value) -> HostOutcome {
+        HostOutcome { exit_code, payload }
+    }
+
+    fn reuse(status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "action": "reuse",
+            "runtimeBuildId": "sha256:aaa",
+            "clientRuntimeBuildId": "sha256:bbb",
+            "instanceId": "inst-1",
+            "generation": 3.0,
+            "handover": {"state": status},
+        })
+    }
+
+    #[test]
+    fn successful_ensure_with_stale_host_builds_handoff_request() {
+        let agent_dir = std::path::Path::new("/agent");
+        let request = stale_handover_request(
+            &ensure_parsed("upgrade"),
+            "/agent/rpc/rpc.sock",
+            agent_dir,
+            &outcome(
+                maho_rpc::host_runner::HOST_EXIT_OK,
+                reuse("handover_pending"),
+            ),
+        )
+        .expect("handoff request");
+        match request {
+            HostRequest::Handoff {
+                target,
+                options,
+                env_keys,
+                handover,
+                client_runtime_build_id,
+            } => {
+                assert_eq!(target.socket, "/agent/rpc/rpc.sock");
+                assert_eq!(target.agent_dir, agent_dir);
+                assert!(env_keys.is_empty());
+                let terms = handover.expect("terms");
+                assert_eq!(terms.if_instance_id, "inst-1");
+                assert_eq!(terms.if_generation, 3);
+                assert_eq!(terms.target_runtime_build_id, "sha256:bbb");
+                assert_eq!(client_runtime_build_id.as_deref(), Some("sha256:bbb"));
+                assert!(options.expected_runtime_build_id.is_none());
+                assert!(options.launch_profile_id.is_empty());
+                assert!(options.launch.is_none());
+                assert!(
+                    options
+                        .host_args
+                        .iter()
+                        .any(|arg| arg == "/agent/rpc/rpc.sock")
+                );
+            }
+            _ => panic!("expected a Handoff request"),
+        }
+    }
+
+    #[test]
+    fn policy_never_suppresses_the_handoff() {
+        let request = stale_handover_request(
+            &ensure_parsed("never"),
+            "/s",
+            std::path::Path::new("/agent"),
+            &outcome(
+                maho_rpc::host_runner::HOST_EXIT_OK,
+                reuse("handover_pending"),
+            ),
+        );
+        assert!(request.is_none());
+    }
+
+    #[test]
+    fn failed_ensure_suppresses_the_handoff_and_preserves_the_outcome() {
+        let request = stale_handover_request(
+            &ensure_parsed("upgrade"),
+            "/s",
+            std::path::Path::new("/agent"),
+            &outcome(
+                maho_rpc::host_runner::HOST_EXIT_REFUSED,
+                reuse("handover_pending"),
+            ),
+        );
+        assert!(
+            request.is_none(),
+            "a refused ensure must not ask for handover"
+        );
+    }
+
+    #[test]
+    fn same_build_suppresses_the_handoff() {
+        let mut payload = reuse("handover_pending");
+        payload["runtimeBuildId"] = serde_json::json!("sha256:bbb");
+        let request = stale_handover_request(
+            &ensure_parsed("upgrade"),
+            "/s",
+            std::path::Path::new("/agent"),
+            &outcome(maho_rpc::host_runner::HOST_EXIT_OK, payload),
+        );
+        assert!(request.is_none());
+    }
+}
+
+#[cfg(test)]
+mod stale_handover_tests {
+    use super::*;
+
+    fn reuse_payload(
+        host_build: &str,
+        client_build: &str,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "action": "reuse",
+            "runtimeBuildId": host_build,
+            "clientRuntimeBuildId": client_build,
+            "instanceId": "inst-1",
+            "generation": 3.0,
+            "handover": {"state": "handover_pending"},
+        });
+        for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+            payload[key] = value;
+        }
+        payload
+    }
+
+    #[test]
+    fn reuse_with_build_mismatch_yields_terms_naming_the_client_build() {
+        let payload = reuse_payload("sha256:aaa", "sha256:bbb", serde_json::json!({}));
+        let stale = stale_handover_terms(&payload).expect("terms");
+        assert_eq!(stale.terms.if_instance_id, "inst-1");
+        assert_eq!(stale.terms.if_generation, 3);
+        assert_eq!(stale.terms.target_runtime_build_id, "sha256:bbb");
+        assert_eq!(stale.client_build.as_deref(), Some("sha256:bbb"));
+        assert!(!stale.terms.operation_id.is_empty());
+    }
+
+    #[test]
+    fn same_build_yields_no_terms() {
+        let payload = reuse_payload("sha256:same", "sha256:same", serde_json::json!({}));
+        assert!(stale_handover_terms(&payload).is_none());
+    }
+
+    #[test]
+    fn missing_handover_object_yields_no_terms() {
+        let payload = reuse_payload(
+            "sha256:aaa",
+            "sha256:bbb",
+            serde_json::json!({"handover": null}),
+        );
+        assert!(stale_handover_terms(&payload).is_none());
+    }
+
+    #[test]
+    fn empty_instance_yields_no_terms() {
+        let payload = reuse_payload(
+            "sha256:aaa",
+            "sha256:bbb",
+            serde_json::json!({"instanceId": ""}),
+        );
+        assert!(stale_handover_terms(&payload).is_none());
+    }
+
+    #[test]
+    fn non_integer_or_negative_generation_yields_no_terms() {
+        for generation in [serde_json::json!(2.5), serde_json::json!(-1.0)] {
+            let payload = reuse_payload(
+                "sha256:aaa",
+                "sha256:bbb",
+                serde_json::json!({"warning": generation}),
+            );
+            let mut payload = payload;
+            payload["generation"] = generation.clone();
+            assert!(stale_handover_terms(&payload).is_none(), "{generation}");
+        }
+    }
+
+    #[test]
+    fn non_reuse_action_yields_no_terms() {
+        let payload = reuse_payload(
+            "sha256:aaa",
+            "sha256:bbb",
+            serde_json::json!({"action": "start"}),
+        );
+        assert!(stale_handover_terms(&payload).is_none());
+    }
 }
 
 #[cfg(test)]

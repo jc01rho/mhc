@@ -170,6 +170,15 @@ pub fn with_host_identity(
     }
 }
 
+/// `get_protocol_info` names the runtime root this host runs and whether it is still on disk (senpi#7086), read anew
+/// for every answer.
+pub fn with_host_install(data: &mut Value, install: Option<&crate::host_install::HostInstall>) {
+    if let Some(install) = install {
+        data["installPath"] = install.path.to_string_lossy().into_owned().into();
+        data["installPresent"] = install.present.into();
+    }
+}
+
 /// The safe idle point (senpi `isHostIdle`): no session opening (an in-flight request without a session), and every
 /// listed session open, without an in-flight request and not busy by its activity snapshot - the same per-session
 /// judgement a drain parks by. A retained session with no work is idle.
@@ -372,7 +381,24 @@ mod tests {
         assert_eq!(data["handover"]["state"], "handover_pending");
         let mut bare = json!({});
         with_host_identity(&mut bare, None, None);
+        with_host_install(&mut bare, None);
         assert_eq!(bare, json!({}));
+        // senpi#7086: the answer names the install and whether it is still on disk.
+        with_host_install(
+            &mut data,
+            Some(&crate::host_install::HostInstall {
+                path: "/opt/omo/bin/omo".into(),
+                present: false,
+            }),
+        );
+        assert_eq!(data["installPath"], "/opt/omo/bin/omo");
+        assert_eq!(data["installPresent"], false);
+        let parsed = crate::host_protocol_info::parse_host_protocol_info(
+            &json!({"serverVersion":"1","capabilities":[],"installPath":"/opt/omo/bin/omo","installPresent":false}),
+        )
+        .expect("protocol info");
+        assert_eq!(parsed.install_path.as_deref(), Some("/opt/omo/bin/omo"));
+        assert_eq!(parsed.install_present, Some(false));
     }
     #[test]
     fn idle_needs_no_sessionless_request_and_every_session_settled() {

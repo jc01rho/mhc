@@ -7,7 +7,7 @@
 use serde_json::json;
 
 use crate::thread::contracts_create_params::ThreadCreateInput;
-use crate::thread::contracts_permission_presets::preset_within;
+use crate::thread::contracts_permission_presets::{default_preset, preset_within};
 use crate::thread::errors::{ThreadToolFailure, thread_tool_failure};
 
 /// The engine launch profile a create names: senpi's `open_session` fields, applied only when it creates the session.
@@ -108,7 +108,7 @@ pub fn create_launch(
     let permission_preset = value
         .permission_preset
         .clone()
-        .or_else(|| creator.map(str::to_owned));
+        .or_else(|| default_preset(creator));
     Ok(CreateLaunch {
         permission_preset,
         profile,
@@ -214,7 +214,11 @@ mod tests {
         assert_eq!(narrower.permission_preset.as_deref(), Some("read-only"));
 
         let inherited = create_launch(&input(|_| {}), Some("workspace")).expect("inherited");
-        assert_eq!(inherited.permission_preset.as_deref(), Some("workspace"));
+        // FAP host table: a create naming no preset defaults to the first FAP preset the creator allows.
+        assert_eq!(inherited.permission_preset.as_deref(), Some("accept-edits"));
+
+        let ask_inherited = create_launch(&input(|_| {}), Some("ask")).expect("ask inherited");
+        assert_eq!(ask_inherited.permission_preset.as_deref(), Some("ask"));
 
         let unknown = create_launch(
             &input(|value| value.permission_preset = Some("read-only".into())),

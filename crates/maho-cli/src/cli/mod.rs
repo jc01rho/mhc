@@ -28,6 +28,8 @@ pub mod doctor;
 #[path = "doctor_mit.rs"]
 pub mod doctor;
 #[cfg(feature = "omo")]
+pub mod doctor_anthropic;
+#[cfg(feature = "omo")]
 pub mod doctor_memory_runtime;
 pub mod extension_providers;
 pub mod extension_registry;
