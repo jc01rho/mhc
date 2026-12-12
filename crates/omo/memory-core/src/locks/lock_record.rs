@@ -114,10 +114,14 @@ pub fn parse_lock_record(content: &str) -> Option<LockRecord> {
 
     let posix_pgid = match obj.get("posix_pgid") {
         None => None,
-        Some(serde_json::Value::Number(number)) => number
-            .as_u64()
-            .and_then(|value| u32::try_from(value).ok())
-            .map(Some),
+        Some(serde_json::Value::Number(number)) => {
+            match number.as_u64().and_then(|value| u32::try_from(value).ok()) {
+                // A present-but-invalid number (negative, fractional, out of range) reads as
+                // `Some(None)`: the slot stays held instead of falling back to PID-only proof.
+                Some(pgid) => Some(Some(pgid)),
+                None => Some(None),
+            }
+        }
         Some(_) => Some(None),
     };
 

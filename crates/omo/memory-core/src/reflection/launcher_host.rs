@@ -8,6 +8,12 @@
 //! keeps the exact hostname rule. A recorded hash this machine cannot match because it has no
 //! id is unknown: never local. The id is read only when the record carries one, so legacy
 //! records cost no lookup.
+//!
+//! Known limitation (shared with upstream): cloned container images can share one
+//! `/etc/machine-id`, so two hosts cloned from one image and sharing a memory directory can
+//! present the same machine hash. This rule then treats a foreign lock as local; a live run
+//! is still protected by its launcher PID liveness checks downstream, but a dead foreign
+//! lock may be reclaimed. Hostname is intentionally not consulted when both hashes exist.
 
 use std::sync::Mutex;
 

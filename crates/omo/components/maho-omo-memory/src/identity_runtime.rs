@@ -243,13 +243,12 @@ impl MemoryIdentityRuntime {
                     Some(flight) if attempt == 0 => {
                         Joined::Join(flight.done.clone(), flight.signal.clone())
                     }
-                    Some(_) => {
-                        // A third caller opened this flight while the retry was waking up; the
-                        // retry waits for it below and then drives its own flight.
-                        let Some(displaced) = slot.take() else {
-                            unreachable!("flight present was just observed under the lock")
-                        };
-                        Joined::Join(displaced.done, displaced.signal)
+                    Some(flight) => {
+                        // A third caller opened this flight while the retry was waking up.
+                        // Never take a live flight out of the slot (that would let a new caller
+                        // drive a second concurrent pass): clone its done channel, wait for it
+                        // below, then loop and drive only once the slot is observed empty.
+                        Joined::Join(flight.done.clone(), flight.signal.clone())
                     }
                     None => {
                         let (publish, done) = tokio::sync::watch::channel(None);
@@ -317,8 +316,8 @@ impl MemoryIdentityRuntime {
                         throw_if_aborted(signal)?;
                         continue;
                     }
-                    // A retry that displaced a third caller's flight still owes its own pass:
-                    // the displaced flight's outcome is not this caller's result.
+                    // A retry that waited on a third caller's flight still owes its own pass:
+                    // that flight's outcome is not this caller's result.
                     if attempt > 0 {
                         continue;
                     }
@@ -1242,23 +1241,74 @@ mod tests {
             inner: recovery,
             second: gate2_pending,
         };
-        let first = runtime.reconcile_with_signal(&now, &port, &launch, Some(&owner));
-        let second = runtime.reconcile_with_signal(&now, &port, &launch, Some(&claimer));
-        let third = runtime.reconcile_with_signal(&now, &port, &launch, Some(&late));
-        // Let flight 1 reach its gated wait, abort its owner, and let it settle.
-        tokio::task::yield_now().await;
+        // Spawn every caller so each future is actually polled: lazy futures never run on
+        // yield_now alone. Gate entry is observed through the waits counter (event, not a
+        // sleep): flight 1 parks on gate1, the claimer's retry parks on gate2.
+        let runtime = std::sync::Arc::new(runtime);
+        let port = std::sync::Arc::new(port);
+        let first = {
+            let runtime = runtime.clone();
+            let port = port.clone();
+            tokio::spawn(async move {
+                let now = || 200_i64;
+                let launch = |_: &memory_core::reflection::ReservedRun| {};
+                runtime
+                    .reconcile_with_signal(&now, port.as_ref(), &launch, Some(&owner))
+                    .await
+            })
+        };
+        let second = {
+            let runtime = runtime.clone();
+            let port = port.clone();
+            tokio::spawn(async move {
+                let now = || 200_i64;
+                let launch = |_: &memory_core::reflection::ReservedRun| {};
+                runtime
+                    .reconcile_with_signal(&now, port.as_ref(), &launch, Some(&claimer))
+                    .await
+            })
+        };
+        let third = {
+            let runtime = runtime.clone();
+            let port = port.clone();
+            tokio::spawn(async move {
+                let now = || 200_i64;
+                let launch = |_: &memory_core::reflection::ReservedRun| {};
+                runtime
+                    .reconcile_with_signal(&now, port.as_ref(), &launch, Some(&late))
+                    .await
+            })
+        };
+        async fn wait_waits(port: &TwoGateRecovery, at_least: usize) -> Result<(), String> {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if port.inner.waits.load(std::sync::atomic::Ordering::SeqCst) >= at_least {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .map_err(|_| format!("timed out waiting for {at_least} gated waits"))
+        }
+        wait_waits(port.as_ref(), 1).await.expect("flight 1 parked");
         owner.abort();
-        gate1_tx.send(Ok(())).unwrap();
-        // Flight 2 (the claimer's retry) parks on gate2; abort the claimer too.
-        tokio::task::yield_now().await;
+        let _sent = gate1_tx.send(Ok(()));
+        wait_waits(port.as_ref(), 2).await.expect("flight 2 parked");
         claimer.abort();
-        gate2_tx.send(Ok(())).unwrap();
-        let (first, second, third) = tokio::join!(first, second, third);
+        let _sent = gate2_tx.send(Ok(()));
+        let first = first.await.expect("owner task");
+        let second = second.await.expect("claimer task");
+        let third = third.await.expect("late task");
         assert_eq!(first, Err(OBSERVATION_ABORTED.to_owned()), "owner");
         assert_eq!(second, Err(OBSERVATION_ABORTED.to_owned()), "claimer");
         assert!(
             third.is_ok(),
             "late joiner completes under its own signal: {third:?}"
+        );
+        assert!(
+            port.inner.waits.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "owner, claimer retry and late retry each drove a pass"
         );
         assert!(
             runtime.reconciliation.lock().unwrap().is_none(),

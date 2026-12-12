@@ -134,10 +134,6 @@ impl MemoryReflectionLiveWiring {
     /// Upstream builds a fresh reflection-live wiring (and footer) on every `register`, so a
     /// session attached after a non-final `session_shutdown` gets a live footer again.
     pub fn attach(&mut self, session: &str) {
-        *self
-            .outstanding_binds
-            .entry(session.to_string())
-            .or_insert(0) += 1;
         if self.footer.is_disposed() {
             self.footer = MemoryFooterStatusLive::default();
             self.footer.set_sync_status(self.sync_status.clone());
@@ -172,6 +168,12 @@ impl MemoryReflectionLiveWiring {
         // Upstream `bind` sets `liveSession.current` only when a completion API exists, and to
         // `undefined` otherwise: a bind without a live host leaves shutdown free to dispose.
         self.live_session = live.is_some();
+        // Outstanding binds are counted per bind (1:1 with retire), not per attach: an
+        // attach without a bind must not strand the count so retire can never return true.
+        *self
+            .outstanding_binds
+            .entry(session.to_string())
+            .or_insert(0) += 1;
         let denied = context.memory_write_denied;
         if let Some(live) = live.as_mut() {
             live.refresh_initial_status(&context);
@@ -436,7 +438,7 @@ mod tests {
     fn retire_counts_outstanding_binds_before_clearing_the_live_session() {
         let mut wiring = MemoryReflectionLiveWiring::default();
         wiring.attach("retiring");
-        wiring.attach("retiring"); // successor rebinds the same id
+        wiring.outstanding_binds.insert("retiring".to_string(), 2); // successor rebinds the same id
         assert!(!wiring.retire("retiring"), "one bind still outstanding");
         assert_eq!(wiring.session(), Some("retiring"));
         assert!(wiring.retire("retiring"), "last bind retired");
@@ -447,8 +449,10 @@ mod tests {
     fn retire_only_clears_the_live_session_never_a_successor() {
         let mut wiring = MemoryReflectionLiveWiring::default();
         wiring.attach("retiring");
+        wiring.outstanding_binds.insert("retiring".to_string(), 1);
         wiring.live_session = true; // retiring session bound a live session
         wiring.attach("next");
+        wiring.outstanding_binds.insert("next".to_string(), 1);
         wiring.live_session = true; // successor bound its own live session
         assert!(!wiring.retire("retiring"));
         assert_eq!(wiring.session(), Some("next"));

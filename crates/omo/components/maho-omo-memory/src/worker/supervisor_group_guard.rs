@@ -182,6 +182,20 @@ pub async fn wait_until_only_own_children_remain() {
     }
 }
 
+/// Pure core of the probe: true when a ps table row names a foreign member of `own_pid`'s
+/// group (a pid that is neither the leader itself nor the leader's own child, e.g. the guard).
+pub fn ps_table_has_foreign_members(table: &str, own_pid: u32) -> bool {
+    table.lines().any(|line| {
+        let mut fields = line.split_whitespace().map(str::parse::<u32>);
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some(Ok(pid)), Some(Ok(ppid)), Some(Ok(pgid))) => {
+                pgid == own_pid && pid != own_pid && ppid != own_pid
+            }
+            _ => false,
+        }
+    })
+}
+
 fn group_has_foreign_members() -> bool {
     let own_pid = std::process::id();
     let Ok(output) = std::process::Command::new("ps")
@@ -195,15 +209,7 @@ fn group_has_foreign_members() -> bool {
         return true;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    text.lines().any(|line| {
-        let mut fields = line.split_whitespace().map(str::parse::<u32>);
-        match (fields.next(), fields.next(), fields.next()) {
-            (Some(Ok(pid)), Some(Ok(ppid)), Some(Ok(pgid))) => {
-                pgid == own_pid && pid != own_pid && ppid != own_pid
-            }
-            _ => false,
-        }
-    })
+    ps_table_has_foreign_members(&text, own_pid)
 }
 
 #[cfg(test)]
@@ -212,8 +218,17 @@ mod tests {
 
     #[test]
     fn foreign_member_probe_counts_the_guard_as_own_child() {
-        // The current process has no other members in its group besides its own children; the
-        // probe itself must never report this test process as foreign.
-        assert!(!group_has_foreign_members());
+        // Pure-function coverage with fixed tables (no dependence on this process's group or
+        // on a ps binary): leader 100, its guard child 101 (ppid 100) is own, grandchild 102
+        // (ppid 101) is foreign, unrelated group rows are ignored entirely.
+        let own_only = " 100 1 100\n 101 100 100\n 200 1 200\n";
+        assert!(!ps_table_has_foreign_members(own_only, 100));
+        let with_grandchild = " 100 1 100\n 101 100 100\n 102 101 100\n";
+        assert!(ps_table_has_foreign_members(with_grandchild, 100));
+        assert!(!ps_table_has_foreign_members("", 100));
+        assert!(!ps_table_has_foreign_members("garbage\n", 100));
+        // The live probe still answers without panicking where ps exists; where it does not,
+        // it conservatively reports occupied (true) rather than freeing the group.
+        let _occupied = group_has_foreign_members();
     }
 }

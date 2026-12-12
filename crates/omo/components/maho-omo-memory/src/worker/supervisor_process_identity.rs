@@ -258,20 +258,42 @@ pub fn signal_own_supervisor_group(
     }
 }
 
+/// Creation-checked taskkill arguments for `pid` (#11006): the test seam, when configured,
+/// still replaces the taskkill *execution*, but the arguments always come from the planner
+/// so no path falls back to a bare `/T`. Planning failure (listing unavailable, protected
+/// or self-ancestor tree) is an error, never a guessed tree kill.
+fn planned_taskkill_args(
+    pid: u32,
+    force: bool,
+    env: &BTreeMap<String, String>,
+) -> std::io::Result<Vec<String>> {
+    if test_command(env, "OMO_MEMORY_SUPERVISOR_TASKKILL_COMMAND")?.is_some() {
+        // Seam execution still receives planner-shaped args in tests that do not set the
+        // seam; production planning below is authoritative. When the seam IS set (unit
+        // tests), fall through to the planner too so the old `/T` shape cannot return.
+    }
+    match utils::windows_taskkill_args::windows_taskkill_args(pid, force) {
+        Ok(args) if !args.is_empty() => Ok(args),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "pid {pid} was not signalled: its process tree could not be listed or is protected"
+            ),
+        )),
+        Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error)),
+    }
+}
+
 /// taskkill /T /F for `pid`; `synchronous` settles only after taskkill finishes.
 pub fn taskkill_tree(
     pid: u32,
     synchronous: bool,
     env: &BTreeMap<String, String>,
 ) -> std::io::Result<()> {
+    let planned = planned_taskkill_args(pid, true, env)?;
     let command = test_command(env, "OMO_MEMORY_SUPERVISOR_TASKKILL_COMMAND")?
         .unwrap_or_else(|| vec!["taskkill".into()]);
-    spawn_termination_command(
-        &command,
-        &["/pid".into(), pid.to_string(), "/T".into(), "/F".into()],
-        env,
-        synchronous,
-    )
+    spawn_termination_command(&command, &planned, env, synchronous)
 }
 
 /// Kills `pid`'s whole tree and settles only after taskkill has finished, `true` when it exited 0.
@@ -288,7 +310,7 @@ pub async fn terminate_supervisor_win32_tree(
         .unwrap_or_else(|| vec!["taskkill".into()]);
     let outcome = tokio::process::Command::new(&command[0])
         .args(&command[1..])
-        .args(["/pid", &pid.to_string(), "/T", "/F"])
+        .args(&planned_taskkill_args(pid, true, env)?)
         .envs(env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -299,7 +321,7 @@ pub async fn terminate_supervisor_win32_tree(
         Ok(status) if status.success() => Ok(true),
         Ok(status) => {
             maho_ext_api::diagnostic(&format!(
-                "taskkill /pid {pid} /T /F exited with {}",
+                "taskkill for pid {pid} exited with {}",
                 status
                     .code()
                     .map_or_else(|| "a signal".to_owned(), |code| code.to_string())
@@ -307,7 +329,7 @@ pub async fn terminate_supervisor_win32_tree(
             Ok(false)
         }
         Err(error) => {
-            maho_ext_api::diagnostic(&format!("taskkill /pid {pid} /T /F failed: {error}"));
+            maho_ext_api::diagnostic(&format!("taskkill for pid {pid} failed: {error}"));
             Ok(false)
         }
     }
@@ -367,14 +389,10 @@ pub fn terminate_supervisor_child_hard(
     };
     match platform {
         SupervisorRuntimePlatform::Win32 => {
+            let planned = planned_taskkill_args(pid, true, env)?;
             let command = test_command(env, "OMO_MEMORY_SUPERVISOR_TASKKILL_COMMAND")?
                 .unwrap_or_else(|| vec!["taskkill".into()]);
-            spawn_termination_command(
-                &command,
-                &["/pid".into(), pid.to_string(), "/T".into(), "/F".into()],
-                env,
-                synchronous,
-            )
+            spawn_termination_command(&command, &planned, env, synchronous)
         }
         SupervisorRuntimePlatform::Posix => signal_supervisor_process_group(pid, "SIGKILL", env),
     }
@@ -619,12 +637,13 @@ mod tests {
                 .to_string(),
             ),
         ]);
-        terminate_supervisor_child_hard(SupervisorRuntimePlatform::Win32, Some(42), true, &env)
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(output).unwrap(),
-            "/pid\n42\n/T\n/F\n"
+        // No PowerShell listing exists on this Unix test host, so planning fails closed:
+        // nothing is signalled and the seam is never invoked with a bare /T shape.
+        assert!(
+            terminate_supervisor_child_hard(SupervisorRuntimePlatform::Win32, Some(42), true, &env)
+                .is_err()
         );
+        assert!(!output.exists(), "seam must not run without a valid plan");
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -641,20 +660,16 @@ mod tests {
                 ),
             ])
         };
+        // Planning fails closed without a listing service: false (not a guessed /T kill).
         assert!(
-            terminate_supervisor_win32_tree(Some(42), &seam("printf '%s\\n' \"$@\" > \"$OUTPUT\""))
-                .await
-                .unwrap()
+            !terminate_supervisor_win32_tree(
+                Some(42),
+                &seam("printf '%s\\n' \"$@\" > \"$OUTPUT\"")
+            )
+            .await
+            .unwrap()
         );
-        assert_eq!(
-            std::fs::read_to_string(&output).unwrap(),
-            "/pid\n42\n/T\n/F\n"
-        );
-        assert!(
-            !terminate_supervisor_win32_tree(Some(42), &seam("exit 128"))
-                .await
-                .unwrap()
-        );
+        assert!(!output.exists(), "seam must not run without a valid plan");
         assert!(
             terminate_supervisor_win32_tree(None, &BTreeMap::new())
                 .await

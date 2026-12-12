@@ -239,39 +239,11 @@ pub fn start_identities_comparable(recorded: &str, actual: &str) -> bool {
 /// that cannot answer is `Unknown`. Windows has no process groups, so this is always
 /// `Unknown` there.
 pub fn get_process_group_liveness(pgid: u32) -> ProcessLiveness {
-    #[cfg(target_os = "linux")]
-    {
-        // /proc carries each process's group in stat field 5 (pgrp), so a group is empty iff
-        // no live entry names it — the same source get_pid_liveness reads, no fork needed.
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return ProcessLiveness::Unknown;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.bytes().all(|byte| byte.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            let Some((_, rest)) = stat.rsplit_once(')') else {
-                continue;
-            };
-            // rest: state ppid pgrp ... (fields 3, 4, 5 overall)
-            let mut fields = rest.split_whitespace();
-            let _state = fields.next();
-            let _ppid = fields.next();
-            if fields
-                .next()
-                .is_some_and(|pgrp| pgrp.parse::<u32>().ok() == Some(pgid))
-            {
-                return ProcessLiveness::Alive;
-            }
-        }
-        ProcessLiveness::Dead
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    // Atomic kill(-pgid, 0) probe on every Unix target, matching the PID probe above:
+    // ESRCH proves the whole group gone, EPERM proves a member exists. (A /proc scan can
+    // mistake a momentarily unreadable member or a fork after the iterator passed for an
+    // empty group, which would reclaim a live slot; the syscall is one atomic answer.)
+    #[cfg(unix)]
     {
         #[allow(unsafe_code)]
         fn group_probe(pgid: u32) -> ProcessLiveness {

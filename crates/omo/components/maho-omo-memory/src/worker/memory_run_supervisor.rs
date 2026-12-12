@@ -11,6 +11,7 @@ use super::{
         signal_own_supervisor_group, taskkill_tree, terminate_supervisor_child_hard,
     },
 };
+use std::time::Duration;
 use std::{collections::BTreeMap, io::Write, path::Path, process::Stdio};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
@@ -83,12 +84,13 @@ impl TerminationSignals {
 /// steps back during termination cannot postpone it (dfa940a211). Arming is idempotent,
 /// mirroring upstream `armGraceKill`; the slot holds the pending kill's abort handle.
 struct GraceKill;
+/// The slot holds the pending kill's cancel flag. A std thread (not tokio::spawn) backs the
+/// timer because deadline callbacks can run on the notify watcher thread, off-runtime.
+type GraceFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+type GraceSlotInner = Option<GraceFlag>;
 impl GraceKill {
-    fn arm<F>(
-        slot: &std::sync::Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
-        delay_ms: f64,
-        kill: F,
-    ) where
+    fn arm<F>(slot: &std::sync::Arc<std::sync::Mutex<GraceSlotInner>>, delay_ms: f64, kill: F)
+    where
         F: FnOnce() + Send + 'static,
     {
         let mut guard = slot
@@ -97,24 +99,40 @@ impl GraceKill {
         if guard.is_some() {
             return;
         }
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *guard = Some(cancelled.clone());
+        drop(guard);
         let duration = std::time::Duration::from_secs_f64((delay_ms.max(0.0)) / 1000.0);
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(duration).await;
-            kill();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + duration;
+            loop {
+                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep(
+                    Duration::from_millis(5).min(deadline.saturating_duration_since(now)),
+                );
+            }
+            if !cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                kill();
+            }
         });
-        *guard = Some(handle.abort_handle());
     }
-    fn cancel(slot: &std::sync::Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>) {
-        if let Some(handle) = slot
+    fn cancel(slot: &std::sync::Arc<std::sync::Mutex<GraceSlotInner>>) {
+        if let Some(flag) = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            handle.abort();
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
-type GraceSlot = std::sync::Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>;
+type GraceSlot = std::sync::Arc<std::sync::Mutex<GraceSlotInner>>;
 fn grace_slot() -> GraceSlot {
     std::sync::Arc::new(std::sync::Mutex::new(None))
 }
@@ -311,8 +329,13 @@ pub async fn run_child_bootstrap_with_entry(
     if let Some(mut guard) = finish_guard.take() {
         GraceKill::cancel(&grace);
         if !cfg!(windows) {
+            // In-time containment (de6b26b0bd): model descendants that outlived a clean model
+            // exit are still group members. Send SIGKILL to the owned group explicitly BEFORE
+            // finishing the guard; merely sending `finished` would strand them running.
+            signal_own_supervisor_group(own_pid, "SIGKILL", &env)
+                .map_err(|error| error.to_string())?;
             guard.finish().await;
-            std::process::exit(0);
+            return Ok(());
         }
         guard.finish().await;
     }
@@ -378,11 +401,14 @@ pub async fn run_supervisor(
     // failure requests containment but neither that request nor the reader's disappearance
     // proves EOF (61d9f09187). The slot names this supervisor with the bootstrap's group, so a
     // queued contender cannot reclaim it just because the leader was already reaped.
-    let witness = if platform == SupervisorRuntimePlatform::Posix && !cfg!(windows) {
-        Some(start_containment_witness().await?)
+    #[cfg(unix)]
+    let mut witness = if platform == SupervisorRuntimePlatform::Posix {
+        Some(start_containment_witness()?)
     } else {
         None
     };
+    #[cfg(not(unix))]
+    let mut witness: Option<ContainmentWitness> = None;
 
     let mut command = tokio::process::Command::new(executable);
     command
@@ -393,7 +419,25 @@ pub async fn run_supervisor(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(unix)]
-    command.process_group(0);
+    {
+        command.process_group(0);
+        if let Some(witness) = witness.as_ref() {
+            let write_fd = witness.write_fd();
+            // SAFETY: dup2/fcntl are async-signal-safe; the closure only touches integers.
+            #[allow(unsafe_code)]
+            unsafe {
+                command.pre_exec(move || {
+                    if write_fd != 5 && libc::dup2(write_fd, 5) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::fcntl(5, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
     let mut bootstrap = match command.spawn() {
@@ -406,6 +450,11 @@ pub async fn run_supervisor(
     let pid = bootstrap
         .id()
         .ok_or("child bootstrap did not receive a pid")?;
+    // Only the detached group holds the write end now: EOF on the reader means every group
+    // writer (bootstrap, guard, model descendants inheriting fd 5) is gone.
+    if let Some(witness) = witness.as_mut() {
+        witness.close_write();
+    }
     let mut containment = ContainedBootstrap {
         pid: Some(pid),
         env: env.clone(),
@@ -465,10 +514,11 @@ pub async fn run_supervisor(
             // Monotonic grace from the moment the deadline fired: a clock step cannot postpone
             // the kill (dfa940a211).
             let kill_env = term_env.clone();
-            let kill_model = kill_pid.load(std::sync::atomic::Ordering::SeqCst);
             let kill_platform = runtime_platform(&kill_env);
             let kill_finished = kill_finished;
+            let kill_pid = kill_pid.clone();
             GraceKill::arm(&term_grace, manifest.termination_grace_ms, move || {
+                let kill_model = kill_pid.load(std::sync::atomic::Ordering::SeqCst);
                 let target = if kill_platform == SupervisorRuntimePlatform::Posix {
                     pid
                 } else {
@@ -526,19 +576,21 @@ pub async fn run_supervisor(
     let status_text = status_text?;
     // Await the group's EOF before releasing the slot (b0d3c14f7d): the bootstrap can be reaped
     // while its POSIX group survives.
-    let mut witness = witness;
     if let Some(witness) = witness.as_mut() {
         witness.wait_for_eof().await?;
     }
-    cancel_term.cancel();
-    GraceKill::cancel(&grace);
     let parsed = parse_supervisor_child_exit(&status_text);
+    // Win32 lost-status path: await the hard kill BEFORE cancelling the grace timer, or the
+    // abort drops the sender and `killed` resolves as a channel error instead of recording
+    // the outcome (upstream order).
     if platform == SupervisorRuntimePlatform::Win32
         && timed_out.load(std::sync::atomic::Ordering::SeqCst)
         && parsed.is_none()
     {
         killed.await.map_err(|error| error.to_string())?;
     }
+    cancel_term.cancel();
+    GraceKill::cancel(&grace);
     let wrapper_exit = exit_status(wrapper_exit.map_err(|error| error.to_string())?);
     containment.pid = None;
     let clock_now = read_supervisor_clock_now(&env, wall_now);
@@ -577,44 +629,81 @@ pub async fn run_supervisor(
 /// A kernel EOF independent of stdio teardown: only the detached group has writers after spawn.
 /// Reader failure requests containment, but neither that request nor the reader's disappearance
 /// proves EOF (upstream `startContainmentWitness`, 61d9f09187).
+#[cfg(unix)]
 struct ContainmentWitness {
-    exit: tokio::task::JoinHandle<Result<std::process::ExitStatus, String>>,
+    /// Write end handed to the bootstrap group as fd 5; closed in the supervisor after spawn.
+    write: Option<std::os::fd::OwnedFd>,
+    reader: tokio::task::JoinHandle<std::io::Result<()>>,
+    eof: std::sync::Arc<tokio::sync::Notify>,
 }
 
-async fn start_containment_witness() -> Result<ContainmentWitness, String> {
-    let mut reader = tokio::process::Command::new("/bin/cat")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    let exit = tokio::spawn(async move {
-        reader
-            .wait()
-            .await
-            .map_err(|error| format!("containment witness wait failed: {error}"))
-    });
-    Ok(ContainmentWitness { exit })
-}
-
-impl ContainmentWitness {
-    async fn wait_for_eof(&mut self) -> Result<(), String> {
-        // The reader exits cleanly only on EOF (every writer closed). A kill signal or a
-        // nonzero code means the witness died without EOF; the slot proof then falls back to
-        // the recorded posix group, so surface the failure loudly rather than freeing early.
-        let status = (&mut self.exit)
-            .await
-            .map_err(|error| error.to_string())??;
-        if !status.success() {
-            return Err(format!(
-                "containment witness exited without EOF: {}",
-                status
-                    .code()
-                    .map_or_else(|| "signal".to_string(), |code| code.to_string())
-            ));
+#[cfg(unix)]
+fn start_containment_witness() -> Result<ContainmentWitness, String> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: fds points to two valid i32 slots for pipe2.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: both ends are fresh pipe descriptors owned by this call.
+    #[allow(unsafe_code)]
+    let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    #[allow(unsafe_code)]
+    let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+    let eof = std::sync::Arc::new(tokio::sync::Notify::new());
+    let eof_task = eof.clone();
+    let reader = tokio::task::spawn_blocking(move || {
+        // Await EOF directly on the read end: upstream spawns /bin/cat as the reader and
+        // waits for its exit, which is exactly this kernel EOF event (all writers closed).
+        let mut file = read;
+        let mut buf = [0_u8; 4096];
+        use std::io::Read as _;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
         }
+        eof_task.notify_waiters();
         Ok(())
+    });
+    Ok(ContainmentWitness {
+        write: Some(write),
+        reader,
+        eof,
+    })
+}
+
+#[cfg(unix)]
+impl ContainmentWitness {
+    fn write_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.write
+            .as_ref()
+            .map_or(-1, std::os::fd::OwnedFd::as_raw_fd)
+    }
+    fn close_write(&mut self) {
+        self.write.take();
+    }
+    async fn wait_for_eof(&mut self) -> Result<(), String> {
+        // The reader task finishes only at writer EOF (every group holder closed fd 5).
+        let notified = self.eof.notified();
+        tokio::pin!(notified);
+        match tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            notified.await;
+            (&mut self.reader).await
+        })
+        .await
+        {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(error.to_string()),
+            Ok(Err(error)) => Err(format!("containment witness task failed: {error}")),
+            Err(_) => Err("containment witness EOF timed out".to_string()),
+        }
     }
 }
 
@@ -697,6 +786,7 @@ pub async fn run_entry(
 mod tests {
     use super::super::run_artifacts::{RunKind, write_run_json_atomic};
     use super::*;
+    use std::os::fd::FromRawFd;
 
     fn fixture(root: &Path) -> RunLaunchManifest {
         let manifest = RunLaunchManifest {
@@ -809,5 +899,136 @@ mod tests {
             .unwrap_err(),
             "run directory is required"
         );
+    }
+
+    #[test]
+    fn recorded_child_exit_rejects_run_attempt_mismatch_and_bad_shapes() {
+        let manifest = fixture_manifest();
+        let good = serde_json::json!({
+            "version": 1, "runId": manifest.run_id, "attempt": manifest.attempt,
+            "code": 7, "signal": null
+        });
+        assert_eq!(
+            read_recorded_child_exit_value(&good, &manifest),
+            Some(ChildExit {
+                code: Some(7),
+                signal: None
+            })
+        );
+        let mut wrong_run = good.clone();
+        wrong_run["runId"] = serde_json::json!("other-run");
+        assert_eq!(read_recorded_child_exit_value(&wrong_run, &manifest), None);
+        let mut wrong_attempt = good.clone();
+        wrong_attempt["attempt"] = serde_json::json!(manifest.attempt + 1);
+        assert_eq!(
+            read_recorded_child_exit_value(&wrong_attempt, &manifest),
+            None
+        );
+        let mut bad_code = good.clone();
+        bad_code["code"] = serde_json::json!("7");
+        assert_eq!(read_recorded_child_exit_value(&bad_code, &manifest), None);
+        let mut bad_signal = good.clone();
+        bad_signal["signal"] = serde_json::json!(7);
+        assert_eq!(read_recorded_child_exit_value(&bad_signal, &manifest), None);
+        let mut no_code = good.clone();
+        no_code.as_object_mut().expect("object").remove("code");
+        assert_eq!(read_recorded_child_exit_value(&no_code, &manifest), None);
+    }
+
+    fn fixture_manifest() -> RunLaunchManifest {
+        RunLaunchManifest {
+            version: 1,
+            run_id: "run-x".into(),
+            attempt: 3,
+            next_attempt: None,
+            kind: RunKind::Reflection,
+            command: "/bin/sh".into(),
+            args: vec![],
+            cwd: ".".into(),
+            env: BTreeMap::new(),
+            hard_deadline_at: 0.0,
+            queued_at: None,
+            memory_root: None,
+            max_concurrent_runs: None,
+            termination_grace_ms: 0.0,
+            max_output_bytes: 1024,
+            stdout_path: "out".into(),
+            stderr_path: "err".into(),
+        }
+    }
+
+    #[test]
+    fn grace_kill_cancel_before_fire_suppresses_the_kill() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let fired = std::sync::Arc::new(AtomicUsize::new(0));
+        let slot = grace_slot();
+        let counter = fired.clone();
+        GraceKill::arm(&slot, 30.0, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        GraceKill::cancel(&slot);
+        // Bounded event wait (no sleep-poll verdict): after cancel the worker must stay 0.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn grace_kill_fires_once_after_the_relative_delay() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let fired = std::sync::Arc::new(AtomicUsize::new(0));
+        let slot = grace_slot();
+        let counter = fired.clone();
+        GraceKill::arm(&slot, 20.0, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        // Idempotent second arm must not double-fire.
+        GraceKill::arm(&slot, 20.0, move || {
+            counter.fetch_add(100, Ordering::SeqCst);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fired.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn containment_witness_waits_for_group_writer_eof() {
+        // Real pipe: EOF arrives only after the inherited write end closes. Holding our own
+        // write copy keeps EOF pending — exactly the grandchild-holds-fd case.
+        let mut witness = start_containment_witness().expect("witness");
+        let write_fd = witness.write_fd();
+        assert!(write_fd >= 0);
+        // Duplicate the write end into a grandchild stand-in: a second File owning a dup.
+        let held = {
+            // SAFETY: dup of a live owned fd.
+            #[allow(unsafe_code)]
+            let dup_fd = unsafe { libc::dup(write_fd) };
+            assert!(dup_fd >= 0);
+            // SAFETY: dup_fd is a fresh descriptor owned until dropped.
+            #[allow(unsafe_code)]
+            unsafe {
+                std::fs::File::from_raw_fd(dup_fd)
+            }
+        };
+        witness.close_write();
+        // With `held` alive there is still a writer: wait_for_eof must not complete.
+        let pending = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            witness.wait_for_eof(),
+        )
+        .await;
+        assert!(
+            pending.is_err(),
+            "EOF must wait while a group member holds fd 5"
+        );
+        drop(held);
+        witness
+            .wait_for_eof()
+            .await
+            .expect("EOF after last writer closes");
     }
 }

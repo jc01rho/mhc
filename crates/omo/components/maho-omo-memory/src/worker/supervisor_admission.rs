@@ -239,4 +239,24 @@ mod tests {
         assert_eq!(record.pid, std::process::id());
         assert!(admission.lease.release());
     }
+
+    #[test]
+    fn retained_supervisor_group_names_the_supervisor_and_its_group() {
+        let root = tempfile::tempdir().unwrap();
+        let memory_root = root.path().join("memory");
+        seed(root.path(), &memory_root, 1_000.0, Some(1));
+        let admission = admit_supervisor_with_clock(root.path(), &|| 1_000.0).unwrap();
+        admission.retain_for_supervisor_group(424242).unwrap();
+        let lock_path = memory_core::locks::reflection_run_lock_path(
+            &memory_root.join("runtime").join("locks"),
+            1,
+        )
+        .unwrap();
+        let record =
+            memory_core::locks::parse_lock_record(&std::fs::read_to_string(&lock_path).unwrap())
+                .unwrap();
+        assert_eq!(record.pid, std::process::id());
+        assert_eq!(record.posix_pgid, Some(Some(424242)));
+        assert!(admission.lease.release());
+    }
 }
