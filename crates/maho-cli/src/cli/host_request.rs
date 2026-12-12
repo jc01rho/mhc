@@ -378,7 +378,8 @@ pub async fn run(
 
 /// `run` with an injectable transport, for tests: the second (handover) RPC goes through the
 /// same transport, and any failure there is reported on stderr without changing the ensure's
-/// outcome or exit code. The transport is called up to twice, so it must be `Clone + FnMut`.
+/// outcome or exit code. The transport is called up to twice (ensure, then handover), so it is a
+/// [`HostTransport`] (which requires `Clone`).
 pub async fn run_with<F>(
     parsed: &ParsedHostArgs,
     socket: &str,
@@ -773,36 +774,33 @@ mod run_handover_wiring_tests {
         ) -> TransportFuture {
             let shared = Arc::clone(&self.shared);
             let pinned: TransportFuture = Box::pin(async move {
-                let (index, outcome) = {
+                let index = {
                     let mut calls_locked = shared.0.lock().expect("calls");
                     calls_locked.push(match request {
                         HostRequest::Ensure { .. } => "ensure",
                         HostRequest::Handoff { .. } => "handoff",
                         _ => "other",
                     });
-                    let index = calls_locked.len() - 1;
-                    let outcome = shared
-                        .1
-                        .lock()
-                        .expect("outcomes")
-                        .get(index)
-                        .map(|outcome| {
-                            outcome.as_ref().map(|value| HostOutcome {
-                                exit_code: value.exit_code,
-                                payload: value.payload.clone(),
-                            })
-                        })
-                        .unwrap_or_else(|| {
-                            Ok(HostOutcome {
-                                exit_code: HOST_EXIT_OK,
-                                payload: serde_json::json!({}),
-                            })
-                        })
-                        .map_err(|error| std::io::Error::new(error.kind(), error.to_string()));
-                    (index, outcome)
+                    calls_locked.len() - 1
                 };
-                let _ = index;
-                outcome
+                shared
+                    .1
+                    .lock()
+                    .expect("outcomes")
+                    .get(index)
+                    .map(|outcome| {
+                        outcome.as_ref().map(|value| HostOutcome {
+                            exit_code: value.exit_code,
+                            payload: value.payload.clone(),
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        Ok(HostOutcome {
+                            exit_code: HOST_EXIT_OK,
+                            payload: serde_json::json!({}),
+                        })
+                    })
+                    .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
             });
             pinned
         }

@@ -438,32 +438,31 @@ fn a_relative_path_entry_is_skipped_for_an_absolute_runtime() {
     let node = dir.path().join("bin").join("node");
     std::fs::write(&node, "").expect("node stub");
     std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).expect("mode");
-    // A real decoy in the RELATIVE entry: if cwd-relative PATH resolution were used, this bun
-    // would win; the absolute node must be chosen instead (cwd-hijack regression guard).
-    let relative_bin = Path::new("relative/bin");
-    let made_relative = std::fs::create_dir_all(relative_bin).is_ok();
-    let decoy = relative_bin.join("bun");
-    let planted = made_relative
-        && std::fs::write(&decoy, "").is_ok()
-        && std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).is_ok();
+    // A real decoy under a RELATIVE PATH entry: if cwd-relative resolution were used, this bun
+    // would win over the absolute node (cwd-hijack regression guard). The decoy directory is an
+    // RAII temp dir inside the cwd, so it is removed even when the test panics.
+    let relative = tempfile::tempdir_in(".").expect("relative decoy dir");
+    let relative_entry = relative
+        .path()
+        .file_name()
+        .expect("temp dir name")
+        .to_string_lossy()
+        .into_owned();
+    let decoy = relative.path().join("bun");
+    std::fs::write(&decoy, "").expect("decoy bun");
+    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).expect("decoy mode");
     let options = UnitLaunchOptions {
         mhc_bin: "/npm/bin/omo.js".into(),
         agent_dir: "/home/me/.omo/agent".into(),
         exec_path: "/bin/omo".into(),
-        path: Some(format!("relative/bin:{}", dir.path().join("bin").display())),
+        path: Some(format!(
+            "{relative_entry}:{}",
+            dir.path().join("bin").display()
+        )),
         ..UnitLaunchOptions::default()
     };
     let launch = SessionHostLaunch::session_host(&options).expect("launch via absolute PATH entry");
     assert_eq!(launch.argv()[0], node.to_string_lossy());
-    if planted {
-        assert!(
-            decoy.exists(),
-            "decoy must exist for the skip to be meaningful"
-        );
-        let _ = std::fs::remove_file(&decoy);
-        let _ = std::fs::remove_dir(relative_bin);
-        let _ = std::fs::remove_dir(Path::new("relative"));
-    }
 }
 
 #[test]

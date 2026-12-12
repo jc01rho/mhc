@@ -218,15 +218,17 @@ impl HelperBinding {
         if let Some(known) = known {
             return Ok(Some(known));
         }
-        // Resolve fresh at backend creation and always reflect it in the cache: a Ready
-        // verdict cached for the binding's life would otherwise trust a helper since replaced
-        // on disk. A non-Ready fresh verdict clears any stale Ready. `create_darwin_backend`
-        // still re-checks the signature before every spawn regardless.
+        // Resolve fresh at backend creation. The cache only ever holds Ready (the invariant
+        // `cached_access` relies on): a fresh Ready is stored, anything else clears the cache so
+        // a stale Ready is dropped and the next `cached_access` re-resolves instead of trusting
+        // a helper since replaced on disk. `create_darwin_backend` still re-checks the signature
+        // before every spawn regardless.
         let access = (self.access)();
         *self
             .access_verdict
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(access.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            matches!(access, HelperAccess::Ready { .. }).then(|| access.clone());
         if !matches!(access, HelperAccess::Ready { .. }) {
             if dedicated {
                 return Err(dedicated_helper_missing());
@@ -266,8 +268,8 @@ impl HelperBinding {
         let resolved = (self.access)();
         // Only a Ready verdict is cached for the binding's life: a helper installed or replaced
         // after a Missing/Invalid resolution is picked up on the next call instead of staying
-        // invisible until the process ends. `backend()` resolves fresh too and overwrites this
-        // cache with whatever it finds, so a replaced helper cannot hide behind a stale Ready.
+        // invisible until the process ends. `backend()` resolves fresh too: a Ready replaces
+        // this cache and anything else clears it, so a replaced helper cannot hide behind it.
         if matches!(resolved, HelperAccess::Ready { .. }) {
             *self
                 .access_verdict
