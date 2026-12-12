@@ -70,12 +70,16 @@ fn row_key(row: &str) -> String {
 fn painted_rows(out: &str) -> Vec<String> {
     let stripped = strip_ansi(out);
     stripped
+        .replace('\r', "\n")
         .split('\n')
         .map(|row| row.trim_end().to_string())
         .filter(|row| !row.is_empty())
         .collect()
 }
 
+/// Strip ANSI escapes. `painted_rows` normalizes '\r' to the row separator separately:
+/// the vt100 double used here keeps no scrollback lines, so the painted stream is the buffer
+/// of record and its '\r' row starts carry the row boundaries.
 fn strip_ansi(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars();

@@ -3320,10 +3320,12 @@ impl TuiBase {
         if !crate::mux::viewport_render_enabled()
             || !stable_dimensions
             || state.previous_lines.is_empty()
-            || state.previous_lines.len() != raw_lines.len()
-            || state.previous_raw_lines.len() != raw_lines.len()
+            || state.previous_raw_lines.len() != state.previous_lines.len()
         {
             return Self::apply_line_reset_result(state, raw_lines);
+        }
+        if state.previous_raw_lines.len() != raw_lines.len() {
+            return Self::apply_resized_line_resets(state, raw_lines);
         }
 
         let window_start = viewport_top.saturating_sub(VIEWPORT_RENDER_OVERSCAN);
@@ -3367,6 +3369,46 @@ impl TuiBase {
             lines,
             first_raw_changed,
             compare_end_exclusive: window_end,
+            bounded: true,
+        }
+    }
+
+    /// Port of senpi `applyResizedLineResets` (#2836/#3669): a frame whose line count changed
+    /// keeps every leading line that is unchanged since the last frame. Normalization is a pure
+    /// function of the raw line, so the previous normalized prefix is reused and only the changed
+    /// tail is normalized; the diff then starts where the raw lines first differ, which is what
+    /// lets `firstChanged < prevViewportTop` fire for growing content above the viewport.
+    fn apply_resized_line_resets(
+        state: &mut TuiBaseState,
+        raw_lines: &[String],
+    ) -> NormalizedLinesResult {
+        let shared_length = raw_lines.len().min(state.previous_raw_lines.len());
+        let mut first_raw_changed = 0usize;
+        while first_raw_changed < shared_length
+            && Self::raw_line_matches(state, first_raw_changed, &raw_lines[first_raw_changed])
+        {
+            first_raw_changed += 1;
+        }
+        let mut lines: Vec<String> = state.previous_lines[..first_raw_changed].to_vec();
+        for raw in &raw_lines[first_raw_changed..] {
+            if is_image_line(raw) {
+                lines.push(raw.clone());
+                continue;
+            }
+            let normalized = match state.normalize_memo.get(raw.as_str()) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let normalized = format!("{}{}", normalize_terminal_output(raw), SEGMENT_RESET);
+                    state.normalize_memo.insert(raw.clone(), normalized.clone());
+                    normalized
+                }
+            };
+            lines.push(normalized);
+        }
+        NormalizedLinesResult {
+            compare_end_exclusive: raw_lines.len().max(state.previous_lines.len()),
+            lines,
+            first_raw_changed: Some(first_raw_changed),
             bounded: true,
         }
     }
@@ -3469,6 +3511,37 @@ impl TuiBase {
                 !width_changed && !height_changed,
             )
         };
+        // A pending catch-up replay precedes every other path (senpi #2836): a key press with
+        // no content change must still replay the stale rows exactly once.
+        {
+            let catchup_pending =
+                std::mem::take(&mut self.state.borrow_mut().scrollback_catchup_pending);
+            if catchup_pending {
+                if !preserve_mux_scrollback && !width_changed && !height_changed {
+                    let replay_lines = if normalized.lines.is_empty() {
+                        self.state.borrow().previous_lines.clone()
+                    } else {
+                        std::mem::take(&mut normalized.lines)
+                    };
+                    self.render_scrollback_replay(
+                        terminal,
+                        replay_lines,
+                        raw_lines,
+                        cursor_pos,
+                        width,
+                        height,
+                        prev_viewport_top,
+                        hardware_cursor_row,
+                    );
+                    return;
+                }
+                // A resize frame takes its own path below; if that path does not rewrite the
+                // scrollback, the rows are still stale and the next key press catches up.
+                if !preserve_mux_scrollback {
+                    self.state.borrow_mut().scrollback_stale = true;
+                }
+            }
+        }
         if normalized.bounded && normalized.first_raw_changed.is_none() {
             // Bounded and unchanged: the normalized frame equals `previous_lines`. Only the
             // clear-on-shrink redraw needs the lines; otherwise this is the no-change path below.
@@ -3488,31 +3561,6 @@ impl TuiBase {
             normalized.lines = self.state.borrow().previous_lines.clone();
         }
         new_lines = std::mem::take(&mut normalized.lines);
-
-        let scrollback_catchup_pending =
-            std::mem::take(&mut self.state.borrow_mut().scrollback_catchup_pending);
-        if scrollback_catchup_pending
-            && !preserve_mux_scrollback
-            && !width_changed
-            && !height_changed
-        {
-            self.render_scrollback_replay(
-                terminal,
-                new_lines,
-                raw_lines,
-                cursor_pos,
-                width,
-                height,
-                prev_viewport_top,
-                hardware_cursor_row,
-            );
-            return;
-        }
-        // A resize frame takes its own path below; if that path does not rewrite the scrollback,
-        // the rows are still stale and the next key press catches up (#2836 review).
-        if scrollback_catchup_pending && !preserve_mux_scrollback {
-            self.state.borrow_mut().scrollback_stale = true;
-        }
 
         let previous_lines_len = self.state.borrow().previous_lines.len();
 

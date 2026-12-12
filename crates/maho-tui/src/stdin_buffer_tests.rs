@@ -1190,7 +1190,12 @@ fn assert_only_key_after(parts: &[&str], flush_between: bool) {
 fn apc_in_one_read_or_split_at_every_boundary_reaches_no_prompt_text() {
     for sequence in [APC, APC_8BIT] {
         assert_only_key_after(&[sequence], true);
+        // Split at every char boundary (upstream JS strings index UTF-16 units; the two C1
+        // controls here are 2-byte UTF-8, so byte cuts inside them are not boundaries).
         for cut in 1..sequence.len() {
+            if !sequence.is_char_boundary(cut) {
+                continue;
+            }
             for flush_between in [false, true] {
                 assert_only_key_after(&[&sequence[..cut], &sequence[cut..]], flush_between);
             }
