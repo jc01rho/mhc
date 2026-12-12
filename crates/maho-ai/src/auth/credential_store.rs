@@ -29,6 +29,24 @@ fn clear_tokens(
     extra.insert("signedOut".to_owned(), true.into());
 }
 
+/// A sign-out named an account the provider does not hold; nothing changed and nothing was revoked
+/// (senpi#5107). Carries the requested slot id beside the stable `auth` code.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("No {provider_id} account named '{slot_id}'; nothing was signed out")]
+pub struct UnknownCredentialAccountError {
+    pub provider_id: String,
+    pub slot_id: String,
+}
+
+impl UnknownCredentialAccountError {
+    pub fn new(provider_id: impl Into<String>, slot_id: impl Into<String>) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            slot_id: slot_id.into(),
+        }
+    }
+}
+
 /// Capture and clear locally under the store's write lock before attempting remote revocation.
 pub async fn revoke_stored_oauth(
     credentials: &dyn CredentialStore,
@@ -49,6 +67,7 @@ pub async fn revoke_stored_oauth(
             provider_id,
             Box::new({
                 let captured = targets.clone();
+                let provider_id_owned = provider_id.to_owned();
                 move |current| {
                     Box::pin(async move {
                         let Some(current @ Credential::OAuth(_)) = current else {
@@ -76,6 +95,13 @@ pub async fn revoke_stored_oauth(
                         }
                         *captured.lock().unwrap_or_else(|p| p.into_inner()) = Some(tokens);
                         if slots.is_empty() {
+                            if let Some(slot_id) = &slot_id {
+                                return Err(UnknownCredentialAccountError::new(
+                                    provider_id_owned.clone(),
+                                    slot_id.clone(),
+                                )
+                                .into());
+                            }
                             return Ok(None);
                         }
                         if slot_id.is_none()
@@ -522,7 +548,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn does_not_confirm_revocation_for_an_unknown_slot() {
+    async fn refuses_to_sign_out_an_account_name_the_provider_does_not_hold() {
+        // senpi#5107: a typo in the account name is not an unconfirmed revocation; nothing changes.
         let store = InMemoryCredentialStore::new();
         let oauth = RecordingRevocation::default();
         let before = seed_oauth(
@@ -536,11 +563,12 @@ mod tests {
             slot_id: Some("missing".into()),
             ..Default::default()
         };
+        let error = revoke_stored_oauth(&store, "p", &oauth, Some(options))
+            .await
+            .unwrap_err();
         assert_eq!(
-            revoke_stored_oauth(&store, "p", &oauth, Some(options))
-                .await
-                .unwrap(),
-            Some(OAuthRevocationResult::RemoteRevocationUnconfirmed)
+            error.downcast_ref::<UnknownCredentialAccountError>(),
+            Some(&UnknownCredentialAccountError::new("p", "missing"))
         );
         assert_eq!(store.read("p", None).await.unwrap(), Some(before));
         assert!(oauth.0.lock().unwrap().is_empty());

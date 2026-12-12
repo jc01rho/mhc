@@ -61,6 +61,7 @@ mod tests {
             code: None,
             evidence: ProviderDiagnosticEvidence::StructuredStatus,
             resets_at: None,
+            account_pool: None,
         }
     }
 

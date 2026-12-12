@@ -92,3 +92,60 @@ pub fn global_keybindings_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+/// Records every write and counts scrollback clears (`ESC[3J`), shared by the
+/// scrollback-hold and regression-3669 test modules.
+#[derive(Default)]
+pub struct CountingTerminal {
+    pub columns: u16,
+    pub rows: u16,
+    pub out: String,
+    pub scrollback_clears: usize,
+}
+
+impl CountingTerminal {
+    pub fn new(columns: u16, rows: u16) -> Self {
+        Self {
+            columns,
+            rows,
+            out: String::new(),
+            scrollback_clears: 0,
+        }
+    }
+}
+
+impl maho_tui::terminal::Terminal for CountingTerminal {
+    fn start(
+        &mut self,
+        _on_input: maho_tui::terminal::InputHandler,
+        _on_resize: maho_tui::terminal::ResizeHandler,
+    ) {
+    }
+    fn stop(&mut self) -> Result<(), maho_tui::terminal::TerminalError> {
+        Ok(())
+    }
+    fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+    fn write(&mut self, data: &str) {
+        self.scrollback_clears += data.matches("\x1b[3J").count();
+        self.out.push_str(data);
+    }
+    fn columns(&self) -> u16 {
+        self.columns
+    }
+    fn rows(&self) -> u16 {
+        self.rows
+    }
+    fn kitty_protocol_active(&self) -> bool {
+        true
+    }
+    fn move_by(&mut self, _lines: i64) {}
+    fn hide_cursor(&mut self) {}
+    fn show_cursor(&mut self) {}
+    fn clear_line(&mut self) {}
+    fn clear_from_cursor(&mut self) {}
+    fn clear_screen(&mut self) {
+        self.write("\x1b[2J\x1b[H");
+    }
+    fn set_title(&mut self, _title: &str) {}
+    fn set_progress(&mut self, _active: bool) {}
+}

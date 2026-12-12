@@ -94,7 +94,8 @@ impl ChatGptAccountRoute {
 
 pub fn account_can_serve(account: &CredentialAccountSummary, model_id: &str, now: i64) -> bool {
     use crate::credential_pool::model_scope::{ModelBlock, active_model_block_until};
-    if account.blocked || account.signed_out {
+    // senpi#5107: an SIWC account without plan usage cannot authenticate.
+    if account.blocked || account.signed_out || account.plan_usage_enabled == Some(false) {
         return false;
     }
     let blocks = account
@@ -567,34 +568,46 @@ pub(crate) async fn reset_credential_account_guarded(
     repository
         .mutate_slot_state(provider, lane, name, |_| None)
         .await?;
-    if storage.get(provider).is_some() {
-        storage
-            .modify_credential(provider, |current| async move {
-                let Some(mut credential) = current else {
-                    return Ok(None);
-                };
-                if let Some(object) = credential.as_object_mut() {
-                    if let Some(slots) = object.get_mut("accounts").and_then(Value::as_array_mut) {
-                        for slot in slots
-                            .iter_mut()
-                            .filter(|slot| slot.get("name").and_then(Value::as_str) == Some(name))
+    let written: Result<(), String> = async {
+        if storage.get(provider).is_some() {
+            storage
+                .modify_credential(provider, |current| async move {
+                    let Some(mut credential) = current else {
+                        return Ok(None);
+                    };
+                    if let Some(object) = credential.as_object_mut() {
+                        if let Some(slots) =
+                            object.get_mut("accounts").and_then(Value::as_array_mut)
                         {
-                            if let Some(slot) = slot.as_object_mut() {
-                                slot.shift_remove("blockReason");
-                                slot.shift_remove("blockedUntil");
-                                slot.shift_remove("modelBlocks");
+                            for slot in slots.iter_mut().filter(|slot| {
+                                slot.get("name").and_then(Value::as_str) == Some(name)
+                            }) {
+                                if let Some(slot) = slot.as_object_mut() {
+                                    slot.shift_remove("blockReason");
+                                    slot.shift_remove("blockedUntil");
+                                    slot.shift_remove("modelBlocks");
+                                }
                             }
                         }
+                        if let Some(state) =
+                            object.get_mut("slotState").and_then(Value::as_object_mut)
+                        {
+                            state.shift_remove(name);
+                        }
                     }
-                    if let Some(state) = object.get_mut("slotState").and_then(Value::as_object_mut)
-                    {
-                        state.shift_remove(name);
-                    }
-                }
-                Ok(Some(credential))
-            })
-            .await?;
+                    Ok(Some(credential))
+                })
+                .await?;
+        }
+        Ok(())
     }
+    .await;
+    if written.is_err() {
+        // The sidecar change is committed from here on: announce it even when the auth.json write fails
+        // (senpi#4884). A success is announced by the caller.
+        crate::provider_account_events::emit_provider_accounts_changed(provider);
+    }
+    written?;
     Ok(provider.to_owned())
 }
 
@@ -1401,6 +1414,79 @@ mod tests {
             .is_err()
         );
         assert_eq!(store.get("fixture"), Some(value));
+    }
+
+    /// senpi#4884: the sidecar write commits first; a failing auth.json write must not leave that change unannounced.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failing_auth_write_still_announces_the_cleared_sidecar() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let auth_dir = tmp.path().join("auth");
+        std::fs::create_dir_all(&auth_dir).expect("auth dir");
+        let store = AuthStorage::create(&auth_dir.join("auth.json").to_string_lossy());
+        let repo = repository(&tmp);
+        store
+            .set(
+                "fixture-4884",
+                Some(json!({"type":"api_key","key":"base","accounts":[
+                    {"name":"work","key":"work-key","blockReason":"rate_limit","blockedUntil":99}
+                ]})),
+            )
+            .expect("seed");
+        repo.mutate_slot_state("fixture-4884", "stored", "work", |_| {
+            Some(CredentialSlotState {
+                state_version: 0,
+                blocked_until: Some(NOW_FAR_FUTURE),
+                block_reason: Some(BlockReason::RateLimit),
+                failure_count: Some(1),
+                last_success_at: None,
+                credential_revision: None,
+                lease: None,
+            })
+        })
+        .await
+        .expect("sidecar");
+        std::fs::set_permissions(&auth_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("read-only");
+        if std::fs::File::create(auth_dir.join("probe")).is_ok() {
+            // Permissions do not bind this process (root): the write cannot be made to fail, so the
+            // failure path cannot be exercised here. Skip explicitly instead of passing vacuously.
+            std::fs::remove_file(auth_dir.join("probe")).ok();
+            eprintln!("SKIP: credential reset write-failure path needs a non-root process");
+            return;
+        }
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let unsubscribe = crate::provider_account_events::subscribe_provider_account_events(
+            std::sync::Arc::new(move |event| sink.lock().expect("events").push(event)),
+        );
+        let outcome = reset_credential_account_guarded(
+            &store,
+            "fixture-4884",
+            "work",
+            &env_none(),
+            &repo,
+            0,
+            &|| Ok(()),
+        )
+        .await;
+        unsubscribe();
+        std::fs::set_permissions(&auth_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore");
+        assert!(outcome.is_err());
+        assert!(
+            !repo
+                .list_slots("fixture-4884", "stored")
+                .await
+                .expect("sidecar")
+                .contains_key("work")
+        );
+        assert!(events.lock().expect("events").contains(
+            &crate::provider_account_events::ProviderAccountEvent::AccountsChanged {
+                provider: "fixture-4884".to_owned()
+            }
+        ));
     }
 
     #[tokio::test]

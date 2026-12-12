@@ -243,6 +243,10 @@ impl crate::session_unload::UnloadableSession for AgentSessionRelease {
         self.session.active_wake_sources()
     }
 
+    fn unrestorable_wake_sources(&self) -> Vec<String> {
+        self.session.unrestorable_wake_sources()
+    }
+
     fn durable_session_id(&self) -> String {
         self.session.session_id()
     }

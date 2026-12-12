@@ -641,6 +641,7 @@ pub fn native_rpc_options(
         parent_env,
         resolve_rpc_entry: Arc::new(String::new),
         resolve_senpi_executable: Some(Arc::new(move |_| Some(native.clone()))),
+        on_warning: None,
     };
     let catalog = runtime.clone();
     RpcProcessRunnerOptions {

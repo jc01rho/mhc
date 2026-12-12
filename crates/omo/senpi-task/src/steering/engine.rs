@@ -275,18 +275,28 @@ impl SteeringEngine {
         {
             return Ok(stale_send(&fresh));
         }
-        if handle
-            .liveness()
-            .is_some_and(|liveness| !liveness.is_running())
-        {
+        if let Some(liveness) = handle.liveness().filter(|liveness| !liveness.is_running()) {
             if record.status == TaskStatus::Running {
                 return self.enqueue_pending(&record, &input.message, deliver_as);
             }
-            return Ok(SendOutcome::Unresponsive {
-                reason: format!(
+            // Terminal-pending never returns to running: it ends killed and a later send revives
+            // it cold (#11347).
+            let reason = if matches!(
+                liveness,
+                crate::state::host_liveness::HostLivenessStatus::TerminalPending { .. }
+            ) {
+                format!(
+                    "Task {}'s host session is closing after it went unresponsive; nothing was sent. It never returns to running: it ends killed, and a later send revives it cold.",
+                    record.task_id
+                )
+            } else {
+                format!(
                     "Task {}'s session is unresponsive; nothing was sent. Retry when its host status returns to running.",
                     record.task_id
-                ),
+                )
+            };
+            return Ok(SendOutcome::Unresponsive {
+                reason,
                 task_id: record.task_id,
                 retryable: true,
             });

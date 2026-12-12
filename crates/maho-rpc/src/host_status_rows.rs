@@ -185,6 +185,7 @@ mod tests {
             sessions: 0,
             current: true,
             alive: true,
+            host: None,
         };
         let rows = read_claim_rows(&paths, &[generation]);
         assert_eq!(

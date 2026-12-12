@@ -20,7 +20,15 @@ struct Timers {
 }
 impl StatusUiTimers for Timers {
     fn set(&self, callback: TimerCallback, ms: u64) -> u64 {
-        assert_eq!(ms, 250);
+        // Two timer kinds share this seam (upstream status-ui.ts): the sync
+        // debounce keeps DEFAULT_DEBOUNCE_MS = 250, while the live repaint
+        // waits for the next shared 90ms boundary from the fixture clock
+        // (omo 53bda65e39: now = 1000ms -> 1080ms, i.e. 80).
+        let live_refresh = utils::delay_to_next_loading_spinner_frame(1000);
+        assert!(
+            ms == 250 || ms == live_refresh,
+            "unexpected timer delay {ms}: expected debounce 250 or live refresh {live_refresh}"
+        );
         let mut next = self.next.lock().expect("next");
         *next += 1;
         self.pending

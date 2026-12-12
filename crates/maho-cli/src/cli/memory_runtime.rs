@@ -2350,6 +2350,10 @@ mod tests {
                     60_000.0,
                     &|| 0.0,
                     &mut |_, _| {},
+                    // Mirror the production caller (wiring.rs shutdown hook): the drain runs
+                    // with the current session context so the shutdown reflection launches
+                    // under it (#7114); this harness holds the bound session's context.
+                    Some(&self.context),
                 )
                 .await;
         }

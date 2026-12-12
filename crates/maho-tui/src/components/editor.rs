@@ -2768,6 +2768,25 @@ impl Editor {
         self.is_slash_menu_allowed() && text_before_cursor.trim_start().starts_with('/')
     }
 
+    /// True when the text before the cursor ends in whitespace outside a slash command: no token
+    /// is left to complete (senpi#5249). A list typing opened is then refreshed into an
+    /// empty-prefix listing nobody asked for, and Enter there means send, never pick.
+    fn is_cursor_past_any_token(&self) -> bool {
+        let before = self
+            .state
+            .lines
+            .get(self.state.cursor_line)
+            .map_or("", |line| {
+                line.get(..self.state.cursor_col.min(line.len()))
+                    .unwrap_or("")
+            });
+        before
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_whitespace_char(&c.to_string()))
+            && !self.is_in_slash_command_context(before)
+    }
+
     fn get_best_autocomplete_match_index(
         items: &[AutocompleteItem],
         prefix: &str,
@@ -3062,7 +3081,11 @@ impl Editor {
             self.tui.request_render();
             return;
         };
-        if suggestions.items.is_empty() {
+        let unasked_listing = !force
+            && !explicit_tab
+            && suggestions.prefix.is_empty()
+            && self.is_cursor_past_any_token();
+        if suggestions.items.is_empty() || unasked_listing {
             self.cancel_autocomplete();
             self.tui.request_render();
             return;
@@ -3267,6 +3290,13 @@ impl Editor {
 
         if kb.matches(&data, "tui.input.copy") {
             return;
+        }
+
+        if kb.matches(&data, "tui.select.confirm")
+            && self.autocomplete_state == Some(AutocompleteState::Regular)
+            && self.is_cursor_past_any_token()
+        {
+            self.cancel_autocomplete();
         }
 
         if kb.matches(&data, "tui.editor.undo") {

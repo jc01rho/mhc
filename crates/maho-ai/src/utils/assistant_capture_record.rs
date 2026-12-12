@@ -18,6 +18,13 @@ pub fn freeze_capture<T: Clone>(value: &T) -> Arc<T> {
     Arc::new(value.clone())
 }
 
+/// The pushed event's partial usage when `T` is an assistant event (senpi#8230); `None` otherwise.
+pub fn event_partial_usage_for_push<T: 'static>(event: &T) -> Option<Usage> {
+    (event as &dyn std::any::Any)
+        .downcast_ref::<AssistantMessageEvent>()
+        .map(|event| event_message(event).usage)
+}
+
 /// Only declared public fields survive; provider scratch never enters a seed. The Rust content
 /// block types already hold only their declared public fields, so this is a copy.
 pub fn public_block(block: &ContentBlock) -> ContentBlock {

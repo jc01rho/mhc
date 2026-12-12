@@ -1,6 +1,7 @@
 //! The admitter decides a claimed row's lane again at its admission, and one drain pass starts one turn that carries
 //! every queued delivery (omo v5.1.84 thread-gateway track).
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use super::super::adapter::{
@@ -8,10 +9,20 @@ use super::super::adapter::{
 };
 use super::super::drain::{InboxDrainOptions, InboxDrainResult};
 use super::super::store::{GatewayStoreOptions, create_gateway_store};
-use super::super::store_api::GatewayStoreApi;
+use super::super::store_api::{ExtensionErrorListener, GatewayStoreApi};
+use super::super::store_extensions::{
+    DeclaredSessionOp, SessionCaller, StoreExtensionRegistration, StoreExtensionResult,
+};
+use super::super::store_ops::{DeliveryView, ReceiptOutcomeRequest, StoreError};
+use super::super::store_tool_receipts::{
+    ReconcileRemoteReceiptRequest, RemoteReceipt, ToolReceiptBegin, ToolReceiptBeginRequest,
+    ToolReceiptReviseRequest, ToolReceiptScope, ToolReceiptSettleRequest,
+};
 use super::super::types::{
-    AdmissionLedger, ClaimOutcome, ClaimRequest, DeliveryState, EnqueueOutcome, EnqueueRequest,
-    EnvelopeOrigin, Provenance, ReceiptRef,
+    AdmissionLedger, ClaimOutcome, ClaimRequest, DeliveryRow, DeliveryState, EnqueueOutcome,
+    EnqueueRequest, EnvelopeOrigin, GatewayStoreStats, IntakeOutcome, IntakeRequest,
+    ProcessIdentity, Provenance, ReceiptOutcome, ReceiptRef, ReconcileOutcome, ReconcileRequest,
+    RecordOutcomeRequest, RefusalNotice, RefusalReason,
 };
 use super::*;
 
@@ -23,6 +34,12 @@ struct World {
     calls: Vec<(&'static str, String)>,
     pending: Vec<String>,
     when_idle: Vec<(String, Option<WhenIdle>)>,
+    /// Scripted admission answers, one per admit call, before the default behaviour.
+    scripted: std::collections::VecDeque<ExternalAdmissionKind>,
+    /// The `start_turn_epoch` seats the drain asked the engine to open at, in call order.
+    seats: Vec<Option<i64>>,
+    /// The `reserve_turns_through` floors the drain told a seat-taking engine, in call order.
+    floors: Vec<i64>,
 }
 
 fn world() -> Arc<Mutex<World>> {
@@ -34,6 +51,9 @@ fn world() -> Arc<Mutex<World>> {
         calls: Vec::new(),
         pending: Vec::new(),
         when_idle: Vec::new(),
+        scripted: std::collections::VecDeque::new(),
+        seats: Vec::new(),
+        floors: Vec::new(),
     }))
 }
 
@@ -50,6 +70,10 @@ fn admit_into(world: &mut World, input: &AdmitExternalMessageInput) -> Result<Ad
     if world.conflicts > 0 {
         world.conflicts -= 1;
         return answer(ExternalAdmissionKind::TurnConflict);
+    }
+    world.seats.push(input.start_turn_epoch);
+    if let Some(kind) = world.scripted.pop_front() {
+        return answer(kind);
     }
     let id = input.delivery_id.clone();
     if world.pending.contains(&id) {
@@ -68,6 +92,14 @@ fn admit_into(world: &mut World, input: &AdmitExternalMessageInput) -> Result<Ad
         world.calls.push(("start", id));
         world.starting = true;
         world.phase = RuntimePhase::MidTurn;
+        // A promised follow-up opens its turn at the seat the drain names (`start_turn_epoch`).
+        if let Some(seat) = input.start_turn_epoch {
+            world.epoch = seat + 1;
+            return Ok(AdmitResult {
+                kind: ExternalAdmissionKind::Started,
+                turn_epoch: seat,
+            });
+        }
         world.epoch += 1;
         return answer(ExternalAdmissionKind::Started);
     }
@@ -92,11 +124,18 @@ fn admit_into(world: &mut World, input: &AdmitExternalMessageInput) -> Result<Ad
     answer(ExternalAdmissionKind::Queued)
 }
 
-fn port(world: &Arc<Mutex<World>>) -> SessionRuntimePort {
+/// `takes_seats`: the engine opens a promised follow-up at its own turn (upstream `reserveTurnsThrough`); the
+/// default engine takes none, as this fork's engine does.
+fn port(world: &Arc<Mutex<World>>, takes_seats: bool) -> SessionRuntimePort {
     let phase = Arc::clone(world);
     let gate = Arc::clone(world);
     let admit = Arc::clone(world);
     let ledger = Arc::clone(world);
+    let floors = Arc::clone(world);
+    let reserve_turns_through: Option<Arc<dyn Fn(i64) + Send + Sync>> = takes_seats.then(|| {
+        Arc::new(move |through: i64| floors.lock().expect("world").floors.push(through))
+            as Arc<dyn Fn(i64) + Send + Sync>
+    });
     SessionRuntimePort {
         phase: Arc::new(move || phase.lock().expect("world").phase),
         admission_gate: Arc::new(move || SessionAdmissionGate {
@@ -108,6 +147,7 @@ fn port(world: &Arc<Mutex<World>>) -> SessionRuntimePort {
         admit_external_message: Arc::new(move |input| {
             admit_into(&mut admit.lock().expect("world"), &input)
         }),
+        reserve_turns_through,
         list_admitted_deliveries: Arc::new(move || AdmissionLedger {
             pending: ledger.lock().expect("world").pending.clone(),
             emitted: Vec::new(),
@@ -118,24 +158,275 @@ fn port(world: &Arc<Mutex<World>>) -> SessionRuntimePort {
 struct Fixture {
     _dir: tempfile::TempDir,
     store: Arc<dyn GatewayStoreApi>,
+    raw_store: Arc<dyn GatewayStoreApi>,
     drain: InboxDrain,
     world: Arc<Mutex<World>>,
+    logs: Arc<Mutex<Vec<String>>>,
+    record_error: Arc<Mutex<Option<String>>>,
+}
+
+/// Delegates every store call to the real SQLite store, with the two failures this test injects.
+struct FailingRereserveStore {
+    inner: Arc<dyn GatewayStoreApi>,
+    fail_rereserve: bool,
+    record_error: Arc<Mutex<Option<String>>>,
+}
+
+impl GatewayStoreApi for FailingRereserveStore {
+    fn on_after_commit_error(&self, listener: ExtensionErrorListener) {
+        self.inner.on_after_commit_error(listener)
+    }
+    fn busy_timeout_ms(&self) -> u64 {
+        self.inner.busy_timeout_ms()
+    }
+    fn now(&self) -> i64 {
+        self.inner.now()
+    }
+    fn identity(&self) -> Result<ProcessIdentity, StoreError> {
+        self.inner.identity()
+    }
+    fn enqueue(&self, request: &EnqueueRequest) -> Result<EnqueueOutcome, StoreError> {
+        self.inner.enqueue(request)
+    }
+    fn intake(&self, request: &IntakeRequest) -> Result<IntakeOutcome, StoreError> {
+        self.inner.intake(request)
+    }
+    fn reconcile(&self, request: &ReconcileRequest) -> Result<ReconcileOutcome, StoreError> {
+        self.inner.reconcile(request)
+    }
+    fn claim(&self, request: &ClaimRequest) -> Result<ClaimOutcome, StoreError> {
+        self.inner.claim(request)
+    }
+    fn record_outcome(&self, request: &RecordOutcomeRequest) -> Result<ClaimOutcome, StoreError> {
+        if let Some(message) = self.record_error.lock().expect("record_error").clone() {
+            return Err(StoreError::Message(message));
+        }
+        self.inner.record_outcome(request)
+    }
+    fn refuse_queued(
+        &self,
+        now: i64,
+        delivery_id: &str,
+        reason: RefusalReason,
+    ) -> Result<bool, StoreError> {
+        self.inner.refuse_queued(now, delivery_id, reason)
+    }
+    fn rereserve_turn(
+        &self,
+        delivery_id: &str,
+        target_durable_id: &str,
+        issued: i64,
+    ) -> Result<i64, StoreError> {
+        if self.fail_rereserve {
+            return Err(StoreError::Message("injected rereserve failure".to_owned()));
+        }
+        self.inner
+            .rereserve_turn(delivery_id, target_durable_id, issued)
+    }
+    fn hold_queued(
+        &self,
+        now: i64,
+        delivery_id: &str,
+        wait_kind: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        self.inner.hold_queued(now, delivery_id, wait_kind)
+    }
+    fn refuse_returned(
+        &self,
+        now: i64,
+        delivery_id: &str,
+        reason: RefusalReason,
+    ) -> Result<bool, StoreError> {
+        self.inner.refuse_returned(now, delivery_id, reason)
+    }
+    fn complete_receipt(
+        &self,
+        now: i64,
+        principal: &str,
+        idempotency_key: &str,
+        result: &serde_json::Value,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .complete_receipt(now, principal, idempotency_key, result)
+    }
+    fn abandon_receipt(
+        &self,
+        now: i64,
+        principal: &str,
+        idempotency_key: &str,
+        error_note: &str,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .abandon_receipt(now, principal, idempotency_key, error_note)
+    }
+    fn delivery_view(&self, delivery_id: &str) -> Result<Option<DeliveryView>, StoreError> {
+        self.inner.delivery_view(delivery_id)
+    }
+    fn receipt_outcome(
+        &self,
+        request: &ReceiptOutcomeRequest,
+    ) -> Result<ReceiptOutcome, StoreError> {
+        self.inner.receipt_outcome(request)
+    }
+    fn refusal_notices(&self, now: i64) -> Result<Vec<RefusalNotice>, StoreError> {
+        self.inner.refusal_notices(now)
+    }
+    fn claim_refusal_notice(
+        &self,
+        now: i64,
+        notice: &RefusalNotice,
+        suppress: bool,
+    ) -> Result<bool, StoreError> {
+        self.inner.claim_refusal_notice(now, notice, suppress)
+    }
+    fn remote_receipt(
+        &self,
+        now: i64,
+        principal: &str,
+        delivery_id: &str,
+    ) -> Result<Option<RemoteReceipt>, StoreError> {
+        self.inner.remote_receipt(now, principal, delivery_id)
+    }
+    fn reconcile_remote_receipt(
+        &self,
+        request: &ReconcileRemoteReceiptRequest,
+    ) -> Result<ReceiptOutcome, StoreError> {
+        self.inner.reconcile_remote_receipt(request)
+    }
+    fn tool_receipt_begin(
+        &self,
+        request: &ToolReceiptBeginRequest,
+    ) -> Result<ToolReceiptBegin, StoreError> {
+        self.inner.tool_receipt_begin(request)
+    }
+    fn tool_receipt_settle(&self, request: &ToolReceiptSettleRequest) -> Result<bool, StoreError> {
+        self.inner.tool_receipt_settle(request)
+    }
+    fn tool_receipt_revise(&self, request: &ToolReceiptReviseRequest) -> Result<bool, StoreError> {
+        self.inner.tool_receipt_revise(request)
+    }
+    fn tool_receipt_release(&self, scope: &ToolReceiptScope) -> Result<bool, StoreError> {
+        self.inner.tool_receipt_release(scope)
+    }
+    fn list(
+        &self,
+        target_durable_id: Option<&str>,
+        root_id: Option<&str>,
+    ) -> Result<Vec<DeliveryRow>, StoreError> {
+        self.inner.list(target_durable_id, root_id)
+    }
+    fn is_referenced(&self, durable_id: &str) -> Result<bool, StoreError> {
+        self.inner.is_referenced(durable_id)
+    }
+    fn backlogs(
+        &self,
+        durable_ids: &[String],
+    ) -> Result<BTreeMap<String, super::super::backlog::TargetBacklog>, StoreError> {
+        self.inner.backlogs(durable_ids)
+    }
+    fn journal_mode(&self) -> Result<String, StoreError> {
+        self.inner.journal_mode()
+    }
+    fn stats(&self) -> GatewayStoreStats {
+        self.inner.stats()
+    }
+    fn register_incarnation(
+        &self,
+        durable_id: &str,
+        incarnation: &str,
+        endpoint_socket: Option<&str>,
+        endpoint_kind: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .register_incarnation(durable_id, incarnation, endpoint_socket, endpoint_kind)
+    }
+    fn clear_endpoint(&self, durable_id: &str, incarnation: &str) -> Result<(), StoreError> {
+        self.inner.clear_endpoint(durable_id, incarnation)
+    }
+    fn session_endpoint(
+        &self,
+        durable_id: &str,
+    ) -> Result<Option<(String, String, String)>, StoreError> {
+        self.inner.session_endpoint(durable_id)
+    }
+    fn register_store_extension(
+        &self,
+        descriptor: &StoreExtensionRegistration,
+        now: i64,
+        restored_at: Option<i64>,
+    ) -> StoreExtensionResult<i64> {
+        self.inner
+            .register_store_extension(descriptor, now, restored_at)
+    }
+    fn extension_call(
+        &self,
+        name: &str,
+        op: &str,
+        args: &serde_json::Value,
+        now: i64,
+    ) -> StoreExtensionResult<serde_json::Value> {
+        self.inner.extension_call(name, op, args, now)
+    }
+    fn session_callable_ops(&self) -> Vec<DeclaredSessionOp> {
+        self.inner.session_callable_ops()
+    }
+    fn extension_session_await(
+        &self,
+        name: &str,
+        op: &str,
+        args: &serde_json::Value,
+        caller: &SessionCaller,
+        now: i64,
+    ) -> StoreExtensionResult<serde_json::Value> {
+        self.inner
+            .extension_session_await(name, op, args, caller, now)
+    }
+    fn record_thread_creation(
+        &self,
+        record: &super::super::store_extension_facade::ThreadCreationRecord,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.inner.record_thread_creation(record, now)
+    }
 }
 
 fn fixture() -> Fixture {
+    fixture_with(false)
+}
+
+/// A drain over an engine that takes promised seats (upstream `reservedTurns`).
+fn seating_fixture() -> Fixture {
+    fixture_with(true)
+}
+
+fn fixture_with(takes_seats: bool) -> Fixture {
+    fixture_with_store(takes_seats, false)
+}
+
+fn fixture_with_store(takes_seats: bool, fail_rereserve: bool) -> Fixture {
     let dir = tempfile::tempdir().expect("temp dir");
-    let store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
+    let raw_store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
         dir.path().to_string_lossy().into_owned(),
     ))
     .expect("store");
+    let record_error = Arc::new(Mutex::new(None));
+    let store: Arc<dyn GatewayStoreApi> = Arc::new(FailingRereserveStore {
+        inner: raw_store.clone(),
+        fail_rereserve,
+        record_error: Arc::clone(&record_error),
+    });
     let world = world();
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let drain_logs = Arc::clone(&logs);
     let drain = InboxDrain::new(InboxDrainOptions {
         store: store.clone(),
-        runtime: port(&world),
+        runtime: port(&world, takes_seats),
         durable_id: "receiver".into(),
         session_path: Arc::new(|| None),
         now: Some(Arc::new(|| 1_001)),
-        log: None,
+        log: Some(Arc::new(move |line: &str| {
+            drain_logs.lock().expect("logs").push(line.to_owned())
+        })),
         notify: None,
         on_admitted: None,
         admit_intake: None,
@@ -144,8 +435,11 @@ fn fixture() -> Fixture {
     Fixture {
         _dir: dir,
         store,
+        raw_store,
         drain,
         world,
+        logs,
+        record_error,
     }
 }
 
@@ -549,4 +843,364 @@ fn a_turn_pinned_steer_whose_turn_ended_never_joins_a_new_turn_and_is_refused() 
     let refused = row(&fixture.store, "d-1");
     assert_eq!(refused.state, DeliveryState::Refused);
     assert_eq!(refused.reason.as_deref(), Some("not_steerable"));
+}
+
+#[test]
+fn a_reserved_follow_up_starts_at_its_promised_turn() {
+    let fixture = seating_fixture();
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let promised = queued.reserved_turn_epoch.expect("promised at enqueue");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(world.seats, vec![Some(promised)]);
+    assert_eq!(world.calls, vec![("start", "d-1".to_owned())]);
+    assert_eq!(
+        out.outcomes,
+        vec![("d-1".to_owned(), GatewayAdmissionKind::Started)]
+    );
+}
+
+#[test]
+fn a_reserved_follow_up_the_engine_answers_busy_waits_held_not_admitted() {
+    let fixture = seating_fixture();
+    fixture.world.lock().expect("world").scripted =
+        std::collections::VecDeque::from([ExternalAdmissionKind::Busy]);
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let held = row(&fixture.store, "d-1");
+    assert_eq!(
+        held.state,
+        DeliveryState::Queued,
+        "busy retry never records admitted"
+    );
+    assert_eq!(held.reserved_turn_epoch, queued.reserved_turn_epoch);
+    assert_eq!(
+        out.admitted,
+        vec![Admission {
+            delivery_id: "d-1".to_owned(),
+            kind: ExternalAdmissionKind::Queued,
+        }]
+    );
+    assert!(
+        out.outcomes.is_empty(),
+        "nothing was admitted: {:?}",
+        out.outcomes
+    );
+}
+
+#[test]
+fn a_reserved_follow_up_rereserved_after_a_conflict_starting_busy_waits_held() {
+    let fixture = seating_fixture();
+    fixture.world.lock().expect("world").scripted = std::collections::VecDeque::from([
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::Busy,
+    ]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let held = row(&fixture.store, "d-1");
+    assert_eq!(
+        held.state,
+        DeliveryState::Queued,
+        "retry-Busy must hold, never admit"
+    );
+    assert!(
+        held.reserved_turn_epoch.expect("re-promised")
+            > queued.reserved_turn_epoch.expect("promised")
+    );
+    assert!(
+        out.outcomes.is_empty(),
+        "nothing admitted: {:?}",
+        out.outcomes
+    );
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.seats.len(),
+        2,
+        "first attempt plus the rereserved retry"
+    );
+    assert_eq!(world.seats[1], held.reserved_turn_epoch);
+}
+
+#[test]
+fn a_reserved_follow_up_rereserved_after_a_conflict_and_held_is_recorded_held_not_requeued() {
+    // `held` is not `busy`: the engine took the delivery under a hold (it was delivered), so it is recorded
+    // admitted as held, never requeued to be delivered a second time.
+    let fixture = seating_fixture();
+    fixture.world.lock().expect("world").scripted = std::collections::VecDeque::from([
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::Held,
+    ]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let recorded = row(&fixture.store, "d-1");
+    assert_eq!(recorded.state, DeliveryState::Admitted);
+    assert_eq!(recorded.admission_kind.as_deref(), Some("held"));
+    assert_eq!(
+        out.outcomes,
+        vec![("d-1".to_owned(), GatewayAdmissionKind::Held)]
+    );
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.floors,
+        vec![recorded.reserved_turn_epoch.expect("re-promised")],
+        "the engine learned the new promise before the retry"
+    );
+}
+
+#[test]
+fn two_follow_ups_are_promised_distinct_turns_in_enqueue_order() {
+    let fixture = fixture();
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    send(&fixture.store, "d-2", GatewayDeliveryMode::FollowUp, None);
+    let first = row(&fixture.store, "d-1")
+        .reserved_turn_epoch
+        .expect("first promised");
+    let second = row(&fixture.store, "d-2")
+        .reserved_turn_epoch
+        .expect("second promised");
+    assert_eq!(second, first + 1, "two senders never promise one id");
+}
+
+#[test]
+fn a_reserved_follow_up_conflicted_then_rereserved_starts_at_the_new_seat() {
+    let fixture = seating_fixture();
+    // First admit conflicts (a run took the promised id); the rereserved retry then starts normally.
+    fixture.world.lock().expect("world").scripted =
+        std::collections::VecDeque::from([ExternalAdmissionKind::TurnConflict]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let promised = queued.reserved_turn_epoch.expect("promised");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.seats.len(),
+        2,
+        "first attempt plus the rereserved retry"
+    );
+    assert_eq!(world.seats[0], Some(promised));
+    let reseated = world.seats[1].expect("retry seat");
+    assert!(
+        reseated > promised,
+        "rereserve promises a fresh id past the taken one"
+    );
+    assert_eq!(world.calls, vec![("start", "d-1".to_owned())]);
+    assert_eq!(
+        out.outcomes,
+        vec![("d-1".to_owned(), GatewayAdmissionKind::Started)]
+    );
+    let stored = row(&fixture.store, "d-1");
+    assert_eq!(
+        stored.reserved_turn_epoch,
+        Some(reseated),
+        "the store keeps the re-reserved id"
+    );
+    assert_eq!(
+        stored.turn_epoch,
+        Some(reseated),
+        "the receipt's turn id is the re-reserved seat"
+    );
+    assert_eq!(
+        world.floors,
+        vec![reseated],
+        "the engine learned the new promise"
+    );
+}
+
+#[test]
+fn a_reserved_follow_up_conflicting_past_the_cap_waits_held() {
+    let fixture = seating_fixture();
+    // The engine keeps answering turn_conflict: the drain must stop re-promising after the cap.
+    fixture.world.lock().expect("world").scripted = std::collections::VecDeque::from([
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+    ]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.seats.len(),
+        4,
+        "first attempt plus three capped rereserves"
+    );
+    let held = row(&fixture.store, "d-1");
+    assert_eq!(
+        held.state,
+        DeliveryState::Queued,
+        "past the cap the row waits held"
+    );
+    assert!(
+        out.outcomes.is_empty(),
+        "nothing admitted: {:?}",
+        out.outcomes
+    );
+}
+
+#[test]
+fn a_follow_up_on_an_engine_that_takes_no_seat_is_admitted_as_before() {
+    // upstream `reservedTurns`: without the engine's seat the promised id is only a receipt; the follow-up is
+    // decided by the live table and no `start_turn_epoch` is sent.
+    let fixture = fixture();
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    assert!(
+        queued.reserved_turn_epoch.is_some(),
+        "the store still promises an id"
+    );
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.seats,
+        vec![None],
+        "no seat is sent to an engine that takes none"
+    );
+    assert!(world.floors.is_empty());
+}
+
+#[test]
+fn a_failed_rereserve_logs_requeues_attempt_and_stops_before_the_next_row() {
+    let fixture = fixture_with_store(true, true);
+    // First admit conflicts on the promised seat; the re-promise then fails in the store.
+    fixture.world.lock().expect("world").scripted =
+        std::collections::VecDeque::from([ExternalAdmissionKind::TurnConflict]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    send(&fixture.store, "d-2", GatewayDeliveryMode::FollowUp, None);
+    let queued_one = row(&fixture.raw_store, "d-1");
+    let claimed_one = claim(&fixture.raw_store, "d-1", EffectiveLane::Start);
+    let _queued_two = row(&fixture.raw_store, "d-2");
+
+    let mut out = DrainOutputs::default();
+    let step = fixture
+        .drain
+        .admit_claimed(&mut out, &queued_one, &claimed_one, false)
+        .expect("admit step is returned, not a store error");
+
+    assert_eq!(step, AdmitStep::Stop);
+    assert!(
+        out.admitted.is_empty(),
+        "nothing admitted: {:?}",
+        out.admitted
+    );
+    assert!(
+        out.outcomes.is_empty(),
+        "no outcome recorded: {:?}",
+        out.outcomes
+    );
+    let logs = fixture.logs.lock().expect("logs").clone();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("failed to re-promise turn")),
+        "the rereserve failure is logged before any requeue attempt: {logs:?}"
+    );
+    let after = row(&fixture.raw_store, "d-1");
+    assert_eq!(
+        after.state,
+        DeliveryState::Queued,
+        "the row was requeued: {after:?}"
+    );
+    assert_eq!(
+        fixture.world.lock().expect("world").seats.len(),
+        1,
+        "only the first (conflicting) admit ran; the retry never reached the engine"
+    );
+    let untouched = row(&fixture.raw_store, "d-2");
+    assert_eq!(untouched.state, DeliveryState::Queued);
+    assert_eq!(
+        untouched.mode_effective, None,
+        "the following row was not processed"
+    );
+}
+
+#[test]
+fn a_failed_requeue_after_rereserve_failure_is_logged_and_still_stops() {
+    let fixture = fixture_with_store(true, true);
+    fixture.world.lock().expect("world").scripted =
+        std::collections::VecDeque::from([ExternalAdmissionKind::TurnConflict]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.raw_store, "d-1");
+    let claimed = claim(&fixture.raw_store, "d-1", EffectiveLane::Start);
+    *fixture.record_error.lock().expect("record_error") =
+        Some("injected record failure".to_owned());
+
+    let mut out = DrainOutputs::default();
+    let step = fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("record failure does not escape as an error");
+
+    assert_eq!(step, AdmitStep::Stop);
+    let logs = fixture.logs.lock().expect("logs").clone();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("failed to re-promise turn")),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("failed to requeue after re-promise failure")),
+        "the requeue failure is itself logged: {logs:?}"
+    );
+    assert!(out.admitted.is_empty() && out.outcomes.is_empty());
 }
