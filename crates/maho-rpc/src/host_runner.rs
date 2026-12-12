@@ -493,7 +493,7 @@ pub fn identity_payload(
             crate::host_protocol_info::HostLifecycle::Ready => "ready",
             crate::host_protocol_info::HostLifecycle::Stopping => "stopping",
         });
-let mut payload = serde_json::json!({"socket":socket,"pid":pid,"lifecycle":lifecycle,"instanceId":host.and_then(|host|host.instance_id.as_ref()),"generation":host.and_then(|host|host.generation),"engineVersion":host.and_then(|host|host.engine_version.as_ref()),"engineOrdinal":host.and_then(|host|host.engine_ordinal),"capabilities":host.map_or(&[][..],|host|host.capabilities.as_slice()),"launchProfileId":host.and_then(|host|host.launch_profile.as_ref()).map(|profile|&profile.profile_id),"runtimeBuildId":host.and_then(|host|host.runtime_build_id.as_deref()),"upgradeable":decision["upgradeable"]});
+    let mut payload = serde_json::json!({"socket":socket,"pid":pid,"lifecycle":lifecycle,"instanceId":host.and_then(|host|host.instance_id.as_ref()),"generation":host.and_then(|host|host.generation),"engineVersion":host.and_then(|host|host.engine_version.as_ref()),"engineOrdinal":host.and_then(|host|host.engine_ordinal),"capabilities":host.map_or(&[][..],|host|host.capabilities.as_slice()),"launchProfileId":host.and_then(|host|host.launch_profile.as_ref()).map(|profile|&profile.profile_id),"runtimeBuildId":host.and_then(|host|host.runtime_build_id.as_deref()),"upgradeable":decision["upgradeable"]});
     // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build names both
     // builds, so the daemon layer can hand the idle stale host over to the installed build.
     if let Some(host) = host {
