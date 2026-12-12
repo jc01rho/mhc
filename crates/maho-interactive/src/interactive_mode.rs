@@ -5542,9 +5542,10 @@ impl InteractiveMode {
                         });
                     }
                     None => {
-                        // No runtime anywhere: begin synchronously via the session's own
-                        // retained-pending completion (finish runs at the next async entry).
-                        session.abort_extension_off_runtime();
+                        // No runtime anywhere (gate M3): begin synchronously here so the
+                        // handler never silently drops the abort; the retained pending
+                        // completes with keep-queued delivery at the next async entry.
+                        session.abort_via_handler_sync_begin();
                     }
                 }
             })),

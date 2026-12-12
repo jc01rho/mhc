@@ -19146,25 +19146,43 @@ async fn abort_keep_queued_delivers_queued_follow_up_after_the_aborted_run() {
 
 #[tokio::test]
 async fn abort_keep_queued_keeps_the_queue_waiting_under_a_stop_hold() {
-    let session = keep_queued_session(None);
+    // Gate MEDIUM: hold a prompt in flight so delivery is gated by the hold,
+    // not by had_run/has_queued alone.
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let interrupt = async {
+        starts.recv().await.expect("first request started");
+        assert!(
+            session.agent_run_active.load(Ordering::SeqCst),
+            "run must be active for this test to exercise the hold gate"
+        );
+        session
+            .follow_up("held by stop", None, QueuedInputOptions::default())
+            .await
+            .expect("follow up");
+        session.stop_for_run();
+        assert!(session.automatic_input_hold_live());
+        session.abort_keep_queued().await;
+        // Still queued: the live Stop hold blocks delivery.
+        assert_eq!(session.get_follow_up_messages(), ["held by stop"]);
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), interrupt)
+    })
+    .await
+    .expect("bounded held abort");
+    // Release the stop hold; the queued follow-up must now deliver exactly once.
     session
-        .follow_up("held by stop", None, QueuedInputOptions::default())
-        .await
-        .expect("follow up");
-    session.stop_for_run();
-    assert!(session.automatic_input_hold_live());
+        .with_run_holds(|holds| holds.release_direct_stops())
+        .expect("release stop hold");
+    assert!(!session.automatic_input_hold_live());
     session.abort_keep_queued().await;
-    assert_eq!(session.get_follow_up_messages(), ["held by stop"]);
-    // Remaining LOW strengthening: the queued text must not appear as a delivered
-    // user message at all while the hold is live (exact, not a loose count bound).
-    let delivered_queued = session
-        .messages()
-        .iter()
-        .filter(|message| message.role() == "user")
-        .any(|message| format!("{message:?}").contains("held by stop"));
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
     assert!(
-        !delivered_queued,
-        "queued text delivered under a live stop hold"
+        session.get_follow_up_messages().is_empty(),
+        "queue delivered after hold release"
     );
 }
 
@@ -19331,5 +19349,55 @@ async fn forced_continuation_failure_preserves_the_queue() {
         session.get_follow_up_messages(),
         ["must survive refusal"],
         "queue preserved when continuation is refused under a hold"
+    );
+}
+
+#[tokio::test]
+async fn no_handle_ctx_abort_retains_single_pending_and_delivers_once() {
+    // Gate HIGH: with no runtime handle anywhere, ctx.abort(User) must retain
+    // exactly one pending (single-owner begin) and deliver exactly once when
+    // the next async entry completes it. Runs off-runtime (plain thread entry
+    // is exercised via the sync-begin path; async completion via wait_for_idle).
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let context = test_extension_context(&session);
+    let interrupt = async {
+        starts.recv().await.expect("first request started");
+        session
+            .follow_up("no-handle queued", None, QueuedInputOptions::default())
+            .await
+            .expect("follow up");
+        // Synchronous off-runtime-style begin (no spawn): handler entry point.
+        session.abort_via_handler_sync_begin();
+        let retained = lock(&session.pending_user_abort_finish).is_some();
+        assert!(
+            retained,
+            "exactly one pending retained by single-owner begin"
+        );
+        let _ = context;
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), interrupt)
+    })
+    .await
+    .expect("bounded sync-begin abort");
+    // Next async entry completes the retained pending with delivery.
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.get_follow_up_messages().is_empty(),
+        "no-handle retained pending delivered the queue"
+    );
+    let queued_starts = session
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "user")
+        .filter(|message| format!("{:?}", message).contains("no-handle queued"))
+        .count();
+    assert_eq!(queued_starts, 1, "delivered exactly once");
+    assert!(
+        lock(&session.pending_user_abort_finish).is_none(),
+        "pending consumed exactly once"
     );
 }

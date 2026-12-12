@@ -1282,7 +1282,7 @@ pub struct AgentSessionInner {
         Mutex<Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>>>,
     /// A user abort begun off-runtime whose `finish_user_abort` has not run yet; the next
     /// async entry (`wait_for_idle` / prompt settlement) completes it (gate M1).
-    pending_user_abort_finish: Mutex<Option<bool>>,
+    pending_user_abort_finish: Mutex<Option<(bool, bool)>>,
     /// Serializes MCP wire-status publish against bind so a subscriber never misses or
     /// double-receives an update (pinned subscribe-before-read ordering).
     mcp_wire_status_order: tokio::sync::Mutex<()>,
@@ -2334,14 +2334,10 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 };
                 if let Some(handler) = handler {
                     handler();
-                } else if session.begin_and_spawn_keep_queued_abort() {
-                    // Scheduled on the session runtime (gate M2 regression fix): the spawned
-                    // task must observe the in-flight run, never a bare ambient handle that
-                    // can be polled before the prompt's run flag is visible.
-                } else if let Some(pending) = session.begin_user_abort(true) {
-                    // Off-runtime (gate M1): begin synchronously and retain the finish step;
-                    // the next async entry completes it. Never drop the pending abort.
-                    *lock(&session.pending_user_abort_finish) = Some(pending);
+                } else {
+                    // Single-owner begin (gate HIGH): begin_and_spawn either schedules
+                    // the finish tail or retains the pending it created — never redo begin.
+                    session.begin_and_spawn_keep_queued_abort();
                 }
             } else if source == Some(maho_ext_api::AbortSource::System) {
                 session.state().abort_source = source;
@@ -8907,22 +8903,19 @@ impl AgentSession {
 
     /// Typed/reporting continuation-failure path (gate M7): logs the refusal with its text and
     /// settles the tool barrier without discarding queued input.
-    fn report_continuation_failure(&self, cause: &str, error: &str) {
+    fn report_continuation_failure(&self, cause: &str, error: &ContinueSessionError) {
         self.session_logger.warn(
             "continuation_refused",
             Some(&serde_json::Map::from_iter([
                 ("cause".to_owned(), Value::String(cause.to_owned())),
-                ("error".to_owned(), Value::String(error.to_owned())),
+                ("error".to_owned(), Value::String(error.to_string())),
             ])),
         );
-        let refusal = if error.contains("already processing") {
-            maho_agent::AgentContinueError::AlreadyProcessing
-        } else if error.contains("No messages") {
-            maho_agent::AgentContinueError::NoMessages
-        } else {
-            maho_agent::AgentContinueError::AssistantTail
-        };
-        if refusal != maho_agent::AgentContinueError::AlreadyProcessing {
+        let already_processing = matches!(
+            error,
+            ContinueSessionError::Refused(maho_agent::AgentContinueError::AlreadyProcessing)
+        );
+        if !already_processing {
             crate::output_guard::maho_write_stderr(&format!(
                 "continuation refused after {cause}: {error}\n"
             ));
@@ -8934,12 +8927,12 @@ impl AgentSession {
 
     /// Begins a keep-queued abort now (sampling the live-run decision before any
     /// spawn/settle race) and schedules only the finish+deliver tail on the session
-    /// runtime handle. Returns false when no handle exists anywhere, so the caller
-    /// falls back to the synchronous begin + retained finish (gate M1/M2/M8).
-    fn begin_and_spawn_keep_queued_abort(&self) -> bool {
+    /// runtime handle. With no handle anywhere, this begin's pending is retained
+    /// for the next async entry (single-owner; gate HIGH/M1/M2/M8).
+    fn begin_and_spawn_keep_queued_abort(&self) {
         let had_run = self.agent_run_active.load(Ordering::SeqCst);
         let Some(pending) = self.begin_user_abort(true) else {
-            return true;
+            return;
         };
         // Hold the work barrier across the spawned tail so the test's wait_for_idle
         // (barrier settle) cannot return before delivery is claimed (gate M8
@@ -8954,13 +8947,16 @@ impl AgentSession {
         };
         if let Some(runtime) = &self.runtime_handle {
             runtime.spawn(spawn_tail(session));
-            return true;
+            return;
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(spawn_tail(session));
-            return true;
+            return;
         }
-        false
+        // No handle anywhere: retain THIS pending for the next async entry (gate HIGH:
+        // single-owner — the caller must not begin a second abort).
+        *lock(&self.pending_user_abort_finish) = Some((pending, had_run));
+        drop(work_guard);
     }
 
     /// Finish + deliver tail of a keep-queued abort whose begin (and live-run sample)
@@ -9002,9 +8998,12 @@ impl AgentSession {
 
     /// Synchronous off-runtime extension abort entry (gate M3 fallback): begins a
     /// keep-queued user abort now and retains its finish step for the next async entry.
-    pub fn abort_extension_off_runtime(&self) {
+    /// TUI handler sync-begin entry (gate M3): begins keep-queued inline and retains
+    /// the pending (with its live-run sample) for completion at the next async entry.
+    pub fn abort_via_handler_sync_begin(&self) {
+        let had_run = self.agent_run_active.load(Ordering::SeqCst);
         if let Some(pending) = self.begin_user_abort(true) {
-            *lock(&self.pending_user_abort_finish) = Some(pending);
+            *lock(&self.pending_user_abort_finish) = Some((pending, had_run));
         }
     }
 
@@ -9012,8 +9011,8 @@ impl AgentSession {
     /// `finish_user_abort` left in `pending_user_abort_finish`, if any.
     async fn complete_pending_user_abort(&self) {
         let pending = lock(&self.pending_user_abort_finish).take();
-        if let Some(should_emit) = pending {
-            self.finish_user_abort(should_emit).await;
+        if let Some((should_emit, had_run)) = pending {
+            self.finish_keep_queued_abort(should_emit, had_run).await;
         }
     }
 
@@ -18899,15 +18898,43 @@ impl AgentSession {
         }));
         commands
     }
+}
 
-    pub async fn continue_session(&self) -> Result<(), String> {
+/// Typed continuation failure (gate M7): the keep-queued tail must not classify by substring.
+#[derive(Debug, Clone)]
+pub enum ContinueSessionError {
+    /// The agent refused (already processing / no messages / assistant tail).
+    Refused(maho_agent::AgentContinueError),
+    /// Admission/compaction revalidation or provider-turn finishing failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for ContinueSessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(error) => write!(f, "{error}"),
+            Self::Failed(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for ContinueSessionError {}
+
+impl From<String> for ContinueSessionError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl AgentSession {
+    pub async fn continue_session(&self) -> Result<(), ContinueSessionError> {
         self.continue_session_internal(None).await
     }
 
     async fn continue_session_internal(
         &self,
         expected_abort_generation: Option<u64>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ContinueSessionError> {
         let _admission = self.prompt_admission.lock().await;
         let _work = self.work_barrier.begin();
         if expected_abort_generation.is_some_and(|generation| {
@@ -18918,7 +18945,9 @@ impl AgentSession {
         self.state().user_aborted = false;
         self.restore_fallback_primary().await;
         let prior_compaction_generation = self.compaction_state().generation();
-        self.revalidate_scheduled_continuation_admission().await?;
+        self.revalidate_scheduled_continuation_admission()
+            .await
+            .map_err(ContinueSessionError::Failed)?;
         if expected_abort_generation.is_some_and(|generation| {
             generation != self.user_abort_generation.load(Ordering::SeqCst)
         }) {
@@ -18951,9 +18980,11 @@ impl AgentSession {
         {
             self.settle_refused_continuation(error);
             self.agent_run_active.store(false, Ordering::SeqCst);
-            return Err(error.to_string());
+            return Err(ContinueSessionError::Refused(error));
         }
-        self.finish_provider_turn().await?;
+        self.finish_provider_turn()
+            .await
+            .map_err(ContinueSessionError::Failed)?;
         self.flush_pending_bash_messages();
         drop(_work);
         drop(_admission);

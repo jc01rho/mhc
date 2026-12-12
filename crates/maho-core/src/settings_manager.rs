@@ -3571,13 +3571,14 @@ mod tests {
         manager
             .set(SettingsScope::Global, &values)
             .expect("settings write");
+        // Exact file/key: `defaultThinkingLevel` is a state key, so it lands in state.json.
         let state_path = agent_dir.join("state.json");
-        let settings_path = agent_dir.join("settings.json");
-        let on_disk_state = std::fs::read_to_string(&state_path).unwrap_or_default();
-        let on_disk_settings = std::fs::read_to_string(&settings_path).unwrap_or_default();
-        assert!(
-            on_disk_state.contains("medium") || on_disk_settings.contains("medium"),
-            "write must be visible on disk on return (state={on_disk_state} settings={on_disk_settings})"
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state.json"))
+                .expect("state.json parses");
+        assert_eq!(
+            on_disk["defaultThinkingLevel"], "medium",
+            "exact state key visible on return"
         );
     }
 }
