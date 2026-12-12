@@ -744,6 +744,7 @@ async fn a_silent_keep_alive_route_ends_with_a_retryable_stall() {
     let _sub = agent.on_transport_silence(Arc::new(move |status| {
         seen.lock().unwrap().push(status.silent_since);
     }));
+    let seen = Arc::clone(&statuses);
     let prompt_agent = agent.clone();
     let prompt = tokio::spawn(async move {
         prompt_agent.prompt(AgentPromptInput::text("go")).await;

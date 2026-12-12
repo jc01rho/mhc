@@ -3395,7 +3395,7 @@ mod tests {
         );
         assert_eq!(
             manager.get_agent_transport_silence_timeout_ms(),
-            Err("Invalid transportSilenceTimeoutMs setting: \"soon\"".to_owned())
+            Err("Invalid transportSilenceTimeoutMs setting: soon".to_owned())
         );
     }
 
