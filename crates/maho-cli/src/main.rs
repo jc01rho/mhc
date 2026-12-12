@@ -792,12 +792,14 @@ fn run() -> Result<(), String> {
             );
         }
         // senpi main.ts:1030: migrations run before the help answer that main.ts produces.
-        maho_cli::migrations::run_migrations(
+        // 마이그레이션은 agent dir를 만들려 하므로 실패해도 help를 막지 않는다(LOW 1).
+        if let Err(error) = maho_cli::migrations::run_migrations(
             &cwd,
             std::path::Path::new(&maho_core::config::home_dir()),
             &agent,
-        )
-        .map_err(|error| error.to_string())?;
+        ) {
+            eprintln!("Warning: migrations failed: {error}");
+        }
         report_startup_settings_diagnostics(&cwd)?;
         let trusted = help_fast_path::resolve_help_project_trust(
             &parsed,

@@ -523,19 +523,20 @@ mod tests {
             assert!(Path::new("agent").is_dir());
             ensure_agent_dir("a/b").expect("relative nested");
             assert!(Path::new("a/b").is_dir());
-            return;
+            std::process::exit(0);
         }
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(tmp.path()).expect("canonicalize");
         let test_exe = std::env::current_exe().expect("test binary");
         let output = std::process::Command::new(test_exe)
             .env(CHILD_ENV, "1")
-            .current_dir(&root)
+            // 테스트 하네스가 아니라 이 테스트 이름만 직접 호출해야 부모로 재귀하지 않는다.
             .args([
                 "ensure_agent_dir_accepts_relative_paths_without_creating_the_empty_ancestor",
                 "--exact",
                 "--nocapture",
             ])
+            .current_dir(&root)
             .output()
             .expect("run relative agent dir child");
         assert!(
