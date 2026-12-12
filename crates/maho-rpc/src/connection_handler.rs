@@ -5419,9 +5419,9 @@ mod connection_events_tests {
     /// never declared the role is refused the field.
     #[tokio::test]
     async fn origin_person_is_a_persons_input_only_on_a_person_inputs_connection() {
-        let session = session();
-        session.stop_for_run();
-        let (link, _records) = handler(&session, &[]).await;
+        let first = session();
+        first.stop_for_run();
+        let (link, _records) = handler(&first, &[]).await;
         assert_eq!(
             answer(
                 &link,

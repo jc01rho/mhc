@@ -600,7 +600,11 @@ mod tests {
     /// One public client on a proxy whose hop fails: its reply to an open, as one JSON value.
     async fn open_through(options: &PublicProxyOptions, id: &str) -> serde_json::Value {
         let (mut client, accepted) = tokio::net::UnixStream::pair().expect("pair");
-        let proxy = tokio::spawn(proxy_public_client(accepted, options.clone()));
+        let proxy = tokio::spawn(proxy_public_client_with_spare(
+            accepted,
+            options.clone(),
+            None,
+        ));
         client
             .write_all(
                 format!("{{\"id\":\"{id}\",\"type\":\"open_session\",\"cwd\":\"/\"}}\n").as_bytes(),
@@ -641,6 +645,7 @@ mod tests {
                 public_endpoint: None,
                 require_token: false,
                 admission: admission.clone(),
+                spare_hop: false,
             };
             for id in ["open-1", "open-2"] {
                 let reply = open_through(&options, id).await;
@@ -753,6 +758,7 @@ mod tests {
                     public_endpoint: None,
                     require_token: false,
                     admission: Arc::new(HostAdmission::new(Map::new())),
+                    spare_hop: false,
                 },
                 draining,
                 connections_tx,

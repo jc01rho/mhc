@@ -9042,6 +9042,7 @@ async fn run_socket_host(
             let bind = std::sync::Arc::new(move || {
                 let socket = socket.clone();
                 let listeners = listeners.clone();
+                let secret = secret.clone();
                 Box::pin(async move {
                     let listener =
                         HostListener::bind(&socket, secret.as_deref().map(Vec::as_slice))?;
