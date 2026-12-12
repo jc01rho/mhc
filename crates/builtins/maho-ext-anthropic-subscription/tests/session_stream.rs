@@ -547,6 +547,142 @@ async fn a_turn_that_fails_before_dispatch_drops_the_previous_dispatch_shape() {
 }
 
 #[tokio::test]
+async fn a_successful_turn_carries_its_cache_bill_on_the_continuity_observation() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\n else:\n  print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n  print(json.dumps({'type':'assistant','uuid':'assistant-'+f['uuid'],'parent_tool_use_id':None}),flush=True)\n  print(json.dumps({'type':'result','subtype':'success','user_message_uuid':f['uuid'],'num_turns':2,'usage':{'input_tokens':12,'output_tokens':40,'cache_read_input_tokens':0,'cache_creation_input_tokens':397299}}),flush=True)\n").expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let environment = BTreeMap::new();
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let options = json!({"cwd":directory.path()});
+    let context = json!({"messages":[{"role":"user","content":"hello"}]});
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        registry.turn(
+            ResidentInput {
+                session: "session",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                custom: &custom,
+                tool_note: None,
+                now: 0,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("resident turn");
+    let observation = &registry.last_decisions["session"];
+    assert_eq!(observation.kind, "bootstrap");
+    assert_eq!(observation.cost.cache_read, Some(0));
+    assert_eq!(observation.cost.cache_write, Some(397_299));
+    assert_eq!(observation.cost.input_tokens, Some(12));
+    assert_eq!(observation.cost.num_turns, Some(2));
+    let encoded = serde_json::to_value(observation).expect("observation");
+    assert_eq!(encoded["cacheRead"], 0);
+    assert_eq!(encoded["cacheWrite"], 397_299);
+    assert_eq!(encoded["inputTokens"], 12);
+    assert_eq!(encoded["numTurns"], 2);
+    assert!(encoded.get("expectedRebuild").is_none());
+    registry.close_all().await.expect("reaped");
+}
+
+#[tokio::test]
+async fn a_restored_binding_for_another_model_is_observed_as_an_expected_rebuild() {
+    use maho_ext_anthropic_subscription::{session_continuity::Snapshot, session_sync};
+    let directory = tempfile::tempdir().expect("directory");
+    let executable = directory.path().join("claude");
+    std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request': print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\n else:\n  print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n  print(json.dumps({'type':'result','subtype':'success','user_message_uuid':f['uuid']}),flush=True)\n").expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let options = json!({"cwd":directory.path(),"systemPrompt":"original"});
+    let previous = json!({"messages":[{"role":"user","content":"previous"}]});
+    let hashes = session_sync::sent_message_hashes(&session_sync::sent_messages(&previous));
+    let fingerprint = session_sync::config_fingerprint(&options, &previous, "ambient", "default");
+    let sdk = "00000000-0000-0000-0000-000000000001";
+    let config = directory.path().join("config");
+    let project = config.join("projects").join("fixture-project");
+    std::fs::create_dir_all(&project).expect("project");
+    let transcript = format!(
+        "{{\"type\":\"assistant\",\"uuid\":\"anchor\",\"sessionId\":\"{sdk}\",\"message\":{{\"content\":[]}}}}\n"
+    );
+    std::fs::write(project.join(format!("{sdk}.jsonl")), transcript).expect("transcript");
+    let environment = BTreeMap::from([
+        (
+            "CLAUDE_CONFIG_DIR".into(),
+            config.to_string_lossy().into_owned(),
+        ),
+        (
+            "CLAUDE_CODE_PROJECT_DIR_NAME".into(),
+            "fixture-project".into(),
+        ),
+    ]);
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    registry.bindings.remember(
+        "session",
+        &Snapshot {
+            sdk_session_id: sdk.into(),
+            account_name: "default".into(),
+            model_id: "previous-model".into(),
+            system_prompt_hash: fingerprint.system_prompt_hash,
+            toolset_hash: fingerprint.toolset_hash,
+            sent_count: 1,
+            sent_hashes: Vec::new(),
+            sent_prefix_hash: Some(session_sync::sent_hash_prefix_digest(&hashes, 1)),
+            last_assistant_uuid: Some("anchor".into()),
+            sdk_session_id_confirmed: Some(true),
+            ..Default::default()
+        },
+    );
+    let context =
+        json!({"messages":[{"role":"user","content":"previous"},{"role":"user","content":"next"}]});
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        registry.turn(
+            ResidentInput {
+                session: "session",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                custom: &custom,
+                tool_note: None,
+                now: 1,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("turn");
+    let observation = &registry.last_decisions["session"];
+    assert_eq!(observation.kind, "flatten");
+    assert_eq!(observation.reason, "model_changed");
+    assert_eq!(observation.expected_rebuild, Some(true));
+    registry.close_all().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_failed_attempt_is_observed_as_failed_not_flatten() {
     let directory = tempfile::tempdir().expect("dir");
     let executable = directory.path().join("claude");
