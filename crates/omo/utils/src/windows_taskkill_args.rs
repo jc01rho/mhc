@@ -335,18 +335,19 @@ mod refusal_tests {
 
     #[test]
     fn root_first_then_descendants_in_tree_order() {
+        let clean = "1000 4 200 node.exe\r\n1001 1000 300 bash.exe\r\n1002 1001 400 git.exe";
         assert_eq!(
-            plan(ROWS, 1000, None),
+            plan(clean, 1000, None),
             vec!["/PID", "1000", "/PID", "1001", "/PID", "1002"]
         );
     }
 
     #[test]
-    fn a_protected_descendant_is_excluded_and_the_rest_are_signalled() {
-        // 1003 (svchost.exe) is protected: the tree keeps root + clean descendants.
-        let args = plan(ROWS, 1000, None);
-        assert!(!args.iter().any(|arg| arg == "1003"), "{args:?}");
-        assert!(args.iter().any(|arg| arg == "1001"), "{args:?}");
+    fn a_protected_descendant_refuses_the_whole_tree() {
+        // Upstream contract (windows-process-tree.mjs): ANY refused node (here protected
+        // svchost.exe 1003) with a clean root signals ONLY the root, never the clean
+        // descendants. The protected descendant itself is never signalled.
+        assert_eq!(plan(ROWS, 1000, None), vec!["/PID", "1000"]);
     }
 
     #[test]

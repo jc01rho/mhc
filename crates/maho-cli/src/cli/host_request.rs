@@ -721,16 +721,14 @@ mod run_handover_wiring_tests {
         })
     }
 
+    type TransportFuture = std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
+    >;
+
     fn recording_transport(
         outcomes: Vec<std::io::Result<HostOutcome>>,
     ) -> (
-        impl Clone
-        + FnMut(
-            HostRequest,
-            RunHostRequestOptions,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
-        >,
+        impl Clone + FnMut(HostRequest, RunHostRequestOptions) -> TransportFuture,
         Arc<Mutex<Vec<&'static str>>>,
     ) {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -739,13 +737,7 @@ mod run_handover_wiring_tests {
             let shared = Arc::clone(&shared);
             move |request: HostRequest, _options: RunHostRequestOptions| {
                 let shared = Arc::clone(&shared);
-                let pinned: std::pin::Pin<
-                    Box<
-                        dyn std::future::Future<Output = std::io::Result<HostOutcome>>
-                            + Send
-                            + 'static,
-                    >,
-                > = Box::pin(async move {
+                let pinned: TransportFuture = Box::pin(async move {
                     let (index, outcome) = {
                         let mut calls_locked = shared.0.lock().expect("calls");
                         calls_locked.push(match request {
