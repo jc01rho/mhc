@@ -258,7 +258,7 @@ fn typebox_boundary_errors_preserve_machine_consumed_paths_and_kinds() {
             "must be string",
         ),
         (
-            json!({"mcpServers":{"outputGuard":{"command":"node","enabled":true}}}),
+            json!({"mcpServers":{"outputGuard":{"command":"node","enabled":"yes"}}}),
             "mcpServers.outputGuard.enabled",
             "must be boolean",
         ),
