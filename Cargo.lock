@@ -6334,6 +6334,7 @@ dependencies = [
  "maho-tools",
  "maho-tui",
  "notify",
+ "regex",
  "rusqlite",
  "rustix 1.1.6",
  "serde",
