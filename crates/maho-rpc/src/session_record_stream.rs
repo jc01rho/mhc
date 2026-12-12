@@ -1,6 +1,7 @@
 //! senpi `modes/rpc/session-record-stream.ts`: the one projection of a session's events into RPC records.
 //! `queue_update` entries lose their host-minted ids; an aborted `agent_end` names the client that aborted
-//! (`abortedBy`), and a deadline-stopped one its `deadline`; `session_abort` names the client that aborted;
+//! (`abortedBy`), and a deadline-stopped one its `deadline`; `session_abort` names the client that aborted; an
+//! assistant `message_end` carries its reply's handoff blocks as `handoffs` (senpi#4077);
 //! `session_lifecycle` loses the durable id (the connection adds the routing handle) and is stamped `observedAt`.
 //! A host connection and a terminal control endpoint both stream a session through this, so an attached client
 //! reads the same records from either.
@@ -67,6 +68,12 @@ pub fn session_record_with(mut record: Value, facts: &TurnFacts) -> Value {
             }
             if let Some(deadline) = &facts.deadline {
                 object.insert("deadline".into(), deadline.clone());
+            }
+        }
+        Some("message_end") => {
+            let value = crate::json_event::with_handoffs(&record);
+            if let Value::Object(with) = value {
+                *object = with;
             }
         }
         Some("session_abort") => {

@@ -14,6 +14,7 @@ maho-agent = { path = "../maho-agent" }
 maho-tools = { path = "../maho-tools" }
 maho-ai = { path = "../maho-ai" }
 maho-ext-api = { path = "../maho-ext-api" }
+maho-interactive = { path = "../maho-interactive" }
 maho-tool-child = { path = "../maho-tool-child" }
 maho-tui = { path = "../maho-tui" }
 maho-socket-secret = { path = "../maho-socket-secret" }

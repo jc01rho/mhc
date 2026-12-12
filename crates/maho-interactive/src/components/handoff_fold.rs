@@ -11,10 +11,17 @@ use regex::Regex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffSegment {
-    /// The block exactly as written, shown when the fold is open.
+    /// The block exactly as written, shown when the fold is open; one trimmed paragraph.
     pub block: String,
-    /// What the reader needs, kept in the transcript as answer text: the `For you:` slot, or for
-    /// the GPT shape the leading outcome followed by the `You need:` slot.
+    /// `claude`: `Ask:` [`wanted:`] `For you:` `Now:` `Next:`.
+    pub ask: Option<String>,
+    pub wanted: Option<String>,
+    pub for_you: Option<String>,
+    /// GPT shape: the sentence before `You need:`.
+    pub outcome: Option<String>,
+    pub you_need: Option<String>,
+    /// What the reader needs, kept as answer text while the block is folded: the `For you:` slot, or for the GPT
+    /// shape the outcome followed by the `You need:` slot.
     pub answer: Option<String>,
     pub now: Option<String>,
     pub next: Option<String>,
@@ -80,17 +87,24 @@ fn parse_handoff(paragraph: &str) -> Option<HandoffSegment> {
         .collect::<Vec<_>>()
         .join(",");
     let before_first = &paragraph[..hits.first().map_or(0, |hit| hit.start)];
-    let segment = |answer| HandoffSegment {
-        block: paragraph.to_string(),
-        answer,
-        now: slot(paragraph, &hits, "Now"),
-        next: slot(paragraph, &hits, "Next"),
-    };
+    let now = slot(paragraph, &hits, "Now");
+    let next = slot(paragraph, &hits, "Next");
     if CLAUDE_SHAPES.contains(&shape.as_str()) {
         if !before_first.trim().is_empty() {
             return None;
         }
-        return Some(segment(slot(paragraph, &hits, "For you")));
+        let for_you = slot(paragraph, &hits, "For you");
+        return Some(HandoffSegment {
+            block: paragraph.to_string(),
+            ask: slot(paragraph, &hits, "Ask"),
+            wanted: slot(paragraph, &hits, "wanted"),
+            for_you: for_you.clone(),
+            outcome: None,
+            you_need: None,
+            answer: for_you,
+            now,
+            next,
+        });
     }
     if shape != GPT_SHAPE {
         return None;
@@ -99,11 +113,22 @@ fn parse_handoff(paragraph: &str) -> Option<HandoffSegment> {
     if outcome.is_empty() {
         return None;
     }
-    let answer = match slot(paragraph, &hits, "You need") {
+    let you_need = slot(paragraph, &hits, "You need");
+    let answer = match &you_need {
         None => outcome.to_string(),
         Some(needs) => format!("{outcome} {needs}"),
     };
-    Some(segment(Some(answer)))
+    Some(HandoffSegment {
+        block: paragraph.to_string(),
+        ask: None,
+        wanted: None,
+        for_you: None,
+        outcome: Some(outcome.to_string()),
+        you_need,
+        answer: Some(answer),
+        now,
+        next,
+    })
 }
 
 /// Splits an assistant text into prose and handoff blocks. A block is one paragraph (blank-line
@@ -111,6 +136,36 @@ fn parse_handoff(paragraph: &str) -> Option<HandoffSegment> {
 /// sentence followed by exactly `You need:` `Now:` `Next:`; a paragraph inside a code fence never
 /// counts. Text with no block comes back as one text segment. A block still streaming stays text
 /// until its `Next:` arrives, then folds.
+/// The finished handoff blocks of an assistant message's visible text parts, in order; empty when it has none.
+/// Model-only text never holds one a reader sees, so it is skipped (senpi#4077).
+pub fn find_handoff_blocks(message: &maho_ai::types::AssistantMessage) -> Vec<MessageHandoffBlock> {
+    let mut blocks = Vec::new();
+    for (content_index, part) in message.content.iter().enumerate() {
+        let maho_ai::types::ContentBlock::Text(text) = part else {
+            continue;
+        };
+        if text.audience == Some(maho_ai::types::TextAudience::Model) {
+            continue;
+        }
+        for segment in split_handoff_blocks(text.text.trim()) {
+            if let AssistantTextSegment::Handoff(segment) = segment {
+                blocks.push(MessageHandoffBlock {
+                    segment,
+                    content_index,
+                });
+            }
+        }
+    }
+    blocks
+}
+
+/// A block found in an assistant message, with the index of the text part that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageHandoffBlock {
+    pub segment: HandoffSegment,
+    pub content_index: usize,
+}
+
 pub fn split_handoff_blocks(text: &str) -> Vec<AssistantTextSegment> {
     let mut segments = Vec::new();
     let mut prose: Vec<&str> = Vec::new();
