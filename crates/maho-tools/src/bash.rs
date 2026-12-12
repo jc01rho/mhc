@@ -271,6 +271,11 @@ impl<T: BashOperations> BashOperations for WindowsNulBashOperations<T> {
         })
     }
 }
+/// The core bash tool's parameter schema; a session whose `bash` tool carries exactly this is on core bash, not a
+/// terminal-owned one (senpi#5345).
+pub fn core_bash_parameters() -> serde_json::Value {
+    json!({"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout":{"type":"number","description":"Timeout in seconds (optional)"}},"required":["command"]})
+}
 pub fn create_local_bash_operations(shell: Option<&str>) -> Arc<dyn BashOperations> {
     let shell_path = shell.map(str::to_owned);
     let operations = create_local_shell_operations(
@@ -758,7 +763,7 @@ pub fn create_shell_tool_definition(
             "Execute a {} command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
             config.shell_name
         ),
-        json!({"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout":{"type":"number","description":"Timeout in seconds (optional, no default timeout)"}},"required":["command"]}),
+        core_bash_parameters(),
         execute,
     );
     tool.output_schema = Some(
@@ -1023,6 +1028,13 @@ mod shell_lifecycle_tests {
             *seen.lock().expect("commands"),
             ["echo kept 2>/dev/null; echo tail >>/dev/null"]
         );
+    }
+
+    /// senpi#5345: a session is on core bash when its `bash` tool carries exactly this schema.
+    #[test]
+    fn the_core_bash_definition_carries_the_schema_a_session_is_recognised_by() {
+        let tool = create_bash_tool_definition(PathBuf::from("."), BashToolOptions::default());
+        assert_eq!(tool.parameters, core_bash_parameters());
     }
 
     #[cfg(unix)]

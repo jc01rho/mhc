@@ -4,7 +4,7 @@ pub use timeout::*;
 use maho_ext_api::{
     BeforeAgentStartEventResult, EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub struct BashTimeout;
 impl Extension for BashTimeout {
@@ -28,9 +28,17 @@ impl Extension for BashTimeout {
                 })
             }),
         );
+        // The handler asks the session's own tool list which `bash` it carries (senpi#5345).
+        let live = Arc::new(Mutex::new(ExtensionApi::new(
+            api.registered.clone(),
+            api.profile.clone(),
+            api.events.clone(),
+            api.runtime.clone(),
+        )));
         api.on(
             EventKind::BeforeAgentStart,
             Arc::new(move |event, ctx| {
+                let live = live.clone();
                 Box::pin(async move {
                     let ExtensionEvent::BeforeAgentStart(event) = event else {
                         return Ok(EventResult::None);
@@ -58,6 +66,23 @@ impl Extension for BashTimeout {
                             ..Default::default()
                         }));
                     }
+                    // A session with no `bash` tool has nothing this policy can describe. A host that exposes only the
+                    // handler surface (no tool list) keeps the policy, as the terminal section does.
+                    let tools = live
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_all_tools()
+                        .ok();
+                    let bash = tools
+                        .as_ref()
+                        .and_then(|tools| tools.iter().find(|tool| tool.name == "bash"));
+                    if tools.is_some() && bash.is_none() {
+                        return Ok(EventResult::None);
+                    }
+                    // Core bash has no foreground window: its commands run to the applied deadline.
+                    let core_bash = bash.is_some_and(|tool| {
+                        tool.parameters == maho_tools::bash::core_bash_parameters()
+                    });
                     let window = std::env::var("PI_BASH_FOREGROUND_SECONDS")
                         .ok()
                         .and_then(|value| value.parse::<f64>().ok())
@@ -67,7 +92,11 @@ impl Extension for BashTimeout {
                         system_prompt: Some(format!(
                             "{}{}",
                             event.system_prompt,
-                            build_bash_timeout_prompt(defaults, Some(window), eval_only)
+                            build_bash_timeout_prompt(
+                                defaults,
+                                (!core_bash).then_some(window),
+                                eval_only
+                            )
                         )),
                         ..Default::default()
                     }))
