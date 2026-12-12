@@ -288,13 +288,11 @@ mod tests {
         assert_eq!(metadata.uid(), effective);
         assert_eq!(metadata.mode() & 0o777, 0o700);
         if real != effective {
-            // The ruid's directory, created by a real-uid process, is not this effective user's directory. (It also
-            // has this test process's euid as its owner here, so planting is via chown, unavailable unprivileged:
-            // the name difference is what separates them.)
-            assert_ne!(
-                prepare_host_lock_directory_for(base.path(), real).expect("ruid dir"),
-                created
-            );
+            // The ruid's directory is a different name, and this process (whose euid differs) would own whatever it
+            // created there, so the ownership proof against the ruid refuses it.
+            let refused = prepare_host_lock_directory_for(base.path(), real)
+                .expect_err("a directory this process owns is not the ruid user's");
+            assert!(refused.to_string().starts_with(HOST_LOCK_DIR_UNSAFE));
         }
     }
 

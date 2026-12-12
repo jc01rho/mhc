@@ -361,6 +361,8 @@ impl HostIdleHandover {
     /// Nothing was handed over and nothing was held by the switch, so the host only admits work again (senpi#7427).
     /// The wait task that called this is ending: its slot is cleared so the next `begin` starts from an empty slot
     /// rather than replacing (and aborting) a finished handle - either way no stale task outlives a new operation.
+    /// The slot is cleared while the operation lock is held: a `begin` takes the Blocked state only through that lock,
+    /// so the handle cleared here is always this task's own, never a new operation's.
     fn abandon(&self, limit_ms: u64) {
         let line = {
             let mut guard = lock(&self.inner.operation);
@@ -374,6 +376,7 @@ impl HostIdleHandover {
             operation.view.reason = Some(format!(
                 "idle_wait_expired: the host found no idle point within {limit_ms} ms; it keeps serving and admits new work"
             ));
+            drop(lock(&self.inner.timer).take());
             format!(
                 "handover {} {}: idle_wait_expired",
                 operation.view.operation_id,
@@ -381,10 +384,6 @@ impl HostIdleHandover {
             )
         };
         self.log(&line);
-        // This task is the slot's owner and is about to return; taking the slot here leaves the next `begin` to
-        // install its own task. Aborting the handle of the task that is calling this is a no-op in effect (it is
-        // already finishing), so the slot is simply cleared.
-        drop(lock(&self.inner.timer).take());
     }
     fn stop_timer(&self) {
         if let Some(task) = lock(&self.inner.timer).take() {
