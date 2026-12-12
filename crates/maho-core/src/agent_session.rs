@@ -2327,6 +2327,13 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             session.with_settings_manager(|manager| manager.is_project_trusted())
         })
     }
+    fn refresh_project_trust(&self) -> maho_ext_api::ExtensionFuture<'_, bool> {
+        Box::pin(async move {
+            self.session()?
+                .with_settings_manager_mut(SettingsManager::refresh_project_trust)
+                .map_err(maho_ext_api::ExtensionFailure::new)
+        })
+    }
     fn get_signal(&self) -> Option<maho_ext_api::AbortSignal> {
         EXTENSION_EVENT_SIGNAL
             .try_with(Clone::clone)
@@ -4552,6 +4559,11 @@ impl AgentSession {
             .agent_dir
             .clone()
             .unwrap_or_else(crate::config::get_agent_dir);
+        // senpi `SettingsManager.create`'s trust folder: what the store holds for the folder now is the basis the
+        // session's gated actions compare later looks with.
+        config.settings_manager.set_project_trust_folder(
+            crate::project_trust_folder::ProjectTrustFolder::open(&config.cwd, &agent_dir),
+        );
         let fallback_logger_dir = agent_dir.clone();
         let fallback_validation_warnings =
             crate::retry_fallback::validate::validate_fallback_chains(
