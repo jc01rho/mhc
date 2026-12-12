@@ -17,6 +17,8 @@ pub struct ParsedHostArgs {
     /// `stop --drain --instance <id> --if-idle`: the host refuses a busy or attached generation (senpi#6819).
     pub if_idle: bool,
     pub force: bool,
+    /// `stop --immediate`: an owner's stop, no stall wait for the host child (senpi#7811).
+    pub immediate: bool,
     pub expected_generation: Option<maho_rpc::host_runner::HostStopGeneration>,
     /// `stop --drain`: the generation to drain, by instance id.
     pub instance_id: Option<String>,
@@ -77,6 +79,7 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
         drain: false,
         if_idle: false,
         force: false,
+        immediate: false,
         expected_generation: None,
         instance_id: None,
         wait_ms: None,
@@ -127,6 +130,7 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
             "--drain" => result.drain = true,
             "--if-idle" if is_stop => result.if_idle = true,
             "--force" => result.force = true,
+            "--immediate" if is_stop => result.immediate = true,
             "--kind"
                 if is_shard && value.is_some_and(|value| matches!(value.as_str(), "p" | "i")) =>
             {
@@ -211,6 +215,9 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
     if result.expected_generation.is_some() && result.drain {
         return Err("Error: --expected-generation is for a hard stop, not --drain.".to_owned());
     }
+    if result.immediate && result.drain {
+        return Err("Error: --immediate is for a hard stop, not --drain.".to_owned());
+    }
     if let Some(text) = wait_ms {
         let parsed = parse_wait_ms(text);
         result.wait_ms = Some(parsed.ok_or_else(|| format!("Error: \"{app} host stop --wait-ms\" needs a positive whole number of milliseconds."))?);
@@ -248,7 +255,7 @@ const USAGE: &str = "usage: {app} host <ensure|status|stop|handoff|shard-path|gc
 
   ensure   [--launch-spec <file>] [--policy upgrade|fallback|never] [--socket <path>]
   status   [--include-workers] [--all] [--socket <path>]   (--all: every endpoint, ignores --socket)
-  stop     [--drain [--instance <id>] [--wait-ms <n>] [--if-idle]] [--force]   (--if-idle requires --drain and --instance; busy or attached generations refuse) [--expected-generation <json>] [--socket <path>]
+  stop     [--drain [--instance <id>] [--wait-ms <n>] [--if-idle]] [--force] [--immediate] [--expected-generation <json>] [--socket <path>]   (--if-idle requires --drain and --instance; busy or attached generations refuse)
   handoff  [--launch-spec <file>] [--socket <path>]
   shard-path  --kind <p|i> --owner <id> [--root <dir>] [--json]   (no host contact)
   gc       [--agent-dir <dir>]

@@ -154,11 +154,6 @@ const GEEKY_NORMAL_MODELS: &[BuiltinRung] = &[
         variant: Some("medium"),
     },
     BuiltinRung {
-        providers: GPT_PROVIDERS,
-        model: "gpt-6-astra",
-        variant: Some("medium"),
-    },
-    BuiltinRung {
         providers: GPT_SOL_PROVIDERS,
         model: "gpt-6.2-sol-fast",
         variant: Some("medium"),
@@ -184,18 +179,11 @@ const GEEKY_NORMAL_MODELS: &[BuiltinRung] = &[
         variant: Some("medium"),
     },
 ];
-const GEEKY_HEAVY_MODELS: &[BuiltinRung] = &[
-    BuiltinRung {
-        providers: GPT_6_2_ASTRA_PROVIDERS,
-        model: "gpt-6.2-astra",
-        variant: Some("high"),
-    },
-    BuiltinRung {
-        providers: GPT_PROVIDERS,
-        model: "gpt-6-astra",
-        variant: Some("high"),
-    },
-];
+const GEEKY_HEAVY_MODELS: &[BuiltinRung] = &[BuiltinRung {
+    providers: GPT_6_2_ASTRA_PROVIDERS,
+    model: "gpt-6.2-astra",
+    variant: Some("high"),
+}];
 
 // Key order is the order a picker renders. `deep` is deliberately NOT an id: builtin delegation
 // categories already carry that name, and the two axes never compete (a profile picks the MAIN

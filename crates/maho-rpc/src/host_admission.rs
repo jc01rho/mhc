@@ -8,6 +8,8 @@ pub struct HostAdmission {
     stopped: tokio::sync::watch::Sender<bool>,
     /// Refusals the stop listeners started; `flush` awaits them within a bound.
     replies: Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
+    /// Clients refused `host_unavailable` since the last hop to the host that connected (senpi#7388).
+    hop_refused: std::sync::atomic::AtomicUsize,
 }
 
 impl HostAdmission {
@@ -16,6 +18,25 @@ impl HostAdmission {
             info: Mutex::new(info),
             stopped: tokio::sync::watch::channel(false).0,
             replies: Mutex::new(Vec::new()),
+            hop_refused: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// One client's hop to the host failed; `true` for the first failure of an outage, the one the supervisor logs.
+    pub fn hop_failed(&self) -> bool {
+        self.hop_refused
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0
+    }
+
+    /// A hop to the host connected: the outage, if any, is over. Answers how many clients it refused.
+    pub fn hop_succeeded(&self) -> Option<usize> {
+        match self
+            .hop_refused
+            .swap(0, std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => None,
+            refused => Some(refused),
         }
     }
 
@@ -98,6 +119,25 @@ pub fn host_stopping_response(
     response.insert(
         "errorData".into(),
         json!({"instanceId": admission.protocol().get("instanceId").cloned().unwrap_or(Value::Null)}),
+    );
+    Value::Object(response)
+}
+
+/// senpi `hostUnavailableResponse` (senpi#7388): the supervisor could not reach its host for this connection, so the
+/// request was never delivered.
+pub fn host_unavailable_response(id: Option<&Value>, command: &str, detail: &str) -> Value {
+    let mut response = Map::new();
+    if let Some(id) = id.filter(|id| id.is_string()) {
+        response.insert("id".into(), id.clone());
+    }
+    response.insert("type".into(), "response".into());
+    response.insert("command".into(), command.into());
+    response.insert("success".into(), false.into());
+    response.insert("error".into(), format!("host_unavailable: {detail}").into());
+    response.insert("errorCode".into(), "host_unavailable".into());
+    response.insert(
+        "errorData".into(),
+        json!({"reason": "internal_connection_failed", "detail": detail}),
     );
     Value::Object(response)
 }

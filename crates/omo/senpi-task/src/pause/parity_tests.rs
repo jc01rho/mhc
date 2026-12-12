@@ -278,6 +278,8 @@ struct Effects {
     fail_resume: std::sync::atomic::AtomicBool,
     guidance_entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     guidance_release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// What `is_terminal` answers: the participant's task record is terminal for its epoch.
+    terminal: std::sync::atomic::AtomicBool,
 }
 impl Effects {
     fn event(&self, event: &'static str) {
@@ -285,6 +287,9 @@ impl Effects {
     }
 }
 impl RunPauseEffects for Effects {
+    fn is_terminal(&self, _: &PauseParticipant) -> bool {
+        self.terminal.load(std::sync::atomic::Ordering::Acquire)
+    }
     fn snapshot(&self, _: &str, _: &[AdmissionParticipant]) -> Vec<PauseParticipant> {
         vec![participant("a", 1, AdmissionPhase::Parked)]
     }
@@ -376,6 +381,7 @@ fn harness(dir: &std::path::Path, newer_hold: bool) -> (Arc<RunPauseController>,
         fail_resume: std::sync::atomic::AtomicBool::new(false),
         guidance_entered: Mutex::new(None),
         guidance_release: Mutex::new(None),
+        terminal: std::sync::atomic::AtomicBool::new(false),
     });
     (
         Arc::new(RunPauseController::new(registry, effects.clone())),
@@ -712,4 +718,167 @@ fn native_adapter_refuses_missing_engines_and_forwards_exact_turn_receipt() {
             ..
         })
     ));
+}
+
+// d3076fc909: a released Resume whose barrier is re-restored IN THE SAME PROCESS (same barrier
+// instance) keeps the live released credential, and the lost child retries against it. A real
+// restart (a new barrier, no credential) is covered by
+// retry_lost_drops_a_queued_admission_without_a_credential below.
+#[tokio::test]
+async fn retry_lost_after_a_same_process_restore_reuses_the_barrier_released_credential() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (controller, effects) = harness(dir.path(), false);
+    controller.pause("root", 1).await.expect("stop");
+    // First resume attempt fails for the child ("child host not ready"); the parent still
+    // releases and the child is recorded lost.
+    effects
+        .fail_resume
+        .store(true, std::sync::atomic::Ordering::Release);
+    let result = controller
+        .resume("root", 1, "resume-1")
+        .await
+        .expect("resume");
+    assert!(matches!(result, RunResumeResult::Installed { .. }));
+    assert!(controller.released("root", 1, "resume-1").expect("release"));
+    assert_eq!(
+        controller
+            .registry
+            .require("root")
+            .expect("ledger")
+            .participants["a"]
+            .state,
+        ParticipantState::Lost
+    );
+    // Same-process restore: the barrier is restored from the persisted ledger (open, with the
+    // released credential still live on it), so the retry reuses it instead of a stale one.
+    controller
+        .registry
+        .restore(
+            "root",
+            RestoreLedger {
+                pause_seq: 1,
+                superseded: false,
+                requested_resume_id: Some("resume-1".into()),
+            },
+            Vec::new,
+        )
+        .expect("restore");
+    assert!(
+        controller
+            .registry
+            .barrier
+            .released_credential("root", 1, "resume-1")
+            .is_some(),
+        "the released credential survives on the restored barrier"
+    );
+    assert!(
+        controller
+            .registry
+            .barrier
+            .released_credential("root", 1, "other")
+            .is_none()
+    );
+    effects
+        .fail_resume
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        controller.retry_lost("root", 1).await.expect("retry"),
+        vec![]
+    );
+    let record = controller.registry.require("root").expect("ledger");
+    assert_eq!(record.participants["a"].state, ParticipantState::Resumed);
+    assert_eq!(
+        record.participants["a"].resume_turn_id.as_deref(),
+        Some("turn-2")
+    );
+}
+
+#[tokio::test]
+async fn retry_lost_drops_a_queued_admission_without_a_credential() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (controller, _) = harness(dir.path(), false);
+    controller.pause("root", 1).await.expect("stop");
+    controller
+        .resume("root", 1, "resume-1")
+        .await
+        .expect("resume");
+    assert!(controller.released("root", 1, "resume-1").expect("release"));
+    controller
+        .registry
+        .update("root", 1, "a", |p| {
+            p.state = ParticipantState::Lost;
+            p.kind = ParticipantKind::HeldAdmission;
+        })
+        .expect("lost queued");
+    // Rebuilt controller over a restored open barrier with no released credential.
+    let registry = PauseRegistry::new(dir.path(), AdmissionBarrier::new());
+    registry
+        .restore(
+            "root",
+            RestoreLedger {
+                pause_seq: 1,
+                superseded: false,
+                requested_resume_id: Some("resume-1".into()),
+            },
+            Vec::new,
+        )
+        .expect("restore");
+    let restarted = RunPauseController::new(registry.clone(), controller.effects.clone());
+    assert_eq!(
+        restarted.retry_lost("root", 1).await.expect("retry"),
+        vec![]
+    );
+    assert!(
+        !registry
+            .require("root")
+            .expect("ledger")
+            .participants
+            .contains_key("a")
+    );
+}
+
+// d3076fc909: only a terminal record of the participant's own epoch ends post-release retries;
+// such a lost participant is dropped without another resume attempt.
+#[tokio::test]
+async fn retry_lost_drops_a_participant_whose_record_is_terminal() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (controller, effects) = harness(dir.path(), false);
+    controller.pause("root", 1).await.expect("stop");
+    effects
+        .fail_resume
+        .store(true, std::sync::atomic::Ordering::Release);
+    controller
+        .resume("root", 1, "resume-1")
+        .await
+        .expect("resume");
+    assert!(controller.released("root", 1, "resume-1").expect("release"));
+    assert_eq!(
+        controller
+            .registry
+            .require("root")
+            .expect("ledger")
+            .participants["a"]
+            .state,
+        ParticipantState::Lost
+    );
+    effects
+        .terminal
+        .store(true, std::sync::atomic::Ordering::Release);
+    effects.events.lock().expect("events").clear();
+    assert_eq!(
+        controller.retry_lost("root", 1).await.expect("retry"),
+        vec![]
+    );
+    assert!(
+        !controller
+            .registry
+            .require("root")
+            .expect("ledger")
+            .participants
+            .contains_key("a")
+    );
+    assert!(
+        !effects.events.lock().expect("events").contains(&"resume"),
+        "a terminal participant is not resumed again"
+    );
 }

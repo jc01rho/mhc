@@ -41,8 +41,8 @@ pub use os_file_lock::{
     try_lock_shared,
 };
 pub use process_identity::{
-    ProcessLiveness, get_pid_liveness, get_process_start_identity, start_identities_comparable,
-    start_identities_conflict,
+    ProcessLiveness, get_pid_liveness, get_process_group_liveness, get_process_start_identity,
+    start_identities_comparable, start_identities_conflict,
 };
 pub use recall_wake_domain::{
     RECALL_WAKE_DEFAULT_SLOTS, RecallWakeBusyError, RecallWakeError, RecallWakeLease,

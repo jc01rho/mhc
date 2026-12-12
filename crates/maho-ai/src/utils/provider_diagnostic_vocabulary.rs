@@ -16,6 +16,7 @@ pub fn credential_pool_blocked_diagnostic(resets_at: i64) -> Option<ProviderDiag
         code: Some(CREDENTIAL_POOL_BLOCKED_CODE.to_owned()),
         evidence: Evidence::StructuredCode,
         resets_at: Some(resets_at),
+        account_pool: None,
     })
 }
 
@@ -33,7 +34,11 @@ pub fn category_for_provider_code(code: &str) -> Option<Category> {
         "context_length_exceeded" => Category::ContextLimit,
         "invalid_request_error" => Category::InvalidRequest,
         "overloaded_error" | "api_error" | "timeout_error" => Category::ProviderUnavailable,
-        "billing_error" | "permission_error" | "not_found_error" => Category::Unknown,
+        // `account_pool_unavailable`: a pool held by blocks nothing lifts on its own, so someone must
+        // unblock or reset an account (senpi#8286). Not a limit: a goal never parks on it.
+        "billing_error" | "permission_error" | "not_found_error" | "account_pool_unavailable" => {
+            Category::Unknown
+        }
         _ => return super::siwc_errors::siwc_error_for_code(code).map(|(category, _, _)| category),
     })
 }
@@ -62,6 +67,7 @@ pub fn category_for_transport_code(code: &str) -> Option<Category> {
         code: Some(code.to_owned()),
         evidence: Evidence::StructuredTransport,
         resets_at: None,
+        account_pool: None,
     };
     crate::types::sanitize_provider_diagnostic(&diagnostic).map(|value| value.category)
 }
@@ -85,6 +91,7 @@ pub fn is_provider_code_status_compatible(code: &str, status: u16) -> bool {
         code: Some(code.to_owned()),
         evidence: Evidence::StructuredCode,
         resets_at: None,
+        account_pool: None,
     })
     .is_some()
 }
@@ -126,6 +133,7 @@ pub fn classify_provider_failure(facts: ProviderFailureFacts<'_>) -> Option<Prov
             code: facts.code.map(str::to_owned),
             evidence: Evidence::StructuredCode,
             resets_at: None,
+            account_pool: None,
         },
         None => ProviderDiagnostic {
             category: category_for_provider_status(status?),
@@ -133,6 +141,7 @@ pub fn classify_provider_failure(facts: ProviderFailureFacts<'_>) -> Option<Prov
             code: None,
             evidence: Evidence::StructuredStatus,
             resets_at: None,
+            account_pool: None,
         },
     };
     crate::types::sanitize_provider_diagnostic(&diagnostic)

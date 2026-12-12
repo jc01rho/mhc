@@ -57,7 +57,7 @@ pub struct RunPrelaunchArtifact {
     pub worktree_dir: String,
     pub worktree_branch: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildExit {
     pub code: Option<i32>,
     pub signal: Option<String>,

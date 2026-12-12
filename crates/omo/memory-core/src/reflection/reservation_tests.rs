@@ -46,6 +46,7 @@ fn setup_store(temp: &TempDir) -> ReflectionReservationStore {
     let launcher_identity = Arc::new(|| ReflectionLauncherIdentity {
         pid: 1234,
         hostname: "test-host".to_string(),
+        machine_id: None,
         process_start: Some("2026-03-30T00:00:00Z".to_string()),
     });
 
@@ -412,6 +413,7 @@ fn journal_fixture(
         launcher_identity: Some(Arc::new(|| ReflectionLauncherIdentity {
             pid: 4242,
             hostname: "fixture-host".into(),
+            machine_id: None,
             process_start: Some("fixture-start".into()),
         })),
     });

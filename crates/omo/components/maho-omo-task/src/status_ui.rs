@@ -329,7 +329,7 @@ impl TaskStatusUi {
                     }
                 }
             }),
-            250,
+            utils::delay_to_next_loading_spinner_frame((self.now)()),
         ));
     }
     fn clear_live_refresh(&self) {

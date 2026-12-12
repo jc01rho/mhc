@@ -303,6 +303,13 @@ pub struct AgentLoopConfig {
     pub cursor_exec_handlers: Option<CursorExecHandlersConfig>,
     /// Maximum time in milliseconds to wait for the FIRST provider stream event.
     pub stream_start_timeout_ms: Option<u64>,
+    /// Ends a provider request that received no bytes at all for this long, on routes that send
+    /// keep-alives while the model thinks (`sendsTransportKeepAlives`). Any received byte re-arms
+    /// it. Unset or non-positive values disable it (senpi#4608).
+    pub transport_silence_timeout_ms: Option<u64>,
+    /// The provider-wait status of the active request, on every route: shown after 15 s without
+    /// bytes, then cleared (senpi#4608).
+    pub on_transport_silence: Option<crate::transport_silence::TransportSilenceListener>,
     /// Provider/SDK timeout override for only the first request in this loop invocation.
     pub initial_request_timeout_ms: Option<u64>,
     /// Stream-start timeout override for only the first request in this loop invocation.
@@ -355,6 +362,8 @@ impl AgentLoopConfig {
             options: SimpleStreamOptions::default(),
             cursor_exec_handlers: None,
             stream_start_timeout_ms: None,
+            transport_silence_timeout_ms: None,
+            on_transport_silence: None,
             initial_request_timeout_ms: None,
             initial_request_stream_start_timeout_ms: None,
             convert_to_llm,

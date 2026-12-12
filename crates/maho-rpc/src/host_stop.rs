@@ -72,6 +72,8 @@ pub struct StopHostOptions {
     pub if_idle: bool,
     /// Terminate even when the host still reports open sessions.
     pub force: bool,
+    /// An owner's stop: the supervisor skips the stall wait for its child (senpi#7811). Not with `drain`.
+    pub immediate: bool,
     pub timeout_ms: Option<u64>,
     /// Refuse unless the host answers both reads: a caller that judged it idle must not stop it unseen.
     pub require_answer: bool,
@@ -108,6 +110,14 @@ pub async fn stop_host(
 /// Ends a running generation. `drain` is always permitted - it ends no work - while a hard stop requires either an
 /// empty host or `force`, so an operator never silently kills another client's sessions.
 pub async fn stop_host_with(options: StopHostOptions) -> std::io::Result<StopHostOutcome> {
+    // An owner's immediate stop is a hard stop: it ends the turn now and never drains (senpi#7811). The CLI parser
+    // refuses the pair too, but the core API is the contract every caller shares, so it refuses here as well.
+    if options.immediate && options.drain {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "stopHost: immediate is for a hard stop and cannot be combined with drain",
+        ));
+    }
     // A binding names the generation a HARD stop may signal; a drain targets its own instance and must not hold the lock.
     if options.expected_generation.is_some() && options.drain {
         return Err(std::io::Error::new(
@@ -319,6 +329,7 @@ async fn stop_host_locked(options: StopHostOptions) -> std::io::Result<StopHostO
                 reason: "operator_stop".into(),
                 signal: "SIGTERM".into(),
                 at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                immediate: options.immediate,
             },
             |line| crate::host_supervisor_log::write_stderr_line(&line),
         );
@@ -502,6 +513,20 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("cannot be combined with drain"));
+    }
+    // senpi#7811: an owner's immediate stop is a hard stop; the core API refuses the pair even without the CLI parser.
+    #[tokio::test]
+    async fn an_immediate_stop_cannot_be_combined_with_drain() {
+        let error = stop_host_with(StopHostOptions {
+            socket: "s".into(),
+            drain: true,
+            immediate: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("immediate is for a hard stop"));
     }
     #[test]
     fn an_endpoint_nobody_registered_is_stale_for_a_bound_stop() {

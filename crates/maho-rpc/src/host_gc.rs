@@ -581,6 +581,12 @@ mod tests {
         let fresh = flat.join("fedcba9876543210");
         std::fs::create_dir_all(husk.join("generations")).unwrap();
         std::fs::create_dir_all(&fresh).unwrap();
+        // `list_host_endpoints` lists nothing before the layout marker exists.
+        std::fs::write(
+            flat.join("layout.json"),
+            serde_json::json!({"layout": crate::host_daemon_paths::HOST_DAEMON_LAYOUT}).to_string(),
+        )
+        .unwrap();
         std::fs::write(husk.join("crashes.jsonl"), "{}\n").unwrap();
         let old = std::time::SystemTime::now()
             - std::time::Duration::from_millis(crate::host_gc_husk::HUSK_HORIZON_MS + 60_000);

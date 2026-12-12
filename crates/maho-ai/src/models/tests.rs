@@ -2108,6 +2108,7 @@ async fn adds_model_headers_only_for_model_auth_and_transforms_assembled_headers
                 merged
             }) as crate::types::BoxFuture<'static, ProviderHeaders>
         })),
+        slot_name: None,
     };
     let mut options = SimpleStreamOptions::default();
     options.stream.request.api_key = Some("key".into());
@@ -3300,6 +3301,7 @@ async fn cancel_deferred_resolves_the_provider_and_rejects_unknown_or_incapable_
                         headers
                     })
                 })),
+                slot_name: None,
             },
         )
         .await

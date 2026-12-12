@@ -128,6 +128,8 @@ fn warning(message: String, path: &str) -> ResourceDiagnostic {
     ResourceDiagnostic {
         category: None,
         diagnostic_type: ResourceDiagnosticType::Warning,
+        kind: None,
+        hint: None,
         message,
         path: Some(path.into()),
         collision: None,

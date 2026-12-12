@@ -93,6 +93,64 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     super::setup::register_builtin_apis();
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
+    // senpi main.ts (#3521): print/json은 stdin을 모델·세션 생성 전에 읽고, stdin·positional·@file 어디에도
+    // 프롬프트가 없으면 어떤 provider 설정보다 먼저 usage 오류로 끝낸다. TTY stdin은 read_piped_stdin이
+    // 곧바로 None을 돌려주므로 같은 판정을 탄다. --print-prompt-sizes도 stdin을 읽어 크기 계산에 넣지만,
+    // 턴을 열지 않아 빈 프롬프트 가드만 면제한다.
+    let prompt_run = matches!(mode, AppMode::Print | AppMode::Json);
+    let early_stdin = if prompt_run {
+        // senpi main.ts `readPipedStdin`: skip a silent pipe after the grace window when a prompt
+        // argument was given, unless `-` forces the read.
+        let stdin_options = super::piped_stdin_options::piped_stdin_options(&parsed);
+        let mut on_skip = || super::piped_stdin_options::write_skip_hint(&mut std::io::stderr());
+        let stdin = crate::utils::piped_stdin::read_piped_stdin(
+            &mut tokio::io::stdin(),
+            crate::utils::piped_stdin::ReadPipedStdinOptions {
+                is_tty: stdin_tty,
+                has_prompt_argument: stdin_options.has_prompt_argument,
+                force_read: stdin_options.force_read,
+                grace: std::time::Duration::from_millis(
+                    crate::utils::piped_stdin::PIPED_STDIN_GRACE_MS,
+                ),
+                is_regular_file: crate::utils::piped_stdin::stdin_is_regular_file(),
+                on_skip: Some(&mut on_skip),
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        maho_core::timings::time("readPipedStdin", maho_core::timings::TimingLabel::Main);
+        stdin
+    } else {
+        None
+    };
+    // @file도 provider 설정 전에 확장해 판정한다. 확장 실패(파일 없음 등)는 조기 가드를 건너뛰어 기존 경로가
+    // 그 오류를 보고하게 둔다(sole @missing.txt에서 usage 오류가 파일 오류를 가리지 않는다).
+    let early_files = if prompt_run && !parsed.print_prompt_sizes && !parsed.file_args.is_empty() {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        super::file_processor::process_file_arguments(&parsed.file_args, &cwd, None)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    // 확장 실패 시 early_files가 None이라 가드를 건너뛴다. 이미지는 텍스트가 비어 있어도 프롬프트다.
+    let files_failed = prompt_run
+        && !parsed.print_prompt_sizes
+        && !parsed.file_args.is_empty()
+        && early_files.is_none();
+    if prompt_run
+        && !parsed.print_prompt_sizes
+        && !files_failed
+        && let Some(error) = startup::print_mode_empty_prompt_error(
+            mode,
+            startup::has_nonempty_prompt(early_stdin.as_deref(), &parsed.messages)
+                || early_files.as_ref().is_some_and(|files| {
+                    startup::has_nonempty_file_text(&files.text) || !files.images.is_empty()
+                }),
+        )
+    {
+        return Err(error);
+    }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let cwd_text = cwd.to_string_lossy();
     let agent_dir = maho_core::config::get_agent_dir();
@@ -895,19 +953,20 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         if !parsed.no_themes {
             let session_cwd = session.cwd();
             let session_agent_dir = session.agent_dir();
-            let mut theme_settings = maho_core::settings_manager::SettingsManager::in_memory(
+            let theme_settings = maho_core::settings_manager::SettingsManager::in_memory(
                 session.with_settings_manager(|settings| settings.get_global().clone()),
                 false,
             );
-            let packages = maho_core::package_manager::DefaultPackageManager::new(
-                maho_core::package_manager::PackageManagerOptions {
-                    cwd: &session_cwd,
-                    agent_dir: &session_agent_dir,
-                    settings_manager: &mut theme_settings,
-                },
-            );
-            match packages.resolve(None).await {
-                Ok(paths) => theme_paths.extend(
+            match maho_core::resource_loader::resolve_package_paths_memoized(
+                &session_cwd,
+                &session_agent_dir,
+                &theme_settings,
+                &[],
+                false,
+            )
+            .await
+            {
+                Ok((paths, _)) => theme_paths.extend(
                     paths
                         .themes
                         .into_iter()
@@ -965,6 +1024,42 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     if mode == AppMode::Interactive {
         crate::migrations::show_deprecation_warnings(&migrations.deprecation_warnings)
             .map_err(|error| error.to_string())?;
+        // senpi `prepareSessionOpening`: the session this launch opened may already be held by
+        // another process that published its lease after the session was created. Advisory only --
+        // it warns with the shared `held_session_refusal` remedy and never aborts startup. The
+        // lookup reuses this process's own lease exclusion (`foreign_session_holders` drops the
+        // own pid), so the holder this launch just published does not warn against itself.
+        if let Some(session_file) = session.session_file() {
+            let mut warn = |line: &str| {
+                maho_core::output_guard::maho_write_stderr(&format!("{line}\n"));
+            };
+            super::session_opening::prepare_session_opening(
+                mode,
+                || async move {
+                    let native = maho_core::schedule::native_probes::NativeProbes::new(
+                        std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+                    )
+                    .ok()?;
+                    let probes =
+                        maho_rpc::session_held::HostGenerationProbes::from_process_env(&native);
+                    let holders = maho_core::foreign_session_holders::foreign_session_holders(
+                        Some(session_file.as_str()),
+                        None,
+                        &probes,
+                    )
+                    .await
+                    .ok()?;
+                    (!holders.is_empty()).then(|| {
+                        maho_core::foreign_session_holders::held_session_refusal(
+                            &session_file,
+                            &holders,
+                        )
+                    })
+                },
+                &mut warn,
+            )
+            .await;
+        }
     }
     let process_lifetime = crate::process_crash_record::record_process_lifetime(
         std::path::Path::new(&agent_dir),
@@ -1075,32 +1170,12 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                         ..Default::default()
                     })
                     .await;
-                // senpi main.ts `readPipedStdin`: skip a silent pipe after the grace window when a prompt
-                // argument was given, unless `-` forces the read.
-                let stdin_options = super::piped_stdin_options::piped_stdin_options(&parsed);
-                let mut on_skip =
-                    || super::piped_stdin_options::write_skip_hint(&mut std::io::stderr());
-                let stdin = crate::utils::piped_stdin::read_piped_stdin(
-                    &mut tokio::io::stdin(),
-                    crate::utils::piped_stdin::ReadPipedStdinOptions {
-                        is_tty: stdin_tty,
-                        has_prompt_argument: stdin_options.has_prompt_argument,
-                        force_read: stdin_options.force_read,
-                        grace: std::time::Duration::from_millis(
-                            crate::utils::piped_stdin::PIPED_STDIN_GRACE_MS,
-                        ),
-                        is_regular_file: crate::utils::piped_stdin::stdin_is_regular_file(),
-                        on_skip: Some(&mut on_skip),
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-                maho_core::timings::time("readPipedStdin", maho_core::timings::TimingLabel::Main);
+                // stdin은 모델·세션 생성 전에 이미 읽었다(run 진입부 early_stdin, senpi#3521).
                 let initial = startup::prepare_initial_message(
                     &mut parsed,
                     &cwd,
                     session.with_settings_manager(|settings| settings.get_image_auto_resize()),
-                    stdin.as_deref(),
+                    early_stdin.as_deref(),
                 )
                 .await?;
                 maho_core::timings::time(
@@ -1108,6 +1183,22 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                     maho_core::timings::TimingLabel::Main,
                 );
                 maho_core::timings::print_timings();
+                // senpi main.ts (#3521): print/json 빈 실행은 성공이 아니라 usage 오류다. stdin·@file이
+                // 초기 메시지를 만들면 프롬프트가 있는 것으로 본다. --print-prompt-sizes는 턴을 열지 않아 면제다.
+                if !parsed.print_prompt_sizes
+                    && let Some(error) = startup::print_mode_empty_prompt_error(
+                        mode,
+                        startup::has_nonempty_prompt(
+                            initial.initial_message.as_deref(),
+                            &parsed.messages,
+                        ) || initial
+                            .initial_images
+                            .as_ref()
+                            .is_some_and(|images| !images.is_empty()),
+                    )
+                {
+                    return Err(error);
+                }
                 // senpi print-mode.ts `runPrintMode`: the session header, session events (not raw agent
                 // events) as JSON lines, fallback diagnostics and the text result all come from the
                 // shared native print runner.
@@ -1208,7 +1299,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     let quit_cleanup = async {
         session.emit_session_shutdown_for_quit(true).await;
         session.dispose().await;
-        session.when_tool_child_closed().await;
+        session.wait_for_tool_child_closed().await;
         if let Some(task) = retention_task
             && let Err(error) = task.await
         {
@@ -1274,28 +1365,50 @@ fn spawn_startup_retention_prune(
     })))
 }
 
-use maho_core::session_manager::session_file_name_id;
-
 /// senpi `findLocalSessionByExactId`.
 pub fn find_local_session_by_exact_id(
     session_id: &str,
     cwd: &str,
     session_dir: Option<&str>,
 ) -> Option<String> {
-    let sessions = if session_dir.is_some() {
-        SessionManager::list_all(session_dir, None)
-    } else {
-        SessionManager::list(cwd, None, None)
+    let options = maho_core::paths::PathInputOptions::default();
+    let (dirs, filter_cwd) = match session_dir {
+        Some(dir) => (
+            vec![std::path::PathBuf::from(maho_core::paths::normalize_path(
+                dir, &options,
+            ))],
+            None,
+        ),
+        None => (
+            vec![std::path::PathBuf::from(
+                maho_core::session_manager::get_default_session_dir(cwd),
+            )],
+            Some(cwd),
+        ),
     };
-    sessions
-        .iter()
-        .find(|session| session.id == session_id)
-        .or_else(|| {
-            sessions
-                .iter()
-                .find(|session| session_file_name_id(&session.path).as_deref() == Some(session_id))
-        })
-        .map(|session| session.path.clone())
+    if let Some(dir) = dirs.first()
+        && filter_cwd.is_some()
+        && let Some((path, _)) = maho_core::session_discovery::find_session_by_id_in_dirs(
+            std::slice::from_ref(dir),
+            session_id,
+            true,
+            None,
+        )
+    {
+        return Some(path);
+    }
+    let search_dirs = if filter_cwd.is_some() {
+        &dirs[1..]
+    } else {
+        &dirs[..]
+    };
+    maho_core::session_discovery::find_session_by_id_in_dirs(
+        search_dirs,
+        session_id,
+        true,
+        filter_cwd,
+    )
+    .map(|(path, _)| path)
 }
 
 /// senpi `resolveSessionPath`: a path is resolved against `cwd`; otherwise the argument is an id or
@@ -1312,36 +1425,69 @@ pub fn resolve_session_path(
             &maho_core::paths::PathInputOptions::expanding_tilde(maho_core::config::home_dir()),
         ));
     }
-    let exact = |sessions: &[maho_core::session_discovery::SessionInfo]| {
-        sessions
-            .iter()
-            .find(|session| session.id == session_arg)
-            .or_else(|| {
-                sessions.iter().find(|session| {
-                    session_file_name_id(&session.path).as_deref() == Some(session_arg)
-                })
+    let options = maho_core::paths::PathInputOptions::default();
+    let local_dir = session_dir
+        .map(|dir| maho_core::paths::normalize_path(dir, &options))
+        .unwrap_or_else(|| maho_core::session_manager::get_default_session_dir(cwd));
+    let filter_cwd = session_dir.is_some()
+        && local_dir != maho_core::session_manager::get_default_session_dir(cwd);
+    // Order (fork contract, tests/fork_session.rs): local exact, global exact, local prefix,
+    // global prefix. One find call returns exact-or-prefix, so the local and global searches
+    // must stay exact-only here; prefix hits are collected afterwards.
+    let local_exact = maho_core::session_discovery::find_session_by_id_in_dirs(
+        &[std::path::PathBuf::from(&local_dir)],
+        session_arg,
+        true,
+        filter_cwd.then_some(cwd),
+    );
+    if let Some((path, _)) = local_exact {
+        return ResolvedSession::Local(path);
+    }
+    let local_prefix = maho_core::session_discovery::find_session_by_id_in_dirs(
+        &[std::path::PathBuf::from(&local_dir)],
+        session_arg,
+        false,
+        filter_cwd.then_some(cwd),
+    );
+    let global_dirs: Vec<std::path::PathBuf> = match session_dir {
+        Some(dir) => vec![std::path::PathBuf::from(maho_core::paths::normalize_path(
+            dir, &options,
+        ))],
+        None => std::fs::read_dir(maho_core::config::get_sessions_dir())
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect()
             })
-            .map(|session| (session.path.clone(), session.cwd.clone()))
+            .unwrap_or_default(),
     };
-    let prefix = |sessions: &[maho_core::session_discovery::SessionInfo]| {
-        sessions
-            .iter()
-            .find(|session| session.id.starts_with(session_arg))
-            .map(|session| (session.path.clone(), session.cwd.clone()))
-    };
-    let local = SessionManager::list(cwd, session_dir, None);
-    if let Some((path, _)) = exact(&local) {
+    let global_exact = maho_core::session_discovery::find_session_by_id_in_dirs(
+        &global_dirs,
+        session_arg,
+        true,
+        None,
+    );
+    if let Some((path, session_cwd)) = global_exact {
+        return ResolvedSession::Global {
+            path,
+            cwd: session_cwd,
+        };
+    }
+    if let Some((path, _)) = local_prefix {
         return ResolvedSession::Local(path);
     }
-    let global = SessionManager::list_all(session_dir, None);
-    if let Some((path, cwd)) = exact(&global) {
-        return ResolvedSession::Global { path, cwd };
-    }
-    if let Some((path, _)) = prefix(&local) {
-        return ResolvedSession::Local(path);
-    }
-    if let Some((path, cwd)) = prefix(&global) {
-        return ResolvedSession::Global { path, cwd };
+    if let Some((path, session_cwd)) = maho_core::session_discovery::find_session_by_id_in_dirs(
+        &global_dirs,
+        session_arg,
+        false,
+        None,
+    ) {
+        return ResolvedSession::Global {
+            path,
+            cwd: session_cwd,
+        };
     }
     ResolvedSession::NotFound(session_arg.to_owned())
 }
@@ -1415,30 +1561,20 @@ pub fn fork_session(
     let local_dir = session_dir
         .map(str::to_owned)
         .unwrap_or_else(|| maho_core::session_manager::get_default_session_dir(cwd));
-    let mut local = maho_core::session_discovery::list_sessions_from_dir(&local_dir, None, 0, None);
-    local.sort_by_key(|session| std::cmp::Reverse(session.modified));
-    let custom_sessions = local.clone();
+    let local_dir_path = std::path::PathBuf::from(&local_dir);
     if let Some(id) = session_id
-        && local.iter().any(|session| session.id == id)
+        && maho_core::session_discovery::find_session_by_id_in_dirs(
+            std::slice::from_ref(&local_dir_path),
+            id,
+            true,
+            None,
+        )
+        .is_some()
     {
         return Err(format!("Session already exists with id '{id}'"));
     }
-    if session_dir.is_some()
-        && local_dir != maho_core::session_manager::get_default_session_dir(cwd)
-    {
-        let resolved_cwd = maho_core::paths::resolve_path(
-            cwd,
-            cwd,
-            &maho_core::paths::PathInputOptions::default(),
-        );
-        local.retain(|session| {
-            maho_core::paths::resolve_path(
-                &session.cwd,
-                cwd,
-                &maho_core::paths::PathInputOptions::default(),
-            ) == resolved_cwd
-        });
-    }
+    let filter_cwd = session_dir.is_some()
+        && local_dir != maho_core::session_manager::get_default_session_dir(cwd);
     let resolved;
     let source_path = if source_path.contains('/')
         || source_path.contains('\\')
@@ -1451,38 +1587,41 @@ pub fn fork_session(
         );
         resolved.as_str()
     } else {
-        let mut all = custom_sessions;
-        if session_dir.is_none()
-            && let Ok(directories) = std::fs::read_dir(maho_core::config::get_sessions_dir())
-        {
-            for directory in directories
-                .filter_map(Result::ok)
-                .filter(|entry| entry.path().is_dir())
+        let matched = maho_core::session_discovery::find_session_by_id_in_dirs(
+            std::slice::from_ref(&local_dir_path),
+            source_path,
+            false,
+            filter_cwd.then_some(cwd),
+        )
+        .or_else(|| {
+            let mut global_dirs = vec![local_dir_path.clone()];
+            if session_dir.is_none()
+                && let Ok(directories) = std::fs::read_dir(maho_core::config::get_sessions_dir())
             {
-                all.extend(maho_core::session_discovery::list_sessions_from_dir(
-                    &directory.path().to_string_lossy(),
-                    None,
-                    0,
-                    None,
-                ));
+                let local_canon = std::fs::canonicalize(&local_dir_path).ok();
+                for directory in directories
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                {
+                    if directory == local_dir_path
+                        || (local_canon.is_some()
+                            && std::fs::canonicalize(&directory).ok() == local_canon)
+                    {
+                        continue;
+                    }
+                    global_dirs.push(directory);
+                }
             }
-        }
-        all.sort_by_key(|session| std::cmp::Reverse(session.modified));
-        let matched = local
-            .iter()
-            .find(|session| session.id == source_path)
-            .or_else(|| {
-                local
-                    .iter()
-                    .find(|session| session.id.starts_with(source_path))
-            })
-            .or_else(|| all.iter().find(|session| session.id == source_path))
-            .or_else(|| {
-                all.iter()
-                    .find(|session| session.id.starts_with(source_path))
-            });
+            maho_core::session_discovery::find_session_by_id_in_dirs(
+                &global_dirs,
+                source_path,
+                false,
+                None,
+            )
+        });
         resolved = matched
-            .map(|session| session.path.clone())
+            .map(|(path, _)| path)
             .ok_or_else(|| format!("No session found matching '{source_path}'"))?;
         resolved.as_str()
     };

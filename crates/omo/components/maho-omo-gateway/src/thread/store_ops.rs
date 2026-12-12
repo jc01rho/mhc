@@ -518,6 +518,7 @@ const DELIVERY_COLUMNS: &[&str] = &[
     "verbatim_text",
     "verbatim_display_text",
     "collapse_key",
+    "reserved_turn_epoch",
 ];
 
 pub const OPEN_STATES: &str = "('queued', 'admitting', 'admitted')";
@@ -576,6 +577,7 @@ fn row_from_record(record: &SqlRow) -> DeliveryRow {
         verbatim_text: row_opt_str(record, "verbatim_text"),
         verbatim_display_text: row_opt_str(record, "verbatim_display_text"),
         collapse_key: row_opt_str(record, "collapse_key"),
+        reserved_turn_epoch: row_opt_i64(record, "reserved_turn_epoch"),
     }
 }
 
@@ -686,6 +688,7 @@ fn insert_delivery(ctx: &StoreContext, row: &DeliveryRow) -> Result<(), StoreErr
             v_opt_str(row.verbatim_text.clone()),
             v_opt_str(row.verbatim_display_text.clone()),
             v_opt_str(row.collapse_key.clone()),
+            v_opt_i64(row.reserved_turn_epoch),
         ],
     )?;
     Ok(())
@@ -1432,6 +1435,13 @@ fn enqueue_with_hop(
             verbatim_text: None,
             verbatim_display_text: None,
             collapse_key: request.collapse_key.clone(),
+            // A follow-up is promised its own turn id at enqueue (FAP, #15871): the next id above every id the
+            // session issued and every id already promised, in this transaction.
+            reserved_turn_epoch: (request.mode == super::types::GatewayDeliveryMode::FollowUp)
+                .then(|| {
+                    crate::thread::turn_reservation::reserve_turn(ctx, &request.target_durable_id)
+                })
+                .transpose()?,
         };
         insert_delivery(ctx, &row)?;
         insert_prepared_receipt(ctx, request, &row.delivery_id)?;
@@ -1737,6 +1747,15 @@ pub fn reconcile(
             if state.as_deref() != Some("queued") {
                 unlink_marker(ctx, target, &name);
             }
+        }
+        // The session's current turn id is recorded as issued, so no reservation names it (#15871).
+        if let Some(issued) = request.turn_epoch
+            && issued > 0
+        {
+            ctx.run(
+                crate::thread::turn_reservation::NOTE_TURN_ISSUED_SQL,
+                &[v_str(target), v_str(target), v_i64(issued)],
+            )?;
         }
         let queued = select_rows(
             ctx,

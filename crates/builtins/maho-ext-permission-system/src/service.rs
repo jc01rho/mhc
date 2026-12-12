@@ -305,9 +305,13 @@ impl PermissionService {
         self.emit_replied(&entry.info, decision);
         match input.reply {
             Reply::Reject => {
-                let error = match input.message.filter(|message| !message.is_empty()) {
-                    Some(message) => PermissionError::Corrected(message),
-                    None => PermissionError::Rejected,
+                let error = if let Some(refusal) = input.refusal {
+                    PermissionError::Refused(refusal)
+                } else {
+                    match input.message.filter(|message| !message.is_empty()) {
+                        Some(message) => PermissionError::Corrected(message),
+                        None => PermissionError::Rejected,
+                    }
                 };
                 if entry.sender.send(Err(error)).is_err() {
                     maho_ext_api::diagnostic("Permission requester dropped before rejection");

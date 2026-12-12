@@ -28,6 +28,8 @@ pub struct PanelChild {
     pub cost: Option<f64>,
     pub card: Vec<crate::types::PanelRow>,
     pub category: Option<String>,
+    /// The model the child actually runs on (`provider/model:effort`), a fallback hop included (#10705).
+    pub model: Option<String>,
     pub parked_reason: Option<String>,
     pub host: Option<String>,
     pub turns: Option<u64>,
@@ -44,6 +46,7 @@ pub struct PanelChildUpdate {
     pub id: String,
     pub name: Option<String>,
     pub status: Option<PanelChildStatus>,
+    pub model: Option<String>,
     pub started_at: Option<u64>,
     pub finished_at: Option<u64>,
     pub activity: Option<String>,
@@ -73,6 +76,7 @@ impl From<PanelChild> for PanelChildUpdate {
             cost: child.cost,
             card: Some(child.card),
             category: child.category,
+            model: child.model,
             parked_reason: child.parked_reason,
             host: child.host,
             turns: child.turns,
@@ -96,6 +100,10 @@ impl PanelState {
             category: update
                 .category
                 .or_else(|| previous.and_then(|child| child.category.clone())),
+            model: update
+                .model
+                .clone()
+                .or_else(|| previous.and_then(|child| child.model.clone())),
             parked_reason: if matches!(
                 status,
                 PanelChildStatus::Resuming | PanelChildStatus::Ending

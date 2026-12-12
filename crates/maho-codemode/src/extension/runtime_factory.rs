@@ -228,10 +228,33 @@ where
     })
 }
 
+/// Plain-session-env host builder. Extension callers with an `ExtensionContext` must use
+/// [`runtime_host_from_api_with_env`] with `session_environment_from_extension_context` so the
+/// kernel shell entry (senpi#3989) reaches the cells; this one exists only for generic
+/// `ToolContext` hosts. Grep-confirmed callers: none besides this delegation.
+#[deprecated(
+    since = "0.0.0",
+    note = "use runtime_host_from_api_with_env with session_environment_from_extension_context for ExtensionContext callers"
+)]
 pub fn runtime_host_from_api(
     api: std::sync::Arc<ExtensionApi>,
     context: &dyn ToolContext,
     complete: crate::bridge::http_server::BridgeCompletionHandler,
+) -> Result<RuntimeHostOptions, ExtensionFailure> {
+    runtime_host_from_api_with_env(
+        api,
+        complete,
+        crate::kernels::session_env::session_environment_from_context(context),
+    )
+}
+
+/// [`runtime_host_from_api`] with the session environment already resolved. The extension
+/// entry point passes one carrying the kernel shell entry (senpi#3989); generic `ToolContext`
+/// callers keep the plain session variables.
+pub fn runtime_host_from_api_with_env(
+    api: std::sync::Arc<ExtensionApi>,
+    complete: crate::bridge::http_server::BridgeCompletionHandler,
+    session_env: crate::kernels::session_env::SessionEnvironment,
 ) -> Result<RuntimeHostOptions, ExtensionFailure> {
     let active_tools = reachable_tools_of(&api)?;
     let executor = std::sync::Arc::new(RuntimeExecuteTool {
@@ -253,6 +276,6 @@ pub fn runtime_host_from_api(
         active_tools,
         list_tools: Some(list_tools),
         complete,
-        session_env: crate::kernels::session_env::session_environment_from_context(context),
+        session_env,
     })
 }

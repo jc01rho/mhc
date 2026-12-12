@@ -537,7 +537,9 @@ mod tests {
         std::fs::write(
             &generation.pid_file,
             serde_json::json!({
-                "pid":std::process::id(),"processStartTime":null,"socket":socket,"generation":1
+                "pid":std::process::id(),
+                "processStartTime":read_process_start_time(std::process::id()),
+                "socket":socket,"generation":1
             })
             .to_string(),
         )

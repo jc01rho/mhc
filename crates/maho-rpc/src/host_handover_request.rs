@@ -236,20 +236,34 @@ pub async fn idle_handover_outcome_with(
     let Some(host) = &before else {
         return Ok(refuse("no_host", Vec::new()));
     };
+    let named_generation = host.instance_id.as_deref() == Some(terms.if_instance_id.as_str())
+        && host.generation == Some(terms.if_generation as f64);
     if before_build.as_deref() == Some(terms.target_runtime_build_id.as_str()) {
-        return Ok(answered(
-            socket,
-            agent_dir,
-            "handover_completed",
-            before.as_ref(),
-            terms,
-            None,
-        )
-        .await);
+        // Another generation already serves the target: a repeated request after the handover completed.
+        if !named_generation {
+            return Ok(answered(
+                socket,
+                agent_dir,
+                "handover_completed",
+                before.as_ref(),
+                terms,
+                None,
+            )
+            .await);
+        }
+        // The named generation runs the target build itself: nothing to hand over while its install is present
+        // (senpi#7086).
+        if !crate::host_install::install_gone_replaces(host.install_present) {
+            return Ok(refuse(
+                "already_current",
+                vec![(
+                    "detail",
+                    before_build.clone().map_or(Value::Null, Into::into),
+                )],
+            ));
+        }
     }
-    if host.instance_id.as_deref() != Some(terms.if_instance_id.as_str())
-        || host.generation != Some(terms.if_generation as f64)
-    {
+    if !named_generation {
         return Ok(refuse(
             "stale_generation",
             vec![(
@@ -406,5 +420,109 @@ mod tests {
         assert_eq!(command["policy"]["coldStart"], "transient");
         assert_eq!(command["agent_dir"], "/agent");
         assert!(command.get("mcp_presenter_enforcement").is_none());
+    }
+
+    // senpi#7086: a conditional handover naming the generation that already runs the target build, with its install
+    // still present, is refused `already_current` and nothing moves (it used to answer `handover_completed`).
+    #[tokio::test]
+    async fn the_named_generation_on_the_target_build_with_its_install_present_is_already_current()
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("host.sock");
+        let socket = path.to_str().expect("utf-8 path");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let build = format!("sha256:{}", "a".repeat(64));
+        let data = json!({"protocolVersion":1,"serverVersion":"v","capabilities":[RUNTIME_IDENTITY_HANDOVER_CAPABILITY],"instanceId":"host-a","generation":0,"runtimeBuildId":build,"installPresent":true});
+        let host = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut lines = tokio::io::BufReader::new(read).lines();
+                let Ok(Some(line)) = lines.next_line().await else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&line).expect("request");
+                let reply = json!({"type":"response","id":request["id"],"command":"get_protocol_info","success":true,"data":data});
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("reply");
+            }
+        });
+        let terms = IdleHandoverTerms {
+            operation_id: "op-1".into(),
+            if_instance_id: "host-a".into(),
+            if_generation: 0,
+            target_runtime_build_id: build.clone(),
+        };
+
+        let outcome = idle_handover_outcome(socket, temp.path(), &options(), &terms, Some(&build))
+            .await
+            .expect("outcome");
+
+        assert_eq!(outcome.exit_code, crate::host_runner::HOST_EXIT_REFUSED);
+        assert_eq!(outcome.payload["reason"], "already_current");
+        host.abort();
+    }
+
+    // senpi#7086 review: the same named generation with its install GONE falls through - it is not
+    // `already_current` and not `handover_completed`; the request proceeds to `begin_handover` on the socket, whose
+    // own answer decides. The fake host answers that with a pending handover, which is what an install_gone
+    // replacement at the host's idle point looks like from here.
+    #[tokio::test]
+    async fn the_named_generation_with_its_install_gone_falls_through_to_begin_handover() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("host.sock");
+        let socket = path.to_str().expect("utf-8 path").to_owned();
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let build = format!("sha256:{}", "a".repeat(64));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let host_seen = seen.clone();
+        let host_build = build.clone();
+        let host = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = host_seen.clone();
+                let reply_data = json!({"protocolVersion":1,"serverVersion":"v","capabilities":[RUNTIME_IDENTITY_HANDOVER_CAPABILITY],"instanceId":"host-a","generation":0,"runtimeBuildId":host_build,"installPresent":false});
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: Value = serde_json::from_str(&line).expect("request");
+                        let kind = request["type"].as_str().unwrap_or_default().to_owned();
+                        seen.lock().expect("seen").push(kind);
+                        let reply = if request["type"] == "begin_handover" {
+                            json!({"type":"response","id":request["id"],"command":"begin_handover","success":true,"data":{"state":"handover_pending","operation_id":"op-1"}})
+                        } else {
+                            json!({"type":"response","id":request["id"],"command":"get_protocol_info","success":true,"data":reply_data})
+                        };
+                        write
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .expect("reply");
+                    }
+                });
+            }
+        });
+        let terms = IdleHandoverTerms {
+            operation_id: "op-1".into(),
+            if_instance_id: "host-a".into(),
+            if_generation: 0,
+            target_runtime_build_id: build.clone(),
+        };
+
+        let outcome = idle_handover_outcome(&socket, temp.path(), &options(), &terms, Some(&build))
+            .await
+            .expect("outcome");
+
+        assert_eq!(outcome.exit_code, crate::host_runner::HOST_EXIT_OK);
+        assert_eq!(outcome.payload["action"], "handover_pending");
+        assert!(
+            seen.lock()
+                .expect("seen")
+                .iter()
+                .any(|kind| kind == "begin_handover")
+        );
+        host.abort();
     }
 }

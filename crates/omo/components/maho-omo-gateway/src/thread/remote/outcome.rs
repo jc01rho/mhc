@@ -299,6 +299,34 @@ pub fn endpoint_outcome_failure(
     relay_outcome_failure(outcome, device)
 }
 
+/// The reason a device service names beside a grant refusal while it installs or still verifies its own update:
+/// it takes no new command until the update settles, then serves again with no grant changed. The device answered
+/// and nothing was dispatched there, so it is a wait with a delay like a busy device's (#14938), never a grant to
+/// audit.
+pub const DEVICE_UPDATING: &str = "draining";
+
+const BUSY_DEVICE_NEXT_ACTION: &str = "Retry after details.retry_after_ms under the same idempotency_key, or give up on that device for now: nothing was sent, so a retry delivers once.";
+
+/// The undispatched refusals a send's retry under the same key is a fresh send (#15004): the device service's own
+/// refusals of a send before any engine there took it. A busy device answers `overloaded` (#14938).
+pub const ROUTE_UNLISTED: &str = "route_unlisted";
+
+/// Whether a send's failure means nothing was dispatched on the other device, so retrying under the same key
+/// delivers once instead of replaying the refusal.
+pub fn undispatched(failure: &ThreadToolFailure) -> bool {
+    matches!(
+        failure.code.as_str(),
+        "overloaded" | "host_unavailable" | "not_resumable"
+    ) && failure
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|reason| {
+            reason == ROUTE_UNLISTED || reason == "host_not_answering" || reason == DEVICE_UPDATING
+        })
+}
+
 /// Maps a [`RemoteCommandOutcome`] failure (`Refused` / `Uncertain`) into a [`ThreadToolFailure`], escaping any
 /// free-form reason text from the other device (#13304, `thread/remote/outcome.ts` `outcomeFailure`).
 pub fn relay_outcome_failure(
@@ -344,6 +372,24 @@ pub fn relay_outcome_failure(
     }
     if let Some(cause) = engine_not_ready(outcome) {
         return Box::new(not_ready_failure(device, cause));
+    }
+    if raw_reason == "capability_missing"
+        && matches!(outcome, RemoteCommandOutcome::Refused { detail, .. } if detail.as_deref() == Some(DEVICE_UPDATING))
+    {
+        return Box::new(thread_tool_failure(
+            "overloaded",
+            format!(
+                "Device {device} is updating its device service and takes no new command until the update settles ({DEVICE_UPDATING}). This call changed nothing there."
+            ),
+            BUSY_DEVICE_NEXT_ACTION,
+            Some(json!({
+                "device": device,
+                "reason": DEVICE_UPDATING,
+                "state": "updating",
+                "effect": "none",
+                "retry_after_ms": 30_000,
+            })),
+        ));
     }
     match raw_reason {
         "capability_missing" => Box::new(thread_tool_failure(
@@ -454,6 +500,30 @@ pub fn outcome_failure(
         return json!({ "kind": "error", "error": not_ready_failure(device, cause) });
     }
     let reason = outcome.reason.clone().unwrap_or_default();
+    // A device service updating itself refuses with the grant reason naming `draining` beside it: nothing was
+    // dispatched, so the retry is a wait, never scope_denied (#15004).
+    // The endpoint form names the grant beside the reason in its `detail` too (an engine refusal's receipt
+    // reason is the detail the relay leg read, `command_outcome`): either field naming `draining` is the update.
+    let draining = outcome.receipt.as_ref().is_some_and(|receipt| {
+        receipt.get("detail").and_then(Value::as_str) == Some(DEVICE_UPDATING)
+            || receipt.get("reason").and_then(Value::as_str) == Some(DEVICE_UPDATING)
+    });
+    if outcome.state == "engine_refused" && reason == "capability_missing" && draining {
+        return remote_failure(
+            "overloaded",
+            format!(
+                "Device {device} is updating its device service and takes no new command until the update settles ({DEVICE_UPDATING}). This call changed nothing there."
+            ),
+            BUSY_DEVICE_NEXT_ACTION,
+            Some(json!({
+                "device": device,
+                "reason": DEVICE_UPDATING,
+                "state": "updating",
+                "effect": "none",
+                "retry_after_ms": 30_000,
+            })),
+        );
+    }
     match outcome.state.as_str() {
         "engine_refused" => match reason.as_str() {
             "route_unlisted" => remote_failure(
@@ -595,7 +665,7 @@ pub fn result_of(
             "thread": address.session,
             "device": device,
             "delivery": {
-                "kind": "queued",
+                "kind": "follow_up",
                 "queue_position": 1,
                 "waiting_on": { "kind": "hold", "device": device },
             },
@@ -606,7 +676,7 @@ pub fn result_of(
             "kind": "ok",
             "thread": address.session,
             "device": device,
-            "delivery": { "kind": "started", "turn_id": turn_id },
+            "delivery": { "kind": "new_turn", "turn_id": turn_id },
             "effective_mode": "start",
             "command_id": outcome.command_id,
         }),
@@ -614,7 +684,7 @@ pub fn result_of(
             "kind": "ok",
             "thread": address.session,
             "device": device,
-            "delivery": { "kind": "steered", "turn_id": turn_id },
+            "delivery": { "kind": "steer", "turn_id": turn_id },
             "effective_mode": "steer",
             "command_id": outcome.command_id,
         }),
@@ -622,7 +692,7 @@ pub fn result_of(
             "kind": "ok",
             "thread": address.session,
             "device": device,
-            "delivery": { "kind": "queued", "queue_position": 1 },
+            "delivery": { "kind": "follow_up", "queue_position": 1 },
             "effective_mode": "follow_up",
             "command_id": outcome.command_id,
         }),
@@ -630,7 +700,7 @@ pub fn result_of(
             "kind": "ok",
             "thread": address.session,
             "device": device,
-            "delivery": { "kind": "queued", "queue_position": 1 },
+            "delivery": { "kind": "follow_up", "queue_position": 1 },
             "deduplicated": true,
             "effective_mode": "follow_up",
             "command_id": outcome.command_id,
@@ -639,7 +709,7 @@ pub fn result_of(
             "kind": "ok",
             "thread": address.session,
             "device": device,
-            "delivery": { "kind": "steered", "turn_id": turn_id },
+            "delivery": { "kind": "steer", "turn_id": turn_id },
             "effective_mode": "steer",
             "command_id": outcome.command_id,
         }),
@@ -752,7 +822,7 @@ mod tests {
         );
         assert_eq!(held["kind"], "ok");
         assert_eq!(held["effective_mode"], "follow_up");
-        assert_eq!(held["delivery"]["kind"], "queued");
+        assert_eq!(held["delivery"]["kind"], "follow_up");
         assert_eq!(held["delivery"]["waiting_on"]["kind"], "hold");
         assert_eq!(held["delivery"]["waiting_on"]["device"], "b");
 
@@ -765,7 +835,7 @@ mod tests {
             None,
         );
         assert_eq!(started["effective_mode"], "start");
-        assert_eq!(started["delivery"]["kind"], "started");
+        assert_eq!(started["delivery"]["kind"], "new_turn");
 
         let already = result_of(
             &addr(),
@@ -887,6 +957,90 @@ mod tests {
             relay_outcome_failure(&gone, "b").code.as_str(),
             "not_resumable"
         );
+    }
+
+    fn updating_outcome() -> RemoteCommandOutcome {
+        RemoteCommandOutcome::Refused {
+            reason: "capability_missing".to_owned(),
+            detail: Some(DEVICE_UPDATING.to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_grant_refusal_naming_draining_is_overloaded_never_scope_denied() {
+        let failure = relay_outcome_failure(&updating_outcome(), "b");
+        assert_eq!(failure.code.as_str(), "overloaded");
+        assert_eq!(
+            failure.details.clone().expect("details"),
+            json!({
+                "device": "b",
+                "reason": "draining",
+                "state": "updating",
+                "effect": "none",
+                "retry_after_ms": 30_000,
+            })
+        );
+        assert!(undispatched(&failure));
+    }
+
+    #[test]
+    fn an_endpoint_grant_refusal_naming_draining_in_its_detail_is_overloaded() {
+        // The endpoint (CommandOutcome) form of the same refusal: the grant names `draining` beside
+        // `capability_missing` in the receipt's `detail` (the relay leg's field), not only its `reason`.
+        for receipt in [
+            json!({ "detail": "draining" }),
+            json!({ "reason": "draining" }),
+            // Both fields present: either one naming the update is the update.
+            json!({ "detail": "not_carried", "reason": "draining" }),
+            json!({ "detail": "draining", "reason": "not_carried" }),
+        ] {
+            let failure = outcome_failure(
+                &addr(),
+                "b",
+                &refused("capability_missing", Some(receipt)),
+                None,
+            );
+            assert_eq!(failure["error"]["code"], "overloaded", "{failure}");
+            assert_eq!(
+                failure["error"]["details"],
+                json!({
+                    "device": "b",
+                    "reason": "draining",
+                    "state": "updating",
+                    "effect": "none",
+                    "retry_after_ms": 30_000,
+                }),
+                "{failure}"
+            );
+            let mapped: ThreadToolFailure =
+                serde_json::from_value(failure["error"].clone()).expect("failure reads");
+            assert!(undispatched(&mapped), "{mapped:?}");
+        }
+        // A grant refusal naming anything else on this leg stays unsupported here (never scope_denied).
+        let other = outcome_failure(
+            &addr(),
+            "b",
+            &refused(
+                "capability_missing",
+                Some(json!({ "detail": "not_carried" })),
+            ),
+            None,
+        );
+        assert_eq!(other["error"]["code"], "unsupported", "{other}");
+    }
+
+    #[test]
+    fn a_real_grant_refusal_stays_scope_denied() {
+        for detail in [None, Some("not_carried"), Some("remote_commands_off")] {
+            let grant = RemoteCommandOutcome::Refused {
+                reason: "capability_missing".to_owned(),
+                detail: detail.map(str::to_owned),
+            };
+            assert_eq!(
+                relay_outcome_failure(&grant, "b").code.as_str(),
+                "scope_denied"
+            );
+        }
     }
 
     fn capability_missing(detail: Option<&str>) -> RemoteCommandOutcome {

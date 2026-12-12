@@ -4096,6 +4096,24 @@ mod alt_screen_selection {
     }
 
     #[test]
+    fn passes_fullscreen_selection_copy_through_tmux() {
+        // senpi#4263: the standalone fallback uses the same tmux transport as /copy.
+        let mut alt = started(20, 4, "alpha\nbeta\ngamma\ndelta");
+        maho_tui::process_env::with_overrides(&[("TMUX", Some("/tmux,1,0"))], || {
+            alt.mouse("\x1b[<0;1;1M");
+            alt.mouse("\x1b[<32;3;1M");
+            alt.mouse("\x1b[<3;3;1m");
+        });
+        assert!(
+            alt.terminal
+                .writes
+                .contains("\x1bPtmux;\x1b\x1b]52;c;YWxw\x07\x1b\\"),
+            "{}",
+            alt.terminal.writes
+        );
+    }
+
+    #[test]
     fn uses_an_injected_copy_selection_handler_instead_of_osc_52_and_reports_success() {
         let mut alt = started(20, 4, "alpha\nbeta\ngamma\ndelta");
         let copied = recording_copy(&mut alt, true);
