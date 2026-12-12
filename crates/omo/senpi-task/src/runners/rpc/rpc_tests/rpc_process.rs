@@ -358,6 +358,7 @@ fn an_idle_engine_that_never_answers_is_stopped_by_the_stall_window() {
         build_spawn: Some(Arc::new(|_| RpcSpawnDescriptor::default())),
         model_admission: Some(Arc::new(|_| Ok(()))),
         designated_chain_only: true,
+        on_warning: None,
         ..RpcProcessRunnerOptions::default()
     });
     let failure = runner
@@ -397,6 +398,7 @@ fn a_runaway_engine_is_stopped_by_the_startup_cpu_cap() {
         build_spawn: Some(Arc::new(|_| RpcSpawnDescriptor::default())),
         model_admission: Some(Arc::new(|_| Ok(()))),
         designated_chain_only: true,
+        on_warning: None,
         ..RpcProcessRunnerOptions::default()
     });
     let failure = runner
@@ -431,6 +433,7 @@ fn an_unreadable_cpu_reading_still_hits_the_startup_outer_bound() {
         build_spawn: Some(Arc::new(|_| RpcSpawnDescriptor::default())),
         model_admission: Some(Arc::new(|_| Ok(()))),
         designated_chain_only: true,
+        on_warning: None,
         ..RpcProcessRunnerOptions::default()
     });
     let failure = runner
@@ -467,6 +470,7 @@ fn a_slow_chain_exchange_that_keeps_burning_cpu_outlasts_the_chain_deadline() {
         build_spawn: Some(Arc::new(|_| RpcSpawnDescriptor::default())),
         model_admission: Some(Arc::new(|_| Ok(()))),
         designated_chain_only: true,
+        on_warning: None,
         ..RpcProcessRunnerOptions::default()
     });
     let handle = runner
@@ -500,6 +504,7 @@ fn a_cold_start_that_outlasts_the_chain_deadline_still_takes_its_chain() {
         build_spawn: Some(Arc::new(|_| RpcSpawnDescriptor::default())),
         model_admission: Some(Arc::new(|_| Ok(()))),
         designated_chain_only: true,
+        on_warning: None,
         ..RpcProcessRunnerOptions::default()
     });
     let handle = runner
