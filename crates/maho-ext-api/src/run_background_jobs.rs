@@ -550,20 +550,19 @@ mod tests {
 
     #[test]
     fn a_slot_published_without_a_subscriber_still_delivers_to_a_late_waiter() {
-        futures::executor::block_on(async {
-            let (slot, receiver) = StopSlot::new();
-            drop(receiver);
-            let outcome = crate::run_background_jobs::RunBackgroundStopOutcome {
-                stopped: vec![crate::run_background_jobs::StoppedRunBackgroundJob {
-                    kind: crate::run_background_jobs::RunBackgroundJobKind::Bash,
-                    id: "late".into(),
-                    description: None,
-                }],
-                failed: Vec::new(),
-            };
-            slot.publish(outcome.clone());
-            assert_eq!(wait_for_outcome(slot.sender.subscribe()).await, outcome);
-        });
+        let (slot, receiver) = StopSlot::new();
+        drop(receiver);
+        let outcome = RunBackgroundStopOutcome {
+            stopped: vec![StoppedRunBackgroundJob {
+                kind: RunBackgroundJobKind::Bash,
+                id: "late".into(),
+                description: None,
+            }],
+            failed: Vec::new(),
+        };
+        slot.publish(outcome.clone());
+        let late = block_on(wait_for_outcome(slot.sender.subscribe()));
+        assert_eq!(late, outcome);
     }
 
     #[test]
