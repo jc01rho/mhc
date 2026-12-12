@@ -194,7 +194,6 @@ pub fn shared_keyless_admission() -> Arc<KeylessAdmission> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maho_tools::definition::AbortController;
 
     fn waiters(admission: &KeylessAdmission, key: &str) -> usize {
         admission
@@ -280,10 +279,10 @@ mod tests {
             },
             0.,
         );
-        let controller = AbortController::new();
+        let controller = AbortSignal::default();
         let waiting = tokio::spawn({
             let admission = admission.clone();
-            let signal = controller.signal();
+            let signal = controller.clone();
             async move { admission.acquire("mojeek", Some(&signal)).await.is_none() }
         });
         while waiters(&admission, "mojeek") == 0 {
