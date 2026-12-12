@@ -81,6 +81,7 @@ async fn prompted(rules: Ruleset) -> bool {
             request_id: "req-1".into(),
             reply: Reply::Reject,
             message: None,
+            refusal: None,
             always: None,
         });
     }
