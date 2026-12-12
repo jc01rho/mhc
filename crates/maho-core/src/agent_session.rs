@@ -2241,7 +2241,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                         })
                     })
                     .collect::<Vec<_>>();
-                serde_json::json!({"pauseSeq": hold.current_pause_seq(), "holds": holds})
+                serde_json::json!({"guardedResumeAdmission": 1, "pauseSeq": hold.current_pause_seq(), "holds": holds})
             },
         )
     }
@@ -6775,6 +6775,11 @@ impl AgentSession {
         true
     }
     pub async fn begin_resume(&self, request: &Value) -> Result<Value, String> {
+        let interrupted = request["mode"] == "interrupted";
+        let unless_stopped = request["unlessStopped"] == true;
+        if !interrupted && !unless_stopped {
+            self.human_input_admitted(HumanInputKind::Resume);
+        }
         let seq = self.pause_seq();
         if let Some(effect) = request["effectId"].as_str()
             && let Some(mut answer) = self.with_session_manager(|manager| {
@@ -6793,6 +6798,13 @@ impl AgentSession {
             return Ok(answer);
         }
         let idle = serde_json::json!({"resumed":false,"pauseSeq":seq,"turnStarted":false,"deliveredNotices":0,"deliveredHeldInputs":0});
+        // senpi#7104: an interrupted resume is a peer's request, not a person's input, and without the guard it
+        // would resume a stop the owner already gave.
+        if interrupted && !(unless_stopped && request["expectedSeq"].is_number()) {
+            let mut answer = idle;
+            answer["reason"] = "stale".into();
+            return Ok(answer);
+        }
         if !self.paused() {
             let mut answer = idle;
             answer["reason"] = "not_paused".into();
@@ -6805,6 +6817,37 @@ impl AgentSession {
             let mut answer = idle;
             answer["reason"] = "stale".into();
             return Ok(answer);
+        }
+        if interrupted
+            && !self
+                .holds()
+                .iter()
+                .any(|hold| hold.kind == crate::engine_turn_hold::HoldKind::SessionHold)
+        {
+            let mut answer = idle;
+            answer["reason"] = "not_paused".into();
+            return Ok(answer);
+        }
+        // senpi#7104: a peer's guarded resume is admitted only while no newer Stop or pause seq landed and no
+        // held slash command (which runs before the turn and cannot be rolled back) is waiting.
+        let mut refusal: Option<&str> = None;
+        let mut guarded: Option<Box<dyn FnMut() + Send>> = None;
+        if unless_stopped {
+            if let Some(reason) = self.guarded_resume_refusal(request) {
+                let mut answer = idle;
+                answer["reason"] = reason.into();
+                return Ok(answer);
+            }
+            if self.is_streaming() || self.is_compacting() {
+                let mut answer = idle;
+                answer["reason"] = "not_paused".into();
+                return Ok(answer);
+            }
+            self.human_input_admitted(HumanInputKind::Resume);
+            let session = self.clone();
+            guarded = Some(Box::new(move || {
+                session.drop_guarded_resume_release();
+            }));
         }
         let inherited =
             crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold)).inherited_owner();
@@ -6848,6 +6891,7 @@ impl AgentSession {
         let notices = self.paused_notice_count();
         let inputs = self.paused_held_input_count();
         self.resume_session().await?;
+        let _ = guarded;
         let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":notices>0||inputs>0,"deliveredNotices":notices,"deliveredHeldInputs":inputs});
         if let Some(effect) = request["effectId"].as_str() {
             self.with_session_manager_mut(|manager| {
@@ -6858,6 +6902,49 @@ impl AgentSession {
             });
         }
         Ok(answer)
+    }
+
+    /// senpi#7104: why a peer's guarded resume is refused right now, or `None` when it may proceed.
+    fn guarded_resume_refusal(&self, request: &Value) -> Option<&'static str> {
+        if self.automatic_input_hold_live() {
+            return Some("stopped");
+        }
+        if let Some(expected) = request["expectedSeq"].as_u64()
+            && !lock(&self.engine_turn_hold).is_current_pause_seq(expected)
+        {
+            return Some("stale");
+        }
+        // A held slash command runs before the turn and its effects cannot be rolled back.
+        let pending = lock(&self.held_inputs).pending();
+        let commands = self.get_commands();
+        if pending.iter().any(|input| {
+            input["prepare"] == true
+                && input["text"]
+                    .as_str()
+                    .is_some_and(|text| self.is_extension_command_text(text, &commands))
+        }) {
+            return Some("held_command");
+        }
+        None
+    }
+
+    /// True when `text` names a registered extension command (upstream `_isExtensionCommandText`).
+    fn is_extension_command_text(
+        &self,
+        text: &str,
+        commands: &[maho_ext_api::SlashCommandInfo],
+    ) -> bool {
+        if !text.starts_with('/') {
+            return false;
+        }
+        let name = text[1..].split(' ').next().unwrap_or("");
+        commands.iter().any(|command| command.name == name)
+    }
+
+    /// senpi#7104: a guarded resume whose release the guard refused leaves the hold in place (`abandonRelease`)
+    /// instead of consuming it as rejected input.
+    fn drop_guarded_resume_release(&self) {
+        lock(&self.engine_turn_hold).abandon_release();
     }
     /// senpi `_resumeCause`: only the interruption gate held (no user Stop) resumes as "interrupted".
     pub fn resume_cause(&self) -> crate::stop_resume_directive::ResumeCause {
