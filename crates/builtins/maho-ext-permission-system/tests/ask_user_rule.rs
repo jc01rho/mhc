@@ -14,7 +14,11 @@ use maho_ext_permission_system::{
         ReplyInput, Request, Rule, Ruleset,
     },
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    task::{Context, Waker},
+};
 
 fn user_ask_rule() -> Rule {
     Rule {
@@ -64,15 +68,20 @@ async fn prompted(rules: Ruleset) -> bool {
             layer: PermissionPresetLayer::Global,
         }),
     );
-    let _ = service
-        .ask_with(
+    {
+        // An ask nobody answers never settles: one poll is enough to see whether the request was put to the user.
+        let pending = service.ask_with(
             thread_request(),
             AskOptions {
                 auto_approve_ask: true,
                 ..Default::default()
             },
-        )
-        .await;
+        );
+        let mut pending = std::pin::pin!(pending);
+        let _ = pending
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+    }
     let prompted = *asked
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
