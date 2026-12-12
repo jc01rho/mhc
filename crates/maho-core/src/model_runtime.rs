@@ -535,6 +535,7 @@ impl ModelsAuth for RuntimeAuth {
             .map_err(models_error)?;
             Ok(result.map(|result| AuthResolution {
                 ambient: result.ambient,
+                request_time_auth: result.request_time_auth,
                 auth: crate::provider_api_key_auth::model_auth_to_result(result.auth),
                 env: result.env,
             }))

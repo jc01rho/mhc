@@ -69,6 +69,7 @@ fn default_holder_kind() -> RunnerHolder {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Holder {
+    pub(crate) pid: u32,
     pub(crate) boot_at_ms: u64,
     pub(crate) process_started_at_ms: u64,
 }

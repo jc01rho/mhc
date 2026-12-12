@@ -264,7 +264,8 @@ pub async fn import_moved_session_with_sent(
         if (error.contains("move_fenced") || error.contains("can no longer be imported"))
             && landed().await
         {
-            let _ = super::discard_move_staging(&session_dir, &manifest.move_id).await;
+            let _ =
+                super::import_staging::discard_move_staging(&session_dir, &manifest.move_id).await;
             options
                 .ledger
                 .confirm_landed(
