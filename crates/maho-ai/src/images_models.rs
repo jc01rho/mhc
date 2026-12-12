@@ -106,7 +106,6 @@ fn auth_resolution(result: AuthResult) -> AuthResolution {
             api_key: result.auth.api_key,
             headers: result.auth.headers,
             base_url: result.auth.base_url,
-            request_time_auth: false,
         },
         env: result.env,
     }
