@@ -1240,86 +1240,89 @@ mod tests {
             inner: recovery,
             second: gate2_pending,
         };
-        // Spawn every caller so each future is actually polled: lazy futures never run on
-        // yield_now alone. Gate entry is observed through the waits counter (event, not a
-        // sleep): flight 1 parks on gate1, the claimer's retry parks on gate2.
-        let runtime = std::sync::Arc::new(runtime);
-        let port = std::sync::Arc::new(port);
-        let set = tokio::task::LocalSet::new();
-        let owner_signal = owner.clone();
-        let first = {
-            let runtime = runtime.clone();
-            let port = port.clone();
-            set.spawn_local(async move {
-                let now = || 200_i64;
-                let launch = |_: &memory_core::reflection::ReservedRun| {};
-                runtime
-                    .reconcile_with_signal(&now, port.as_ref(), &launch, Some(&owner_signal))
-                    .await
-            })
-        };
-        let claimer_signal = claimer.clone();
-        let second = {
-            let runtime = runtime.clone();
-            let port = port.clone();
-            set.spawn_local(async move {
-                let now = || 200_i64;
-                let launch = |_: &memory_core::reflection::ReservedRun| {};
-                runtime
-                    .reconcile_with_signal(&now, port.as_ref(), &launch, Some(&claimer_signal))
-                    .await
-            })
-        };
-        let third = {
-            let runtime = runtime.clone();
-            let port = port.clone();
-            set.spawn_local(async move {
-                let now = || 200_i64;
-                let launch = |_: &memory_core::reflection::ReservedRun| {};
-                runtime
-                    .reconcile_with_signal(&now, port.as_ref(), &launch, Some(&late))
-                    .await
-            })
-        };
-        async fn wait_waits(port: &TwoGateRecovery, at_least: usize) -> Result<(), String> {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    if port.inner.waits.load(std::sync::atomic::Ordering::SeqCst) >= at_least {
-                        return;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .map_err(|_| format!("timed out waiting for {at_least} gated waits"))
+        // Deterministic schedule: the three callers are polled by hand, in the upstream order,
+        // instead of racing as spawned tasks. Every await on this path goes through the test
+        // port (gate oneshots or immediate waits), so one poll always runs a caller up to its
+        // next gate or to completion. (As spawned tasks, the claimer and the late joiner both
+        // wake on flight 1's publish and either may drive flight 2 first — the late one then
+        // finishes on flight 2 and only two passes run, which made this test flaky.)
+        fn poll_once<F: std::future::Future>(
+            future: std::pin::Pin<&mut F>,
+        ) -> std::task::Poll<F::Output> {
+            future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
         }
-        let (first, second, third) = set
-            .run_until(async {
-                wait_waits(port.as_ref(), 1).await.expect("flight 1 parked");
-                owner.abort();
-                let _sent = gate1_tx.send(Ok(()));
-                wait_waits(port.as_ref(), 2).await.expect("flight 2 parked");
-                claimer.abort();
-                let _sent = gate2_tx.send(Ok(()));
-                let first = first.await.expect("owner task");
-                let second = second.await.expect("claimer task");
-                let third = third.await.expect("late task");
-                (first, second, third)
-            })
-            .await;
+        let waits = || port.inner.waits.load(std::sync::atomic::Ordering::SeqCst);
+        let flight_open = || runtime.reconciliation.lock().unwrap().is_some();
+        let now = || 200_i64;
+        let launch = |_: &memory_core::reflection::ReservedRun| {};
+        let mut first =
+            std::pin::pin!(runtime.reconcile_with_signal(&now, &port, &launch, Some(&owner)));
+        let mut second =
+            std::pin::pin!(runtime.reconcile_with_signal(&now, &port, &launch, Some(&claimer)));
+        let mut third =
+            std::pin::pin!(runtime.reconcile_with_signal(&now, &port, &launch, Some(&late)));
+
+        // The owner drives flight 1 and parks on gate1; the claimer, then the late caller, join it.
+        assert!(
+            poll_once(first.as_mut()).is_pending(),
+            "owner parks on gate1"
+        );
+        assert_eq!(waits(), 1);
+        assert!(
+            poll_once(second.as_mut()).is_pending(),
+            "claimer joins flight 1"
+        );
+        assert!(
+            poll_once(third.as_mut()).is_pending(),
+            "late joins flight 1"
+        );
+        assert_eq!(waits(), 1, "joiners do not drive their own pass");
+
+        // The owner aborts: flight 1 publishes its abort and the owner reports it.
+        owner.abort();
+        assert!(gate1_tx.send(Ok(())).is_ok());
+        let std::task::Poll::Ready(first) = poll_once(first.as_mut()) else {
+            panic!("owner finishes once gate1 opens");
+        };
         assert_eq!(first, Err(OBSERVATION_ABORTED.to_owned()), "owner");
+        assert!(!flight_open(), "flight 1 cleared");
+
+        // The claimer sees a foreign abort and retries under its own signal: flight 2 on gate2.
+        assert!(
+            poll_once(second.as_mut()).is_pending(),
+            "claimer drives flight 2"
+        );
+        assert_eq!(waits(), 2);
+        // The late caller also sees the foreign abort, but must wait for flight 2 rather than
+        // join it or open a concurrent pass: the slot keeps flight 2, no third pass starts.
+        assert!(
+            poll_once(third.as_mut()).is_pending(),
+            "late waits for flight 2"
+        );
+        assert_eq!(waits(), 2, "no concurrent pass while flight 2 runs");
+        assert!(flight_open(), "flight 2 stays in the single-flight slot");
+
+        // The claimer aborts flight 2. Its abort fails only the claimer.
+        claimer.abort();
+        assert!(gate2_tx.send(Ok(())).is_ok());
+        let std::task::Poll::Ready(second) = poll_once(second.as_mut()) else {
+            panic!("claimer finishes once gate2 opens");
+        };
         assert_eq!(second, Err(OBSERVATION_ABORTED.to_owned()), "claimer");
+
+        // The late caller then drives its own pass under its own signal and completes.
+        let std::task::Poll::Ready(third) = poll_once(third.as_mut()) else {
+            panic!("late caller runs its own pass once flight 2 settles");
+        };
         assert!(
             third.is_ok(),
             "late joiner completes under its own signal: {third:?}"
         );
-        assert!(
-            port.inner.waits.load(std::sync::atomic::Ordering::SeqCst) >= 3,
-            "owner, claimer retry and late retry each drove a pass"
+        assert_eq!(
+            waits(),
+            3,
+            "owner, claimer retry and late retry each drove exactly one pass"
         );
-        assert!(
-            runtime.reconciliation.lock().unwrap().is_none(),
-            "flight cleared"
-        );
+        assert!(!flight_open(), "flight cleared");
     }
 }
