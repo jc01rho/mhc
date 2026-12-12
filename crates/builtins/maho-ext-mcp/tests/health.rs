@@ -386,7 +386,9 @@ async fn a_call_on_the_wire_keeps_a_busy_legacy_connection_without_a_probe() {
                 .track_mcp_request(client.request(
                     "tools/call",
                     json!({"name": "tool_1"}),
-                    Duration::from_secs(10),
+                    // Longer than the stale window the clock is advanced by below, so the gated call's own budget
+                    // (on the same clock) cannot expire before the test releases it.
+                    Duration::from_millis(MCP_PING_STALE_MS + 60_000),
                 ))
                 .await
         }
