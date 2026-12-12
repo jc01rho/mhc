@@ -349,6 +349,7 @@ fn unreadable_parked_identity(entry: &HandoverParkedEntry) -> Option<String> {
     .flatten()
     .find(|id| !crate::session_registry::is_valid_session_id(id))
 }
+#[cfg(test)]
 fn parked_header_reads() -> usize {
     HEADER_READS.load(Ordering::SeqCst)
 }
@@ -440,8 +441,13 @@ mod tests {
                     .iter()
                     .any(|park| park.session_path == read.session_path)
                 {
-                    entries.push(read);
+                    entries.push(read.clone());
                 }
+                // The put-back undoes the claim's removal: the park is not cleared.
+                self.cleared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|path| *path != read.session_path);
             })
         }
     }

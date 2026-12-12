@@ -367,21 +367,23 @@ async fn claim_and_unload(
     } else {
         None
     };
-    let effect = match (&effect, command["effectId"].as_str()) {
-        (Some(_), Some(effect_id)) => {
-            EffectLedger::for_session(&ready.session.effect_session().unwrap())
-                .await
-                .transition(
-                    effect_id,
-                    EffectState::Done,
-                    EffectPatch {
-                        detached: detached.clone(),
-                        ..Default::default()
-                    },
-                )
-                .ok()
-                .or(effect.clone())
-        }
+    let effect = match (
+        &effect,
+        command["effectId"].as_str(),
+        ready.session.effect_session(),
+    ) {
+        (Some(_), Some(effect_id), Some(effects)) => EffectLedger::for_session(&effects)
+            .await
+            .transition(
+                effect_id,
+                EffectState::Done,
+                EffectPatch {
+                    detached: detached.clone(),
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .or(effect.clone()),
         _ => effect,
     };
     let mut data = Map::new();
@@ -796,7 +798,7 @@ mod tests {
         path: Option<String>,
         other_attachments: u64,
         children: usize,
-        children_after_teardown: AtomicUsize,
+        children_after_teardown: Option<usize>,
         torn_down: AtomicUsize,
         tear_down_wins: bool,
     }
@@ -809,7 +811,7 @@ mod tests {
             path: Some("/s.jsonl".into()),
             other_attachments: 0,
             children: 0,
-            children_after_teardown: AtomicUsize::new(0),
+            children_after_teardown: None,
             torn_down: AtomicUsize::new(0),
             tear_down_wins: true,
         }
@@ -854,7 +856,7 @@ mod tests {
         async fn open_child_sessions(&self, durable: &str) -> Vec<String> {
             assert_eq!(durable, "durable");
             let count = if self.torn_down.load(Ordering::SeqCst) > 0 {
-                self.children_after_teardown.load(Ordering::SeqCst)
+                self.children_after_teardown.unwrap_or(self.children)
             } else {
                 self.children
             };
@@ -863,7 +865,7 @@ mod tests {
         async fn open_child_session_count(&self, durable: &str) -> usize {
             assert_eq!(durable, "durable");
             if self.torn_down.load(Ordering::SeqCst) > 0 {
-                self.children_after_teardown.load(Ordering::SeqCst)
+                self.children_after_teardown.unwrap_or(self.children)
             } else {
                 self.children
             }
@@ -1008,7 +1010,7 @@ mod tests {
     async fn a_detaching_unload_names_the_children_still_running_after_its_teardown() {
         let mut port = port();
         port.children = 2;
-        port.children_after_teardown.store(1, Ordering::SeqCst);
+        port.children_after_teardown = Some(1);
         let answer = unload_session(&port, &unload(json!({"children":"detach"}))).await;
         assert_eq!(answer["data"]["outcome"], "unloaded");
         assert_eq!(answer["data"]["detached"], json!(["rpc-child-0"]));
