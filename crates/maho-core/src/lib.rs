@@ -22,6 +22,7 @@ pub mod account_list_view;
 pub mod anthropic_legacy_sign_out;
 pub mod auth_credential_values;
 pub mod auth_guidance;
+pub mod auth_notices;
 pub mod auth_providers;
 pub mod auth_storage;
 pub mod auth_store_load_error;
