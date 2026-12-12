@@ -269,14 +269,14 @@ async fn conditional_drain(
         options.timeout_ms.unwrap_or(DEFAULT_DRAIN_PROBE_TIMEOUT_MS),
     )
     .await;
+    // `request_on_socket` answers the successful reply's `data` itself, so the decision is read from `reply` directly.
     let Some(reply_reason) = reply
         .as_ref()
-        .and_then(|reply| reply.get("data"))
         .and_then(crate::host_conditional_drain::conditional_drain_decision)
     else {
-        let host_drained = reply.as_ref().is_some_and(|reply| {
-            reply.get("success") == Some(&Value::Bool(true)) && reply["data"]["action"] == "drained"
-        });
+        let host_drained = reply
+            .as_ref()
+            .is_some_and(|data| data["action"] == "drained");
         if !host_drained {
             return Ok(DrainHostResult::Refuse {
                 reason: Refusal::DrainUnsupported.as_str(),
