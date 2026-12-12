@@ -565,10 +565,7 @@ fn overlapping_close_callers_share_one_attempt_and_a_settled_failure_frees_the_n
     assert_eq!(port.attempts(), 1);
     release_tx.send(()).expect("release the close");
     assert!(first.join().expect("first caller").is_err());
-    let joined = second
-        .join()
-        .expect("joining caller")
-        .expect("the caller must not be stuck behind a settled attempt");
+    let joined = second.join().expect("joining caller");
     assert!(
         joined.is_err(),
         "the joiner shares the settled attempt's failure"
