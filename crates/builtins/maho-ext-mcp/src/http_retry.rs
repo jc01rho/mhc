@@ -111,10 +111,16 @@ pub fn mcp_retry_delay(
 pub fn parse_retry_after(value: &str, now_ms: i64) -> Option<u64> {
     let trimmed = value.trim();
     if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
-        return trimmed.parse::<u64>().ok().map(|seconds| seconds * 1_000);
+        // A digit string past u64 is not a delay a retry can honour: it parses to nothing, and one that overflows
+        // the millisecond product saturates, so either way it lands above `MCP_MAX_RETRY_AFTER_MS`.
+        return Some(
+            trimmed
+                .parse::<u64>()
+                .map_or(u64::MAX, |seconds| seconds.saturating_mul(1_000)),
+        );
     }
     let at = chrono::DateTime::parse_from_rfc2822(trimmed).ok()?;
-    Some(u64::try_from((at.timestamp_millis() - now_ms).max(0)).unwrap_or(0))
+    Some(u64::try_from(at.timestamp_millis().saturating_sub(now_ms).max(0)).unwrap_or(0))
 }
 
 /// A uniform value in [0, 1) for the jitter.

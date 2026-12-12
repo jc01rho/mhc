@@ -9,10 +9,17 @@ const SERVER_ERROR_KEY: &str = "senpiModernServerError";
 
 /// The server's code and bounded text when `error` came from a server JSON-RPC error reply that went through the
 /// sanitizer (not a local timeout or close). The text is surfaced only by an operation that sent no private answer.
-pub fn read_modern_server_error(error: &crate::errors::McpError) -> Option<(i64, Option<String>)> {
+/// The code is the server's integer, or a string holding one; any other code (a server may send a symbolic one)
+/// is none, and the reply is still a server error.
+pub fn read_modern_server_error(
+    error: &crate::errors::McpError,
+) -> Option<(Option<i64>, Option<String>)> {
     let cause = error.cause.as_deref()?;
     let local = cause.get("data")?.get(SERVER_ERROR_KEY)?;
-    let code = cause.get("code").and_then(Value::as_i64)?;
+    let code = cause.get("code").and_then(|code| {
+        code.as_i64()
+            .or_else(|| code.as_str().and_then(|text| text.trim().parse().ok()))
+    });
     Some((
         code,
         local.get("text").and_then(Value::as_str).map(str::to_owned),
