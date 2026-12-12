@@ -2482,6 +2482,14 @@ impl ModelRuntime {
                 .stored_oauth_request_slots(model, &options.stream.request)
                 .unwrap_or_default();
         }
+        // senpi#5025 (via ModelsRequestTransforms.slot_name): a rotation request resolved to one
+        // account authenticates as that account, so another account's sign-out cannot refuse it.
+        let mut transforms = transforms;
+        if transforms.slot_name.is_none()
+            && let [only] = options.stream.request.auth_slots.as_slice()
+        {
+            transforms.slot_name = Some(only.clone());
+        }
         let models = self.models.clone();
         let context = context.clone();
         let original = model.clone();

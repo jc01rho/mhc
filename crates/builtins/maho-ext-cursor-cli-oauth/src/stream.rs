@@ -676,4 +676,65 @@ mod tests {
         assert_eq!(rate.code.as_deref(), Some("account_pool_blocked"));
         assert_eq!(rate.resets_at, Some(1_800_000_000_000));
     }
+
+    #[test]
+    fn a_refused_cursor_pool_names_every_account_in_its_diagnostic() {
+        // MEDIUM 6: select_account's refusal flows into the diagnostic's pool detail (senpi#8286).
+        use crate::accounts::{AccountSource, CursorCliAccountSlot};
+        let until = 1_800_000_000_000.0;
+        let slot =
+            |name: &str, reason: crate::accounts::BlockReason, blocked_until: Option<f64>| {
+                CursorCliAccountSlot {
+                    name: name.into(),
+                    display_name: None,
+                    access: String::new(),
+                    refresh: String::new(),
+                    expires: 0.0,
+                    source: AccountSource::Login,
+                    blocked_until,
+                    block_reason: Some(reason),
+                }
+            };
+        let candidates = vec![
+            slot(
+                "alpha",
+                crate::accounts::BlockReason::RateLimit,
+                Some(until),
+            ),
+            slot("bravo", crate::accounts::BlockReason::AuthError, None),
+        ];
+        let refused = crate::affinity::select_account(
+            &candidates,
+            &crate::affinity::CursorAffinityOptions::default(),
+            1_000.0,
+        )
+        .unwrap_err();
+        let diagnostic = cursor_cli_diagnostic(&refused).expect("pool diagnostic");
+        let pool = diagnostic.account_pool.expect("pool detail");
+        assert_eq!(
+            pool.accounts
+                .iter()
+                .map(|a| (a.name.as_str(), a.reason.as_str(), a.blocked_until))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha", "rate_limit", Some(1_800_000_000_000)),
+                ("bravo", "auth_error", None),
+            ]
+        );
+        assert_eq!(
+            pool.next_step,
+            maho_ai::provider_diagnostic_account_pool::AccountPoolNextStep::Wait {
+                resets_at: 1_800_000_000_000
+            }
+        );
+        // Serialized wire form is what the TUI parser reads: `nextStep`, not `next_step` (HIGH regression).
+        let wire = serde_json::to_value(&diagnostic).expect("serialize");
+        assert!(wire["accountPool"]["nextStep"].is_object());
+        assert!(
+            maho_ai::provider_diagnostic_account_pool::parse_account_pool_diagnostic(
+                &wire["accountPool"]
+            )
+            .is_some()
+        );
+    }
 }

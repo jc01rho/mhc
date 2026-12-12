@@ -30,6 +30,7 @@ pub enum AccountPoolNextStep {
 
 /// The per-account detail a pool refusal's diagnostic carries beside its pool-level category and code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountPoolDiagnostic {
     pub accounts: Vec<AccountPoolBlockedAccount>,
     pub next_step: AccountPoolNextStep,
@@ -130,13 +131,16 @@ fn parse_next_step(
         }
         "relogin" => {
             let listed = object.get("accounts")?.as_array()?;
-            if listed.is_empty() {
+            // Bounded like the account list itself, with no duplicates: a crafted array must not force
+            // unbounded allocation while being validated (senpi#8286 review LOW 1).
+            if listed.is_empty() || listed.len() > MAX_ACCOUNTS {
                 return None;
             }
+            let mut seen = std::collections::HashSet::new();
             let mut accounts = Vec::with_capacity(listed.len());
             for entry in listed {
                 let name = entry.as_str()?;
-                if !names.contains(name) {
+                if !names.contains(name) || !seen.insert(name.to_owned()) {
                     return None;
                 }
                 accounts.push(name.to_owned());
@@ -163,11 +167,14 @@ pub fn parse_account_pool_diagnostic(value: &serde_json::Value) -> Option<Accoun
         return None;
     }
     let mut accounts = Vec::with_capacity(raw_accounts.len());
+    let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for raw in raw_accounts {
-        accounts.push(parse_account(raw)?);
+        let account = parse_account(raw)?;
+        if !names.insert(account.name.clone()) {
+            return None;
+        }
+        accounts.push(account);
     }
-    let names: std::collections::HashSet<String> =
-        accounts.iter().map(|a| a.name.clone()).collect();
     let next_step = parse_next_step(object.get("nextStep")?, &names)?;
     Some(AccountPoolDiagnostic {
         accounts,
@@ -195,6 +202,59 @@ mod tests {
                 blocked_until: None,
             },
         ]
+    }
+
+    #[test]
+    fn serialize_then_parse_round_trips_through_the_wire_names() {
+        // HIGH regression: `next_step` must serialize as `nextStep` or the re-parse in
+        // `finish_provider_diagnostic` drops every pool diagnostic.
+        let pool = AccountPoolDiagnostic {
+            accounts: sample_accounts(),
+            next_step: AccountPoolNextStep::Wait { resets_at: UNTIL },
+        };
+        let wire = serde_json::to_value(&pool).expect("serialize");
+        assert_eq!(wire["nextStep"]["kind"], json!("wait"));
+        assert_eq!(wire["nextStep"]["resetsAt"], json!(UNTIL));
+        assert!(wire.get("next_step").is_none());
+        let reparsed = parse_account_pool_diagnostic(&wire).expect("reparse");
+        assert_eq!(reparsed, pool);
+        // And through the full diagnostic sanitizer, which re-parses via `finish_provider_diagnostic`.
+        let diagnostic =
+            crate::types::sanitize_provider_diagnostic(&crate::types::ProviderDiagnostic {
+                category: crate::types::ProviderDiagnosticCategory::RateLimit,
+                http_status: None,
+                code: Some("account_pool_blocked".into()),
+                evidence: crate::types::ProviderDiagnosticEvidence::StructuredCode,
+                resets_at: Some(UNTIL),
+                account_pool: Some(pool.clone()),
+            })
+            .expect("pool diagnostic survives sanitize");
+        assert_eq!(diagnostic.account_pool, Some(pool));
+    }
+
+    #[test]
+    fn parse_bounds_the_relogin_list_and_rejects_duplicate_names() {
+        let many = (0..17).map(|i| json!(format!("a{i}"))).collect::<Vec<_>>();
+        let accounts = (0..17)
+            .map(|i| json!({"name": format!("a{i}"), "reason": "auth_error"}))
+            .collect::<Vec<_>>();
+        // 17 accounts is already over the account cap; a relogin list longer than the cap is rejected too.
+        let oversized =
+            json!({"accounts": accounts, "nextStep": {"kind": "relogin", "accounts": many}});
+        assert!(parse_account_pool_diagnostic(&oversized).is_none());
+        let dup_accounts = json!({
+            "accounts": [
+                {"name": "a", "reason": "auth_error"},
+                {"name": "a", "reason": "auth_error"}
+            ],
+            "nextStep": {"kind": "relogin", "accounts": ["a"]}
+        });
+        assert!(parse_account_pool_diagnostic(&dup_accounts).is_none());
+        let dup_relogin = json!({
+            "accounts": [{"name": "a", "reason": "auth_error"}],
+            "nextStep": {"kind": "relogin", "accounts": ["a", "a"]}
+        });
+        assert!(parse_account_pool_diagnostic(&dup_relogin).is_none());
     }
 
     #[test]

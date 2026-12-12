@@ -21,6 +21,40 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn an_over_limit_pool_detail_is_dropped_but_the_diagnostic_survives() {
+        // MEDIUM 5: producers list every candidate unbounded; past the parser cap (16) only the pool
+        // detail is dropped, never `resets_at` with it.
+        let accounts = (0..17)
+            .map(
+                |i| crate::provider_diagnostic_account_pool::AccountPoolBlockedAccount {
+                    name: format!("acct-{i}"),
+                    reason: "rate_limit".into(),
+                    blocked_until: Some(1_795_359_840_000),
+                },
+            )
+            .collect::<Vec<_>>();
+        let diagnostic = crate::types::sanitize_provider_diagnostic(&ProviderDiagnostic {
+            category: ProviderDiagnosticCategory::RateLimit,
+            http_status: None,
+            code: Some("account_pool_blocked".into()),
+            evidence: ProviderDiagnosticEvidence::StructuredCode,
+            resets_at: Some(1_795_359_840_000),
+            account_pool: Some(
+                crate::provider_diagnostic_account_pool::AccountPoolDiagnostic {
+                    accounts,
+                    next_step: crate::provider_diagnostic_account_pool::AccountPoolNextStep::Wait {
+                        resets_at: 1_795_359_840_000,
+                    },
+                },
+            ),
+        })
+        .expect("diagnostic survives with pool detail dropped");
+        assert_eq!(diagnostic.resets_at, Some(1_795_359_840_000));
+        assert_eq!(diagnostic.code.as_deref(), Some("account_pool_blocked"));
+        assert!(diagnostic.account_pool.is_none());
+    }
+
+    #[test]
     fn contradictory_evidence_is_dropped_when_deserialized() {
         let value = json!({"category":"quota", "httpStatus":401,
             "code":"insufficient_quota", "evidence":"structured_code"});

@@ -289,6 +289,10 @@ impl OpenAIChatGptModelCatalog {
             if !state.active_needs_refresh {
                 return Ok(state.catalogs.get(&key).cloned().unwrap_or_default());
             }
+            // Switching the active account invalidates any fetch still in flight for it: bump the
+            // generation so a late-finishing prior refresh cannot re-publish its stale list.
+            let generation = state.generations.get(&key).copied().unwrap_or(0) + 1;
+            state.generations.insert(key, generation);
         }
         let models = self.refresh(account, signal).await?;
         let mut state = self.state();
@@ -351,11 +355,16 @@ impl OpenAIChatGptModelCatalog {
             .map_err(|reason| OpenAIChatGptModelCatalogError::from_abort(&reason))?;
         {
             let mut state = self.state();
-            // senpi#5107: an older refresh finishing after a newer one published returns the newer list.
+            // senpi#5107: an older refresh finishing after a newer one published returns the newer list,
+            // and a fetch from a generation an activation has since invalidated publishes nothing (the
+            // caller still gets the list it fetched; the stored catalog only moves forward).
             if let Some(published) = state.published.get(&key).copied()
                 && published > generation
             {
                 return Ok(state.catalogs.get(&key).cloned().unwrap_or_default());
+            }
+            if state.generations.get(&key).copied() != Some(generation) {
+                return Ok(models);
             }
             state.published.insert(key.clone(), generation);
             state.catalogs.insert(key, models.clone());

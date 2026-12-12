@@ -1244,8 +1244,9 @@ pub fn sanitize_provider_diagnostic(value: &ProviderDiagnostic) -> Option<Provid
 
 fn finish_provider_diagnostic(value: &ProviderDiagnostic) -> Option<ProviderDiagnostic> {
     let mut value = value.clone();
-    // senpi#8286: `accountPool` rides only pool codes, revalidated through its bounded parser; an
-    // invalid pool detail drops the whole diagnostic (withAccountPool).
+    // senpi#8286: `accountPool` rides only pool codes, revalidated through its bounded parser. An
+    // invalid detail is dropped on its own (an over-limit producer list must not kill `resets_at` too);
+    // a pool detail on a non-pool code is the one case that drops the whole diagnostic.
     if let Some(pool) = &value.account_pool {
         let code_ok = value.code.as_deref().is_some_and(|code| {
             crate::provider_diagnostic_account_pool::is_account_pool_code(code)
@@ -1253,10 +1254,9 @@ fn finish_provider_diagnostic(value: &ProviderDiagnostic) -> Option<ProviderDiag
         if !code_ok {
             return None;
         }
-        let wire = serde_json::to_value(pool).ok()?;
-        let reparsed =
-            crate::provider_diagnostic_account_pool::parse_account_pool_diagnostic(&wire)?;
-        value.account_pool = Some(reparsed);
+        value.account_pool = serde_json::to_value(pool).ok().and_then(|wire| {
+            crate::provider_diagnostic_account_pool::parse_account_pool_diagnostic(&wire)
+        });
     }
     // A reset instant is only meaningful on a limit, and never rides a transport diagnostic.
     let limit = matches!(

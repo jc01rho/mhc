@@ -471,6 +471,18 @@ async fn refresh_cursor_session(
 
     let body = read_json_body(&response);
     if !is_ok(response.status) {
+        // senpi#5033: an `invalid_grant` refusal from the token endpoint is a permanent verdict on the
+        // credential (like `shouldLogout` below), never a transient retry that resends the dead token.
+        let refused = body
+            .as_ref()
+            .and_then(|body| body.get("error"))
+            .and_then(Value::as_str)
+            == Some("invalid_grant");
+        if refused {
+            return Err(CursorOAuthError::ReauthorizationRequired(
+                OAuthReauthorizationRequiredError::new("invalid_grant", response.status),
+            ));
+        }
         return Err(CursorOAuthError::TokenEndpoint(
             crate::utils::oauth_refresh_error::OAuthTokenEndpointError::new(
                 format!(
@@ -1328,9 +1340,13 @@ mod tests {
             .await
             .unwrap_err();
 
+        // senpi#5033: `invalid_grant` from the token endpoint is the typed permanent verdict, and its
+        // text never echoes the stored token.
         assert_eq!(
-            error.to_string(),
-            "Cursor token refresh failed (HTTP 401: invalid_grant)"
+            error
+                .downcast_ref::<OAuthReauthorizationRequiredError>()
+                .map(|e| e.code.as_str()),
+            Some("invalid_grant")
         );
         assert!(!error.to_string().contains("secret-refresh-token"));
     }

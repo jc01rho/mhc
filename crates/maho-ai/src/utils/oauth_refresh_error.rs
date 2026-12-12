@@ -122,8 +122,12 @@ fn io_code(kind: std::io::ErrorKind) -> Option<&'static str> {
 }
 
 fn link_cause(error: &(dyn StdError + 'static)) -> Option<String> {
-    if error.is::<OAuthReauthorizationRequiredError>() {
-        return None;
+    if let Some(reauth) = error.downcast_ref::<OAuthReauthorizationRequiredError>() {
+        // Its endpoint facts carry `credentialRefused: true`, so a refused grant stays permanent even
+        // on a transient-looking status; only a non-refused one reaches the status rule below.
+        if reauth.endpoint_error().credential_refused {
+            return None;
+        }
     }
     if let Some(endpoint) = error.downcast_ref::<OAuthTokenEndpointError>() {
         if endpoint.credential_refused {
