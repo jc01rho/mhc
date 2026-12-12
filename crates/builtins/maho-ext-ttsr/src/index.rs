@@ -86,7 +86,6 @@ impl State {
             self.pending_remediation = None;
             self.pending_rule = None;
             self.pending_nudge = None;
-            self.repetitive_turns.disarm();
         }
     }
     fn reset_generation(&mut self) {
@@ -94,7 +93,6 @@ impl State {
         self.generation_state = GenerationDetectionState::default();
         self.pending_remediation = None;
         self.pending_rule = None;
-        self.repetitive_turns.reset_turn();
         if let Some(watcher) = &mut self.watcher {
             watcher.reset();
         }
@@ -257,19 +255,6 @@ fn handle(
                 ctx.abort(Some(AbortSource::System))?;
                 return Ok(EventResult::None);
             }
-            if delta.source == TtsrStreamSource::Text
-                && state.repetitive_turns.observe_text_delta(
-                    delta.delta,
-                    state.pending_rule.is_none() && !state.generation_state.abort_claimed,
-                )
-                && !state.generation_state.abort_claimed
-            {
-                state.generation_state.abort_claimed = true;
-                state.generation_state.abort_owner = Some(DetectionOwner::CollapseRepetition);
-                state.generation_state.self_abort_at = Some(now());
-                ctx.abort(Some(AbortSource::System))?;
-                return Ok(EventResult::None);
-            }
             if state.pending_rule.is_none()
                 && !state.generation_state.abort_claimed
                 && let Some(rule) = outcome
@@ -303,27 +288,11 @@ fn handle(
                 })
                 .collect::<String>();
             let text = (!text.is_empty()).then_some(text);
-            if state.repetitive_turns.armed() {
-                state.repetitive_turns.commit_armed_turn(text.as_deref());
-                let names = vec![REPETITIVE_TURNS_RULE_NAME.into()];
-                if let Some(watcher) = &mut state.watcher {
-                    watcher.manager.mark_injected_by_names(&names);
-                }
-                record_injection(api, REPETITIVE_TURNS_RULE_NAME, &names, "nudge")?;
-                state.pending_nudge = Some(build_nudge_message(
-                    REPETITIVE_TURNS_RULE_NAME,
-                    REPETITIVE_TURNS_RULE_CONTENT,
-                ));
-            } else if let Some(rule) = state.pending_rule.take() {
-                let names = vec![rule.name.clone()];
-                if let Some(watcher) = &mut state.watcher {
-                    watcher.manager.mark_injected_by_names(&names);
-                }
-                record_injection(api, &rule.name, &names, "nudge")?;
-                state.pending_nudge = Some(build_nudge_message(&rule.name, &rule.content));
+            if let Some(rule) = state.pending_rule.take() {
+                queue_rule_nudge(api, ctx, state, &rule.name, &rule.content)?;
             } else if let Some(pending) = state.pending_remediation.take() {
                 if let Some(text) = &text {
-                    state.repetitive_turns.record_completed_turn(text);
+                    state.repetitive_turns.complete_turn(text);
                 }
                 let outcome = build_stream_remediation(pending, assistant.clone());
                 if !record_remediation_injection(
@@ -367,8 +336,16 @@ fn handle(
             {
                 state.repetitive_turns.note_tool_work();
                 return Ok(EventResult::None);
-            } else if let Some(text) = text {
-                state.repetitive_turns.record_completed_turn(&text);
+            } else if let Some(text) = text
+                && state.repetitive_turns.complete_turn(&text)
+            {
+                queue_rule_nudge(
+                    api,
+                    ctx,
+                    state,
+                    REPETITIVE_TURNS_RULE_NAME,
+                    REPETITIVE_TURNS_RULE_CONTENT,
+                )?;
             }
         }
         ExtensionEvent::AgentSettled => {
@@ -408,6 +385,32 @@ fn handle(
         _ => {}
     }
     Ok(EventResult::None)
+}
+/// Queues a rule's corrective nudge for the settle point. The activation notice says a nudge was queued, so it is
+/// written only when the nudge will be sent; a rule already corrected in this episode is stopped at settle instead
+/// (senpi#4537).
+fn queue_rule_nudge(
+    api: &ExtensionApi,
+    ctx: &ExtensionContext,
+    state: &mut State,
+    rule: &str,
+    content: &str,
+) -> Result<(), ExtensionFailure> {
+    let names = vec![rule.to_owned()];
+    if let Some(watcher) = &mut state.watcher {
+        watcher.manager.mark_injected_by_names(&names);
+    }
+    let entries = ctx
+        .session_manager
+        .get_entries()
+        .into_iter()
+        .map(|entry| entry.data)
+        .collect::<Vec<_>>();
+    if !rule_already_corrected(&entries, rule) {
+        record_injection(api, rule, &names, "nudge")?;
+    }
+    state.pending_nudge = Some(build_nudge_message(rule, content));
+    Ok(())
 }
 /// senpi#2967/#3014: a rule that already sent its one correction since the user's last message stops
 /// the loop instead of nudging again. The stop entry, event and warning come first, so a failing
