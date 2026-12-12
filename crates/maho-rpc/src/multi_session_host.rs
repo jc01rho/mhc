@@ -6203,12 +6203,29 @@ mod handoff_tests {
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(refused["data"]["reason"], "unknown_owner");
         assert!(!core.is_draining());
+        assert!(
+            !core
+                .drain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .exit_requested(),
+            "a refused drain sweeps nothing"
+        );
         core.handle(Some("c"), &ask(&own)).await.unwrap();
         let drained: serde_json::Value =
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(drained["command"], "drain_if_idle");
         assert_eq!(drained["data"]["action"], "drained");
         assert!(core.is_draining());
+        // Closing admission alone also makes the host draining; the drain itself ran when its sweep found the empty
+        // host and asked it to leave (`handle` returns only after `begin_drain`'s sweep).
+        assert!(
+            core.drain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .exit_requested(),
+            "the drain a drained answer promises must have swept the host"
+        );
     }
     #[tokio::test]
     async fn begin_handover_reaches_the_gate_and_a_foreign_agent_dir_is_refused() {
