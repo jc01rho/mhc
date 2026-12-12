@@ -146,8 +146,20 @@ impl crate::wiring_reflection_live::ReflectionBindLive for NativeBindLive<'_> {
         self
     }
 }
-/// 320ms footer animation driver (pin `status-live.ts` timers.set(tick, FRAME_INTERVAL_MS)).
+/// Footer animation driver repainting on the shared 90ms boundaries (omo
+/// 53bda65e39): each sleep lasts until the next epoch frame boundary and
+/// each tick paints the wall-clock phase via `tick_session_at`.
 /// Runs on its own thread and exits once the footer stops animating; call outside async context.
+fn wall_now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(0)
+}
+
 pub fn spawn_footer_ticker(
     wiring: std::sync::Arc<tokio::sync::Mutex<MemoryWiring>>,
 ) -> std::io::Result<()> {
@@ -157,7 +169,7 @@ pub fn spawn_footer_ticker(
         .spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(
-                    crate::status_live::FRAME_INTERVAL_MS,
+                    crate::status_live::next_repaint_delay_ms(wall_now_ms()),
                 ));
                 let mut guard = ticker.blocking_lock();
                 let sessions = guard.reflection_live.footer.animating_sessions();
@@ -170,10 +182,11 @@ pub fn spawn_footer_ticker(
                         guard.reflection_live.footer.stop_session(&session);
                         continue;
                     };
-                    guard
-                        .reflection_live
-                        .footer
-                        .tick_session(&session, &mut NativeFooter::new(ui));
+                    guard.reflection_live.footer.tick_session_at(
+                        &session,
+                        &mut NativeFooter::new(ui),
+                        wall_now_ms(),
+                    );
                 }
             }
         });

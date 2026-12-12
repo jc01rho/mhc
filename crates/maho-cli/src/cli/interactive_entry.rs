@@ -138,8 +138,11 @@ pub async fn run(
     let auth_notices = (!auth_messages.is_empty() || !auth_notice_ids.is_empty()).then(|| {
         maho_interactive::interactive_mode::AuthNotices {
             messages: auth_messages,
+            // A failed seen-file write is recorded as an auth error; it comes back to the
+            // TUI to show (senpi#3499).
             mark_seen: Some(Box::new(move || {
-                auth_storage.mark_notices_seen(&auth_notice_ids)
+                auth_storage.mark_notices_seen(&auth_notice_ids);
+                auth_storage.drain_errors()
             })),
         }
     });
@@ -285,6 +288,7 @@ pub async fn run(
         rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
     }
     screen.do_render(&mut terminal);
+    mode.after_frame_written();
     // An installed fd is found with a local PATH/bin stat, so `@` mentions work from the first
     // keystroke; the background check below only re-installs the provider when it changes the path.
     let local_fd_path =
