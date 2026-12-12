@@ -349,6 +349,10 @@ mod tests {
         fn ended_by(&self) -> bool {
             self.ended.load(Ordering::SeqCst)
         }
+        /// The verdicts the stand-in worker received; also records that the revocation was pushed.
+        fn verdicts(&self) -> Vec<TelemetryCallersVerdict> {
+            self.seen.lock().unwrap().clone()
+        }
         fn contained(&self) -> Vec<String> {
             self.contained.lock().unwrap().clone()
         }

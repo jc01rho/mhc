@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 /// The host's exit behaviour when a worker told to stop was not seen to stop: by default the process ends
 /// (`exitForTelemetryContainment`); a test injects an observer instead (senpi `onTelemetryContainmentLost`).
+/// What a host does when it cannot see a revoked worker stop: by default the process ends.
 pub type ContainmentObserver = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Default)]
