@@ -247,6 +247,7 @@ pub struct HostHandoverGate {
     pub runtime_build_id: Option<String>,
 }
 /// A refused open: the wire message, and the registry code when one carried it (`session_path_in_use`).
+#[derive(Debug)]
 struct OpenRefusal {
     message: String,
     code: Option<String>,
@@ -2745,6 +2746,31 @@ impl HostCore {
                     );
                     return Ok(());
                 }
+                // senpi#7580: a session opened with no tools can never run a process, by its model or by a client.
+                if matches!(command.body, crate::rpc_types::RpcCommandBody::Bash { .. })
+                    && self.session_tools_disabled(&session_id).await
+                {
+                    self.respond(
+                        connection,
+                        &crate::rpc_types::RpcResponse {
+                            id: command.id.clone(),
+                            record_type: crate::rpc_types::ResponseRecordType::Response,
+                            command: "bash".into(),
+                            session_id: Some(session_id),
+                            result: crate::rpc_types::RpcResponseResult::Error {
+                                error: format!(
+                                    "{}: this session was opened with no tools",
+                                    crate::session_persona::RPC_ERROR_TOOLS_DISABLED
+                                ),
+                                error_code: Some(
+                                    crate::session_persona::RPC_ERROR_TOOLS_DISABLED.to_owned(),
+                                ),
+                                error_data: None,
+                            },
+                        },
+                    );
+                    return Ok(());
+                }
                 if let Some(workers) = &self.workers {
                     let kind = value["type"].as_str().unwrap_or_default().to_owned();
                     match workers.get_for_command(
@@ -2999,6 +3025,7 @@ impl HostCore {
             retry_fallback,
             spawned_by,
             env,
+            persona,
         } = body
         else {
             return Err(OpenRefusal::plain(
@@ -3099,6 +3126,10 @@ impl HostCore {
         if let Some(reason) =
             crate::rpc_input_validation::retry_fallback_error(retry_fallback.as_ref())
         {
+            return Err(invalid(reason));
+        }
+        // senpi#7570: a malformed persona is refused, never ignored.
+        if let Some(reason) = crate::session_persona::session_persona_error(persona.as_ref()) {
             return Err(invalid(reason));
         }
         if let Some(reason) =
@@ -3209,6 +3240,7 @@ impl HostCore {
             // senpi `open`: `{ ...profile, spawnedBy: ancestry }` once validated.
             spawned_by: serde_json::from_value(spawned_by.clone()).ok(),
             session_start_reason: None,
+            persona: crate::session_persona::parse_session_persona(persona.as_ref()),
             speculative: false,
         };
         // senpi `dispatchSessionBinding`: a reopen of a path or durable id another process still
@@ -3267,6 +3299,24 @@ impl HostCore {
             crate::host_handover_parked::clear_handover_parked_session(dir, path).await;
         }
         opened
+    }
+    /// Whether the session's own persona chose no tools (senpi#7580 `sessionToolsDisabled`).
+    async fn session_tools_disabled(&self, session_id: &str) -> bool {
+        match &self.workers {
+            Some(workers) => workers
+                .with_entry(session_id, |entry| {
+                    crate::session_persona::session_tools_disabled(entry.profile.persona.as_ref())
+                })
+                .unwrap_or(false),
+            None => self
+                .registry
+                .lock()
+                .await
+                .get(session_id)
+                .is_some_and(|entry| {
+                    crate::session_persona::session_tools_disabled(entry.profile.persona.as_ref())
+                }),
+        }
     }
     /// The new session file an `open_session { forkFrom }` opens (omo #13031): the source's entries copied under a new
     /// header (senpi `SessionManager.forkFrom`, as its `session-move/copy.ts` writes a copy) into the folder this host
@@ -3503,6 +3553,7 @@ impl HostCore {
             retry_fallback,
             spawned_by,
             env,
+            persona,
         } = &command.body
         else {
             return Err(OpenRefusal::plain(
@@ -3520,6 +3571,8 @@ impl HostCore {
             || env.is_some()
             || auto_title.is_some()
             || retry_fallback.is_some()
+            // A parked session was built without the caller's persona; it is never handed out as one (senpi#7570).
+            || persona.is_some()
         {
             return miss();
         }
@@ -4005,6 +4058,16 @@ impl HostCore {
                 |handle| self.worker_routes(workers, handle),
             )
             .await;
+        // Review MEDIUM 2: a worker session opened without a persona still runs under the one its file records
+        // (restored inside the worker), so the host entry adopts it for its own refusals and park records.
+        if let Ok(handle) = &opened {
+            match handle {
+                crate::worker_session_registry::WorkerOpen::Created(handle)
+                | crate::worker_session_registry::WorkerOpen::Attached(handle) => {
+                    workers.adopt_recorded_persona(handle, &requested)
+                }
+            }
+        }
         let (handle, attached) = match opened {
             Err(error) => return Err(OpenRefusal::from_registry(&error)),
             Ok(crate::worker_session_registry::WorkerOpen::Created(handle)) => (handle, false),
@@ -6899,6 +6962,41 @@ mod handoff_tests {
             .join()
             .unwrap();
     }
+    // Review LOW 6: a claim naming a persona never takes a speculative park; a claim without one does.
+    #[tokio::test]
+    async fn a_claim_naming_a_persona_misses_a_parked_session() {
+        // Parking opens a real (faux) session, which the session-less `test_core` host refuses.
+        let directory = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(directory.path());
+        let cwd = directory.path().to_string_lossy().into_owned();
+        let parked = core
+            .park_speculative_session(Some(&cwd), None, None)
+            .await
+            .expect("a parked session");
+        assert_eq!(parked, crate::host_park_ledger::ParkOutcome::Parked);
+        // `persona` is a present-value field: an explicit `null` still names a persona, so a claim naming none omits it.
+        let claim = |persona: Option<serde_json::Value>| {
+            let mut body = serde_json::json!({"id":"claim","type":"claim_session","cwd":cwd});
+            if let Some(persona) = persona {
+                body["persona"] = persona;
+            }
+            body
+        };
+        let with_persona: crate::rpc_types::RpcCommand =
+            serde_json::from_value(claim(Some(serde_json::json!({"excludeTools":["write"]}))))
+                .unwrap();
+        let refused = core
+            .claim_speculative_session(None, &with_persona, &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(refused["claimed"], false);
+        let without: crate::rpc_types::RpcCommand = serde_json::from_value(claim(None)).unwrap();
+        let claimed = core
+            .claim_speculative_session(None, &without, &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(claimed["sessionId"].is_string());
+    }
     // senpi session-router-routing.ts `unload_session`: the router answers through `unloadSession`; a session with
     // no file yet is refused (nothing to reopen it by) and stays open.
     #[tokio::test]
@@ -8806,6 +8904,238 @@ mod tests {
             writer,
         ));
         (core, client_read, directory)
+    }
+
+    // Review MEDIUM 2: a worker-runtime open that names no persona adopts the persona its session file records onto
+    // the host entry, so the host-side `tools_disabled` bash refusal sees it.
+    #[tokio::test]
+    async fn a_worker_open_adopts_the_persona_its_file_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tools-none.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session","version":3,"id":"0199f0d4-nope-7000-8000-000000000099","cwd":directory.path()}),
+                serde_json::json!({"type":"custom","id":"e1","customType":crate::session_persona::SESSION_PERSONA_ENTRY_TYPE,"data":{"persona":{"tools":[]},"cwd":directory.path()}}),
+            ),
+        )
+        .unwrap();
+        let spawn: crate::session_worker_client::SpawnSessionWorker =
+            std::sync::Arc::new(|| Err(std::io::Error::other("no worker")));
+        let registry = crate::worker_session_registry::WorkerSessionRegistry::new(
+            serde_json::json!({}),
+            spawn,
+            1_000,
+        );
+        let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+        profile.runtime.cwd = directory.path().to_string_lossy().into_owned();
+        profile.session_path = Some(path.to_string_lossy().into_owned());
+        registry.adopt_recorded_persona("rpc-worker-1", &profile);
+        registry.insert_worker_entry_for_test("rpc-worker-1", &profile, false);
+        let before = registry
+            .with_entry("rpc-worker-1", |entry| {
+                crate::session_persona::session_tools_disabled(entry.profile.persona.as_ref())
+            })
+            .unwrap_or(false);
+        assert!(!before);
+        registry.adopt_recorded_persona("rpc-worker-1", &profile);
+        assert!(
+            registry
+                .with_entry("rpc-worker-1", |entry| {
+                    crate::session_persona::session_tools_disabled(entry.profile.persona.as_ref())
+                })
+                .unwrap_or(false),
+            "the host entry now refuses this session's bash"
+        );
+    }
+
+    // Re-review MEDIUM 2(a): the file and folder the open settled on (the entry's), not the requested profile's,
+    // decide which persona record is adopted.
+    fn no_tools_session_file(
+        directory: &std::path::Path,
+        recorded_cwd: &std::path::Path,
+    ) -> String {
+        let path = directory.join("adopt-tools-none.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session","version":3,"id":"0199f0d4-nope-7000-8000-000000000098","cwd":recorded_cwd}),
+                serde_json::json!({"type":"custom","id":"e1","customType":crate::session_persona::SESSION_PERSONA_ENTRY_TYPE,"data":{"persona":{"tools":[]},"cwd":recorded_cwd}}),
+            ),
+        )
+        .unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn detached_worker_registry() -> crate::worker_session_registry::WorkerSessionRegistry {
+        let spawn: crate::session_worker_client::SpawnSessionWorker =
+            std::sync::Arc::new(|| Err(std::io::Error::other("no worker")));
+        crate::worker_session_registry::WorkerSessionRegistry::new(
+            serde_json::json!({}),
+            spawn,
+            1_000,
+        )
+    }
+
+    fn entry_refuses_bash(
+        registry: &crate::worker_session_registry::WorkerSessionRegistry,
+        handle: &str,
+    ) -> bool {
+        registry
+            .with_entry(handle, |entry| {
+                crate::session_persona::session_tools_disabled(entry.profile.persona.as_ref())
+            })
+            .unwrap_or(false)
+    }
+
+    // A durable-id reopen names no session path: the entry's path (settled by the open) locates the file.
+    #[tokio::test]
+    async fn a_durable_id_worker_open_adopts_the_persona_from_the_entry_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = no_tools_session_file(directory.path(), directory.path());
+        let registry = detached_worker_registry();
+        let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+        profile.runtime.cwd = directory.path().to_string_lossy().into_owned();
+        profile.durable_session_id = Some("0199f0d4-nope-7000-8000-000000000098".to_owned());
+        registry.insert_worker_entry_for_test("rpc-worker-1", &profile, false);
+        registry.adopt_recorded_persona("rpc-worker-1", &profile);
+        assert!(
+            !entry_refuses_bash(&registry, "rpc-worker-1"),
+            "no path is known before the open settles one"
+        );
+        registry.with_entry("rpc-worker-1", |entry| entry.session_path = Some(path));
+        registry.adopt_recorded_persona("rpc-worker-1", &profile);
+        assert!(entry_refuses_bash(&registry, "rpc-worker-1"));
+    }
+
+    // A reopen from another folder than the one requested follows the entry's folder, never the profile's.
+    #[tokio::test]
+    async fn a_worker_open_adopts_the_persona_for_the_folder_the_entry_settled_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let recorded = directory.path().join("recorded");
+        let requested = directory.path().join("requested");
+        let elsewhere = directory.path().join("elsewhere");
+        for folder in [&recorded, &requested, &elsewhere] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let path = no_tools_session_file(directory.path(), &recorded);
+        let registry = detached_worker_registry();
+        let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+        profile.runtime.cwd = requested.to_string_lossy().into_owned();
+        profile.session_path = Some(path.clone());
+        registry.insert_worker_entry_for_test("rpc-worker-1", &profile, false);
+        registry.with_entry("rpc-worker-1", |entry| {
+            entry.session_path = Some(path.clone());
+            entry.cwd = elsewhere.to_string_lossy().into_owned();
+        });
+        registry.adopt_recorded_persona("rpc-worker-1", &profile);
+        assert!(
+            !entry_refuses_bash(&registry, "rpc-worker-1"),
+            "the entry's folder is not the recorded one"
+        );
+        registry.with_entry("rpc-worker-1", |entry| {
+            entry.cwd = recorded.to_string_lossy().into_owned();
+        });
+        registry.adopt_recorded_persona("rpc-worker-1", &profile);
+        assert!(entry_refuses_bash(&registry, "rpc-worker-1"));
+    }
+
+    // senpi#7580: a session opened with no tools (`persona.tools: []`) has its RPC `bash` refused with `tools_disabled`;`persona.tools: []`) has its RPC `bash` refused with `tools_disabled`;
+    // a session with tools is not (control).
+    #[tokio::test]
+    async fn a_no_tools_session_bash_is_refused_with_tools_disabled() {
+        use tokio::io::AsyncBufReadExt;
+        let (core, client_read, directory) = test_core();
+        let admit = |persona: Option<crate::session_persona::SessionPersona>| {
+            let mut profile = crate::session_registry::RpcSessionLaunchProfile {
+                persona,
+                ..Default::default()
+            };
+            profile.runtime.cwd = directory.path().to_string_lossy().into_owned();
+            profile
+        };
+        let none = admit(Some(crate::session_persona::SessionPersona {
+            tools: Some(Vec::new()),
+            ..Default::default()
+        }));
+        let some = admit(Some(crate::session_persona::SessionPersona {
+            tools: Some(vec!["read".into()]),
+            ..Default::default()
+        }));
+        let mut handles = Vec::new();
+        for profile in [none, some] {
+            let admission = core
+                .registry
+                .lock()
+                .await
+                .admit_open(profile, false, 0.0)
+                .unwrap();
+            let crate::session_registry::OpenAdmission::Create(handle) = admission else {
+                panic!("a new session should be admitted");
+            };
+            handles.push(handle);
+        }
+        let mut lines = tokio::io::BufReader::new(client_read);
+        let answer = |line: String| {
+            let core = std::sync::Arc::clone(&core);
+            async move {
+                core.handle(None, &line).await.unwrap();
+            }
+        };
+        for (index, handle) in handles.iter().enumerate() {
+            answer(
+                serde_json::json!({"id":format!("b{index}"),"type":"bash","sessionId":handle,"command":"true"})
+                    .to_string(),
+            )
+            .await;
+        }
+        let mut codes = Vec::new();
+        while codes.len() < 2 {
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                lines.read_line(&mut line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if record["type"] == "response" {
+                codes.push((record["id"].clone(), record["errorCode"].clone()));
+            }
+        }
+        assert_eq!(
+            codes[0],
+            (
+                serde_json::json!("b0"),
+                serde_json::json!(crate::session_persona::RPC_ERROR_TOOLS_DISABLED)
+            )
+        );
+        assert_eq!(codes[1].0, "b1");
+        assert_ne!(
+            codes[1].1,
+            serde_json::json!(crate::session_persona::RPC_ERROR_TOOLS_DISABLED)
+        );
+    }
+    // senpi#7570: a malformed `open_session.persona` is refused as an invalid launch profile, never ignored.
+    #[tokio::test]
+    async fn a_malformed_persona_is_refused_as_an_invalid_launch_profile() {
+        let (core, _client, _directory) = test_core();
+        let command: crate::rpc_types::RpcCommand = serde_json::from_value(
+            serde_json::json!({"type":"open_session","persona":{"tools":"read"}}),
+        )
+        .unwrap();
+        let refusal = core
+            .open_session_inner(None, &command.body, None)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal
+                .message
+                .starts_with(crate::rpc_types::RPC_ERROR_INVALID_LAUNCH_PROFILE)
+        );
     }
 
     #[tokio::test]
