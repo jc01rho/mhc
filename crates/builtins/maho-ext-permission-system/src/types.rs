@@ -107,7 +107,8 @@ pub struct ReplyInput {
     pub message: Option<String>,
     /// With reply `reject`: a refusal no user made (no UI to ask). Delivered to the model as is, never
     /// framed as the user's feedback (senpi#4401). Takes precedence over `message`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Never read from a client's reply: only the system's own no-UI answer carries it.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub always: Option<Vec<String>>,

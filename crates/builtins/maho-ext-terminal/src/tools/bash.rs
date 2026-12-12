@@ -736,6 +736,35 @@ mod tests {
         assert!(!text.contains("~senpi-go-"), "{text}");
         crate::manager::teardown_shared(&manager).await.unwrap();
     }
+    /// senpi#7061: the command starts only once its session-spawn record exists, so a command that proves its
+    /// session the moment it runs finds the record.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_attested_command_finds_its_session_spawn_record_when_it_starts() {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let previous = maho_tools::session_spawn_attestation::session_spawns_store();
+        maho_tools::session_spawn_attestation::set_session_spawns_store(Some(
+            store.path().to_path_buf(),
+        ));
+        let context = SessionContext(dir.path().to_path_buf());
+        let command = format!(
+            "if [ -e '{}'/$$.json ]; then echo present; else echo missing; fi",
+            store.path().display()
+        );
+        let result = execute_bash(
+            manager.clone(),
+            ToolCall {
+                context: Some(&context),
+                ..call(json!({"command": command, "timeout": 10}))
+            },
+        )
+        .await;
+        maho_tools::session_spawn_attestation::set_session_spawns_store(previous);
+        assert_eq!(text_of(&result.unwrap()), "present");
+        crate::manager::teardown_shared(&manager).await.unwrap();
+    }
     struct RefusingBarrier(Arc<Mutex<Option<u32>>>);
     impl super::super::context::TerminalLaunchBarrier for RefusingBarrier {
         fn admit(

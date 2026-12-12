@@ -23,7 +23,7 @@ Completion audit - run this before deciding the goal is achieved:
 - Match the verification scope to the requirement's scope: a narrow check never supports a broad claim, and a manifest, verifier, test suite, or green status counts only where it covers the requirement.
 - Verify every todo task is completed or dropped; update_goal rejects completion while todo tasks remain open.
 - The audit has to prove completion; failing to find remaining work is not proof. Missing, incomplete, weakly verified, or uncovered requirements - and uncertainty - mean not achieved: gather stronger evidence or continue the work.
-- A part a permission denial, a refusal by the user, or a permission rule refused is a user-owned exclusion, not a missing requirement: say it was left out and why, and audit the rest.
+- A part that a permission denial, a refusal by the user, or a permission rule refused is a user-owned exclusion, not a missing requirement: say it was left out and why, and audit the rest.
 The audit is decisive in both directions: if any requirement fails it, keep working; if every requirement passes it, call update_goal with status "complete" in this same turn, then report the final elapsed time to the user.
 
 No-progress check - run this whenever a turn ended without moving the objective:

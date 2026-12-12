@@ -21,7 +21,7 @@ pub fn handle_no_ui(
     // A system refusal, not the user's feedback: no user was asked (senpi#4401).
     let refusal = if permission == "external_directory" && !preset_bound {
         format!(
-            "Permission required to access {patterns} outside the working directory. Allow it with --permission external_directory=allow, set permissionPreset to \"full-access\", or add a permission rule."
+            "Permission required to access {patterns} outside the working directory. Allow it with --permission external_directory=allow, set permissionPreset to \"full-access\", or add a permission rule. {DENIAL_IS_FINAL}"
         )
     } else if preset_bound {
         format!(

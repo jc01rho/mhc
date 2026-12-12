@@ -6,8 +6,8 @@
 
 use super::request::default_platform;
 use super::shim_script::{
-    KILL_GUARD_BASH_ENV, KILL_GUARD_PROMPT_HOOK_PREFIX, KILL_GUARD_SHIM_MARKER, KillGuardShimFiles,
-    kill_guard_prompt_command, render_kill_guard_shims,
+    KILL_GUARD_BASH_ENV, KILL_GUARD_BASH_KILL, KILL_GUARD_PROMPT_HOOK_PREFIX,
+    KILL_GUARD_SHIM_MARKER, KillGuardShimFiles, kill_guard_prompt_command, render_kill_guard_shims,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -170,8 +170,13 @@ fn is_kill_guard_bash_env(base: &BTreeMap<String, String>, wrapper: &Path) -> bo
     path == wrapper
         || (path.file_name().and_then(|name| name.to_str()) == Some(KILL_GUARD_BASH_ENV)
             && path.parent().is_some_and(|dir| {
-                base.get("PROMPT_COMMAND").map(String::as_str)
-                    == Some(kill_guard_prompt_command(&dir.to_string_lossy()).as_str())
+                let dir = dir.to_string_lossy();
+                base.get("PROMPT_COMMAND").is_some_and(|prompt| {
+                    // The hook itself, possibly followed by what an interactive shell adds to PROMPT_COMMAND.
+                    *prompt == kill_guard_prompt_command(&dir)
+                        || (prompt.starts_with(KILL_GUARD_PROMPT_HOOK_PREFIX)
+                            && prompt.contains(&format!("{dir}/{KILL_GUARD_BASH_KILL}")))
+                })
             }))
 }
 
@@ -460,6 +465,7 @@ pub fn active_kill_guard_environment_in(
 ) -> BTreeMap<String, String> {
     let Some(active) = agent_dir
         .and_then(held_kill_guard_runtime)
+        .map(with_shims_present)
         .or_else(active_kill_guard_runtime)
     else {
         return BTreeMap::new();

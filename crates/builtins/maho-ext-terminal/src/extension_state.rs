@@ -249,6 +249,29 @@ pub fn publish_monitor_wake_state(
     });
 }
 
+/// `publish_monitor_wake_state` for a snapshot the caller already holds, re-published once the lifecycle lock
+/// frees up: the state read while it was contended could not tell whether the writer is durable.
+fn republish_wake_state_of(
+    sender: &Arc<ExtensionApi>,
+    snapshot: &[MonitorSnapshotEntry],
+    lifecycle: &Lifecycle,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let (sender, snapshot, lifecycle) = (sender.clone(), snapshot.to_vec(), lifecycle.clone());
+    handle.spawn(async move {
+        let durable = {
+            let slot = lifecycle.lock().await;
+            writer_is_durable(&slot)
+        };
+        sender.events.emit(
+            crate::shared::WAKE_SOURCE_STATE_EVENT,
+            &monitor_wake_state(&snapshot, durable),
+        );
+    });
+}
+
 pub fn emit_monitor_state(
     sender: &ExtensionApi,
     snapshot: &[MonitorSnapshotEntry],
@@ -406,10 +429,19 @@ pub fn bundle_sinks(state: &TerminalExtensionState) -> TerminalEventSinks {
             remove_ended_monitor_state_dir(&event, ctx.as_ref());
         }),
         on_monitor_state: Arc::new(move |snapshot: &[MonitorSnapshotEntry], transition: bool| {
-            let durable = monitor_state
-                .lifecycle
-                .try_lock()
-                .is_ok_and(|slot| writer_is_durable(&slot));
+            let durable = match monitor_state.lifecycle.try_lock() {
+                Ok(slot) => writer_is_durable(&slot),
+                Err(_) => {
+                    if transition {
+                        republish_wake_state_of(
+                            &monitor_state.sender,
+                            snapshot,
+                            &monitor_state.lifecycle,
+                        );
+                    }
+                    false
+                }
+            };
             emit_monitor_state(&monitor_state.sender, snapshot, transition, durable);
             if !transition {
                 return;

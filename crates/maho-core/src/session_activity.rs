@@ -54,7 +54,7 @@ impl WakeSourceTracker {
                         .get("restorableCount")
                         .and_then(Value::as_f64)
                         .filter(|v| v.is_finite())
-                        .map_or(0.0, |restorable| restorable.clamp(0.0, active_count)),
+                        .map_or(0.0, |restorable| restorable.max(0.0).min(active_count)),
                     children: object.get("kind").and_then(Value::as_str) == Some("children"),
                     detail: normalize_wait_items(wake_source_items(data), None),
                 },

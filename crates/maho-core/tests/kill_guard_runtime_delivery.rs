@@ -20,6 +20,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// The runtime registry is process-wide: tests that hold runtimes take turns.
+static REGISTRY_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn registry_turn() -> std::sync::MutexGuard<'static, ()> {
+    REGISTRY_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct HolderGuard(KillGuardHolder);
 
 impl HolderGuard {
@@ -83,6 +92,7 @@ impl BashOperations for RecordingOps {
 #[cfg(unix)]
 #[test]
 fn a_deleted_shim_directory_is_reinstalled_before_the_environment_is_handed_out() {
+    let _turn = registry_turn();
     let dir = tempfile::tempdir().expect("tempdir");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("mkdir agent");
@@ -103,11 +113,32 @@ fn a_deleted_shim_directory_is_reinstalled_before_the_environment_is_handed_out(
     assert!(Path::new(bash_env).exists());
 }
 
+/// senpi#5364: the session's own layer reinstalls a deleted shim directory too, so a kernel is never handed an
+/// environment that names shims that are gone.
+#[cfg(unix)]
+#[test]
+fn a_deleted_shim_directory_is_reinstalled_for_the_session_dir_layer_too() {
+    let _turn = registry_turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("mkdir agent");
+    let _guard = HolderGuard::new(&agent_dir);
+    let shims = PathBuf::from(first_path_entry(&get_shell_env()));
+    std::fs::remove_dir_all(&shims).expect("remove shims");
+    let base = BTreeMap::from([("PATH".to_owned(), String::new())]);
+
+    let env = active_kill_guard_environment_in(&base, Some(&agent_dir));
+
+    assert!(Path::new(&env["BASH_ENV"]).exists());
+    assert!(shims.join(KILL_GUARD_BASH_ENV).exists());
+}
+
 /// senpi#5369: a kernel takes the layer of its own session's agent dir, not the most recently
 /// activated one.
 #[cfg(unix)]
 #[test]
 fn an_agent_dir_gets_its_own_runtime_layer_while_another_activated_later() {
+    let _turn = registry_turn();
     let dir = tempfile::tempdir().expect("tempdir");
     let first = dir.path().join("agent-first");
     let second = dir.path().join("agent-second");
@@ -163,6 +194,7 @@ fn settings_read_respects_only_user_settings_not_project_settings() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn runtime_delivery_holder_stack_and_user_vs_agent_bash() {
+    let _turn = registry_turn();
     let dir = tempfile::tempdir().expect("tempdir");
     let first = dir.path().join("agent-first");
     let second = dir.path().join("agent-second");

@@ -100,7 +100,7 @@ pub fn meta_byte_refusal(
             "bash_input text or keys hold a non-ASCII character and the terminal's locale ({shown}) is not UTF-8, so the line editor may read its bytes as meta keys and the line it runs is not known"
         ),
         Some(
-            "Type the text as ASCII (bash's $'\\xNN' writes any byte), run the command with the bash tool, or start senpi under a UTF-8 locale.",
+            "Type the text as ASCII (bash's $'\\xNN' writes any byte), run the command with the bash tool, or start under a UTF-8 locale.",
         ),
     );
     match verdict {

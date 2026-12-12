@@ -604,6 +604,17 @@ mod unix_shims {
             Some("/home/u/.bash_env")
         );
 
+        // An older environment has no path marker; its hook may be followed by what an interactive shell adds.
+        let mut composed = older.clone();
+        let hook = composed["PROMPT_COMMAND"].clone();
+        composed.insert("PROMPT_COMMAND".into(), format!("{hook}; history -a"));
+        assert_eq!(
+            kill_guard_environment(&composed, &inner)
+                .get("SENPI_KILL_GUARD_USER_BASH_ENV")
+                .map(String::as_str),
+            Some("/home/u/.bash_env")
+        );
+
         let mut user_prompt = BTreeMap::new();
         user_prompt.insert("PATH".into(), "/usr/bin:/bin".into());
         user_prompt.insert("PROMPT_COMMAND".into(), "history -a".into());

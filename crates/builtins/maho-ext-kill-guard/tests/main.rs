@@ -579,8 +579,17 @@ fn non_ascii_bash_input_is_judged_as_typed_under_a_utf8_locale_and_ascii_is_neve
     );
 }
 
+/// Restores the process-env overlay the test wrote, also when an assertion panics.
+struct LocaleOverlay;
+impl Drop for LocaleOverlay {
+    fn drop(&mut self) {
+        maho_ext_api::process_env::delete("LC_ALL");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn bash_input_hook_refuses_meta_bytes_under_the_c_locale_and_judges_text_under_utf8() {
+    let _overlay = LocaleOverlay;
     let h = ExtHarness::start(None, None).await;
     let meta_edited = json!({ "bash_id": "b1", "input": META_EDITED });
 
@@ -605,6 +614,5 @@ async fn bash_input_hook_refuses_meta_bytes_under_the_c_locale_and_judges_text_u
         .expect("call ok");
     assert!(judged.is_some_and(|r| r.contains(KILL_GUARD_TAG)));
 
-    maho_ext_api::process_env::delete("LC_ALL");
     h.shutdown().await;
 }
