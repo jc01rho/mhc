@@ -1,4 +1,4 @@
-pub use super::keyless_admission::EngineCooldown;
+pub use super::keyless_admission::{ENGINE_COOLDOWN_BASE_MS, EngineCooldown};
 use super::keyless_admission::{KeylessAdmission, KeylessOutcome};
 use super::providers::{
     DomainFilters, build_context, build_search_request, normalize_search_response,
