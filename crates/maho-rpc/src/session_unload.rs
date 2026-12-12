@@ -15,8 +15,10 @@
 //!   so they are handed back in either mode. `interrupt` aborts the run and bash and waits (bounded) before the
 //!   final check; a delivery the aborted run left queued is handed back unwritten (`dropped.deliveries`), so an
 //!   interrupted run never pins its session (oh-my-openagent#14169).
-//! - `extension_work`: a published wake source other than child tasks. The teardown stops that work and most of it
-//!   does not come back on reopen, so only `force` unloads past it; the refusal names the sources.
+//! - `extension_work`: a published wake source other than child tasks (background terminal jobs, non-persistent
+//!   monitors, detached eval cells, a pending question). The teardown stops that work and a reopen does not bring it
+//!   back, so only `force` unloads past it; the refusal names the sources. Work its source reports restorable
+//!   (persistent monitors, persisted by the teardown and re-armed by the reopen; senpi#3872) never refuses.
 //! - `children_live`: the session started child tasks that are still working (a `*-task` wake source) or worker
 //!   sessions here name it as their parent or root. `children: "detach"` leaves them running.
 //! - `attached`: other clients hold the session. `force` unloads anyway; they receive the park.
@@ -44,6 +46,8 @@ use std::sync::Arc;
 pub trait UnloadableSession: ReleasableSession {
     /// `session.activeWakeSources`.
     fn active_wake_sources(&self) -> Vec<String>;
+    /// `session.unrestorableWakeSources`: the active sources holding work a reopen would not re-arm.
+    fn unrestorable_wake_sources(&self) -> Vec<String>;
     /// `sessionManager.getSessionId()`.
     fn durable_session_id(&self) -> String;
     /// `sessionFile`.
@@ -434,10 +438,16 @@ async fn blockers(port: &dyn SessionUnloadPort, command: &Value, loaded: &Loaded
         });
     }
     let force = command["force"] == true;
-    let (child_sources, other_sources): (Vec<String>, Vec<String>) = session
+    let child_sources: Vec<String> = session
         .active_wake_sources()
         .into_iter()
-        .partition(|source| is_child_task_source(source));
+        .filter(|source| is_child_task_source(source))
+        .collect();
+    let other_sources: Vec<String> = session
+        .unrestorable_wake_sources()
+        .into_iter()
+        .filter(|source| !is_child_task_source(source))
+        .collect();
     if !other_sources.is_empty() && !force {
         found.push(Refusal {
             reason: "extension_work",
@@ -631,6 +641,8 @@ mod tests {
     struct Live {
         activity: Mutex<SessionActivitySnapshot>,
         sources: Mutex<Vec<String>>,
+        /// The published sources whose work a reopen re-arms.
+        restorable: Mutex<Vec<String>>,
         aborts: AtomicUsize,
         cleared: AtomicUsize,
         taken: AtomicUsize,
@@ -705,6 +717,17 @@ mod tests {
     impl UnloadableSession for Handle {
         fn active_wake_sources(&self) -> Vec<String> {
             self.0.sources.lock().unwrap().clone()
+        }
+        fn unrestorable_wake_sources(&self) -> Vec<String> {
+            let restorable = self.0.restorable.lock().unwrap();
+            self.0
+                .sources
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|source| !restorable.contains(source))
+                .cloned()
+                .collect()
         }
         fn durable_session_id(&self) -> String {
             "durable".into()
@@ -848,6 +871,16 @@ mod tests {
         assert_eq!(port.live.aborts.load(Ordering::SeqCst), 0);
         let forced = unload_session(&port, &unload(json!({"force":true}))).await;
         assert_eq!(forced["data"]["outcome"], "unloaded");
+    }
+
+    #[tokio::test]
+    async fn persistent_monitors_a_reopen_re_arms_never_refuse_an_unload() {
+        let port = port();
+        *port.live.sources.lock().unwrap() = vec!["terminal-monitors".into()];
+        *port.live.restorable.lock().unwrap() = vec!["terminal-monitors".into()];
+        let answer = unload_session(&port, &unload(json!({}))).await;
+        assert_eq!(answer["data"]["outcome"], "unloaded");
+        assert_eq!(port.torn_down.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -37,6 +37,18 @@ impl Drop for EmittedSubscription {
 }
 /// A durable-custody reservation (senpi `PendingLane` function): held while the restored delivery is still owned.
 pub type RestoredOwnership = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Outcome of `reserve_admission` (senpi#6074).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveOutcome {
+    /// Reserved under this caller's ownership predicate; the caller owns the placeholder.
+    Reserved,
+    /// The id is already pending/restored/emitted, or the ledger is closed: the existing
+    /// admission path decides (already-admitted / closed), not an ownership refusal.
+    DuplicateOrClosed,
+    /// The ownership predicate refused: the session no longer owns its file.
+    OwnershipRefused,
+}
+
 #[derive(Default)]
 struct AdmissionLedger {
     epoch: u64,
@@ -215,7 +227,7 @@ impl ExternalAdmission {
         busy: bool,
         deliver: impl FnOnce(Value, &str) -> Result<(), String>,
     ) -> Result<Value, String> {
-        self.admit_with_holds(input, editor, busy, &[], deliver)
+        self.admit_with_holds(input, editor, busy, &[], None, deliver)
     }
 
     pub fn admit_with_holds(
@@ -224,6 +236,7 @@ impl ExternalAdmission {
         editor: &Value,
         busy: bool,
         held_by: &[String],
+        accept: Option<&(dyn Fn() -> bool + Send + Sync)>,
         deliver: impl FnOnce(Value, &str) -> Result<(), String>,
     ) -> Result<Value, String> {
         let gate = self.gate(editor);
@@ -237,7 +250,24 @@ impl ExternalAdmission {
         }
         let id = input["delivery_id"].as_str().ok_or("missing delivery id")?;
         let result = |kind: &str, epoch: u64| json!({"kind":kind,"turn_epoch":epoch});
-        if l.holds(id) {
+        // A placeholder lane is this caller's own atomic reservation (see
+        // `reserve_admission`). Re-evaluate the ownership predicate NOW, under this same
+        // ledger lock and immediately before inserting the real lane: a seal that landed
+        // between reservation and insertion refuses here, and the placeholder is dropped
+        // so nothing is appended (senpi#6074).
+        if l.pending.get(id).is_some_and(|lane| lane.is_empty()) {
+            // Only the reservation owner (`accept` present) may replace its placeholder.
+            // A duplicate caller that fell back with `accept=None` must not deliver the
+            // first caller's payload unchecked (senpi#6074 hijack window): it is an
+            // in-progress duplicate.
+            let Some(accept) = accept else {
+                return Ok(result("already_admitted", l.epoch));
+            };
+            if !accept() {
+                l.pending.shift_remove(id);
+                return Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned());
+            }
+        } else if l.holds(id) {
             return Ok(result("already_admitted", l.epoch));
         }
         if gate["can_admit"] != true {
@@ -325,6 +355,50 @@ impl ExternalAdmission {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         l.pending.insert(delivery_id.to_owned(), lane.to_owned());
     }
+    /// Atomically reserve `delivery_id` in the ledger when `accept` approves it (senpi#6074):
+    /// the moved-away check and the reservation happen under one ledger lock, so a seal that
+    /// lands between the caller's ownership read and this reservation refuses the input
+    /// instead of admitting it. `DuplicateOrClosed` delegates to the existing
+    /// admission path; `OwnershipRefused` is the moved-away refusal (senpi#6074).
+    pub fn reserve_admission(
+        &self,
+        delivery_id: &str,
+        accept: impl FnOnce() -> bool,
+    ) -> ReserveOutcome {
+        let mut l = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if l.closed.is_some()
+            || l.pending.contains_key(delivery_id)
+            || l.restored.contains_key(delivery_id)
+            || l.emitted.contains(delivery_id)
+        {
+            return ReserveOutcome::DuplicateOrClosed;
+        }
+        if !accept() {
+            return ReserveOutcome::OwnershipRefused;
+        }
+        // Lane placeholder: `admit_with_holds` replaces it below with the real lane,
+        // re-checking `accept` under the ledger lock first (senpi#6074).
+        l.pending.insert(delivery_id.to_owned(), String::new());
+        ReserveOutcome::Reserved
+    }
+
+    /// Undo `reserve_admission` when admission did not proceed to delivery.
+    pub fn release_reservation(&self, delivery_id: &str) {
+        let mut l = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if l.pending
+            .get(delivery_id)
+            .is_some_and(|lane| lane.is_empty())
+        {
+            l.pending.shift_remove(delivery_id);
+        }
+    }
+
     pub fn list(&self) -> Value {
         self.release_restored();
         let l = self
@@ -569,7 +643,7 @@ mod restored_tests {
         let second = json!({"delivery_id":"d2","text":"hi 2","deliverAs":"followUp"});
         assert_eq!(
             admission
-                .admit_with_holds(&first, &json!({}), false, &holds, |_, lane| {
+                .admit_with_holds(&first, &json!({}), false, &holds, None, |_, lane| {
                     assert_eq!(lane, "start");
                     Ok(())
                 })
@@ -578,18 +652,118 @@ mod restored_tests {
         );
         assert_eq!(
             admission
-                .admit_with_holds(&first, &json!({}), false, &holds, |_, _| panic!("dup"))
+                .admit_with_holds(&first, &json!({}), false, &holds, None, |_, _| panic!(
+                    "dup"
+                ))
                 .expect("dup")["kind"],
             "already_admitted"
         );
         assert_eq!(
             admission
-                .admit_with_holds(&second, &json!({}), false, &holds, |_, lane| {
+                .admit_with_holds(&second, &json!({}), false, &holds, None, |_, lane| {
                     assert_eq!(lane, "start");
                     Ok(())
                 })
                 .expect("second held"),
             json!({"kind": "held", "holds": ["session_hold"], "turn_epoch": 0})
+        );
+    }
+
+    #[test]
+    fn a_seal_between_reservation_and_insertion_refuses_and_appends_nothing() {
+        // senpi#6074 (HIGH): `accept` is re-evaluated under the ledger lock in
+        // `admit_with_holds` immediately before the real lane replaces the placeholder,
+        // so a seal landing after `reserve_admission` still refuses the input.
+        let admission = ExternalAdmission::default();
+        let sealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let input = json!({"delivery_id":"d1","text":"hi","deliverAs":"followUp"});
+        let predicate = {
+            let sealed = Arc::clone(&sealed);
+            move || !sealed.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert_eq!(
+            admission.reserve_admission("d1", predicate),
+            ReserveOutcome::Reserved
+        );
+        // The seal lands after the reservation, before admission inserts the real lane.
+        sealed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let accept = {
+            let sealed = Arc::clone(&sealed);
+            move || !sealed.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delivered_flag = Arc::clone(&delivered);
+        let result =
+            admission.admit_with_holds(&input, &json!({}), false, &[], Some(&accept), |_, _| {
+                delivered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+        assert_eq!(
+            result,
+            Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned())
+        );
+        assert!(!delivered.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(admission.list()["pending"], json!([]));
+    }
+
+    #[test]
+    fn a_concurrent_duplicate_cannot_hijack_the_reservation_placeholder() {
+        // MEDIUM (confirm round): caller A reserves; caller B (same delivery id) reaches
+        // `admit_with_holds` with `accept=None` before A's insertion. B must get
+        // already_admitted and deliver nothing; A then faces the seal and is refused.
+        let admission = ExternalAdmission::default();
+        let sealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let input = json!({"delivery_id":"d1","text":"hi","deliverAs":"followUp"});
+        let predicate = {
+            let sealed = Arc::clone(&sealed);
+            move || !sealed.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert_eq!(
+            admission.reserve_admission("d1", predicate),
+            ReserveOutcome::Reserved
+        );
+        let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delivered_flag = Arc::clone(&delivered);
+        let dup = admission.admit_with_holds(&input, &json!({}), false, &[], None, |_, _| {
+            delivered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(dup.expect("duplicate")["kind"], "already_admitted");
+        assert!(!delivered.load(std::sync::atomic::Ordering::SeqCst));
+
+        sealed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let accept = {
+            let sealed = Arc::clone(&sealed);
+            move || !sealed.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let owner =
+            admission.admit_with_holds(&input, &json!({}), false, &[], Some(&accept), |_, _| {
+                delivered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+        assert_eq!(
+            owner,
+            Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned())
+        );
+        assert!(!delivered.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(admission.list()["pending"], json!([]));
+    }
+
+    #[test]
+    fn reserve_distinguishes_duplicate_from_ownership_refusal() {
+        let admission = ExternalAdmission::default();
+        assert_eq!(
+            admission.reserve_admission("d1", || true),
+            ReserveOutcome::Reserved
+        );
+        // Retry of the same delivery: duplicate, not an ownership refusal (MEDIUM 1).
+        assert_eq!(
+            admission.reserve_admission("d1", || true),
+            ReserveOutcome::DuplicateOrClosed
+        );
+        assert_eq!(
+            admission.reserve_admission("d2", || false),
+            ReserveOutcome::OwnershipRefused
         );
     }
 }

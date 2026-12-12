@@ -4,8 +4,8 @@
 
 use maho_core::kill_guard::{
     ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardSetting,
-    activate_kill_guard_runtime, active_kill_guard_environment, kill_guard_protected_pids,
-    read_kill_guard_setting, release_kill_guard_runtime,
+    activate_kill_guard_runtime, active_kill_guard_environment, active_kill_guard_environment_in,
+    kill_guard_protected_pids, read_kill_guard_setting, release_kill_guard_runtime,
 };
 use maho_core::sdk::{CreateAgentSessionOptions, create_agent_session};
 use maho_core::session_manager::SessionManager;
@@ -18,6 +18,13 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// The runtime registry is process-wide: tests that hold runtimes take turns.
+static REGISTRY_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn registry_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    REGISTRY_TURN.blocking_lock()
+}
 
 struct HolderGuard(KillGuardHolder);
 
@@ -78,6 +85,28 @@ impl BashOperations for RecordingOps {
     }
 }
 
+/// senpi#5369: a kernel takes the layer of its own session's agent dir, not the most recently
+/// activated one.
+#[cfg(unix)]
+#[test]
+fn an_agent_dir_gets_its_own_runtime_layer_while_another_activated_later() {
+    let _turn = registry_turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = dir.path().join("agent-first");
+    let second = dir.path().join("agent-second");
+    std::fs::create_dir_all(&first).expect("mkdir first");
+    std::fs::create_dir_all(&second).expect("mkdir second");
+    let _first_guard = HolderGuard::new(&first);
+    let _second_guard = HolderGuard::new(&second);
+    let base = BTreeMap::from([("PATH".to_owned(), String::new())]);
+
+    let own = active_kill_guard_environment_in(&base, Some(&first));
+    let latest = active_kill_guard_environment_in(&base, None);
+
+    assert!(own["BASH_ENV"].starts_with(&shim_root(&first)));
+    assert!(latest["BASH_ENV"].starts_with(&shim_root(&second)));
+}
+
 #[test]
 fn settings_read_respects_only_user_settings_not_project_settings() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -117,6 +146,7 @@ fn settings_read_respects_only_user_settings_not_project_settings() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn runtime_delivery_holder_stack_and_user_vs_agent_bash() {
+    let _turn = REGISTRY_TURN.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let first = dir.path().join("agent-first");
     let second = dir.path().join("agent-second");
@@ -327,6 +357,7 @@ async fn runtime_delivery_holder_stack_and_user_vs_agent_bash() {
 #[cfg(unix)]
 #[tokio::test]
 async fn deleted_shim_directory_is_restored_off_the_hand_out_path() {
+    let _turn = REGISTRY_TURN.lock().await;
     let agent_dir = tempfile::tempdir().expect("agent dir");
     let _guard = HolderGuard::new(agent_dir.path());
     let runtime_home = agent_dir.path().join("kill-guard");
@@ -359,6 +390,7 @@ async fn deleted_shim_directory_is_restored_off_the_hand_out_path() {
 
 #[test]
 fn kernel_layer_resolves_through_the_owning_agent_dir() {
+    let _turn = registry_turn();
     let first = tempfile::tempdir().expect("first agent dir");
     let second = tempfile::tempdir().expect("second agent dir");
     let _first_guard = HolderGuard::new(first.path());
@@ -383,6 +415,7 @@ fn kernel_layer_resolves_through_the_owning_agent_dir() {
 
 #[test]
 fn unknown_agent_dir_fails_closed_instead_of_another_sessions_layer() {
+    let _turn = registry_turn();
     let first = tempfile::tempdir().expect("first agent dir");
     let unknown = tempfile::tempdir().expect("unknown agent dir");
     let _guard = HolderGuard::new(first.path());

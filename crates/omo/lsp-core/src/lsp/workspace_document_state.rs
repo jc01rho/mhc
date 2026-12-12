@@ -382,6 +382,20 @@ impl WorkspaceDocumentState {
         }
     }
 
+    /// TS `hasEarlierVersionlessCleanPublish`: an earlier versionless publish already proved
+    /// this document clean-format capable (empty diagnostics from an older generation).
+    pub fn has_earlier_versionless_clean_publish(&self, snapshot: &DiagnosticSnapshot) -> bool {
+        let documents = self.lock();
+        let Some(state) = documents.by_uri(&snapshot.uri) else {
+            return false;
+        };
+        state.last_publish.as_ref().is_some_and(|publish| {
+            publish.version.is_none()
+                && publish.document_generation_at_arrival < snapshot.document_generation
+                && publish.diagnostics.is_empty()
+        })
+    }
+
     /// TS `waitForDiagnosticsActivity`: resolves on the next document/diagnostic event or timeout.
     pub async fn wait_for_diagnostics_activity(
         &self,

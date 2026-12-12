@@ -589,6 +589,54 @@ pub fn build_session_context(entries: &[Value], leaf_id: Option<&str>) -> Sessio
     })
 }
 
+/// The summary replaces the user's own turns, so it carries the language they were written in,
+/// read from the user messages before the compaction (omo#11527).
+fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], path: &[&Value]) {
+    let Some((head_entry, head_messages)) = projected.first_mut() else {
+        return;
+    };
+    if entry_type(head_entry) != "compaction" {
+        return;
+    }
+    let Some(end) = path
+        .iter()
+        .position(|entry| entry.get("id") == head_entry.get("id"))
+    else {
+        return;
+    };
+    let user_messages: Vec<Value> = path[..end]
+        .iter()
+        .filter_map(|entry| {
+            if entry_type(entry) == "message" {
+                entry
+                    .get("message")
+                    .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            } else {
+                None
+            }
+        })
+        .cloned()
+        .collect();
+    let Some(user_language) = crate::user_language::latest_reply_language(&user_messages) else {
+        return;
+    };
+    for message in head_messages.iter_mut() {
+        let is_compaction_summary =
+            message.get("role").and_then(Value::as_str) == Some("compactionSummary");
+        let object = if is_compaction_summary {
+            message.as_object_mut()
+        } else {
+            None
+        };
+        if let Some(object) = object {
+            object.insert(
+                "userLanguage".to_owned(),
+                Value::String(user_language.clone()),
+            );
+        }
+    }
+}
+
 /// `build_session_context` over an already-walked path. The settings scan and the entry selection
 /// read only short fields (type, id, parentId, model and thinking fields, firstKeptEntryId, the
 /// retention policy), so they run on the path as given; `materialize` turns just the selected
@@ -616,13 +664,14 @@ fn build_session_context_from_path<'a>(
                 .filter_map(|entry| entry.get("id").and_then(Value::as_str))
                 .collect()
         });
-    let selected = context_entry_refs(path);
-    let projected: Vec<(&Value, Vec<Value>)> = selected
+    let selected = context_entry_refs(path.clone());
+    let mut projected: Vec<(&Value, Vec<Value>)> = selected
         .iter()
         .copied()
         .zip(materialize(selected.clone()))
         .map(|(entry, full)| (entry, session_entry_to_context_messages(&full)))
         .collect();
+    annotate_compaction_user_language(&mut projected, &path);
     let mut retained_messages: Vec<Value> = Vec::new();
     if let Some(retained_ids) = &retained_ids {
         for (entry, messages) in &projected {
@@ -824,7 +873,7 @@ fn probe_session_header(file_path: &str) -> HeaderProbe {
     }
 }
 
-fn read_session_header(file_path: &str) -> Option<Value> {
+pub fn read_session_header(file_path: &str) -> Option<Value> {
     match probe_session_header(file_path) {
         HeaderProbe::Found(header) => return Some(header),
         HeaderProbe::Invalid => return None,
@@ -868,7 +917,15 @@ pub fn find_most_recent_session(session_dir: &str, cwd: Option<&str>) -> Option<
         if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
             continue;
         }
-        let path_string = path.to_string_lossy().into_owned();
+        let modified = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        if let Some(modified) = modified {
+            candidates.push((modified, path.to_string_lossy().into_owned()));
+        }
+    }
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    for (_, path_string) in candidates {
         let Some(Some(header)) = header_candidate_file(&path_string) else {
             continue;
         };
@@ -882,15 +939,9 @@ pub fn find_most_recent_session(session_dir: &str, cwd: Option<&str>) -> Option<
                 continue;
             }
         }
-        let modified = std::fs::metadata(&path)
-            .and_then(|metadata| metadata.modified())
-            .ok();
-        if let Some(modified) = modified {
-            candidates.push((modified, path_string));
-        }
+        return Some(path_string);
     }
-    candidates.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    candidates.into_iter().next().map(|(_, path)| path)
+    None
 }
 
 fn header_candidate_file(path: &str) -> Option<Option<Value>> {
@@ -1462,6 +1513,7 @@ impl SessionManager {
         let header = json!({
             "type": "session",
             "version": CURRENT_SESSION_VERSION,
+            "engineVersion": crate::engine_build_identity::engine_build_identity().text,
             "id": new_session_id,
             "timestamp": timestamp,
             "cwd": resolved_target_cwd,
@@ -1573,13 +1625,25 @@ impl SessionManager {
         let filter_cwd =
             session_dir.is_some() && dir != get_default_session_dir_path(cwd, &get_agent_dir());
         match find_most_recent_session(&dir, filter_cwd.then_some(cwd)) {
-            Some(path) => {
-                let mut manager = Self::build(cwd, &dir, true);
-                manager.set_session_file(&path, None)?;
-                Ok(manager)
-            }
+            Some(path) => Self::continue_recent_file(cwd, session_dir, &path),
             None => Ok(Self::create(cwd, Some(&dir), None)),
         }
+    }
+
+    /// Opens an already-resolved recent session file with continue_recent launch-cwd semantics,
+    /// avoiding a duplicate directory scan when the caller already located the path.
+    pub fn continue_recent_file(
+        cwd: &str,
+        session_dir: Option<&str>,
+        path: &str,
+    ) -> Result<Self, String> {
+        let dir = match session_dir {
+            Some(session_dir) => normalize_path(session_dir, &PathInputOptions::default()),
+            None => get_default_session_dir(cwd),
+        };
+        let mut manager = Self::build(cwd, &dir, true);
+        manager.set_session_file(path, None)?;
+        Ok(manager)
     }
 
     pub fn in_memory(
@@ -1809,6 +1873,14 @@ impl SessionManager {
         let mut header = Map::new();
         header.insert("type".to_owned(), Value::from("session"));
         header.insert("version".to_owned(), Value::from(CURRENT_SESSION_VERSION));
+        header.insert(
+            "engineVersion".to_owned(),
+            Value::from(
+                crate::engine_build_identity::engine_build_identity()
+                    .text
+                    .clone(),
+            ),
+        );
         header.insert("id".to_owned(), Value::from(self.session_id.clone()));
         header.insert("timestamp".to_owned(), Value::from(timestamp.clone()));
         header.insert("cwd".to_owned(), Value::from(self.cwd.clone()));
@@ -3496,6 +3568,17 @@ impl SessionManager {
 
     /// senpi `getBranch()` with no argument: the path to the current leaf. A null leaf (after
     /// `reset_leaf`) is empty rather than the path of the last-appended entry.
+    /// Visits every entry on the current branch in root-to-leaf order without materializing
+    /// spilled string payloads.
+    pub fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
+        let Some(leaf_id) = self.leaf_id.as_deref() else {
+            return;
+        };
+        for entry in self.resident_path_refs(Some(leaf_id)) {
+            visit(entry);
+        }
+    }
+
     pub fn current_branch(&self) -> Vec<Value> {
         match self.leaf_id.as_deref() {
             Some(id) => self.branch(Some(id)),
@@ -3622,6 +3705,14 @@ impl SessionManager {
         let mut header = Map::new();
         header.insert("type".to_owned(), Value::from("session"));
         header.insert("version".to_owned(), Value::from(CURRENT_SESSION_VERSION));
+        header.insert(
+            "engineVersion".to_owned(),
+            Value::from(
+                crate::engine_build_identity::engine_build_identity()
+                    .text
+                    .clone(),
+            ),
+        );
         header.insert("id".to_owned(), Value::from(new_session_id.clone()));
         header.insert("timestamp".to_owned(), Value::from(timestamp));
         header.insert("cwd".to_owned(), Value::from(self.cwd.clone()));
@@ -4204,6 +4295,33 @@ mod tests {
         assert_eq!((len, tail), (7, full));
     }
 
+    /// The boundaries the lazy consumers rely on: branch visits run root to leaf (so the last
+    /// binding marker seen is the newest), and a tail always keeps the entry whose predicate ended
+    /// it - a stored marker, or the Nth distinct id of a bounded window like the tool watch's 256.
+    #[test]
+    fn branch_visits_run_root_to_leaf_and_tails_keep_the_satisfying_entry() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        for n in 0..5 {
+            manager.append_message(
+                json!({ "role": "user", "content": format!("u{n}"), "timestamp": n }),
+            );
+        }
+        let full = manager.current_branch();
+        let mut visited = Vec::new();
+        manager.visit_branch_unmaterialized(&mut |entry: &Value| visited.push(entry["id"].clone()));
+        let ids: Vec<Value> = full.iter().map(|entry| entry["id"].clone()).collect();
+        assert_eq!(visited, ids);
+        let mut seen = 0;
+        let (len, tail) = manager.current_branch_tail(0, &mut |_: &Value| {
+            seen += 1;
+            seen == 2
+        });
+        assert_eq!((len, tail.as_slice()), (5, &full[3..]));
+        let marker = full[1]["id"].clone();
+        let (_, tail) = manager.current_branch_tail(0, &mut |entry: &Value| entry["id"] == marker);
+        assert_eq!(tail.as_slice(), &full[1..]);
+    }
+
     #[test]
     fn latest_branch_entry_id_by_type_matches_materialized_branch_lookup() {
         let mut manager = SessionManager::in_memory("/tmp", None, None);
@@ -4330,6 +4448,63 @@ mod tests {
             (3, 4, 5, 6)
         );
         assert!((totals.cost - 0.5).abs() < f64::EPSILON);
+    }
+
+    /// senpi#6626: a header names the engine build that minted it, apart from the format version, in new and forked
+    /// files; reopening an older file never attributes it to the engine that reopened it.
+    #[test]
+    fn headers_name_the_engine_that_minted_them_and_reopening_does_not_rewrite_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let identity = crate::engine_build_identity::engine_build_identity()
+            .text
+            .clone();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(json!({ "role": "user", "content": "hi", "timestamp": 1 }));
+        let leaf = manager.append_message(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "hello"}],
+            "usage": { "input": 3, "output": 4, "cacheRead": 5, "cacheWrite": 6, "cost": { "total": 0.5 } },
+            "stopReason": "stop",
+            "timestamp": 2,
+        }));
+        let source = manager.session_file().expect("session file").to_owned();
+        let branched = manager
+            .create_branched_session(leaf["id"].as_str().expect("leaf id"))
+            .expect("branch")
+            .expect("branch file");
+        let mut fork = SessionManager::fork_from(&source, &dir, Some(&dir), None).expect("fork");
+        let forked = fork.session_file().expect("fork file").to_owned();
+        for file in [source.as_str(), branched.as_str(), forked.as_str()] {
+            let header = load_entries_from_file(file)
+                .into_iter()
+                .next()
+                .expect("header");
+            assert_eq!(header["version"], json!(CURRENT_SESSION_VERSION), "{file}");
+            assert_eq!(header["engineVersion"], json!(identity), "{file}");
+        }
+        fork.dispose();
+        manager.dispose();
+
+        let old = header("old", Some(CURRENT_SESSION_VERSION), dir.as_str());
+        let path = tmp.path().join("old.jsonl");
+        std::fs::write(&path, format!("{}\n", serialize_entry(&old))).expect("write");
+        let path = path.to_string_lossy().into_owned();
+        let mut reopened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        reopened.append_message(json!({ "role": "user", "content": "continue", "timestamp": 3 }));
+        reopened.append_message(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "hello"}],
+            "usage": { "input": 3, "output": 4, "cacheRead": 5, "cacheWrite": 6, "cost": { "total": 0.5 } },
+            "stopReason": "stop",
+            "timestamp": 2,
+        }));
+        reopened.dispose();
+        let first = load_entries_from_file(&path)
+            .into_iter()
+            .next()
+            .expect("header");
+        assert!(first.get("engineVersion").is_none(), "{first}");
     }
 
     #[test]

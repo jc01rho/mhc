@@ -1,13 +1,19 @@
 //! Port of senpi packages/coding-agent/src/core/session-discovery.ts.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::session_summary_cache::read_cached_session_summary;
+use crate::paths::{PathInputOptions, resolve_path};
+use crate::session_summary_cache::{
+    read_cached_session_summary, read_cached_session_summary_with_index,
+};
+use crate::session_summary_index::SessionSummaryIndex;
 
 /// senpi `SessionListProgress`: `(loaded, total, rows)` as each session file is read. senpi passes
 /// the sorted cumulative partial list at each publication; here `rows` carries only the rows
@@ -60,7 +66,18 @@ pub fn build_session_info(file_path: &str) -> Option<SessionInfo> {
 }
 
 fn build_session_info_with_text(file_path: &str, include_text: bool) -> Option<SessionInfo> {
-    let cached = read_cached_session_summary(file_path)?;
+    build_session_info_with_text_and_index(file_path, include_text, None)
+}
+
+fn build_session_info_with_text_and_index(
+    file_path: &str,
+    include_text: bool,
+    index: Option<&Mutex<SessionSummaryIndex>>,
+) -> Option<SessionInfo> {
+    let cached = match index {
+        Some(index) => read_cached_session_summary_with_index(file_path, Some(index))?,
+        None => read_cached_session_summary(file_path)?,
+    };
     let header = &cached.summary.header;
     let created = header
         .get("timestamp")
@@ -121,6 +138,15 @@ pub fn list_session_infos(
 fn list_session_infos_with_text(
     files: &[String],
     include_text: bool,
+    on_loaded: impl FnMut(Option<&SessionInfo>),
+) -> Vec<SessionInfo> {
+    list_session_infos_with_text_and_indexes(files, include_text, None, on_loaded)
+}
+
+fn list_session_infos_with_text_and_indexes(
+    files: &[String],
+    include_text: bool,
+    indexes: Option<&HashMap<PathBuf, Mutex<SessionSummaryIndex>>>,
     mut on_loaded: impl FnMut(Option<&SessionInfo>),
 ) -> Vec<SessionInfo> {
     let mut results: Vec<Option<SessionInfo>> = (0..files.len()).map(|_| None).collect();
@@ -133,8 +159,14 @@ fn list_session_infos_with_text(
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(file) = files.get(index) else { break };
+                    let dir_index = indexes.and_then(|map| {
+                        Path::new(file).parent().and_then(|parent| map.get(parent))
+                    });
                     if sender
-                        .send((index, build_session_info_with_text(file, include_text)))
+                        .send((
+                            index,
+                            build_session_info_with_text_and_index(file, include_text, dir_index),
+                        ))
                         .is_err()
                     {
                         break;
@@ -156,14 +188,43 @@ fn list_session_infos_with_text(
 /// publication points).
 pub fn list_session_files(
     files: &[String],
+    on_progress: Option<SessionListProgress<'_>>,
+    progress_offset: usize,
+    total: usize,
+    interval: usize,
+) -> Vec<SessionInfo> {
+    list_session_files_with_index_dirs(files, None, on_progress, progress_offset, total, interval)
+}
+
+/// Same as [`list_session_files`], backing each directory in `index_dirs` with its on-disk
+/// [`SessionSummaryIndex`] (stored in the mapped override dir when `Some`, or the sessions dir
+/// itself when `None`) and persisting newly discovered summaries on completion.
+pub fn list_session_files_with_index_dirs(
+    files: &[String],
+    index_dirs: Option<&HashMap<PathBuf, Option<String>>>,
     mut on_progress: Option<SessionListProgress<'_>>,
     progress_offset: usize,
     total: usize,
     interval: usize,
 ) -> Vec<SessionInfo> {
+    let indexes: Option<HashMap<PathBuf, Mutex<SessionSummaryIndex>>> = index_dirs.map(|dirs| {
+        dirs.iter()
+            .map(|(dir, index_dir)| {
+                let dir_str = dir.to_string_lossy();
+                (
+                    dir.clone(),
+                    Mutex::new(SessionSummaryIndex::with_index_dir(
+                        &dir_str,
+                        None,
+                        index_dir.as_deref(),
+                    )),
+                )
+            })
+            .collect()
+    });
     let mut loaded = 0usize;
     let mut pending = Vec::new();
-    list_session_infos(files, |info| {
+    let rows = list_session_infos_with_text_and_indexes(files, true, indexes.as_ref(), |info| {
         loaded += 1;
         let Some(progress) = on_progress.as_deref_mut() else {
             return;
@@ -172,7 +233,26 @@ pub fn list_session_files(
         let done = progress_offset + loaded;
         let publish = done == 1 || done.is_multiple_of(interval.max(1)) || done == total;
         progress(done, total, publish.then(|| std::mem::take(&mut pending)));
-    })
+    });
+    if let Some(indexes) = indexes {
+        let mut by_dir: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for file in files {
+            if let Some(parent) = Path::new(file).parent() {
+                by_dir
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push(file.clone());
+            }
+        }
+        for (dir, index) in indexes {
+            let present = by_dir.remove(&dir).unwrap_or_default();
+            index
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .persist(&present);
+        }
+    }
+    rows
 }
 
 /// Builds picker rows for every .jsonl file in one session directory.
@@ -182,10 +262,26 @@ pub fn list_sessions_from_dir(
     progress_offset: usize,
     progress_total: Option<usize>,
 ) -> Vec<SessionInfo> {
-    let files = session_files_newest_first(&[PathBuf::from(dir)]);
+    list_sessions_from_dir_with_index_dir(dir, on_progress, progress_offset, progress_total, None)
+}
+
+/// Builds picker rows for every .jsonl file in one session directory, keeping any summary index
+/// cache under `index_dir` when provided (a read-only shared session store).
+pub fn list_sessions_from_dir_with_index_dir(
+    dir: &str,
+    on_progress: Option<SessionListProgress<'_>>,
+    progress_offset: usize,
+    progress_total: Option<usize>,
+    index_dir: Option<&str>,
+) -> Vec<SessionInfo> {
+    let dir_path = PathBuf::from(dir);
+    let files = session_files_newest_first(std::slice::from_ref(&dir_path));
     let total = progress_total.unwrap_or(files.len());
-    list_session_files(
+    let mut index_dirs = HashMap::with_capacity(1);
+    index_dirs.insert(dir_path, index_dir.map(str::to_owned));
+    list_session_files_with_index_dirs(
         &files,
+        Some(&index_dirs),
         on_progress,
         progress_offset,
         total,
@@ -196,11 +292,161 @@ pub fn list_sessions_from_dir(
 /// Same rows as [`list_sessions_from_dir`] with `all_messages_text` left empty, for callers that
 /// never search transcript text and should not copy it out of the summary cache.
 pub fn list_sessions_from_dir_without_text(dir: &str) -> Vec<SessionInfo> {
-    list_session_infos_with_text(
-        &session_files_newest_first(&[PathBuf::from(dir)]),
-        false,
-        |_| {},
-    )
+    let dir_path = PathBuf::from(dir);
+    let files = session_files_newest_first(std::slice::from_ref(&dir_path));
+    let mut indexes = HashMap::with_capacity(1);
+    indexes.insert(
+        dir_path.clone(),
+        Mutex::new(SessionSummaryIndex::with_index_dir(dir, None, None)),
+    );
+    let rows = list_session_infos_with_text_and_indexes(&files, false, Some(&indexes), |_| {});
+    if let Some(index) = indexes.remove(&dir_path) {
+        index
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .persist(&files);
+    }
+    rows
+}
+
+/// One directory participating in header-only session ID lookup.
+#[derive(Debug, Clone)]
+pub struct SessionLookupScope {
+    pub dir: PathBuf,
+    pub filter_cwd: Option<String>,
+    pub is_shared: bool,
+}
+
+/// Header-only session lookup across one or more scopes by exact header id, filename id, or (when
+/// `!exact_only`) id prefix. Preserves `SessionManager::list` / `list_all` ranking semantics:
+/// 1. Deduplicates shared-store candidates whose id or path already appears in a non-shared scope.
+/// 2. Prioritizes exact header ID > filename ID > prefix ID across the combined scopes (so a
+///    local prefix never beats a shared-store exact ID).
+/// 3. Reads only session headers (with streaming fallback past 1 MiB); only when 2+ candidates tie
+///    in the winning tier does it consult exact `SessionInfo.modified` (activity time -> header
+///    timestamp -> mtime) to select the newest candidate.
+pub fn find_session_by_id_in_scopes(
+    scopes: &[SessionLookupScope],
+    query: &str,
+    exact_only: bool,
+) -> Option<(String, String)> {
+    let options = PathInputOptions::default();
+    let mut seen_paths = std::collections::HashSet::<String>::new();
+    #[derive(Clone)]
+    struct MatchCandidate {
+        path: String,
+        id: String,
+        cwd: String,
+        is_shared: bool,
+    }
+    let mut exact_id_matches: Vec<MatchCandidate> = Vec::new();
+    let mut filename_id_matches: Vec<MatchCandidate> = Vec::new();
+    let mut prefix_id_matches: Vec<MatchCandidate> = Vec::new();
+    let mut own_ids = std::collections::HashSet::<String>::new();
+    let mut own_paths = std::collections::HashSet::<String>::new();
+
+    for scope in scopes {
+        let resolved_filter = scope
+            .filter_cwd
+            .as_deref()
+            .map(|cwd| resolve_path(cwd, cwd, &options));
+        let files = session_files_newest_first(std::slice::from_ref(&scope.dir));
+        for file in files {
+            if !seen_paths.insert(file.clone()) {
+                continue;
+            }
+            let Some(header) = crate::session_manager::read_session_header(&file) else {
+                continue;
+            };
+            let cwd = header
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(expected) = resolved_filter.as_deref()
+                && (cwd.is_empty() || resolve_path(cwd, cwd, &options) != expected)
+            {
+                continue;
+            }
+            let Some(id) = header.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !scope.is_shared {
+                own_ids.insert(id.to_owned());
+                own_paths.insert(file.clone());
+            }
+            let candidate = || MatchCandidate {
+                path: file.clone(),
+                id: id.to_owned(),
+                cwd: cwd.to_owned(),
+                is_shared: scope.is_shared,
+            };
+            if id == query {
+                exact_id_matches.push(candidate());
+            } else if crate::session_manager::session_file_name_id(&file).as_deref() == Some(query)
+            {
+                filename_id_matches.push(candidate());
+            } else if !exact_only && id.starts_with(query) {
+                prefix_id_matches.push(candidate());
+            }
+        }
+    }
+
+    let filter_dedup = |mut candidates: Vec<MatchCandidate>| -> Vec<MatchCandidate> {
+        candidates.retain(|candidate| {
+            !(candidate.is_shared
+                && (own_ids.contains(&candidate.id) || own_paths.contains(&candidate.path)))
+        });
+        candidates
+    };
+
+    let winning = [exact_id_matches, filename_id_matches, prefix_id_matches]
+        .into_iter()
+        .map(filter_dedup)
+        .find(|tier| !tier.is_empty())?;
+
+    if winning.len() == 1 {
+        let only = winning.into_iter().next()?;
+        return Some((only.path, only.cwd));
+    }
+
+    // Multiple candidates tie in the winning tier: resolve exact `SessionInfo.modified` (activity
+    // time -> header timestamp -> mtime) only for those colliding files.
+    let mut ranked: Vec<(DateTime<Utc>, String, String)> = winning
+        .into_iter()
+        .map(|candidate| {
+            let modified = build_session_info_with_text(&candidate.path, false)
+                .map(|info| info.modified)
+                .or_else(|| {
+                    std::fs::metadata(&candidate.path)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .map(DateTime::<Utc>::from)
+                })
+                .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+            (modified, candidate.path, candidate.cwd)
+        })
+        .collect();
+    ranked.sort_by_key(|(modified, _, _)| std::cmp::Reverse(*modified));
+    ranked.into_iter().next().map(|(_, path, cwd)| (path, cwd))
+}
+
+/// Convenience wrapper over [`find_session_by_id_in_scopes`] for non-shared directories sharing one
+/// optional `filter_cwd`.
+pub fn find_session_by_id_in_dirs(
+    dirs: &[PathBuf],
+    query: &str,
+    exact_only: bool,
+    filter_cwd: Option<&str>,
+) -> Option<(String, String)> {
+    let scopes: Vec<SessionLookupScope> = dirs
+        .iter()
+        .map(|dir| SessionLookupScope {
+            dir: dir.clone(),
+            filter_cwd: filter_cwd.map(str::to_owned),
+            is_shared: false,
+        })
+        .collect();
+    find_session_by_id_in_scopes(&scopes, query, exact_only)
 }
 
 /// Every .jsonl file directly inside `dirs`, newest modification time first.
@@ -354,5 +600,181 @@ mod tests {
     #[test]
     fn listing_a_missing_directory_is_empty() {
         assert!(list_sessions_from_dir("/definitely/not/here", None, 0, None).is_empty());
+    }
+
+    #[test]
+    fn listing_persists_and_reuses_on_disk_summary_index() {
+        crate::session_summary_cache::clear_session_summary_cache();
+        crate::session_summary_index::forget_session_summary_index_snapshots();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write(
+            tmp.path(),
+            "2026-01-01T00-00-00Z_s1.jsonl",
+            &session_content(),
+        );
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let first = list_sessions_from_dir(&dir, None, 0, None);
+        assert_eq!(first.len(), 1);
+        let index_path = tmp
+            .path()
+            .join(crate::session_summary_index::SESSION_SUMMARY_INDEX_FILE);
+        assert!(
+            index_path.exists(),
+            "summary index should be persisted on disk"
+        );
+
+        // Cold process simulation: clear in-memory LRU and snapshots; listing must still succeed
+        // with identical rows from the on-disk index.
+        crate::session_summary_cache::clear_session_summary_cache();
+        crate::session_summary_index::forget_session_summary_index_snapshots();
+        let second = list_sessions_from_dir(&dir, None, 0, None);
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn find_session_by_id_matches_exact_and_prefix_without_reading_bodies() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let a = write(
+            tmp.path(),
+            "2026-01-01T00-00-00Z_alpha-1234.jsonl",
+            &json!({ "type": "session", "id": "alpha-1234", "cwd": "/proj/a" }).to_string(),
+        );
+        write(tmp.path(), "corrupt.jsonl", "not valid json");
+        let dirs = [tmp.path().to_path_buf()];
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-1234", true, None),
+            Some((a.clone(), "/proj/a".to_owned()))
+        );
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-", false, None),
+            Some((a.clone(), "/proj/a".to_owned()))
+        );
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-", true, None),
+            None
+        );
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-1234", true, Some("/proj/other")),
+            None
+        );
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-1234", true, Some("/proj/a")),
+            Some((a, "/proj/a".to_owned()))
+        );
+    }
+
+    #[test]
+    fn find_session_by_id_in_scopes_preserves_shared_exact_activity_and_oversized_header() {
+        crate::session_summary_cache::clear_session_summary_cache();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let local_dir = tmp.path().join("local");
+        let shared_dir = tmp.path().join("shared");
+        std::fs::create_dir_all(&local_dir).expect("local dir");
+        std::fs::create_dir_all(&shared_dir).expect("shared dir");
+
+        // 1. Local prefix vs shared exact match: shared exact must win.
+        write(
+            &local_dir,
+            "2026-01-02T00-00-00Z_abc-local.jsonl",
+            &json!({ "type": "session", "id": "abc-local", "cwd": "/proj/a" }).to_string(),
+        );
+        let shared_exact = write(
+            &shared_dir,
+            "2026-01-01T00-00-00Z_abc.jsonl",
+            &json!({ "type": "session", "id": "abc", "cwd": "/proj/a" }).to_string(),
+        );
+        let scopes = [
+            SessionLookupScope {
+                dir: local_dir.clone(),
+                filter_cwd: None,
+                is_shared: false,
+            },
+            SessionLookupScope {
+                dir: shared_dir.clone(),
+                filter_cwd: Some("/proj/a".to_owned()),
+                is_shared: true,
+            },
+        ];
+        assert_eq!(
+            find_session_by_id_in_scopes(&scopes, "abc", false),
+            Some((shared_exact, "/proj/a".to_owned()))
+        );
+
+        // 2. Ambiguous prefix with conflicting mtime vs last_activity_time: activity_time wins.
+        let older_activity_touched = write(
+            &local_dir,
+            "2026-01-01T00-00-00Z_dup-old.jsonl",
+            &[
+                json!({ "type": "session", "id": "dup-old", "cwd": "/proj/a" }).to_string(),
+                json!({ "type": "message", "message": { "role": "user", "content": "old", "timestamp": 1_000 } }).to_string(),
+            ]
+            .join("\n"),
+        );
+        let newer_activity = write(
+            &local_dir,
+            "2026-01-02T00-00-00Z_dup-new.jsonl",
+            &[
+                json!({ "type": "session", "id": "dup-new", "cwd": "/proj/a" }).to_string(),
+                json!({ "type": "message", "message": { "role": "user", "content": "new", "timestamp": 9_000 } }).to_string(),
+            ]
+            .join("\n"),
+        );
+        let base = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&newer_activity)
+            .expect("open newer")
+            .set_modified(base)
+            .expect("mtime newer");
+        std::fs::File::options()
+            .write(true)
+            .open(&older_activity_touched)
+            .expect("open older")
+            .set_modified(base + std::time::Duration::from_secs(600))
+            .expect("mtime older");
+        assert_eq!(
+            find_session_by_id_in_scopes(&scopes, "dup-", false),
+            Some((newer_activity, "/proj/a".to_owned()))
+        );
+
+        // 3. Duplicate header ID in local and shared: local wins over shared even if shared has
+        // newer activity time.
+        let local_dup = write(
+            &local_dir,
+            "custom-name.jsonl",
+            &[
+                json!({ "type": "session", "id": "same-id", "cwd": "/proj/a" }).to_string(),
+                json!({ "type": "message", "message": { "role": "user", "content": "local", "timestamp": 100 } }).to_string(),
+            ]
+            .join("\n"),
+        );
+        write(
+            &shared_dir,
+            "2026-01-05T00-00-00Z_same-id.jsonl",
+            &[
+                json!({ "type": "session", "id": "same-id", "cwd": "/proj/a" }).to_string(),
+                json!({ "type": "message", "message": { "role": "user", "content": "shared", "timestamp": 99_999 } }).to_string(),
+            ]
+            .join("\n"),
+        );
+        assert_eq!(
+            find_session_by_id_in_scopes(&scopes, "same-id", true),
+            Some((local_dup, "/proj/a".to_owned()))
+        );
+
+        // 4. Valid header preceded by >1 MiB of blank lines is still discovered via streaming fallback.
+        let mut padded = "\n".repeat(1_100_000);
+        padded.push_str(
+            &json!({ "type": "session", "id": "past-1mb-id", "cwd": "/proj/a" }).to_string(),
+        );
+        let past_1mb = write(
+            &local_dir,
+            "2026-01-06T00-00-00Z_past-1mb-id.jsonl",
+            &padded,
+        );
+        assert_eq!(
+            find_session_by_id_in_scopes(&scopes, "past-1mb-id", true),
+            Some((past_1mb, "/proj/a".to_owned()))
+        );
     }
 }

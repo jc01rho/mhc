@@ -52,9 +52,25 @@ fn ttsr_round_trip_preserves_provider_error() {
         owner: "o".into(),
         rules: vec!["r".into()],
         remediation: Remediation::ProviderError,
+        stream: None,
+        reason: None,
+        detail: None,
     };
     let result = parse_rule_activation_details(&details.to_json());
     assert_eq!(result, Some(details));
+}
+
+/// senpi: which detector fired travels in the entry, and malformed optional detail never invalidates it.
+#[test]
+fn ttsr_round_trip_keeps_the_detector_hit_and_drops_malformed_detail() {
+    let hit = json!({"kind":"ttsr","owner":"collapse-repetition","rules":["collapse-repetition"],"remediation":"nudge","stream":"thinking","reason":"paragraph repeated 3 times","detail":{"mechanism":"paragraph-repeat","occurrences":3,"fenced":false}});
+    let details = parse_rule_activation_details(&hit).expect("valid entry");
+    assert_eq!(details.to_json(), hit);
+    let malformed = json!({"kind":"ttsr","owner":"o","rules":["r"],"remediation":"nudge","stream":"audio","reason":"","detail":{"nested":{"a":1}}});
+    assert_eq!(
+        parse_rule_activation_details(&malformed).map(|details| details.to_json()),
+        Some(json!({"kind":"ttsr","owner":"o","rules":["r"],"remediation":"nudge"}))
+    );
 }
 #[test]
 fn expanded_render_includes_rule_paths() {

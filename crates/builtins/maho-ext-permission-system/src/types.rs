@@ -125,8 +125,14 @@ pub struct ReplyInput {
     #[serde(rename = "requestID")]
     pub request_id: String,
     pub reply: Reply,
+    /// With reply `reject`: the user's feedback, delivered as a correction the model should follow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// With reply `reject`: a refusal no user made (no UI to ask). Delivered to the model as is, never
+    /// framed as the user's feedback (senpi#4401). Takes precedence over `message`.
+    /// Never read from a client's reply: only the system's own no-UI answer carries it.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub always: Option<Vec<String>>,
 }
@@ -158,6 +164,7 @@ impl Default for ReplyInput {
             request_id: String::new(),
             reply: Reply::Reject,
             message: None,
+            refusal: None,
             always: None,
         }
     }
@@ -173,6 +180,8 @@ pub enum PermissionError {
     Rejected,
     Corrected(String),
     Denied(Vec<String>),
+    /// A refusal the system made with no user to ask; its text is the full model-facing reason.
+    Refused(String),
 }
 impl std::fmt::Display for PermissionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -185,6 +194,7 @@ impl std::fmt::Display for PermissionError {
                 f,
                 "The user rejected permission to use this specific tool call with the following feedback: {feedback}\nFollow the feedback. Unless it tells you otherwise, {NO_OTHER_ROUTE}."
             ),
+            Self::Refused(reason) => write!(f, "{reason}"),
             Self::Denied(_) => write!(
                 f,
                 "The user has specified a rule which prevents you from using this specific tool call. {DENIAL_IS_FINAL}"

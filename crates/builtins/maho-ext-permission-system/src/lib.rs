@@ -68,6 +68,7 @@ impl Drop for PendingRequest<'_> {
         let Some(id) = self.id.take() else { return };
         if let Some(policy) = lock_state(self.state).as_mut() {
             policy.service.reply(types::ReplyInput {
+                refusal: None,
                 request_id: id,
                 reply: types::Reply::Reject,
                 message: None,
@@ -360,6 +361,7 @@ impl Extension for PermissionSystem {
                         .map_err(|error| ExtensionFailure::new(error.to_string()))?;
                         for request in policy.service.list() {
                             policy.service.reply(types::ReplyInput {
+                                refusal: None,
                                 request_id: request.id,
                                 reply: types::Reply::Reject,
                                 message: None,

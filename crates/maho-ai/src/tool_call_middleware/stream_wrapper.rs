@@ -290,7 +290,7 @@ pub fn wrap_stream_with_tool_call_middleware(
                         diagnostic,
                     ) = &error.kind
                     {
-                        fallback.provider_diagnostic = Some(diagnostic.clone());
+                        fallback.provider_diagnostic = Some((**diagnostic).clone());
                     }
                     outer_for_task.push(AssistantMessageEvent::Error {
                         reason: crate::types::ErrorReason::Error,

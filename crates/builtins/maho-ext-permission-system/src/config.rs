@@ -11,7 +11,6 @@ pub fn is_preset_rule(rule: &Rule) -> bool {
     rule.preset
 }
 
-pub const EDIT_TOOLS: [&str; 4] = ["edit", "write", "apply_patch", "multiedit"];
 pub const DEFAULT_PERMISSION_PRESET: PermissionPresetName = PermissionPresetName::FullAccess;
 pub const ACCEPT_EDITS_PERMISSION_PRESET_CAPABILITY: &str = "permission_preset_accept_edits";
 pub const AUTO_PERMISSION_PRESET_CAPABILITY: &str = "permission_preset_auto";

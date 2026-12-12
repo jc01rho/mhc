@@ -121,6 +121,7 @@ fn task_target_token(target: &TargetIdentity<'_>) -> Option<String> {
         category: target.category,
         agent_type: target.subagent_type,
         resolved_model: target.resolved_model,
+        effective_model: None,
         model: target.model,
         fallback_count: None,
     })

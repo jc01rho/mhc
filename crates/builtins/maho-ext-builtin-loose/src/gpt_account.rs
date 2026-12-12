@@ -75,7 +75,13 @@ impl Extension for GptAccount {
                                 Err(error) if error.message==crate::oauth_login_interaction::LOGIN_CANCELLED_MESSAGE=>return Ok(()),
                                 Err(error)=>return Err(error),
                             };
-                            ctx.ui.notify("ChatGPT Subscription OAuth account added.",NotificationType::Info);
+                            // senpi#5107: only a re-login of a saved account says so; a new account (store- or
+                            // provider-named) is "added". "reauthorized" belongs to an explicit reauthorize command.
+                            let message=match &receipt{
+                                Some(receipt) if receipt.origin==maho_ai::auth::types::AccountLoginOrigin::Replaced=>format!("ChatGPT Subscription OAuth account '{}' signed in again.",receipt.name),
+                                _=>"ChatGPT Subscription OAuth account added.".to_owned(),
+                            };
+                            ctx.ui.notify(&message,NotificationType::Info);
                             maho_core::provider_account_events::emit_provider_accounts_changed(PROVIDER_ID);
                             crate::account_display_name::prompt_account_display_name(ctx,receipt.as_ref()).await;
                         }

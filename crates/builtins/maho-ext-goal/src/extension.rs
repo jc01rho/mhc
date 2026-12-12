@@ -30,6 +30,7 @@ impl Extension for GoalExtension {
 impl GoalExtension {
     pub fn register_with_runtime(&self, api: &mut ExtensionApi) -> Arc<GoalRuntime> {
         let runtime = Arc::new(GoalRuntime::new(self.reference.clone(), self.now.clone()));
+        runtime.set_owner();
         let continuation = Arc::new(crate::delivery::GoalDelivery::new(
             runtime.clone(),
             self.reference.clone(),

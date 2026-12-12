@@ -551,7 +551,7 @@ fn fallback_chain_lengths_match_transcription() {
             ("explore", 6),
             ("librarian", 6),
             ("plan-consultant", 5),
-            ("plan-reviewer", 9)
+            ("plan-reviewer", 6)
         ]
     );
 }
@@ -614,19 +614,8 @@ fn fallback_chain_table_is_pinned() {
                     Some("xhigh"),
                 ),
                 entry(
-                    &["chatgpt-subscription", "openai"],
-                    "gpt-6-astra",
-                    Some("xhigh"),
-                ),
-                entry(&["github-copilot"], "gpt-6-astra", Some("high")),
-                entry(
                     &["chatgpt-subscription", "openai", "opencode"],
                     "gpt-6.2-astra",
-                    Some("high"),
-                ),
-                entry(
-                    &["chatgpt-subscription", "openai", "opencode"],
-                    "gpt-6-astra",
                     Some("high"),
                 ),
                 entry(&claude, "claude-opus-5-5", Some("max")),
@@ -958,7 +947,7 @@ fn chain_tuning_configured_variant_wins_over_rung() {
         variant: text("low"),
         ..AgentDefinition::named("plan-reviewer")
     }]);
-    let models = registry(vec![model("openai", "gpt-6-astra")]);
+    let models = registry(vec![model("openai", "gpt-6.2-astra")]);
     let result = expect_resolved(resolve("plan-reviewer", &agents, &models));
     assert_eq!(
         result
@@ -972,12 +961,38 @@ fn chain_tuning_configured_variant_wins_over_rung() {
 #[test]
 fn chain_tuning_rung_variant_survives_without_configured_tuning() {
     let agents = roster(vec![AgentDefinition::named("plan-reviewer")]);
-    let models = registry(vec![model("openai", "gpt-6-astra")]);
+    let models = registry(vec![model("openai", "gpt-6.2-astra")]);
     let record = expect_resolved(resolve("plan-reviewer", &agents, &models))
         .resolved_model
         .expect("record");
     assert_eq!(record.variant.as_deref(), Some("xhigh"));
     assert_eq!(record.reasoning_effort, None);
+}
+
+// resolve-agent-openai-lane.test.ts (a081fe1547): GPT-6 Astra is no longer a plan-reviewer rung.
+#[test]
+fn plan_reviewer_does_not_pick_gpt_6_astra_when_only_it_is_served() {
+    let agents = roster(vec![AgentDefinition::named("plan-reviewer")]);
+    let models = registry(vec![
+        model("openai", "gpt-6-astra"),
+        model("github-copilot", "gpt-6-astra"),
+    ]);
+    let result = resolve("plan-reviewer", &agents, &models);
+    assert!(
+        matches!(result, AgentResolutionResult::ModelUnavailable { .. }),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn plan_reviewer_reaches_copilot_claude_opus_on_a_copilot_only_setup() {
+    let agents = roster(vec![AgentDefinition::named("plan-reviewer")]);
+    let models = registry(vec![
+        model("github-copilot", "gpt-6-astra"),
+        model("github-copilot", "claude-opus-5-5"),
+    ]);
+    let result = expect_resolved(resolve("plan-reviewer", &agents, &models));
+    assert_eq!(result.model, "github-copilot/claude-opus-5-5");
 }
 
 // ---- agents/resolve-agent.test.ts ----

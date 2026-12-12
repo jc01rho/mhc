@@ -37,8 +37,9 @@ pub use request::{
 pub use runtime::{
     ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardRuntime,
     activate_kill_guard_runtime, active_kill_guard_environment, active_kill_guard_environment_for,
-    active_kill_guard_runtime, held_kill_guard_runtime, install_kill_guard_shims,
-    kill_guard_environment, release_kill_guard_runtime, with_kill_guard_runtime,
+    active_kill_guard_environment_in, active_kill_guard_runtime, held_kill_guard_runtime,
+    install_kill_guard_shims, kill_guard_environment, release_kill_guard_runtime,
+    with_kill_guard_runtime,
 };
 pub use shim_script::{
     KILL_GUARD_BASH_ENV, KILL_GUARD_BASH_KILL, KILL_GUARD_JUDGE_DEADLINE_SECONDS,
@@ -49,4 +50,4 @@ pub use types::{
     KillGuardContext, KillGuardRule, KillGuardShell, KillGuardVantage, KillGuardVerdict,
     ProcessRow, ProcessView, SelectResult, SignalCall, SignalId,
 };
-pub use verdict::KILL_GUARD_TAG;
+pub use verdict::{KILL_GUARD_TAG, refuse};

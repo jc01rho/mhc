@@ -41,6 +41,7 @@ fn service(static_rules: Ruleset, approved: Ruleset) -> Service {
 impl Service {
     fn reply(&mut self, id: &str, reply: Reply, message: Option<&str>) {
         self.service.reply(ReplyInput {
+            refusal: None,
             request_id: id.into(),
             reply,
             message: message.map(str::to_owned),
@@ -141,7 +142,7 @@ fn print_and_sdk_without_ui_refuse_with_the_flag_hint_and_emit_asked() {
     let outcome = handle_no_ui(&print_request, false, &emitter).expect("emit");
     assert_eq!(
         serde_json::to_value(&outcome).expect("json"),
-        json!({"requestID":"print-test-1","reply":"reject","message":format!("Permission required for bash (rm -rf /), and there is no UI to ask, so the call did not run. {DENIAL_IS_FINAL} The user can allow it with --permission bash=allow.")})
+        json!({"requestID":"print-test-1","reply":"reject","refusal":format!("Permission required for bash (rm -rf /), and there is no UI to ask, so the call did not run. {DENIAL_IS_FINAL} The user can allow it with --permission bash=allow.")})
     );
     assert_eq!(
         *events.lock().expect("events"),
@@ -149,8 +150,8 @@ fn print_and_sdk_without_ui_refuse_with_the_flag_hint_and_emit_asked() {
     );
     assert!(
         outcome
-            .message
-            .expect("message")
+            .refusal
+            .expect("refusal")
             .contains("--permission bash=allow")
     );
 

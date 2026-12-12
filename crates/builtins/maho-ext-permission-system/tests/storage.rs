@@ -137,6 +137,7 @@ async fn refresh_keeps_session_local_answers() {
     );
     let future = service.ask(request);
     service.reply(ReplyInput {
+        refusal: None,
         request_id: "local-answer".into(),
         reply: Reply::Always,
         message: None,

@@ -16,6 +16,15 @@ pub struct MemoryReflectionLiveWiring {
     pub rpc: Arc<Mutex<MemoryRpcBridge>>,
     pub footer: MemoryFooterStatusLive,
     session: Option<String>,
+    /// The bind-delivered live session (upstream `liveSession.current`): set only by `bind`,
+    /// cleared only by `retire` on the last outstanding bind. `shutdown()` early-returns while
+    /// this is set; `session` (the attach target) must not gate footer disposal, or a plain
+    /// attach+bind+shutdown would never dispose (#7114 port regression).
+    live_session: bool,
+    /// Print mode can rebind the same id before the previous bind's shutdown arrives; the
+    /// outstanding-bind count keeps a successor's live session from being retired early
+    /// (upstream `outstandingBinds`, #7114).
+    outstanding_binds: BTreeMap<String, usize>,
     contexts: BTreeMap<String, MemoryIdentityContext>,
     health_once: std::collections::BTreeSet<String>,
     /// The repository sync-status reader every footer snapshot and notice consults.
@@ -156,6 +165,15 @@ impl MemoryReflectionLiveWiring {
         let mut ui = ui;
         let mut drained = false;
         let mut live = live;
+        // Upstream `bind` sets `liveSession.current` only when a completion API exists, and to
+        // `undefined` otherwise: a bind without a live host leaves shutdown free to dispose.
+        self.live_session = live.is_some();
+        // Outstanding binds are counted per bind (1:1 with retire), not per attach: an
+        // attach without a bind must not strand the count so retire can never return true.
+        *self
+            .outstanding_binds
+            .entry(session.to_string())
+            .or_insert(0) += 1;
         let denied = context.memory_write_denied;
         if let Some(live) = live.as_mut() {
             live.refresh_initial_status(&context);
@@ -371,7 +389,32 @@ impl MemoryReflectionLiveWiring {
             now,
         )
     }
+    /// Retires one outstanding bind for `session` (upstream `retire(sessionId)`): returns true
+    /// only when the last bind of the currently-live session goes away, which is when the
+    /// shutdown drain may adopt the shutdown event's context as the live one (#7114).
+    pub fn retire(&mut self, session: &str) -> bool {
+        let count = self.outstanding_binds.get(session).copied().unwrap_or(0);
+        if count > 1 {
+            self.outstanding_binds
+                .insert(session.to_string(), count - 1);
+            return false;
+        }
+        self.outstanding_binds.remove(session);
+        if self.session.as_deref() != Some(session) {
+            return false;
+        }
+        self.session = None;
+        self.live_session = false;
+        true
+    }
     pub fn shutdown(&mut self, identity: Option<&str>) {
+        // Upstream `shutdown` early-returns only while a bind-delivered live session exists
+        // (`liveSession.current !== undefined`): a successor that already bound owns the footer
+        // and rpc bridge. A merely attached session does not block disposal, so the contract
+        // "shutdown disposes the footer; re-attach re-animates" holds for attach+bind runs.
+        if self.live_session {
+            return;
+        }
         if let Some(identity) = identity {
             lock(&self.active_runs).clear(identity);
         }
@@ -388,6 +431,60 @@ impl MemoryReflectionLiveWiring {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// #7114: print mode can rebind the same id before the previous bind's shutdown arrives.
+    /// `retire` only clears the live session on the LAST outstanding bind, and a stale shutdown
+    /// must not tear down a successor's footer/rpc while that successor is live.
+    #[test]
+    fn retire_counts_outstanding_binds_before_clearing_the_live_session() {
+        let mut wiring = MemoryReflectionLiveWiring::default();
+        wiring.attach("retiring");
+        wiring.outstanding_binds.insert("retiring".to_string(), 2); // successor rebinds the same id
+        assert!(!wiring.retire("retiring"), "one bind still outstanding");
+        assert_eq!(wiring.session(), Some("retiring"));
+        assert!(wiring.retire("retiring"), "last bind retired");
+        assert_eq!(wiring.session(), None);
+        assert!(!wiring.retire("retiring"), "nothing left to retire");
+    }
+    #[test]
+    fn retire_only_clears_the_live_session_never_a_successor() {
+        let mut wiring = MemoryReflectionLiveWiring::default();
+        wiring.attach("retiring");
+        wiring.outstanding_binds.insert("retiring".to_string(), 1);
+        wiring.live_session = true; // retiring session bound a live session
+        wiring.attach("next");
+        wiring.outstanding_binds.insert("next".to_string(), 1);
+        wiring.live_session = true; // successor bound its own live session
+        assert!(!wiring.retire("retiring"));
+        assert_eq!(wiring.session(), Some("next"));
+        assert!(wiring.live_session, "successor live session untouched");
+        // The stale shutdown leaves the successor's footer and rpc bridge alone.
+        wiring.shutdown(None);
+        assert!(!wiring.footer.is_disposed());
+    }
+    /// Contract: shutdown disposes the footer whenever no bind-delivered live session holds it
+    /// (a bind without a live host, or after the last retire), and a re-attach re-animates it
+    /// (upstream `shutdown` returns only while `liveSession.current` is set).
+    #[test]
+    fn shutdown_disposes_footer_without_retire() {
+        // A bind without a live host: shutdown disposes with no retire in between.
+        let mut wiring = MemoryReflectionLiveWiring::default();
+        wiring.attach("one");
+        wiring.shutdown(Some("agent"));
+        assert!(wiring.footer.is_disposed());
+        wiring.attach("two");
+        assert!(!wiring.footer.is_disposed());
+        // A bind with a live host holds the footer until its last bind retires.
+        let mut wiring = MemoryReflectionLiveWiring::default();
+        wiring.attach("one");
+        wiring.live_session = true; // bind delivered a live session
+        wiring.shutdown(Some("agent"));
+        assert!(!wiring.footer.is_disposed(), "live session still bound");
+        assert!(wiring.retire("one"));
+        wiring.shutdown(Some("agent"));
+        assert!(wiring.footer.is_disposed());
+        wiring.attach("two");
+        assert!(!wiring.footer.is_disposed());
+    }
     #[derive(Default)]
     struct Live {
         initial: usize,
@@ -736,7 +833,7 @@ mod tests {
         wiring.shutdown(Some("agent"));
         assert!(!wiring.active_runs.lock().unwrap().is_active("agent"));
         let before = ui.0.len();
-        wiring.footer.tick_session("session", &mut ui);
+        wiring.footer.tick_session_at("session", &mut ui, 90);
         assert_eq!(before, ui.0.len());
     }
     #[test]
@@ -794,8 +891,12 @@ mod tests {
             )
             .unwrap();
         assert!(wiring.footer.is_animating());
-        assert_eq!(ui.0.last().unwrap(), "mem:agent ⠋ reflecting");
-        wiring.footer.tick_session("two", &mut ui);
+        assert!(
+            ui.0.last().unwrap().ends_with(" reflecting"),
+            "{:?}",
+            ui.0.last()
+        );
+        wiring.footer.tick_session_at("two", &mut ui, 90);
         assert_eq!(ui.0.last().unwrap(), "mem:agent ⠙ reflecting");
     }
     #[test]
@@ -852,7 +953,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(wiring.footer.animating_sessions(), ["busy"]);
-        assert_eq!(busy.0.last().unwrap(), "mem:agent ⠋ reflecting");
+        assert!(
+            busy.0.last().unwrap().ends_with(" reflecting"),
+            "{:?}",
+            busy.0.last()
+        );
         assert!(!idle.0.iter().any(|line| line.ends_with("reflecting")));
         wiring
             .on_live_reflection_completed("agent", "run", &api, now, Some(&mut busy))

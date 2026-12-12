@@ -16,6 +16,7 @@ pub mod describe;
 pub mod index;
 pub mod models_json;
 pub mod notice;
+pub mod project_model_profile_rpc;
 pub mod request_auth;
 pub mod resolve;
 pub use index::*;

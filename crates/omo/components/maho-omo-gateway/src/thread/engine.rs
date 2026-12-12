@@ -288,13 +288,35 @@ impl GatewayEngine {
             Err(error) => return fail("internal_error", error.message(), None),
         };
         let settle = |result: GatewayDeliveryResult| {
-            let serialized = serde_json::to_value(&result).unwrap_or(Value::Null);
-            let _ = self.options.store.complete_receipt(
-                self.now(),
-                &facts.principal,
-                &idempotency_key,
-                &serialized,
-            );
+            // An undispatched refusal (the other device took nothing: its service is updating, its host routed no
+            // key, or it did not answer in bound) is abandoned rather than completed under the send's key
+            // (#15004), so its refusal is not replayed as the send's answer.
+            // No result this settle can receive is undispatched today, so this branch is inert until one is
+            // routed here: its three call sites hand it only `result_from_row` answers (Collapsed/Inserted), whose
+            // `Error` codes are the row-refusal mapping (`not_steerable`, `turn_conflict`, `not_resumable`,
+            // `internal_error`) or `idempotency_uncertain`, and whose details carry only `delivery_id` -- never the
+            // `details.reason` (`route_unlisted` / `host_not_answering` / `draining`) `undispatched()` requires.
+            // When an undispatched answer does reach this settle, the abandon marks the receipt uncertain;
+            // `classify_receipt` then refuses a same-key retry uncertain rather than sending twice, so no
+            // undispatched refusal is replayed from the completed receipt (see the store test).
+            let undispatched = matches!(&result, GatewayDeliveryResult::Error { error }
+                if crate::thread::remote::outcome::undispatched(error));
+            if undispatched {
+                let _ = self.options.store.abandon_receipt(
+                    self.now(),
+                    &facts.principal,
+                    &idempotency_key,
+                    "undispatched",
+                );
+            } else {
+                let serialized = serde_json::to_value(&result).unwrap_or(Value::Null);
+                let _ = self.options.store.complete_receipt(
+                    self.now(),
+                    &facts.principal,
+                    &idempotency_key,
+                    &serialized,
+                );
+            }
             result
         };
         match outcome {
@@ -754,6 +776,7 @@ mod tests {
                         turn_epoch: 0,
                     })
                 }),
+                reserve_turns_through: None,
                 list_admitted_deliveries: Arc::new(AdmissionLedger::default),
             },
             durable_id: "held-target".into(),
@@ -823,9 +846,10 @@ mod tests {
         match answer {
             GatewayDeliveryResult::Ok {
                 delivery:
-                    GatewayDeliveryDelivery::Queued {
+                    GatewayDeliveryDelivery::FollowUp {
                         queue_position: 1,
                         waiting_on: Some(wait),
+                        ..
                     },
                 ..
             } => assert_eq!(wait.kind, "hold"),

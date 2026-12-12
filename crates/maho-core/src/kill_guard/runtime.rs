@@ -6,10 +6,10 @@
 
 use super::request::default_platform;
 use super::shim_script::{
-    KILL_GUARD_BASH_ENV, KILL_GUARD_PROMPT_HOOK_PREFIX, KILL_GUARD_SHIM_MARKER, KillGuardShimFiles,
-    kill_guard_prompt_command, render_kill_guard_shims,
+    KILL_GUARD_BASH_ENV, KILL_GUARD_BASH_KILL, KILL_GUARD_PROMPT_HOOK_PREFIX,
+    KILL_GUARD_SHIM_MARKER, KillGuardShimFiles, kill_guard_prompt_command, render_kill_guard_shims,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -59,6 +59,10 @@ fn sanitize_version(version: &str) -> String {
             }
         })
         .collect()
+}
+
+fn shim_directory(root: &Path, version: &str) -> PathBuf {
+    root.join(sanitize_version(version))
 }
 
 fn matches_shims(dir: &Path, files: &KillGuardShimFiles) -> bool {
@@ -119,7 +123,7 @@ pub fn install_kill_guard_shims(
     version: &str,
     deadline_seconds: Option<u64>,
 ) -> std::io::Result<PathBuf> {
-    let dir = root.join(sanitize_version(version));
+    let dir = shim_directory(root, version);
     let dir_str = dir.to_string_lossy().into_owned();
     let files = render_kill_guard_shims(&dir_str, deadline_seconds);
     if matches_shims(&dir, &files) {
@@ -149,12 +153,31 @@ pub fn install_kill_guard_shims(
     result.map(|()| dir)
 }
 
-fn is_kill_guard_bash_env(base: &BTreeMap<String, String>) -> bool {
-    base.get("BASH_ENV")
-        .and_then(|value| Path::new(value).file_name())
-        .and_then(|name| name.to_str())
-        == Some(KILL_GUARD_BASH_ENV)
-        && base.contains_key("SENPI_KILL_GUARD_USER_BASH_ENV")
+/// Whether `base` carries an outer agent's kill-guard BASH_ENV. Matches the wrapper's full path
+/// without reading files; older environments have no `SENPI_KILL_GUARD_BASH_ENV` path marker, so
+/// their interactive hook identifies the outer shim directory instead.
+fn is_kill_guard_bash_env(base: &BTreeMap<String, String>, wrapper: &Path) -> bool {
+    let Some(path) = base.get("BASH_ENV") else {
+        return false;
+    };
+    if !base.contains_key("SENPI_KILL_GUARD_USER_BASH_ENV") {
+        return false;
+    }
+    if let Some(marker) = base.get("SENPI_KILL_GUARD_BASH_ENV") {
+        return path == marker;
+    }
+    let path = Path::new(path);
+    path == wrapper
+        || (path.file_name().and_then(|name| name.to_str()) == Some(KILL_GUARD_BASH_ENV)
+            && path.parent().is_some_and(|dir| {
+                let dir = dir.to_string_lossy();
+                base.get("PROMPT_COMMAND").is_some_and(|prompt| {
+                    // The hook itself, possibly followed by what an interactive shell adds to PROMPT_COMMAND.
+                    *prompt == kill_guard_prompt_command(&dir)
+                        || (prompt.starts_with(KILL_GUARD_PROMPT_HOOK_PREFIX)
+                            && prompt.contains(&format!("{dir}/{KILL_GUARD_BASH_KILL}")))
+                })
+            }))
 }
 
 fn nested_shell_level(level: Option<&str>) -> bool {
@@ -191,7 +214,7 @@ pub fn kill_guard_environment(
             }
         }
     }
-    let user_bash_env = if is_kill_guard_bash_env(base) {
+    let user_bash_env = if is_kill_guard_bash_env(base, &runtime.bash_env) {
         base.get("SENPI_KILL_GUARD_USER_BASH_ENV")
             .cloned()
             .unwrap_or_default()
@@ -217,6 +240,10 @@ pub fn kill_guard_environment(
     out.insert(path_key, path_parts.join(&delimiter.to_string()));
     out.insert(
         "BASH_ENV".to_owned(),
+        runtime.bash_env.to_string_lossy().into_owned(),
+    );
+    out.insert(
+        "SENPI_KILL_GUARD_BASH_ENV".to_owned(),
         runtime.bash_env.to_string_lossy().into_owned(),
     );
     out.insert("SENPI_KILL_GUARD_USER_BASH_ENV".to_owned(), user_bash_env);
@@ -271,10 +298,14 @@ fn current_exec_path() -> String {
         .unwrap_or_default()
 }
 
-fn build_runtime(agent_dir: &Path, protected_pids: Vec<i64>) -> std::io::Result<KillGuardRuntime> {
-    let version = crate::config::display_version(
+fn runtime_version() -> String {
+    crate::config::display_version(
         option_env!("MHC_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-    );
+    )
+}
+
+fn build_runtime(agent_dir: &Path, protected_pids: Vec<i64>) -> std::io::Result<KillGuardRuntime> {
+    let version = runtime_version();
     let dir = install_kill_guard_shims(&agent_dir.join("kill-guard"), &version, None)?;
     Ok(KillGuardRuntime {
         bash_env: dir.join(KILL_GUARD_BASH_ENV),
@@ -340,20 +371,10 @@ pub fn release_kill_guard_runtime(holder: KillGuardHolder) {
 }
 
 /// Shim directories this copy already reported it could not restore, so the warning is said once per directory.
-static UNRESTORED: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
-    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+static UNRESTORED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// The restore check running per shim directory: at most one at a time.
-static RESTORING: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
-    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+static RESTORING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-fn current_version() -> String {
-    crate::config::display_version(
-        option_env!("MHC_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-    )
-}
-fn shim_directory(root: &Path, version: &str) -> PathBuf {
-    root.join(sanitize_version(version))
-}
 fn report_unrestored(dir: &Path, why: &str) {
     let mut unrestored = UNRESTORED
         .lock()
@@ -378,13 +399,11 @@ async fn restore_shims(runtime: &KillGuardRuntime) {
     let Some(root) = runtime.dir.parent().map(Path::to_path_buf) else {
         return;
     };
-    if shim_directory(&root, &current_version()) != runtime.dir {
+    let version = runtime_version();
+    if shim_directory(&root, &version) != runtime.dir {
         report_unrestored(
             &runtime.dir,
-            &format!(
-                "it belongs to another mhc version than {}",
-                current_version()
-            ),
+            &format!("it belongs to another mhc version than {version}"),
         );
         return;
     }
@@ -492,16 +511,17 @@ fn with_shims_present(runtime: KillGuardRuntime) -> KillGuardRuntime {
     }
     runtime
 }
+
 pub fn active_kill_guard_runtime() -> Option<KillGuardRuntime> {
-    let registry = REGISTRY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registry
-        .holders
-        .last()
-        .map(|(_, runtime)| runtime.clone())
-        .map(with_shims_present)
+    let active = {
+        let registry = REGISTRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.holders.last().map(|(_, runtime)| runtime.clone())
+    }?;
+    Some(with_shims_present(active))
 }
+
 /// The record a live holder holds for `agent_dir` (senpi#5369); `None` only when no holder holds one for that dir.
 /// Fails closed: when this copy holds records but none for `agent_dir`, it says why on stderr and returns `Err`,
 /// never handing out another session's layer (senpi#7311).
@@ -549,6 +569,19 @@ pub fn active_kill_guard_environment(base: &BTreeMap<String, String>) -> BTreeMa
         return BTreeMap::new();
     };
     kill_guard_environment(base, &active)
+}
+
+/// Like [`active_kill_guard_environment`]; with `agent_dir`, the session's own layer when a holder
+/// holds one for that dir, else the active one (senpi#5369). A dir whose layer cannot be resolved gets no
+/// layer at all rather than another session's (see [`active_kill_guard_environment_for`], senpi#7311).
+pub fn active_kill_guard_environment_in(
+    base: &BTreeMap<String, String>,
+    agent_dir: Option<&Path>,
+) -> BTreeMap<String, String> {
+    match agent_dir {
+        None => active_kill_guard_environment(base),
+        Some(dir) => active_kill_guard_environment_for(base, dir).unwrap_or_default(),
+    }
 }
 /// The runtime layer's variables for a kernel session environment built on `base`, scoped to `agent_dir`
 /// (senpi#5369): the session's own layer when a holder holds one for that dir, else the active one when no holder

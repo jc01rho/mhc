@@ -13,6 +13,8 @@ mod codegraph_resolve;
 mod codegraph_workspace;
 #[path = "config_files.rs"]
 mod config_files;
+#[path = "loading_spinner.rs"]
+mod loading_spinner;
 #[path = "migration.rs"]
 mod migration;
 #[path = "path_containment.rs"]

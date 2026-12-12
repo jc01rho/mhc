@@ -42,7 +42,9 @@ pub use subscription_provider_rename::{
     has_legacy_subscription_provider_ids, transform_subscription_provider_rename,
 };
 pub use transform_config_jsonc::transform_config_jsonc_sources;
-pub use transform_opencode::transform_open_code_sources;
+pub use transform_opencode::{
+    IMPORTABLE_OPENCODE_KEYS, OMITTED_LEGACY_OPENCODE_KEYS, transform_open_code_sources,
+};
 pub use transform_types::{
     ConfigMigrationTransformResult, LoadedLegacyConfigSource, OpenCodeTransformScope,
     TransformConfigJsoncSourcesInput, TransformOpenCodeSourcesInput,
