@@ -1411,8 +1411,16 @@ pub fn host_runtime_factory_with_mcp_registry(
                 let settings = resolved.settings_manager(&profile.runtime.cwd, &config.agent_dir);
                 // senpi#7570 `personaToolsUnsupported`: settings `defaultTools` restrict the built-ins at registration,
                 // which the persona's narrowing does not see, so an allowlist there is refused instead of widened.
+                // The persona that will apply is the one the file records, else the opener's: an open naming none
+                // of a recorded allowlist persona still runs under it, so the check reads the record first.
+                let recorded =
+                    maho_rpc::session_persona::recorded_session_persona(&session_manager.entries());
+                let applied_persona = match &recorded {
+                    Some(Ok((persona, _))) => Some(persona),
+                    _ => profile.persona.as_ref(),
+                };
                 if maho_rpc::session_persona::persona_tools_unsupported(
-                    profile.persona.as_ref(),
+                    applied_persona,
                     None,
                     settings.get_value("defaultTools").is_some(),
                 ) {

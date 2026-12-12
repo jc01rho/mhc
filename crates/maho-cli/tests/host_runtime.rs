@@ -2342,6 +2342,64 @@ async fn a_refused_persona_allowlist_writes_no_persona_record() {
     reopened.dispose().await;
 }
 
+/// Re-review MEDIUM 1: an open naming no persona of a file that records an allowlist persona runs under that
+/// allowlist, so the settings `defaultTools` refusal reads the recorded persona, not just the opener's.
+#[tokio::test]
+async fn a_recorded_allowlist_persona_is_refused_under_default_tools_on_reopen() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    std::fs::create_dir_all(dir.path().join("sessions")).expect("sessions folder");
+    let session_path = dir
+        .path()
+        .join("sessions")
+        .join("recorded-allowlist.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let open =
+        |persona: Option<SessionPersona>| maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: cwd.clone(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                ..Default::default()
+            },
+            session_path: Some(session_path.clone()),
+            persona,
+            ..Default::default()
+        };
+    // Without `defaultTools` the allowlist persona opens and is recorded in the file.
+    let first = factory(open(Some(SessionPersona {
+        tools: Some(vec!["read".into(), "write".into()]),
+        ..Default::default()
+    })))
+    .await
+    .expect("the allowlist persona opens while the host restricts nothing");
+    first.dispose().await;
+    assert!(
+        std::fs::read_to_string(&session_path)
+            .unwrap_or_default()
+            .contains("session-persona")
+    );
+
+    std::fs::write(
+        dir.path().join("agent").join("settings.json"),
+        "{\"defaultProvider\":\"faux\",\"defaultModel\":\"qa-beta\",\"defaultTools\":[\"read\"]}\n",
+    )
+    .expect("settings now restrict the built-ins");
+    match factory(open(None)).await {
+        Ok(_) => panic!("the recorded allowlist persona is refused under settings defaultTools"),
+        Err(refused) => assert!(refused.contains("persona_tools_unsupported"), "{refused}"),
+    }
+}
+
 /// Review LOW 4: a persona session's literal instructions survive an in-place replacement (`new_session`), and an SDK
 /// create carrying `append_system_prompt_text` applies it as literal text.
 #[tokio::test]
