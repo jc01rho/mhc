@@ -66,47 +66,183 @@ fn row_key(row: &str) -> String {
         .join(" ")
 }
 
-/// Rows ever painted into the stream, in order (the scrollback a real terminal keeps).
-fn painted_rows(out: &str) -> Vec<String> {
-    let stripped = strip_ansi(out);
-    stripped
-        .replace('\r', "\n")
-        .split('\n')
-        .map(|row| row.trim_end().to_string())
-        .filter(|row| !row.is_empty())
-        .collect()
+/// Minimal xterm.js-style buffer (screen plus scrollback), the Rust stand-in for upstream's
+/// `terminal.getScrollBuffer()`: the vt100 `VirtualTerminal` in maho-test-support is built with
+/// zero scrollback, and the raw byte stream counts in-place repaints as new rows. Only the
+/// sequences the renderer emits are modeled: CR, LF, CUU/CUD/CHA/CUP, EL 2, ED 2, ED 3,
+/// DECSTBM; SGR, private modes, OSC and APC are skipped.
+struct ScrollBuffer {
+    width: usize,
+    height: usize,
+    lines: Vec<Vec<char>>,
+    ybase: usize,
+    x: usize,
+    y: usize,
+    top: usize,
+    bottom: usize,
 }
 
-/// Strip ANSI escapes. `painted_rows` normalizes '\r' to the row separator separately:
-/// the vt100 double used here keeps no scrollback lines, so the painted stream is the buffer
-/// of record and its '\r' row starts carry the row boundaries.
-fn strip_ansi(text: &str) -> String {
-    let mut out = String::new();
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.next() {
-                Some('[') => {
-                    for next in chars.by_ref() {
-                        if ('\x40'..='\x7e').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    for next in chars.by_ref() {
-                        if next == '\x07' {
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else {
-            out.push(ch);
+impl ScrollBuffer {
+    fn new(width: u16, height: u16) -> Self {
+        let (width, height) = (width as usize, height as usize);
+        Self {
+            width,
+            height,
+            lines: vec![Vec::new(); height],
+            ybase: 0,
+            x: 0,
+            y: 0,
+            top: 0,
+            bottom: height - 1,
         }
     }
-    out
+
+    fn row_mut(&mut self) -> &mut Vec<char> {
+        let index = self.ybase + self.y;
+        &mut self.lines[index]
+    }
+
+    /// xterm.js `BufferService.scroll`: a region starting at the screen top pushes its top row
+    /// into the scrollback; any other region shifts within itself.
+    fn scroll(&mut self) {
+        if self.top == 0 {
+            let at = self.ybase + self.bottom + 1;
+            self.lines.insert(at, Vec::new());
+            self.ybase += 1;
+        } else {
+            self.lines.remove(self.ybase + self.top);
+            self.lines.insert(self.ybase + self.bottom, Vec::new());
+        }
+    }
+
+    fn line_feed(&mut self) {
+        if self.y == self.bottom {
+            self.scroll();
+        } else if self.y + 1 < self.height {
+            self.y += 1;
+        }
+    }
+
+    fn put(&mut self, ch: char) {
+        let x = self.x.min(self.width - 1);
+        let row = self.row_mut();
+        while row.len() <= x {
+            row.push(' ');
+        }
+        row[x] = ch;
+        self.x = (x + 1).min(self.width);
+    }
+
+    fn csi(&mut self, params: &str, final_byte: char) {
+        if params.starts_with('?') {
+            return;
+        }
+        let numbers: Vec<usize> = params
+            .split(';')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect();
+        let first = numbers.first().copied().unwrap_or(0);
+        match final_byte {
+            'A' => self.y = self.y.saturating_sub(first.max(1)),
+            'B' => self.y = (self.y + first.max(1)).min(self.height - 1),
+            'G' => self.x = first.max(1) - 1,
+            'H' => {
+                self.y = (first.max(1) - 1).min(self.height - 1);
+                self.x = numbers.get(1).copied().unwrap_or(1).max(1) - 1;
+            }
+            'K' if first == 2 => self.row_mut().clear(),
+            'J' if first == 2 => {
+                for y in 0..self.height {
+                    let index = self.ybase + y;
+                    self.lines[index].clear();
+                }
+            }
+            'J' if first == 3 => {
+                self.lines.drain(..self.ybase);
+                self.ybase = 0;
+            }
+            'r' => {
+                self.top = first.max(1) - 1;
+                self.bottom = numbers
+                    .get(1)
+                    .copied()
+                    .filter(|bottom| *bottom > 0)
+                    .unwrap_or(self.height)
+                    .min(self.height)
+                    - 1;
+                self.x = 0;
+                self.y = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn write(&mut self, data: &str) {
+        let mut chars = data.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => self.x = 0,
+                '\n' => self.line_feed(),
+                '\x1b' => match chars.next() {
+                    Some('[') => {
+                        let mut params = String::new();
+                        for next in chars.by_ref() {
+                            if ('\x40'..='\x7e').contains(&next) {
+                                self.csi(&params, next);
+                                break;
+                            }
+                            params.push(next);
+                        }
+                    }
+                    Some(']' | '_' | 'P') => {
+                        // OSC/APC/DCS: skip to BEL or ST.
+                        while let Some(next) = chars.next() {
+                            if next == '\x07' {
+                                break;
+                            }
+                            if next == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                ch if (ch as u32) < 0x20 => {}
+                ch => self.put(ch),
+            }
+        }
+    }
+
+    /// Every row of scrollback and screen, trimmed, blank rows dropped (upstream `nonBlankRows`).
+    fn non_blank_rows(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .map(|row| row.iter().collect::<String>().trim_end().to_string())
+            .filter(|row| !row.is_empty())
+            .collect()
+    }
+
+    /// The visible screen rows (upstream `flushAndGetViewport`).
+    fn viewport(&self) -> Vec<String> {
+        self.lines[self.ybase..self.ybase + self.height]
+            .iter()
+            .map(|row| row.iter().collect::<String>().trim_end().to_string())
+            .collect()
+    }
+}
+
+/// Upstream `nonBlankRows(terminal)`: rows of the full buffer (scrollback included).
+fn buffer_rows(terminal: &CountingTerminal) -> Vec<String> {
+    let mut buffer = ScrollBuffer::new(terminal.columns, terminal.rows);
+    buffer.write(&terminal.out);
+    buffer.non_blank_rows()
+}
+
+fn screen_rows(terminal: &CountingTerminal) -> Vec<String> {
+    let mut buffer = ScrollBuffer::new(terminal.columns, terminal.rows);
+    buffer.write(&terminal.out);
+    buffer.viewport()
 }
 
 fn text(content: &str) -> Rc<RefCell<Text>> {
@@ -157,10 +293,7 @@ fn keeps_old_top_row_when_table_relayouts_above_viewport() {
 
     let mut seen: Vec<String> = Vec::new();
     let record_seen = |terminal: &CountingTerminal, seen: &mut Vec<String>| {
-        let mut vt =
-            maho_test_support::vterm::VirtualTerminal::new(terminal.columns, terminal.rows);
-        vt.write(&terminal.out);
-        for row in vt.viewport() {
+        for row in screen_rows(terminal) {
             if !row.trim().is_empty() {
                 let key = row_key(&row);
                 if !seen.contains(&key) {
@@ -175,12 +308,12 @@ fn keeps_old_top_row_when_table_relayouts_above_viewport() {
         layout(&table, 6 + tick, tick < 2);
         base.do_render(&mut terminal);
         record_seen(&terminal, &mut seen);
-        let painted = painted_rows(&terminal.out);
+        let painted = buffer_rows(&terminal);
         let buffer_keys: Vec<String> = painted.iter().map(|row| row_key(row)).collect();
         for key in &seen {
             assert!(
                 buffer_keys.contains(key),
-                "tick {tick}: {key} seen on screen is missing from the painted buffer"
+                "tick {tick}: {key} seen on screen is missing from the buffer"
             );
         }
     }
@@ -188,7 +321,7 @@ fn keeps_old_top_row_when_table_relayouts_above_viewport() {
         terminal.scrollback_clears, 0,
         "held: no replay during the turn"
     );
-    let rows = painted_rows(&terminal.out);
+    let rows = buffer_rows(&terminal);
     let table_keys: Vec<String> = rows
         .iter()
         .map(|row| row_key(row))
@@ -242,7 +375,7 @@ fn detects_insertion_above_past_identical_rows() {
         base.do_render(&mut terminal);
     }
 
-    let rows = painted_rows(&terminal.out);
+    let rows = buffer_rows(&terminal);
     let unique: Vec<&String> = rows
         .iter()
         .filter(|row| row.as_str() != "same row")
@@ -295,7 +428,7 @@ fn does_not_reemit_unchanged_scrollback_rows_when_top_row_disappears() {
     body.borrow_mut().set_text(next_body.join("\n"));
     base.do_render(&mut terminal);
 
-    let rows = painted_rows(&terminal.out);
+    let rows = buffer_rows(&terminal);
     for row in ["above 0", "above 1", "above 2", "above 3", "alpha row"] {
         assert_eq!(count_exact(&rows, row), 1, "{row} reaches the buffer once");
     }
