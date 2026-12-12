@@ -308,7 +308,9 @@ fn empty_print_prompt_sizes_does_not_produce_the_usage_error() {
 }
 #[test]
 fn print_prompt_sizes_reads_piped_stdin_into_the_report() {
-    // HIGH 1: --print-prompt-sizes도 파이프 stdin을 읽어 크기 계산에 넣는다(면제는 가드뿐).
+    // HIGH 1: --print-prompt-sizes도 파이프 stdin을 읽는다(면제는 가드뿐).
+    // 리포트는 모델 확인(runtime.rs format_no_models_available_message) 뒤에 나오므로, brand_startup.rs가
+    // CI에서 쓰는 것과 같은 `--model openai/gpt-4o --no-session` 픽스처로 모델을 해석시킨다.
     use std::io::Write;
     let home = tempfile::tempdir().expect("isolated home");
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
@@ -316,7 +318,15 @@ fn print_prompt_sizes_reads_piped_stdin_into_the_report() {
         .env("HOME", home.path())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .current_dir(home.path())
-        .args(["--print-prompt-sizes", "--no-extensions", "--offline", "-p"])
+        .args([
+            "--print-prompt-sizes",
+            "--no-extensions",
+            "--offline",
+            "--no-session",
+            "--model",
+            "openai/gpt-4o",
+            "-p",
+        ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -337,14 +347,23 @@ fn print_prompt_sizes_reads_piped_stdin_into_the_report() {
 }
 #[test]
 fn missing_at_file_reports_the_file_error_not_the_usage_error() {
-    // MEDIUM: 확장 실패는 조기 가드를 건너뛰어 기존 파일 오류가 보고된다.
+    // MEDIUM: 확장 실패는 조기 가드를 건너뛰어 기존 파일 오류가 보고된다. 기존 순서상 파일 오류는
+    // 모델 확인 뒤 prepare_initial_message에서 나오므로 brand_startup.rs와 같은 모델 픽스처를 준다.
     let home = tempfile::tempdir().expect("isolated home");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
         .env_clear()
         .env("HOME", home.path())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .current_dir(home.path())
-        .args(["-p", "--no-extensions", "--offline", "@missing.txt"])
+        .args([
+            "-p",
+            "--no-extensions",
+            "--offline",
+            "--no-session",
+            "--model",
+            "openai/gpt-4o",
+            "@missing.txt",
+        ])
         .stdin(std::process::Stdio::null())
         .output()
         .expect("run missing @file print");
