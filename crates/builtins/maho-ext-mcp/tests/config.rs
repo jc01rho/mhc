@@ -836,8 +836,8 @@ fn an_endpoint_less_project_entry_overrides_exposure_only() {
     let config = result.servers["fx"].config.as_ref().expect("fx config");
     assert_eq!(config.exposure, Some(Exposure::Search));
     assert_eq!(config.include_tools, Some(vec!["b".to_owned()]));
-    assert!(result.servers.get("tooMuch").is_none());
-    assert!(result.servers.get("lonely").is_none());
+    assert!(!result.servers.contains_key("tooMuch"));
+    assert!(!result.servers.contains_key("lonely"));
     assert!(
         result
             .diagnostics
