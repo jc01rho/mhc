@@ -186,6 +186,7 @@ pub async fn gc_host_endpoints_opportunistically(
                     }
                 }),
         };
+        match judged {
             Ok(Judged::Removed { .. }) => {
                 removed += 1;
                 skip.remove(&endpoint.name);
