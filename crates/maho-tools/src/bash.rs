@@ -253,14 +253,36 @@ pub fn create_local_shell_operations(
         resolve_shell_config,
     }
 }
+/// Git Bash turns a cmd.exe-style `>nul` into a literal `nul` file; this routes such redirects to
+/// `/dev/null` before the command reaches the shell (senpi#3765).
+pub struct WindowsNulBashOperations<T: BashOperations> {
+    inner: T,
+}
+impl<T: BashOperations> BashOperations for WindowsNulBashOperations<T> {
+    fn exec<'a>(
+        &'a self,
+        command: &'a str,
+        cwd: &'a Path,
+        options: BashExecOptions,
+    ) -> ToolFuture<'a, BashExit> {
+        Box::pin(async move {
+            let mapped = crate::windows_nul_redirect::map_windows_nul_redirects(command);
+            self.inner.exec(&mapped, cwd, options).await
+        })
+    }
+}
 pub fn create_local_bash_operations(shell: Option<&str>) -> Arc<dyn BashOperations> {
     let shell_path = shell.map(str::to_owned);
-    Arc::new(create_local_shell_operations(
+    let operations = create_local_shell_operations(
         "bash",
         Arc::new(move || {
             crate::shell::get_shell_config(shell_path.as_deref()).map_err(ToolError::Message)
         }),
-    ))
+    );
+    if cfg!(windows) {
+        return Arc::new(WindowsNulBashOperations { inner: operations });
+    }
+    Arc::new(operations)
 }
 #[derive(Clone)]
 pub struct BashSpawnContext {
@@ -961,6 +983,46 @@ mod shell_lifecycle_tests {
         })
         .await;
         assert!(matches!(result, Err(ToolError::Message(_))));
+    }
+
+    struct RecordingOperations(Arc<Mutex<Vec<String>>>);
+    impl BashOperations for RecordingOperations {
+        fn exec<'a>(
+            &'a self,
+            command: &'a str,
+            _cwd: &'a Path,
+            _options: BashExecOptions,
+        ) -> ToolFuture<'a, BashExit> {
+            self.0.lock().expect("commands").push(command.to_owned());
+            Box::pin(async { Ok(BashExit { exit_code: Some(0) }) })
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_nul_wrapper_hands_the_shell_dev_null() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let operations = WindowsNulBashOperations {
+            inner: RecordingOperations(Arc::clone(&seen)),
+        };
+        operations
+            .exec(
+                "echo kept 2>nul; echo tail >>nul",
+                Path::new("."),
+                BashExecOptions {
+                    on_data: Arc::new(|_, _| Ok(())),
+                    redact_secrets_in_output: false,
+                    signal: AbortSignal::default(),
+                    timeout: None,
+                    env: BTreeMap::new(),
+                    session_id: None,
+                },
+            )
+            .await
+            .expect("execute");
+        assert_eq!(
+            *seen.lock().expect("commands"),
+            ["echo kept 2>/dev/null; echo tail >>/dev/null"]
+        );
     }
 
     #[cfg(unix)]
