@@ -293,7 +293,10 @@ impl SessionPendingInputs {
             Mutex::new(Some(Arc::new(enqueue) as Arc<dyn Fn(&str) + Send + Sync>)),
         );
         let client_message_id = input.client_message_id.clone();
-        let result = store
+        let result: Result<
+            Result<Option<PendingInputOperationResult>, PendingInputError>,
+            PendingInputError,
+        > = store
             .transaction({
                 let enqueue_slot = enqueue_slot.clone();
                 move |tx| async move {
@@ -329,39 +332,44 @@ impl SessionPendingInputs {
                 }
             })
             .await;
-        result.map_err(|error| {
-            if matches!(error, PendingInputError::AppendUncertain { .. }) {
-                // The append may have landed: recovery finishes the native half once it is replayed and synced.
-                let inputs = self.clone();
-                self.stage_native_recovery(
-                    client_message_id.clone(),
-                    Box::new(move |recovered| {
-                        let admitted = recovered
-                            .iter()
-                            .find(|entry| entry.client_message_id == client_message_id);
-                        if admitted.is_some_and(|entry| entry.phase == PendingInputPhase::Queued)
-                            && inputs.clears.load(Ordering::SeqCst) == clears_at_start
-                            && let Some(admitted) = admitted
-                        {
-                            let enqueue = enqueue_slot
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .take();
-                            if let Some(enqueue) = enqueue {
-                                enqueue(&admitted.handle.queued_id);
+        let result = result.and_then(|inner| inner);
+        match result {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                if matches!(error, PendingInputError::AppendUncertain { .. }) {
+                    // The append may have landed: recovery finishes the native half once it is replayed and synced.
+                    let inputs = self.clone();
+                    self.stage_native_recovery(
+                        client_message_id.clone(),
+                        Box::new(move |recovered| {
+                            let admitted = recovered
+                                .iter()
+                                .find(|entry| entry.client_message_id == client_message_id);
+                            if admitted
+                                .is_some_and(|entry| entry.phase == PendingInputPhase::Queued)
+                                && inputs.clears.load(Ordering::SeqCst) == clears_at_start
+                                && let Some(admitted) = admitted
+                            {
+                                let enqueue = enqueue_slot
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .take();
+                                if let Some(enqueue) = enqueue {
+                                    enqueue(&admitted.handle.queued_id);
+                                }
                             }
-                        }
-                        Ok::<_, SessionPendingInputError>(())
-                    }),
-                );
+                            Ok::<_, SessionPendingInputError>(())
+                        }),
+                    );
+                }
+                if let PendingInputError::ClientMessageIdConflict { client_message_id } = &error {
+                    return Err(SessionPendingInputError::ClientMessageIdConflict {
+                        client_message_id: client_message_id.clone(),
+                    });
+                }
+                Err(SessionPendingInputError::Store(error))
             }
-            if let PendingInputError::ClientMessageIdConflict { client_message_id } = &error {
-                return SessionPendingInputError::ClientMessageIdConflict {
-                    client_message_id: client_message_id.clone(),
-                };
-            }
-            SessionPendingInputError::Store(error)
-        })
+        }
     }
 
     /// Arms the recovery finish for an append that may have landed (senpi#4045): the store's `on_recovered` runs
@@ -451,9 +459,11 @@ impl SessionPendingInputs {
                 }
             })
             .await;
+        let result = result.and_then(|inner| inner);
         match result {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
+                let error = error;
                 if matches!(error, PendingInputError::AppendUncertain { .. }) {
                     // The append may have landed: recovery checks the recorded outcome against the native queue.
                     let inputs = self.clone();

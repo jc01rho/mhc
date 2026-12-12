@@ -22357,7 +22357,8 @@ impl AgentSession {
         {
             let native_text = text.clone();
             let session = self.clone();
-            let queued_id = queued_id.to_owned();
+            let queued_id_owned = queued_id.to_owned();
+            let native_for_closure = native_text.clone();
             let durable = pending
                 .change(
                     crate::pending_input_session::QueuedInputChangeRequest {
@@ -22368,8 +22369,8 @@ impl AgentSession {
                     },
                     move || {
                         session.change_queued_input_now(
-                            &queued_id,
-                            native_text.as_deref(),
+                            &queued_id_owned,
+                            native_for_closure.as_deref(),
                             None,
                             true,
                         )
