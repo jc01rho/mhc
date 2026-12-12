@@ -18,6 +18,7 @@ pub mod search;
 pub mod stream_fn;
 pub mod tool_arguments;
 pub mod tool_name_alias;
+pub mod transport_silence;
 pub mod types;
 
 pub use harness::env::nodejs::NodeExecutionEnv;
@@ -30,19 +31,20 @@ pub use harness::env::windows_process_tree::{
 pub use agent::{
     Agent, AgentContinuationOptions, AgentContinueError, AgentListener, AgentOptions,
     AgentPromptInput, AgentSubscription, PartialAgentState, PrepareNextTurnWithContext,
-    PrepareNextTurnWithoutContext, ShouldStopAfterTurnWithSignal, agent_event_sink,
-    empty_failure_usage,
+    PrepareNextTurnWithoutContext, ShouldStopAfterTurnWithSignal, TransportSilenceSubscription,
+    agent_event_sink, agent_event_type_name, empty_failure_usage,
 };
 pub use agent_loop::{
     AgentEventSink, agent_loop, agent_loop_continue, build_provider_context, run_agent_loop,
     run_agent_loop_continue,
 };
 pub use assistant_terminal_state::{
-    AgentStreamError, EMPTY_TOOL_USE_DEMOTION_DIAGNOSTIC, ProviderRetryWatchdogAbortError,
+    AgentStreamError, COMPACTION_ABORT_ERROR_NAME, CompactionAbortError,
+    EMPTY_TOOL_USE_DEMOTION_DIAGNOSTIC, ProviderRetryWatchdogAbortError,
     TerminalAssistantMessageEvent, create_terminal_failure_assistant_message,
     demote_tool_use_without_tool_calls, is_stream_idle_timeout_error,
-    normalize_terminal_assistant_message, promote_stop_with_pending_tool_calls, settle_stop_reason,
-    should_finalize_idle_as_stop, should_terminate_assistant_turn,
+    normalize_terminal_assistant_message, owned_abort_source, promote_stop_with_pending_tool_calls,
+    settle_stop_reason, should_finalize_idle_as_stop, should_terminate_assistant_turn,
 };
 pub use empty_assistant_recovery::with_empty_assistant_recovery;
 pub use internal_events::{
@@ -64,6 +66,10 @@ pub use tool_arguments::{prepare_agent_tool_call_arguments, prepare_tool_argumen
 pub use tool_name_alias::{
     resolve_call_tool, resolve_tool_name_alias, tool_name_correction_notice,
     with_tool_name_correction,
+};
+pub use transport_silence::{
+    StreamTransportSilentError, TRANSPORT_SILENCE_NOTICE_MS, TransportSilenceStatus,
+    TransportSilenceWatch,
 };
 pub use types::*;
 

@@ -279,6 +279,7 @@ pub mod startup_model_pick;
 pub mod tool_result_user_words;
 pub mod turn_deadline;
 pub mod unknown_command;
+pub mod user_language;
 pub mod verify_api_key;
 pub mod virtual_models;
 

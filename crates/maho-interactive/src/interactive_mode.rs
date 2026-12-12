@@ -1139,6 +1139,9 @@ pub struct InteractiveMode {
     )>,
     working_started_ms: Option<f64>,
     working_message: Option<String>,
+    provider_wait: crate::provider_wait_status::ProviderWaitStatus,
+    /// The working line the provider-wait line replaced, restored when the wait clears (senpi#4608).
+    provider_wait_saved: Option<Option<String>>,
     working_visible: bool,
     /// senpi `turnWorkingTip`: one working tip per turn, resolved once and reset at turn start.
     turn_working_tip: crate::tips::working_tip::WorkingTipCache,
@@ -3253,6 +3256,8 @@ impl InteractiveMode {
             pending_auth_select: None,
             working_started_ms: None,
             working_message: None,
+            provider_wait: crate::provider_wait_status::ProviderWaitStatus::new(),
+            provider_wait_saved: None,
             working_visible: true,
             turn_working_tip: crate::tips::working_tip::WorkingTipCache::new(),
             session_shown_tip_ids: std::collections::HashSet::new(),
@@ -13078,10 +13083,42 @@ impl InteractiveMode {
                 }
             }
             AgentSessionEvent::BashExecutionUpdate { delta, .. } => { if let Some((component, _)) = &self.pending_bash { component.borrow_mut().append_output(delta); } }
+            AgentSessionEvent::ProviderWait { silent_since } => {
+                self.provider_wait.update(*silent_since);
+                let step = self.provider_wait.tick_line_now();
+                self.apply_provider_wait_line(step);
+            }
             AgentSessionEvent::AgentIdle | AgentSessionEvent::AgentSettled => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; }
             AgentSessionEvent::SessionAbort => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; self.clear_status_indicator(Some(StatusIndicatorKind::Retry)); }
             AgentSessionEvent::EntryAppended { entry } if entry.kind == "custom" => self.add_custom_entry_to_chat(&entry.data),
             _ => {}
+        }
+    }
+
+    /// senpi `ProviderWaitStatus` render callback (senpi#4608): the wait line takes the working line
+    /// while the working indicator is the active one, and hands the caller's own line back when the
+    /// wait clears. The event handler and the tick go through this one place.
+    fn apply_provider_wait_line(&mut self, step: Option<Option<String>>) {
+        use crate::components::status_indicator::StatusIndicatorKind;
+        let working_indicator_active = self
+            .active_status_indicator
+            .as_ref()
+            .is_none_or(|indicator| indicator.borrow().kind == StatusIndicatorKind::Working);
+        match step {
+            Some(Some(line)) if working_indicator_active => {
+                if self.provider_wait_saved.is_none() {
+                    self.provider_wait_saved = Some(self.working_message.take());
+                }
+                self.working_message = Some(line);
+                self.frame_dirty = true;
+            }
+            Some(None) => {
+                if let Some(saved) = self.provider_wait_saved.take() {
+                    self.working_message = saved;
+                    self.frame_dirty = true;
+                }
+            }
+            Some(Some(_)) | None => {}
         }
     }
 
@@ -13350,6 +13387,7 @@ impl InteractiveMode {
         self.active_tool_execution_terminal_title = None;
         self.terminal_title = None;
         self.working_message = None;
+        self.provider_wait_saved = None;
         self.working_visible = true;
         self.working_indicator = None;
         self.handle_ui_request(UiRequest::HiddenThinkingLabel(None));
@@ -13848,7 +13886,13 @@ impl InteractiveMode {
                     }),
                 ));
             }
-            UiRequest::WorkingMessage(message) => self.working_message = message,
+            UiRequest::WorkingMessage(message) => {
+                if self.provider_wait_saved.is_some() {
+                    self.provider_wait_saved = Some(message);
+                } else {
+                    self.working_message = message;
+                }
+            }
             UiRequest::WorkingVisible(visible) => self.working_visible = visible,
             UiRequest::Notify(text, kind) => match notify_style(kind) {
                 NotificationStyle::Error => self.show_error(&text),
@@ -15190,6 +15234,9 @@ impl InteractiveMode {
     }
 
     pub fn tick(&mut self, now_ms: f64) {
+        // `now_ms` is this mode's monotonic clock; the wait counts against the epoch `silentSince`.
+        let step = self.provider_wait.tick_line_now();
+        self.apply_provider_wait_line(step);
         self.poll_footer_sources(now_ms);
         for (id, value) in self.tool_args_reveal.tick(now_ms) {
             if let Some(component) = self.pending_tools.get(&id) {
