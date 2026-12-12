@@ -545,6 +545,14 @@ pub fn stream_anthropic_subscription(
                 break Err(error);
             }
             let original = json!({"message":error.to_string()});
+            // A failed cold attempt stops the turn with the cold-seat limit instead of seeding a further seat
+            // (oh-my-openagent#10304): the stream's own counterpart of run_failover's.
+            if let (Some(failover), Some(slot)) = (failover.as_ref(), selected.as_ref())
+                && !visible
+                && let Some(cold_stop) = failover.cold_stop(slot, (deps.now)() as f64)
+            {
+                break Err(cold_stop);
+            }
             let classification = crate::long_context_retry::classify_for_request(
                 &original,
                 asked_legacy_long_context,
