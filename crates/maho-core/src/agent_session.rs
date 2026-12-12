@@ -8941,9 +8941,16 @@ impl AgentSession {
         let Some(pending) = self.begin_user_abort(true) else {
             return true;
         };
+        // Hold the work barrier across the spawned tail so the test's wait_for_idle
+        // (barrier settle) cannot return before delivery is claimed (gate M8
+        // divergence: inline path holds admission+work in the awaiting caller).
+        // NOTE: finish tail must not call wait_for_idle itself while holding this —
+        // barrier settle would deadlock on its own guard; it polls admission instead.
+        let work_guard = self.work_barrier.begin();
         let session = self.clone();
         let spawn_tail = |session: AgentSession| async move {
             session.finish_keep_queued_abort(pending, had_run).await;
+            drop(work_guard);
         };
         if let Some(runtime) = &self.runtime_handle {
             runtime.spawn(spawn_tail(session));
@@ -8960,6 +8967,14 @@ impl AgentSession {
     /// already ran inline. Shared by the spawned ctx.abort path and `abort_keep_queued`.
     async fn finish_keep_queued_abort(&self, pending: bool, had_run: bool) {
         self.finish_user_abort(pending).await;
+        // The prompt task owns prompt_admission until emit_agent_settled; the agent-idle
+        // wait above only observes RunGuard completion. Poll (bounded by the work
+        // barrier's own settle elsewhere) until admission is free and the run flag
+        // cleared, otherwise continue_session's claim sees AlreadyProcessing and the
+        // follow-up stays queued (gate M8 divergence vs the inline await path).
+        if had_run || self.agent.has_queued_messages() {
+            self.wait_for_prompt_admission_free().await;
+        }
         let had_run = had_run
             || self.agent.has_queued_messages()
             || self.agent_run_active.load(Ordering::SeqCst);
@@ -8969,6 +8984,19 @@ impl AgentSession {
             && let Err(error) = self.continue_session().await
         {
             self.report_continuation_failure("keep_queued_abort", &error);
+        }
+    }
+
+    /// Polls until no prompt task holds admission and the run flag is clear.
+    /// Bounded by caller cancellation (spawned tail is dropped with the runtime in tests).
+    async fn wait_for_prompt_admission_free(&self) {
+        loop {
+            if self.prompt_admission.try_lock().is_ok()
+                && !self.agent_run_active.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
         }
     }
 
