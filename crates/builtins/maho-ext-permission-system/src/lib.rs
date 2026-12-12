@@ -98,6 +98,12 @@ async fn authorize_tool_call(
         (&ctx.cwd, std::path::Path::new(&home)),
     );
     for parsed in requests {
+        // The auto allowlist judges the parsed request itself, so it runs before `parsed` moves into the
+        // `Request` below (senpi index.ts passes `approveBlanketAsk` into the same ask).
+        let approve_blanket_ask = preset_bound
+            && crate::auto_policy::decide_auto(&event.tool_name, &event.input, &parsed, &ctx.cwd)
+                .await
+                .approve_blanket_ask;
         let mut metadata = event.input.as_object().cloned().unwrap_or_default();
         metadata.insert("toolName".into(), event.tool_name.clone().into());
         let path = metadata
@@ -142,10 +148,6 @@ async fn authorize_tool_call(
             call_id: event.tool_call_id.clone(),
             parent_call_id: event.parent_tool_call_id.clone(),
         });
-        let approve_blanket_ask = preset_bound
-            && crate::auto_policy::decide_auto(&event.tool_name, &event.input, &parsed, &ctx.cwd)
-                .await
-                .approve_blanket_ask;
         let (future, pending, preset_bound) = {
             let mut guard = lock_state(state);
             let Some(policy) = guard.as_mut() else {

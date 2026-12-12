@@ -51,6 +51,7 @@ pub fn decide_dispatch_policy(
                 original_paths: permission.original_paths.clone(),
                 auto_approve_ask: permission.auto_approve_ask,
                 preset_bound,
+                ..Default::default()
             };
             let rules: Vec<Value> = permission
                 .patterns

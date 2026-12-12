@@ -30,6 +30,8 @@ pub struct DecisionOptions {
     pub auto_approve_ask: bool,
     /// The `auto` preset is active, so preset and user rules combine by restrictiveness instead of last match.
     pub preset_bound: bool,
+    /// The `auto` allowlist approved the call's target, so the preset's own blanket ask is approved.
+    pub approve_blanket_ask: bool,
 }
 /// Options for [`PermissionService::ask_with`].
 #[derive(Clone, Debug, Default)]
