@@ -295,6 +295,7 @@ mod filesystem_tests {
         assert_eq!(snapshot[0].persistent, Some(false));
         assert!(snapshot[0].deadline_ms.is_some());
         assert_eq!(snapshot[0].monitor_id.as_deref(), Some("mon_eph"));
+        assert_ne!(snapshot[0].started_at_ms, monitor.created_at);
         registry.dispose();
         Ok(())
     }
@@ -355,6 +356,7 @@ mod filesystem_tests {
             crate::restore::RestoreOutcome::Restored
         );
         assert_eq!(registry.snapshot()[0].expires_at, monitor.expires_at);
+        assert_eq!(registry.snapshot()[0].started_at_ms, monitor.created_at);
         assert_eq!(registry.snapshot()[0].persistent, Some(true));
         assert!(registry.snapshot()[0].deadline_ms.is_none());
         assert!(

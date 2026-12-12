@@ -8,10 +8,11 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use omo_config_core::loader::paths::{process_env, resolve_home_dir};
 use omo_config_core::loader::types::{DIAGNOSTIC_PARSE, LoadOmoConfigOptions};
-use omo_config_core::writer::types::OmoConfigEdit;
+use omo_config_core::writer::types::{OmoConfigEdit, OmoConfigWriteFileSystem, StdWriteFileSystem};
 use omo_config_core::writer::writer::update_omo_config;
 use omo_config_core::{OmoConfigEnv, PathSegment, UpdateOmoConfigOptions, load_omo_config};
 use serde_json::{Value, json};
@@ -23,11 +24,13 @@ pub const PROJECT_MODEL_PROFILE_SET: &str = "omo.project.model_profile.set";
 
 const MAX_PROFILE_LENGTH: usize = 200;
 
-/// The session a folder's `model_profile` is read and written for: its cwd and whether the folder is trusted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The session a folder's `model_profile` is read and written for: its cwd and the folder's trust, read when a
+/// write asks (upstream `isProjectTrusted: () => boolean`), so a trust change mid-session takes effect without a
+/// restart. The fn is an `Arc` so the session stays `Clone` for the RPC binding's snapshot.
+#[derive(Clone)]
 pub struct ProjectModelProfileSession {
     pub cwd: PathBuf,
-    pub is_project_trusted: bool,
+    pub is_project_trusted: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// A folder's project `model_profile` state, as the read verb answers it.
@@ -182,6 +185,15 @@ pub fn set_project_model_profile(
     data: &Value,
     env: Option<&OmoConfigEnv>,
 ) -> Value {
+    set_project_model_profile_with_fs(session, data, env, &StdWriteFileSystem)
+}
+
+fn set_project_model_profile_with_fs(
+    session: Option<&ProjectModelProfileSession>,
+    data: &Value,
+    env: Option<&OmoConfigEnv>,
+    file_system: &dyn OmoConfigWriteFileSystem,
+) -> Value {
     let Some(session) = session else {
         return refused("no_session", "No session is bound to answer for a folder.");
     };
@@ -200,7 +212,7 @@ pub fn set_project_model_profile(
             "The home folder has no project config; its .omo is the user layer.",
         );
     }
-    if !session.is_project_trusted {
+    if !(session.is_project_trusted)() {
         return refused(
             "project_not_trusted",
             "The folder is not trusted; its omo config is not changed.",
@@ -234,13 +246,24 @@ pub fn set_project_model_profile(
         project_dir: Some(session.cwd.to_string_lossy().into_owned()),
         edits: vec![edit],
         env: Some(env.clone()),
+        file_system: Some(file_system),
         ..Default::default()
     });
     match written {
         Ok(written) => {
-            // The write is an atomic rename, so the writer's pre-write copy has served its purpose.
-            if let Some(backup) = &written.backup_path {
-                let _ = std::fs::remove_file(backup);
+            // The write is an atomic rename, so the writer's pre-write copy has served its purpose. A copy that
+            // cannot be removed is named rather than swallowed: the write landed, but the no-backup guarantee
+            // (#13193) did not, and the caller must not be told it held while a copy sits in `.omo`.
+            if let Some(backup) = &written.backup_path
+                && let Err(error) = std::fs::remove_file(backup)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return refused(
+                    "project_config_backup_removal_failed",
+                    format!(
+                        "The config write landed, but its pre-write backup at {backup} could not be removed ({error}); the new model_profile is in effect, so do not retry the set -- delete the backup copy in .omo."
+                    ),
+                );
             }
             let (state, _ids) = read_state(&session.cwd, Some(env));
             state_reply(&state)
@@ -257,6 +280,8 @@ pub fn set_project_model_profile(
 
 #[cfg(test)]
 mod tests {
+    use omo_config_core::writer::types::FsError;
+
     use super::*;
 
     fn folder(content: Option<&str>) -> (tempfile::TempDir, PathBuf) {
@@ -281,7 +306,7 @@ mod tests {
         let (_dir, cwd) = folder(Some(COMMENTED));
         let session = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let reply = set_project_model_profile(
             Some(&session),
@@ -304,7 +329,7 @@ mod tests {
         let (_dir, cwd) = folder(None);
         let session = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let reply = set_project_model_profile(
             Some(&session),
@@ -323,11 +348,55 @@ mod tests {
     }
 
     #[test]
+    fn trust_is_evaluated_when_each_set_is_asked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_dir, cwd) = folder(Some(COMMENTED));
+        let trusted = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&trusted);
+        let session = ProjectModelProfileSession {
+            cwd: cwd.clone(),
+            is_project_trusted: Arc::new(move || flag.load(Ordering::SeqCst)),
+        };
+
+        let allowed = set_project_model_profile(
+            Some(&session),
+            &json!({ "modelProfile": "daily-heavy" }),
+            None,
+        );
+        assert_eq!(allowed["kind"], "ok", "{allowed}");
+        assert_eq!(allowed["modelProfile"], "daily-heavy");
+
+        trusted.store(false, Ordering::SeqCst);
+        let refused_now = set_project_model_profile(
+            Some(&session),
+            &json!({ "modelProfile": "daily-normal" }),
+            None,
+        );
+        assert_eq!(refused_now["kind"], "refused", "{refused_now}");
+        assert_eq!(refused_now["code"], "project_not_trusted");
+        assert_eq!(
+            get_project_model_profile(Some(&session), None)["modelProfile"],
+            "daily-heavy",
+            "the mid-session revocation left the earlier pin untouched"
+        );
+
+        trusted.store(true, Ordering::SeqCst);
+        let allowed_again = set_project_model_profile(
+            Some(&session),
+            &json!({ "modelProfile": "daily-normal" }),
+            None,
+        );
+        assert_eq!(allowed_again["kind"], "ok", "{allowed_again}");
+        assert_eq!(allowed_again["modelProfile"], "daily-normal");
+    }
+
+    #[test]
     fn untrusted_and_parse_error_folders_are_refused_untouched() {
         let (_dir, cwd) = folder(Some(COMMENTED));
         let untrusted = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: false,
+            is_project_trusted: Arc::new(|| false),
         };
         let reply = set_project_model_profile(
             Some(&untrusted),
@@ -342,7 +411,7 @@ mod tests {
         let (_dir2, cwd2) = folder(Some(broken));
         let trusted = ProjectModelProfileSession {
             cwd: cwd2.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let reply = set_project_model_profile(
             Some(&trusted),
@@ -358,7 +427,7 @@ mod tests {
         let (_dir, cwd) = folder(Some(COMMENTED));
         let session = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         for value in [
             json!("not-a-profile"),
@@ -385,12 +454,195 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct VanishingBackupFs {
+        removed_backup: std::sync::Mutex<Option<String>>,
+    }
+
+    impl OmoConfigWriteFileSystem for VanishingBackupFs {
+        fn copy(&self, source: &str, destination: &str) -> Result<(), FsError> {
+            StdWriteFileSystem.copy(source, destination)
+        }
+        fn exists(&self, path: &str) -> bool {
+            StdWriteFileSystem.exists(path)
+        }
+        fn is_symbolic_link(&self, path: &str) -> Result<bool, FsError> {
+            StdWriteFileSystem.is_symbolic_link(path)
+        }
+        fn mkdirs(&self, path: &str) -> Result<(), FsError> {
+            StdWriteFileSystem.mkdirs(path)
+        }
+        fn read(&self, path: &str) -> Result<String, FsError> {
+            StdWriteFileSystem.read(path)
+        }
+        fn list_dir(&self, path: &str) -> Result<Vec<String>, FsError> {
+            StdWriteFileSystem.list_dir(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> Result<(), FsError> {
+            // The atomic rename lands the new config; the pre-write backup then vanishes on its own, so the
+            // removal after the write sees NotFound (already gone == success).
+            let result = StdWriteFileSystem.rename(from, to);
+            if result.is_ok()
+                && let Ok(mut names) = StdWriteFileSystem.list_dir(
+                    Path::new(from)
+                        .parent()
+                        .map(|parent| parent.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                        .as_str(),
+                )
+            {
+                names.retain(|name| name.contains(".bak."));
+                if let Some(name) = names.into_iter().next() {
+                    let backup = Path::new(from)
+                        .parent()
+                        .map(|parent| parent.join(name))
+                        .unwrap_or_default();
+                    let text = backup.to_string_lossy().into_owned();
+                    let _ = std::fs::remove_file(&text);
+                    *self.removed_backup.lock().expect("removed_backup") = Some(text);
+                }
+            }
+            result
+        }
+        fn unlink(&self, path: &str) -> Result<(), FsError> {
+            StdWriteFileSystem.unlink(path)
+        }
+        fn write_exclusive(&self, path: &str, content: &str) -> Result<(), FsError> {
+            StdWriteFileSystem.write_exclusive(path, content)
+        }
+        fn write(&self, path: &str, content: &str) -> Result<(), FsError> {
+            StdWriteFileSystem.write(path, content)
+        }
+    }
+
+    #[derive(Default)]
+    struct BackupRemovalFailingFs;
+
+    impl OmoConfigWriteFileSystem for BackupRemovalFailingFs {
+        fn copy(&self, source: &str, destination: &str) -> Result<(), FsError> {
+            StdWriteFileSystem.copy(source, destination)
+        }
+        fn exists(&self, path: &str) -> bool {
+            StdWriteFileSystem.exists(path)
+        }
+        fn is_symbolic_link(&self, path: &str) -> Result<bool, FsError> {
+            StdWriteFileSystem.is_symbolic_link(path)
+        }
+        fn mkdirs(&self, path: &str) -> Result<(), FsError> {
+            StdWriteFileSystem.mkdirs(path)
+        }
+        fn read(&self, path: &str) -> Result<String, FsError> {
+            StdWriteFileSystem.read(path)
+        }
+        fn list_dir(&self, path: &str) -> Result<Vec<String>, FsError> {
+            StdWriteFileSystem.list_dir(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> Result<(), FsError> {
+            let result = StdWriteFileSystem.rename(from, to);
+            if result.is_ok()
+                && let Ok(names) = StdWriteFileSystem.list_dir(
+                    Path::new(from)
+                        .parent()
+                        .map(|parent| parent.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                        .as_str(),
+                )
+            {
+                for name in names
+                    .into_iter()
+                    .filter(|name| name.contains(".bak."))
+                    .collect::<Vec<_>>()
+                {
+                    let backup = Path::new(from)
+                        .parent()
+                        .map(|parent| parent.join(name))
+                        .unwrap_or_default();
+                    // Replace the backup file with a directory at the same path: remove_file then fails
+                    // on every platform (IsADirectory / PermissionDenied).
+                    let _ = std::fs::remove_file(&backup);
+                    let _ = std::fs::create_dir_all(&backup);
+                }
+            }
+            result
+        }
+        fn unlink(&self, path: &str) -> Result<(), FsError> {
+            StdWriteFileSystem.unlink(path)
+        }
+        fn write_exclusive(&self, path: &str, content: &str) -> Result<(), FsError> {
+            StdWriteFileSystem.write_exclusive(path, content)
+        }
+        fn write(&self, path: &str, content: &str) -> Result<(), FsError> {
+            StdWriteFileSystem.write(path, content)
+        }
+    }
+
+    #[test]
+    fn a_backup_removal_failure_answers_with_its_own_code_and_the_write_has_landed() {
+        let (_dir, cwd) = folder(Some(COMMENTED));
+        let session = ProjectModelProfileSession {
+            cwd: cwd.clone(),
+            is_project_trusted: Arc::new(|| true),
+        };
+        let fs = BackupRemovalFailingFs;
+        let reply = set_project_model_profile_with_fs(
+            Some(&session),
+            &json!({ "modelProfile": "daily-heavy" }),
+            None,
+            &fs,
+        );
+        assert_eq!(reply["kind"], "refused", "{reply}");
+        assert_eq!(
+            reply["code"], "project_config_backup_removal_failed",
+            "{reply}"
+        );
+        assert!(
+            reply["message"]
+                .as_str()
+                .expect("message")
+                .contains("new model_profile is in effect"),
+            "{reply}"
+        );
+        // The generic write-failure code would invite a retry of a write that already landed.
+        assert_ne!(reply["code"], "project_config_write_failed", "{reply}");
+        assert!(
+            config_text(&cwd).contains("\"model_profile\": \"daily-heavy\""),
+            "the landed write is visible in the config: {}",
+            config_text(&cwd)
+        );
+        assert_eq!(
+            get_project_model_profile(Some(&session), None)["modelProfile"],
+            "daily-heavy"
+        );
+    }
+
+    #[test]
+    fn a_backup_that_is_already_gone_after_the_write_is_a_success() {
+        let (_dir, cwd) = folder(Some(COMMENTED));
+        let session = ProjectModelProfileSession {
+            cwd: cwd.clone(),
+            is_project_trusted: Arc::new(|| true),
+        };
+        let fs = VanishingBackupFs::default();
+        let reply = set_project_model_profile_with_fs(
+            Some(&session),
+            &json!({ "modelProfile": "daily-heavy" }),
+            None,
+            &fs,
+        );
+        assert!(
+            fs.removed_backup.lock().expect("removed_backup").is_some(),
+            "the backup vanished during the write, so removal sees NotFound"
+        );
+        assert_eq!(reply["kind"], "ok", "{reply}");
+        assert_eq!(reply["modelProfile"], "daily-heavy");
+    }
+
     #[test]
     fn repeated_sets_leave_no_backup_copies() {
         let (_dir, cwd) = folder(Some(COMMENTED));
         let session = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         for value in [
             json!("daily-heavy"),
@@ -424,7 +676,7 @@ mod tests {
         env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
         let session = ProjectModelProfileSession {
             cwd: home.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let set = set_project_model_profile(
             Some(&session),
@@ -446,7 +698,7 @@ mod tests {
         ));
         let session = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let reply =
             set_project_model_profile(Some(&session), &json!({ "modelProfile": "custom" }), None);
@@ -467,7 +719,7 @@ mod session_binding_tests {
         let (_dir, cwd) = folder_like("bound");
         let bound = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let reply = set_project_model_profile(
             Some(&bound),
@@ -494,7 +746,7 @@ mod session_binding_tests {
         // An untrusted bound folder refuses even when the payload names a trusted-looking other session.
         let untrusted = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: false,
+            is_project_trusted: Arc::new(|| false),
         };
         let refused = set_project_model_profile(
             Some(&untrusted),

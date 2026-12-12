@@ -515,7 +515,7 @@ impl Extension for ModelProfileComponent {
                             .unwrap_or_else(PoisonError::into_inner);
                         *bound = Some(crate::project_model_profile_rpc::ProjectModelProfileSession {
                             cwd: ctx.cwd.clone(),
-                            is_project_trusted: (ctx.is_project_trusted_fn)(),
+                            is_project_trusted: Arc::clone(&ctx.is_project_trusted_fn),
                         });
                     }
                     if is_tui_session(ctx.mode)

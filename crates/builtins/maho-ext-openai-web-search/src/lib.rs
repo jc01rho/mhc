@@ -5,7 +5,7 @@ use maho_ext_api::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub const OPENAI_WEB_SEARCH_SECTION: &str = "\n## Web Search\n\nUse the available web search tool when the user asks for current or online information.\nPrefer web search over guessing when freshness matters.\n";
+pub const OPENAI_WEB_SEARCH_SECTION: &str = "\n## Web Search\n\nUse native web search for current information. Domain filters belong in the tool configuration, not the search call; only standalone web_search accepts allowed_domains or blocked_domains as call arguments.\n";
 const SOURCES: &str = "web_search_call.action.sources";
 const SERVER_SEARCH_FALLBACK: &str = "server_search_fallback";
 const SERVER_SEARCH_DISABLED: &str = "server_search_disabled";

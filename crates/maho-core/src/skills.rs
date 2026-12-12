@@ -5,7 +5,8 @@ use std::path::Path;
 
 use crate::config::{config_dir_name, get_agent_dir};
 use crate::diagnostics::{
-    ResourceCollision, ResourceCollisionType, ResourceDiagnostic, ResourceDiagnosticType,
+    ResourceCollision, ResourceCollisionType, ResourceDiagnostic, ResourceDiagnosticKind,
+    ResourceDiagnosticType,
 };
 use crate::frontmatter::parse_frontmatter;
 use crate::paths::{PathInputOptions, canonicalize_path, lexical_resolve, resolve_path};
@@ -256,11 +257,22 @@ fn load_skills_from_dir_internal(
     let root = root_dir.unwrap_or(dir).to_string();
     let mut matcher = ignore_matcher.cloned().unwrap_or_default();
 
-    let Ok(entries) = crate::utils::read_dir_sorted(dir) else {
-        return LoadSkillsResult {
-            skills,
-            diagnostics,
-        };
+    let entries = match crate::utils::read_dir_sorted(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                diagnostics.push(classified(
+                    ResourceDiagnosticKind::ReadError,
+                    error.to_string(),
+                    dir,
+                    None,
+                ));
+            }
+            return LoadSkillsResult {
+                skills,
+                diagnostics,
+            };
+        }
     };
     let entries: Vec<std::path::PathBuf> = entries.into_iter().map(|entry| entry.path()).collect();
     add_ignore_rules_from_entries(&mut matcher, dir, &root, &entries);
@@ -370,14 +382,30 @@ fn load_skills_from_dir_internal(
     }
 }
 
-fn warning(message: impl Into<String>, path: &str) -> ResourceDiagnostic {
+fn classified(
+    kind: ResourceDiagnosticKind,
+    message: impl Into<String>,
+    path: &str,
+    hint: Option<String>,
+) -> ResourceDiagnostic {
     ResourceDiagnostic {
         category: None,
         diagnostic_type: ResourceDiagnosticType::Warning,
+        kind: Some(kind),
+        hint,
         message: message.into(),
         path: Some(path.to_string()),
         collision: None,
     }
+}
+
+const SCALAR_REPAIR_HINT: &str = "Check YAML scalars: quote values containing ': ' or use a block scalar such as description: >-.";
+
+fn scalar_repair_hint(message: &str) -> Option<String> {
+    let looks_like_mapping_value = message.contains("could not find expected ':'")
+        || message.contains("mapping values are not allowed")
+        || message.contains("BLOCK_AS_IMPLICIT_KEY");
+    looks_like_mapping_value.then(|| SCALAR_REPAIR_HINT.to_owned())
 }
 
 /// `loadSkillFromFile`.
@@ -419,7 +447,12 @@ pub fn load_skill_from_file_internal(
         {
             Ok(content) => content,
             Err(error) => {
-                diagnostics.push(warning(error.to_string(), file_path));
+                diagnostics.push(classified(
+                    ResourceDiagnosticKind::ReadError,
+                    error.to_string(),
+                    file_path,
+                    None,
+                ));
                 return (None, diagnostics);
             }
         },
@@ -429,7 +462,13 @@ pub fn load_skill_from_file_internal(
         Ok(parsed) => parsed,
         Err(error) => {
             if is_declared_skill {
-                diagnostics.push(warning(error.message, file_path));
+                let hint = scalar_repair_hint(&error.message);
+                diagnostics.push(classified(
+                    ResourceDiagnosticKind::ParseError,
+                    error.message,
+                    file_path,
+                    hint,
+                ));
             }
             return (None, diagnostics);
         }
@@ -457,7 +496,12 @@ pub fn load_skill_from_file_internal(
         .unwrap_or_default();
 
     for error in validate_description(description.as_deref()) {
-        diagnostics.push(warning(error, file_path));
+        diagnostics.push(classified(
+            ResourceDiagnosticKind::Validation,
+            error,
+            file_path,
+            None,
+        ));
     }
 
     let frontmatter_name = parsed
@@ -470,7 +514,12 @@ pub fn load_skill_from_file_internal(
         .unwrap_or(parent_dir_name);
 
     for error in validate_name(&name) {
-        diagnostics.push(warning(error, file_path));
+        diagnostics.push(classified(
+            ResourceDiagnosticKind::Validation,
+            error,
+            file_path,
+            None,
+        ));
     }
 
     if !has_description {
@@ -640,6 +689,8 @@ pub fn load_skills_with_provenance(
                 result.diagnostics.push(ResourceDiagnostic {
                     category: None,
                     diagnostic_type: ResourceDiagnosticType::Collision,
+                    kind: Some(crate::diagnostics::ResourceDiagnosticKind::Collision),
+                    hint: None,
                     message: format!("name \"{}\" collision", skill.name),
                     path: Some(skill.file_path.clone()),
                     collision: Some(ResourceCollision {
@@ -692,6 +743,8 @@ pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
                 Some((_, existing)) => collisions.push(ResourceDiagnostic {
                     category: None,
                     diagnostic_type: ResourceDiagnosticType::Collision,
+                    kind: Some(crate::diagnostics::ResourceDiagnosticKind::Collision),
+                    hint: None,
                     message: format!("name \"{}\" collision", skill.name),
                     path: Some(skill.file_path.clone()),
                     collision: Some(ResourceCollision {
@@ -786,7 +839,12 @@ pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
             },
         );
         let Ok(metadata) = std::fs::metadata(&resolved_path) else {
-            all_diagnostics.push(warning("skill path does not exist", &resolved_path));
+            all_diagnostics.push(classified(
+                ResourceDiagnosticKind::ReadError,
+                "skill path does not exist",
+                &resolved_path,
+                None,
+            ));
             continue;
         };
         let source = get_source(&resolved_path);
@@ -824,7 +882,12 @@ pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
                 None => all_diagnostics.extend(diagnostics),
             }
         } else {
-            all_diagnostics.push(warning("skill path is not a markdown file", &resolved_path));
+            all_diagnostics.push(classified(
+                ResourceDiagnosticKind::Validation,
+                "skill path is not a markdown file",
+                &resolved_path,
+                None,
+            ));
         }
     }
 
@@ -1141,6 +1204,61 @@ mod tests {
         assert!(result.skills.is_empty());
         assert_eq!(result.diagnostics.len(), 1);
         assert_eq!(result.diagnostics[0].message, "skill path does not exist");
+        assert_eq!(
+            result.diagnostics[0].kind,
+            Some(crate::diagnostics::ResourceDiagnosticKind::ReadError)
+        );
+    }
+
+    #[test]
+    fn a_malformed_scalar_skill_file_is_a_parse_error_with_a_repair_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_skill(
+            dir.path(),
+            "SKILL.md",
+            "---\nname: invalid-scalar\ndescription: Does a thing: with a colon\n---\nbody\n",
+        );
+        let (_, diagnostics) =
+            load_skill_from_file(&dir.path().join("SKILL.md").to_string_lossy(), "test");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].kind,
+            Some(crate::diagnostics::ResourceDiagnosticKind::ParseError)
+        );
+        assert!(
+            diagnostics[0]
+                .hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Check YAML scalars")
+        );
+    }
+
+    #[test]
+    fn a_non_scalar_parse_error_carries_no_repair_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_skill(dir.path(), "SKILL.md", "---\nname: [unclosed\n---\nbody\n");
+        let (_, diagnostics) =
+            load_skill_from_file(&dir.path().join("SKILL.md").to_string_lossy(), "test");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].kind,
+            Some(crate::diagnostics::ResourceDiagnosticKind::ParseError)
+        );
+        assert!(diagnostics[0].hint.is_none());
+    }
+
+    #[test]
+    fn a_missing_description_is_a_validation_diagnostic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_skill(dir.path(), "SKILL.md", "---\nname: no-desc\n---\nbody\n");
+        let (_, diagnostics) =
+            load_skill_from_file(&dir.path().join("SKILL.md").to_string_lossy(), "test");
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic.kind
+                == Some(crate::diagnostics::ResourceDiagnosticKind::Validation)),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]

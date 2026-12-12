@@ -1309,6 +1309,8 @@ pub struct AgentSessionInner {
         Mutex<BTreeMap<String, crate::tool_dispatch::tool_dispatcher::ToolPlacementInfo>>,
     /// Per parent tool call: the recorder and the counter that give each nested host call its `<parent>/<n>` id.
     nested_host_calls: Mutex<BTreeMap<String, NestedHostCallSlot>>,
+    /// Last `<parent>/<n>` id handed out per caller, kept after the caller's slot is gone so a late nested call never reuses an id (senpi#4278). Bounded by the number of distinct top-level tool-call ids in the session; cleared on dispose.
+    nested_last_ids: Mutex<BTreeMap<String, u64>>,
     html_theme_resolver: Mutex<Option<HtmlThemeResolver>>,
     /// senpi `getToolDefinition` over `_baseToolDefinitions`: the built-in tool definitions carry
     /// renderers (`grep`, `find`) that `/export` uses when no extension registered the tool.
@@ -4962,6 +4964,7 @@ impl AgentSession {
                 tool_child_closed: Mutex::new(None),
                 tool_placements: Mutex::new(BTreeMap::new()),
                 nested_host_calls: Mutex::new(BTreeMap::new()),
+                nested_last_ids: Mutex::new(BTreeMap::new()),
                 html_theme_resolver: Mutex::new(None),
                 html_built_in_tool_renderers: Mutex::new(None),
                 runtime_handle: tokio::runtime::Handle::try_current().ok(),
@@ -6016,7 +6019,63 @@ impl AgentSession {
         }
     }
 
+    /// `admit_external_message` with an atomic admission-time ownership gate (senpi#6074):
+    /// (error code `session_moved_away` when the gate refuses; see CODE_OWNERSHIP_REFUSED)
+    /// `accept` runs under the admission ledger lock together with the reservation, so a
+    /// seal landing between the caller's ownership read and delivery cannot admit input
+    /// into an already-moved session. `accept` returning `false` refuses with `Err(code)`.
+    /// Error code `admit_external_message_guarded` returns only when the ownership gate
+    /// refuses (the session file no longer belongs to this process). Duplicate and closed
+    /// deliveries keep their existing `admit_with_holds` outcomes instead.
+    pub const CODE_OWNERSHIP_REFUSED: &str = "session_moved_away";
+
+    /// `admit_external_message` with an atomic admission-time ownership gate (senpi#6074):
+    /// `accept` is evaluated under the admission ledger lock when the placeholder is
+    /// reserved AND re-evaluated under the same lock immediately before the real lane
+    /// replaces it, so a seal landing anywhere before delivery refuses the input.
+    /// Returns `Err(CODE_OWNERSHIP_REFUSED)` only for an ownership refusal; duplicates
+    /// and closed ledgers fall through to `admit_external_message` unchanged.
+    pub fn admit_external_message_guarded(
+        &self,
+        input: &Value,
+        editor: &Value,
+        accept: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Value, String> {
+        use crate::external_admission::ReserveOutcome;
+        let delivery_id = input["delivery_id"]
+            .as_str()
+            .ok_or_else(|| "missing delivery id".to_owned())?
+            .to_owned();
+        match self
+            .external_admission
+            .reserve_admission(&delivery_id, accept)
+        {
+            ReserveOutcome::OwnershipRefused => Err(Self::CODE_OWNERSHIP_REFUSED.to_owned()),
+            ReserveOutcome::DuplicateOrClosed => {
+                self.admit_external_message_inner(input, editor, None)
+            }
+            ReserveOutcome::Reserved => {
+                match self.admit_external_message_inner(input, editor, Some(accept)) {
+                    Ok(result) => Ok(result),
+                    Err(error) => {
+                        self.external_admission.release_reservation(&delivery_id);
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
     pub fn admit_external_message(&self, input: &Value, editor: &Value) -> Result<Value, String> {
+        self.admit_external_message_inner(input, editor, None)
+    }
+
+    fn admit_external_message_inner(
+        &self,
+        input: &Value,
+        editor: &Value,
+        accept: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<Value, String> {
         let held_by = crate::peer_delivery_hold::holds_keeping_peer_delivery(
             &self.holds(),
             self.requires_human_continuation(),
@@ -6026,6 +6085,7 @@ impl AgentSession {
             editor,
             self.is_streaming(),
             &held_by,
+            accept,
             |message, lane| {
                 let custom = serde_json::from_value(message)
                     .map_err(|e| format!("invalid external message: {e}"))?;
@@ -16615,12 +16675,18 @@ impl AgentSession {
         signal: maho_ext_api::AbortSignal,
     ) -> Result<maho_agent::types::AgentToolCallOutcome, crate::tool_dispatch::offload::BoxError>
     {
-        let (recorder, sequence) = {
+        let sequence = {
+            let mut lasts = lock(&self.nested_last_ids);
+            let last = lasts.entry(parent_tool_call_id.to_owned()).or_insert(0);
+            *last += 1;
+            *last
+        };
+        let (recorder, _counter) = {
             let mut calls = lock(&self.nested_host_calls);
             let (recorder, counter) = calls
                 .entry(parent_tool_call_id.to_owned())
                 .or_insert_with(|| (Arc::default(), Arc::new(AtomicU64::new(1))));
-            (Arc::clone(recorder), counter.fetch_add(1, Ordering::SeqCst))
+            (Arc::clone(recorder), Arc::clone(counter))
         };
         let id = format!("{parent_tool_call_id}/{sequence}");
         let controller = maho_ai::utils::abort::AbortController::new();
@@ -19815,6 +19881,8 @@ impl AgentSession {
             crate::diagnostics::ResourceDiagnostic {
                 category: None,
                 diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Collision,
+                kind: Some(crate::diagnostics::ResourceDiagnosticKind::Collision),
+                hint: None,
                 message,
                 path: Some(loser.to_owned()),
                 collision: Some(crate::diagnostics::ResourceCollision {
@@ -21480,6 +21548,7 @@ impl AgentSession {
             unregister();
         }
         lock(&self.inner.nested_host_calls).clear();
+        lock(&self.inner.nested_last_ids).clear();
         let disposers = std::mem::take(&mut *lock(&self.inner.tool_context_disposers));
         for dispose in disposers {
             dispose();

@@ -302,6 +302,8 @@ fn error_diagnostic(message: String, path: Option<String>) -> ResourceDiagnostic
     ResourceDiagnostic {
         category: None,
         diagnostic_type: ResourceDiagnosticType::Error,
+        kind: None,
+        hint: None,
         message,
         path,
         collision: None,
@@ -403,6 +405,8 @@ pub fn dedupe_prompts(
             diagnostics.push(ResourceDiagnostic {
                 category: None,
                 diagnostic_type: ResourceDiagnosticType::Collision,
+                kind: Some(crate::diagnostics::ResourceDiagnosticKind::Collision),
+                hint: None,
                 message: format!("name \"/{}\" collision", prompt.name),
                 path: Some(prompt.file_path.clone()),
                 collision: Some(ResourceCollision {
@@ -637,10 +641,15 @@ pub async fn load_resources_with_refresh(
                 .iter()
                 .any(|diagnostic| diagnostic.path.as_deref() == Some(resolved_path.as_str()))
         {
-            skills.diagnostics.push(error_diagnostic(
-                "Skill path does not exist".into(),
-                Some(resolved_path),
-            ));
+            skills.diagnostics.push(ResourceDiagnostic {
+                category: None,
+                diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Error,
+                kind: Some(crate::diagnostics::ResourceDiagnosticKind::ReadError),
+                hint: None,
+                message: "Skill path does not exist".into(),
+                path: Some(resolved_path),
+                collision: None,
+            });
         }
     }
 

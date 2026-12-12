@@ -49,6 +49,8 @@ mod codex_goal_instruction_test;
 mod codex_goal_snapshot_test;
 #[path = "evidence_criteria_gate_test.rs"]
 mod evidence_criteria_gate_test;
+#[path = "evidence_ignore_test.rs"]
+mod evidence_ignore_test;
 #[path = "evidence_test.rs"]
 mod evidence_test;
 #[path = "goal_status_test.rs"]

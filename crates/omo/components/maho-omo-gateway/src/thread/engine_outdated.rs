@@ -125,6 +125,17 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_send_never_claims_engine_outdated_even_with_a_stale_snapshot() {
+        // The pre-delivery snapshot may name an older engine, but a failed answer gains no claim:
+        // `with_target_engine_outdated` returns non-ok answers untouched.
+        let sent = json!({ "kind": "error", "error": { "code": "internal_error" } });
+        let answered =
+            with_target_engine_outdated(sent.clone(), Some("2026.11.1"), "t-1", Some("2026.12.1"));
+        assert_eq!(answered, sent);
+        assert!(answered.get("engine_outdated").is_none());
+    }
+
+    #[test]
     fn a_send_answer_carries_the_gap_when_the_target_is_local_and_older() {
         let sent = json!({ "kind": "ok", "thread": "t-1", "delivery": { "kind": "new_turn" } });
         let answered =
