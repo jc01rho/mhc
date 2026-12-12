@@ -2334,7 +2334,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 };
                 if let Some(handler) = handler {
                     handler();
-                } else if session.try_spawn_keep_queued_abort() {
+                } else if session.begin_and_spawn_keep_queued_abort() {
                     // Scheduled on the session runtime (gate M2 regression fix): the spawned
                     // task must observe the in-flight run, never a bare ambient handle that
                     // can be polled before the prompt's run flag is visible.
@@ -8899,25 +8899,9 @@ impl AgentSession {
     pub async fn abort_keep_queued(&self) {
         // Sampled before begin (upstream `abort({keepQueued})` contract): an abort that
         // ends no run leaves the queue waiting, so only a live run qualifies delivery.
-        // The spawned-task path can still observe the settle race (prompt task clearing
-        // the flag first), so re-check after finish: a queued follow-up behind an
-        // aborted run must deliver even when this task lost the flag race (gate M2 fix).
         let had_run = self.agent_run_active.load(Ordering::SeqCst);
         if let Some(pending) = self.begin_user_abort(true) {
-            self.finish_user_abort(pending).await;
-        }
-        // finish_user_abort already awaited agent idle (RunGuard completion), so the
-        // prompt task's settle may have cleared agent_run_active; a still-queued
-        // follow-up behind this abort qualifies regardless (checked via queue state).
-        let had_run = had_run
-            || self.agent.has_queued_messages()
-            || self.agent_run_active.load(Ordering::SeqCst);
-        if had_run
-            && self.agent.has_queued_messages()
-            && !self.automatic_input_hold_live()
-            && let Err(error) = self.continue_session().await
-        {
-            self.report_continuation_failure("keep_queued_abort", &error);
+            self.finish_keep_queued_abort(pending, had_run).await;
         }
     }
 
@@ -8948,24 +8932,44 @@ impl AgentSession {
         }
     }
 
-    /// Schedules `abort_keep_queued` on the session's own runtime handle (captured at
-    /// construction). Returns false when no handle exists anywhere, so the caller falls
-    /// back to the synchronous begin + retained finish (gate M1/M2).
-    fn try_spawn_keep_queued_abort(&self) -> bool {
+    /// Begins a keep-queued abort now (sampling the live-run decision before any
+    /// spawn/settle race) and schedules only the finish+deliver tail on the session
+    /// runtime handle. Returns false when no handle exists anywhere, so the caller
+    /// falls back to the synchronous begin + retained finish (gate M1/M2/M8).
+    fn begin_and_spawn_keep_queued_abort(&self) -> bool {
+        let had_run = self.agent_run_active.load(Ordering::SeqCst);
+        let Some(pending) = self.begin_user_abort(true) else {
+            return true;
+        };
         let session = self.clone();
+        let spawn_tail = |session: AgentSession| async move {
+            session.finish_keep_queued_abort(pending, had_run).await;
+        };
         if let Some(runtime) = &self.runtime_handle {
-            runtime.spawn(async move {
-                session.abort_keep_queued().await;
-            });
+            runtime.spawn(spawn_tail(session));
             return true;
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                session.abort_keep_queued().await;
-            });
+            runtime.spawn(spawn_tail(session));
             return true;
         }
         false
+    }
+
+    /// Finish + deliver tail of a keep-queued abort whose begin (and live-run sample)
+    /// already ran inline. Shared by the spawned ctx.abort path and `abort_keep_queued`.
+    async fn finish_keep_queued_abort(&self, pending: bool, had_run: bool) {
+        self.finish_user_abort(pending).await;
+        let had_run = had_run
+            || self.agent.has_queued_messages()
+            || self.agent_run_active.load(Ordering::SeqCst);
+        if had_run
+            && self.agent.has_queued_messages()
+            && !self.automatic_input_hold_live()
+            && let Err(error) = self.continue_session().await
+        {
+            self.report_continuation_failure("keep_queued_abort", &error);
+        }
     }
 
     /// Synchronous off-runtime extension abort entry (gate M3 fallback): begins a
