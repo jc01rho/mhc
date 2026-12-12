@@ -7,6 +7,7 @@ fn options() -> ProbeOptions {
     ProbeOptions {
         client_info: maho_ext_mcp::modern::wire::ModernClientInfo {
             name: "senpi".into(),
+            title: None,
             version: "test".into(),
         },
         client_capabilities: json!({"elicitation":{}}),
