@@ -1881,6 +1881,14 @@ type LiveRenderer = crate::widget_line_renderer::LiveComponentRenderer<FactoryCo
 /// senpi `dialogCall`: the tool call a dialog is about, as wire fields. Absent for a dialog that is
 /// not a permission request.
 fn dialog_frame(opts: &maho_ext_api::ExtensionUiDialogOptions, frame: &mut serde_json::Value) {
+    // A permission prompt's request as fields, so a client never parses the title (senpi#2710).
+    if let Some(permission) = opts
+        .permission_request
+        .as_ref()
+        .and_then(|request| serde_json::to_value(request).ok())
+    {
+        frame["permissionRequest"] = permission;
+    }
     let Some(tool_call_id) = opts.tool_call_id.as_ref() else {
         return;
     };
@@ -5590,6 +5598,56 @@ mod dialog_frame_tests {
         dialog_frame(&opts, &mut frame);
         assert_eq!(frame["toolCallId"], "call-1");
         assert!(frame.get("parentToolCallId").is_none());
+    }
+
+    #[test]
+    fn a_permission_dialog_carries_its_request_as_fields_with_or_without_a_call() {
+        use maho_ext_api::{
+            PermissionPromptPreview, PermissionPromptRequest, PermissionPromptTarget,
+            PermissionPromptTargetKind,
+        };
+        let request = PermissionPromptRequest {
+            permission: "bash".into(),
+            patterns: vec!["git commit".into()],
+            always: vec!["git *".into()],
+            wider_always: None,
+            target: PermissionPromptTarget {
+                kind: PermissionPromptTargetKind::Command,
+                values: vec!["git commit -m x".into()],
+            },
+            description: None,
+            requested_paths: None,
+            preview: Some(PermissionPromptPreview {
+                language: "bash".into(),
+                text: "git commit -m x".into(),
+            }),
+            pending_reject_count: 2,
+        };
+        let expected = serde_json::json!({
+            "permission": "bash",
+            "patterns": ["git commit"],
+            "always": ["git *"],
+            "target": {"kind": "command", "values": ["git commit -m x"]},
+            "preview": {"language": "bash", "text": "git commit -m x"},
+            "pendingRejectCount": 2,
+        });
+        let unbound = maho_ext_api::ExtensionUiDialogOptions {
+            permission_request: Some(request.clone()),
+            ..Default::default()
+        };
+        let mut frame = serde_json::json!({"type":"extension_ui_request"});
+        dialog_frame(&unbound, &mut frame);
+        assert_eq!(frame["permissionRequest"], expected);
+        assert!(frame.get("toolCallId").is_none());
+        let bound = maho_ext_api::ExtensionUiDialogOptions {
+            tool_call_id: Some("call-1".into()),
+            permission_request: Some(request),
+            ..Default::default()
+        };
+        let mut frame = serde_json::json!({"type":"extension_ui_request"});
+        dialog_frame(&bound, &mut frame);
+        assert_eq!(frame["permissionRequest"], expected);
+        assert_eq!(frame["toolCallId"], "call-1");
     }
 
     #[test]
