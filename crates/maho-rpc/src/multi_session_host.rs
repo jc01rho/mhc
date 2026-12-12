@@ -164,11 +164,14 @@ pub struct HostCoreOptions {
 pub struct HostCore {
     pub registry: tokio::sync::Mutex<crate::session_registry::RpcSessionRegistry>,
     pub default_writer: std::sync::Arc<crate::session_event_writer::SessionWriterActor>,
-    pub attachments: std::sync::Mutex<crate::session_command_router::ConnectionAttachments>,
+    pub attachments:
+        std::sync::Arc<std::sync::Mutex<crate::session_command_router::ConnectionAttachments>>,
     /// Per-connection delivery: attachment sets, capabilities, late-joiner snapshots.
     pub fanout: std::sync::Arc<std::sync::Mutex<crate::session_event_fanout::SessionEventFanout>>,
     /// Loop time the stall watchdog recorded; socket sinks extend their drain deadline by it.
     pub blocked: std::sync::Arc<std::sync::Mutex<crate::loop_blocked_time::LoopBlockedTime>>,
+    /// senpi#7572: which connection answers each run's prompts, when the run asked for a designated answerer.
+    pub answerers: std::sync::Arc<crate::prompt_answerer::PromptAnswerers>,
     widths: std::sync::Mutex<crate::session_command_router::SharedSessionWidths>,
     /// Session attribution the stall watchdog blames a blocked loop on (senpi `runWithSessionAttribution`).
     pub activity: crate::session_attribution::SessionActivityRegistry,
@@ -232,6 +235,8 @@ pub struct HostCore {
     runtime_build_id: std::sync::OnceLock<String>,
     /// Requests in flight that carry no session (an open being admitted): the idle judgement waits for them.
     sessionless_requests: std::sync::atomic::AtomicUsize,
+    /// Requests in flight and whether the writer already took an answer for them (senpi#6545).
+    answered: AnsweredRequests,
     /// senpi `HostCoreGate.answering`: `begin_handover` requests whose answer has not been delivered yet.
     handover_answering: std::sync::atomic::AtomicUsize,
     /// Woken whenever a `begin_handover` answer was delivered.
@@ -396,6 +401,7 @@ impl HostCore {
             attachments: Default::default(),
             fanout,
             blocked: Default::default(),
+            answerers: std::sync::Arc::new(crate::prompt_answerer::PromptAnswerers::default()),
             widths: Default::default(),
             activity: Default::default(),
             memory_pressure: std::sync::atomic::AtomicBool::new(false),
@@ -424,6 +430,7 @@ impl HostCore {
             public_socket: std::sync::OnceLock::new(),
             runtime_build_id: std::sync::OnceLock::new(),
             sessionless_requests: std::sync::atomic::AtomicUsize::new(0),
+            answered: AnsweredRequests::default(),
             handover_answering: std::sync::atomic::AtomicUsize::new(0),
             handover_answered: tokio::sync::Notify::new(),
             inherited_handover: std::sync::Mutex::new(None),
@@ -669,9 +676,20 @@ impl HostCore {
         wire["attended"] = false.into();
         let command = serde_json::from_value::<crate::rpc_types::RpcCommand>(wire)
             .map_err(|error| refused(format!("open_failed: {error}"), None))?;
+        let designated = entry.designated_answerer == Some(true);
         self.open_session_inner(None, &command.body, entry.context_overlay.as_ref())
             .await
-            .map(|_| ())
+            .map(|reply| {
+                // senpi#7572: a run the host reopens on its own has no answerer - no key survives a generation
+                // change, so every answer is refused with `host_handover` until it is closed and reopened.
+                let session_id = reply["sessionId"].as_str().unwrap_or_default().to_owned();
+                if designated {
+                    self.answerers.open_after_handover(&session_id);
+                } else {
+                    self.answerers.forget_session(&session_id);
+                }
+                self.sync_answerer_presence(&session_id);
+            })
             .map_err(|refusal| refused(refusal.message, refusal.code))
     }
     /// The park record of a retained session, `None` for anything a successor must not reopen.
@@ -880,6 +898,8 @@ impl HostCore {
     }
     /// Unregisters a connection's sink, its capabilities and its render widths.
     pub fn unregister_connection(&self, connection: &str) {
+        // senpi#7572: the connection is nobody's answerer any more; a reconnect presents the key.
+        self.answerers.forget_connection(connection);
         self.presenters.unregister_connection(connection);
         self.fanout
             .lock()
@@ -898,6 +918,30 @@ impl HostCore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .release(connection);
     }
+    /// senpi#7985: whether this command's input is a person's - the connection declared `interactive_user`, or it
+    /// sent `origin: "person"` from a `person_inputs` connection.
+    pub(crate) fn person_input_for(
+        &self,
+        connection: Option<&str>,
+        command: &serde_json::Value,
+    ) -> bool {
+        let roles = self
+            .connection_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if roles.has(
+            connection,
+            crate::custom_capability::INTERACTIVE_USER_CAPABILITY,
+        ) {
+            return true;
+        }
+        command["origin"] == "person"
+            && roles.has(
+                connection,
+                crate::custom_capability::PERSON_INPUTS_CAPABILITY,
+            )
+    }
+
     /// Advertises `generation_handoff` only once a SIGUSR1 handler is actually installed (senpi
     /// `runSocketHost`): the capability IS the proof a handler exists, and a host without it is
     /// never signalled - SIGUSR1 would simply terminate it, sessions and all.
@@ -944,6 +988,9 @@ impl HostCore {
             crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
             SESSION_HELD_CAPABILITY,
             RESUME_SESSION_CAPABILITY,
+            STOP_KEEP_PERSON_QUEUED_CAPABILITY,
+            crate::prompt_answerer::PROMPT_ANSWERER_CAPABILITY,
+            STREAM_START_TIMEOUT_STATE_CAPABILITY,
             ATTENDED_CAPABILITY,
             // `get_state`/`get_entries` marked `observe` never attach, and history reads page backward too (senpi#4267).
             OBSERVE_READS_CAPABILITY,
@@ -1641,6 +1688,7 @@ impl HostCore {
         let Ok(value) = serde_json::to_value(response) else {
             return;
         };
+        self.answered.taken(connection, response.id.as_deref());
         self.respond_record(
             connection,
             response.session_id.as_deref().unwrap_or(""),
@@ -1658,6 +1706,9 @@ impl HostCore {
         mut value: serde_json::Value,
     ) {
         crate::lifecycle_delivery::observe_lifecycle_delivery(&mut value);
+        if value["type"] == "response" {
+            self.answered.taken(connection, value["id"].as_str());
+        }
         if let Some(connection) = connection {
             match self
                 .fanout
@@ -1759,6 +1810,59 @@ impl HostCore {
     }
     /// Feed one inbound JSONL line on one connection (senpi's `handle` inside `createHostCore`).
     pub async fn handle(
+        self: &std::sync::Arc<Self>,
+        connection: Option<&str>,
+        line: &str,
+    ) -> Result<(), String> {
+        let parsed = serde_json::from_str::<serde_json::Value>(line).ok();
+        let _answer_watch = self.answered.watch(
+            connection,
+            parsed.as_ref().and_then(|value| value["id"].as_str()),
+        );
+        match self.handle_line(connection, line).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // senpi#6545 `answerLine`: the failure is reported on stderr and answered `internal_error` for the
+                // same id, unless that id already had an answer taken for this connection.
+                if connection.is_some() {
+                    eprintln!(
+                        "senpi rpc connection {} failed: {error}",
+                        connection.unwrap_or_default()
+                    );
+                } else {
+                    eprintln!("senpi rpc stdio request failed: {error}");
+                }
+                self.answer_line_failure(connection, line, &error);
+                Ok(())
+            }
+        }
+    }
+    fn answer_line_failure(&self, connection: Option<&str>, line: &str, detail: &str) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        let Some(id) = value["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if self.answered.was_answered(connection, id) {
+            return;
+        }
+        self.respond(
+            connection,
+            &crate::rpc_types::RpcResponse {
+                id: Some(id.to_owned()),
+                record_type: crate::rpc_types::ResponseRecordType::Response,
+                command: value["type"].as_str().unwrap_or_default().to_owned(),
+                session_id: value["sessionId"].as_str().map(str::to_owned),
+                result: crate::rpc_types::RpcResponseResult::Error {
+                    error: "internal_error".to_owned(),
+                    error_code: Some("internal_error".to_owned()),
+                    error_data: Some(serde_json::json!({ "detail": detail })),
+                },
+            },
+        );
+    }
+    async fn handle_line(
         self: &std::sync::Arc<Self>,
         connection: Option<&str>,
         line: &str,
@@ -2001,6 +2105,7 @@ impl HostCore {
         let _request = self.begin_request(command.session_id.as_deref());
         match &command.body {
             crate::rpc_types::RpcCommandBody::AttachSession {
+                answer_key,
                 durable_session_id,
                 expected_host_instance,
                 takeover,
@@ -2018,13 +2123,22 @@ impl HostCore {
                     )
                     .await
                 {
-                    Ok(reply) => self.success(
-                        connection,
-                        command.id.clone(),
-                        "attach_session",
-                        Some(reply),
-                        Some(session_id),
-                    ),
+                    Ok(mut reply) => {
+                        if let Some(object) = reply.as_object_mut() {
+                            object.extend(self.answerer_fields(
+                                &session_id,
+                                connection,
+                                answer_key.as_deref(),
+                            ));
+                        }
+                        self.success(
+                            connection,
+                            command.id.clone(),
+                            "attach_session",
+                            Some(reply),
+                            Some(session_id),
+                        )
+                    }
                     Err((code, data)) => self.refuse(
                         connection,
                         command.id.clone(),
@@ -2098,6 +2212,11 @@ impl HostCore {
                     .into();
                 data["capabilities"] = serde_json::json!(self.advertised_capabilities());
                 data["mode"] = "multi".into();
+                // The asking connection's own id, the value `raisedBy` and effect receipts name it by (senpi#7307);
+                // a caller without a connection (stdio) gets none.
+                if let Some(connection) = connection {
+                    data["connectionId"] = connection.into();
+                }
                 let gate = self.handover.get();
                 crate::host_handover_wire::with_host_identity(
                     &mut data,
@@ -2746,6 +2865,43 @@ impl HostCore {
                     );
                     return Ok(());
                 }
+                // senpi#7572 `answererGate`: a worker run's answers are gated here, before the worker sees them.
+                if matches!(
+                    value["type"].as_str(),
+                    Some("extension_ui_response" | "extension_ui_progress")
+                ) && value["secret"] != true
+                    && self.workers.is_some()
+                    && !self.answerers.admits(
+                        &session_id,
+                        connection,
+                        self.connection_attached_to(connection, &session_id),
+                        value["answerKey"].as_str(),
+                    )
+                {
+                    let handover = self.answerers.unavailable(&session_id)
+                        == Some(crate::prompt_answerer::AnswererUnavailable::HostHandover);
+                    self.refuse(
+                        connection,
+                        command.id.clone(),
+                        value["type"].as_str().unwrap_or_default(),
+                        crate::prompt_answerer::RPC_ERROR_PROMPT_ANSWERER_REQUIRED,
+                        serde_json::json!({
+                            "reason": if handover { "host_handover" } else { "not_answerer" },
+                            "detail": if handover {
+                                "the host reopened this run after a handover, so no client holds its key"
+                            } else {
+                                "only this run's designated answerer answers its prompts"
+                            },
+                            "action": if handover {
+                                "close_session and open_session again to take a new answerKey"
+                            } else {
+                                "answer from the client that opened the run, or attach_session with its answerKey"
+                            },
+                        }),
+                        Some(session_id.clone()),
+                    );
+                    return Ok(());
+                }
                 // senpi#7580: a session opened with no tools can never run a process, by its model or by a client.
                 if matches!(command.body, crate::rpc_types::RpcCommandBody::Bash { .. })
                     && self.session_tools_disabled(&session_id).await
@@ -2756,7 +2912,7 @@ impl HostCore {
                             id: command.id.clone(),
                             record_type: crate::rpc_types::ResponseRecordType::Response,
                             command: "bash".into(),
-                            session_id: Some(session_id),
+                            session_id: Some(session_id.clone()),
                             result: crate::rpc_types::RpcResponseResult::Error {
                                 error: format!(
                                     "{}: this session was opened with no tools",
@@ -2829,8 +2985,13 @@ impl HostCore {
                                 tool: None,
                                 job: None,
                             },
-                            CURRENT_CONNECTION
-                                .scope(connection.map(str::to_owned), binding.handle(&value)),
+                            CURRENT_CONNECTION.scope(
+                                connection.map(str::to_owned),
+                                CURRENT_PERSON_INPUT.scope(
+                                    self.person_input_for(connection, &value),
+                                    binding.handle(&value),
+                                ),
+                            ),
                         )
                         .await?;
                         // senpi `createEntrySwitchSession` -> `syncRuntimeMetadata`: a replacement in place moves
@@ -2851,6 +3012,7 @@ impl HostCore {
         }
         Ok(())
     }
+
     async fn session_state(&self, handle: &str) -> serde_json::Value {
         let registry = self.registry.lock().await;
         registry
@@ -3025,6 +3187,7 @@ impl HostCore {
             retry_fallback,
             spawned_by,
             env,
+            designated_answerer,
             persona,
         } = body
         else {
@@ -3239,6 +3402,7 @@ impl HostCore {
             }),
             // senpi `open`: `{ ...profile, spawnedBy: ancestry }` once validated.
             spawned_by: serde_json::from_value(spawned_by.clone()).ok(),
+            designated_answerer: *designated_answerer,
             session_start_reason: None,
             persona: crate::session_persona::parse_session_persona(persona.as_ref()),
             speculative: false,
@@ -3758,6 +3922,7 @@ impl HostCore {
                 .open_worker_session(&workers, connection, profile, retain, overlay, attach_only)
                 .await;
         }
+        let designated_answerer = profile.designated_answerer;
         // senpi `attachToOpenSession`: a path still opening is waited on (bounded, this waiter only) with no
         // registry lock held, then admitted again so the reopen attaches to the session it opened.
         let admitted = loop {
@@ -3838,7 +4003,10 @@ impl HostCore {
                 let state = self.session_state(&handle).await;
                 self.publish_status(&handle, "attach", "client", false)
                     .await;
-                Ok(serde_json::json!({"sessionId":handle,"state":state,"attached":true}))
+                let mut reply =
+                    serde_json::json!({"sessionId":handle,"state":state,"attached":true});
+                self.extend_answerer_reply(&mut reply, &handle, connection, None);
+                Ok(reply)
             }
             Ok(crate::session_registry::OpenAdmission::Create(handle)) => {
                 let created = {
@@ -3911,12 +4079,22 @@ impl HostCore {
                         entry.context_overlay = Some(overlay);
                     }
                 }
+                // senpi#7572: a new run's opener becomes its answerer when the run asked for the rule; the reply
+                // carries the key once.
+                self.answerers.open(
+                    &handle,
+                    connection,
+                    designated_answerer
+                        .unwrap_or(crate::prompt_answerer::DESIGNATED_ANSWERER_BY_DEFAULT),
+                );
                 let state = self.session_state(&handle).await;
                 self.attach_connection(connection, &handle)
                     .await
                     .map_err(|error| OpenRefusal::plain(error.to_string()))?;
                 self.publish_status(&handle, "open", "client", false).await;
-                Ok(serde_json::json!({"sessionId":handle,"state":state}))
+                let mut reply = serde_json::json!({"sessionId":handle,"state":state});
+                self.extend_answerer_reply(&mut reply, &handle, connection, None);
+                Ok(reply)
             }
         }
     }
@@ -4377,6 +4555,30 @@ impl HostCore {
                 .attach(connection, session_id);
             self.presenters.attach(connection, session_id);
         }
+        // senpi#7212 `attachWithState`: an attach joins a session whose extension-event subscription already
+        // exists, so the attaching connection, when it takes extension events, gets that state for itself.
+        if let Some(connection) = connection
+            && capabilities.iter().any(|capability| {
+                capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY
+            })
+            && let Some(runtime) = runtime.as_ref()
+        {
+            let fanout = std::sync::Arc::clone(&self.fanout);
+            let replay_session_id = session_id.to_owned();
+            let replay_connection = connection.to_owned();
+            runtime
+                    .session()
+                    .replay_extension_events(std::sync::Arc::new(move |name, data| {
+                        let record = serde_json::json!({
+                            "type":"extension_event","name":name,"data":data, "sessionId":replay_session_id
+                        });
+                        let enqueued = fanout
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .enqueue_for_attachment(&replay_session_id, &replay_connection, &record);
+                        let _enqueued = enqueued;
+                    }));
+        }
         let Some(runtime) = runtime else {
             return Ok(());
         };
@@ -4417,7 +4619,19 @@ impl HostCore {
                 crate::host_session_control::profile_host_socket(&runtime)
                     .or_else(|| self.public_socket.get().cloned()),
             )
-            .await,
+            .await
+            .with_answerers(std::sync::Arc::clone(&self.answerers), {
+                let attachments = self.attachments.clone();
+                let session_id = session_id.to_owned();
+                std::sync::Arc::new(move |connection: Option<&str>| {
+                    connection.is_none_or(|connection| {
+                        attachments
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .owns(Some(connection), &session_id)
+                    })
+                }) as std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>
+            }),
         );
         // senpi session-binding.ts: `writeStructured` only when `structuredLaneEnabled()`.
         if crate::structured_session_records::structured_lane_enabled()
@@ -5115,6 +5329,94 @@ impl HostCore {
         }
         Ok(())
     }
+    /// The answerer fields of an open or attach reply; a run that did not ask stays byte for byte as before.
+    fn answerer_fields(
+        &self,
+        session_id: &str,
+        connection: Option<&str>,
+        answer_key: Option<&str>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        if !self.answerers.tracks(session_id) {
+            return serde_json::Map::new();
+        }
+        let answerer = self.answerers.present(
+            session_id,
+            connection,
+            answer_key,
+            self.connection_attached_to(connection, session_id),
+        );
+        self.sync_answerer_presence(session_id);
+        let mut fields = serde_json::Map::new();
+        fields.insert("answerer".into(), answerer.into());
+        if let Some(unavailable) = self.answerers.unavailable(session_id) {
+            fields.insert("answererUnavailable".into(), unavailable.as_str().into());
+        }
+        fields
+    }
+
+    /// Extends an open reply with the answerer fields senpi#7572 puts there: `answerer`, its one-time `answerKey`,
+    /// and `answererUnavailable` for a run a handover reopened. A run that did not ask stays byte for byte as before.
+    fn extend_answerer_reply(
+        &self,
+        reply: &mut serde_json::Value,
+        session_id: &str,
+        connection: Option<&str>,
+        answer_key: Option<&str>,
+    ) {
+        let Some(object) = reply.as_object_mut() else {
+            return;
+        };
+        object.extend(self.answerer_fields(session_id, connection, answer_key));
+        if let Some(key) = self.answerers.take_minted(session_id) {
+            object.insert("answerKey".into(), key.into());
+        }
+    }
+
+    /// senpi#7572 `syncAnswererPresence`: tells the session's binding (and its worker) whether one of the run's
+    /// designated answerers is attached now.
+    fn sync_answerer_presence(&self, session_id: &str) {
+        if !self.answerers.tracks(session_id) {
+            return;
+        }
+        let attached: Vec<String> = self
+            .fanout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .targets
+            .attached_connections(session_id);
+        let present = self.answerers.answerer_attached(
+            session_id,
+            attached
+                .iter()
+                .map(|id| Some(id.as_str()))
+                .chain(std::iter::once(None)),
+        );
+        if let Some(binding) = self
+            .bindings
+            .try_lock()
+            .ok()
+            .and_then(|bindings| bindings.get(session_id).cloned())
+        {
+            binding.set_answerer_presence(present);
+        }
+        if let Some(workers) = &self.workers
+            && let Some(worker) = workers.worker(session_id)
+        {
+            worker.set_answerer_presence(present);
+        }
+    }
+
+    /// Whether `connection` is attached to `session_id` (a caller without one is attached by definition).
+    fn connection_attached_to(&self, connection: Option<&str>, session_id: &str) -> bool {
+        let Some(connection) = connection else {
+            return true;
+        };
+        self.attachments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owns(Some(connection), session_id)
+    }
+
     /// senpi `attachSession`.
     async fn attach_session(
         self: &std::sync::Arc<Self>,
@@ -5850,6 +6152,9 @@ fn open_child_session_count(rows: &[serde_json::Value], durable_session_id: &str
         .count()
 }
 tokio::task_local! {pub(crate) static CURRENT_CONNECTION:Option<String>;}
+// Whether the connection dispatching this command declared `interactive_user` or `person_inputs` and so its
+// queued input is a person's (senpi#7985).
+tokio::task_local! {pub(crate) static CURRENT_PERSON_INPUT: bool;}
 /// The presenter control endpoint's view of this host's writer (senpi `SessionEventWriter` presenter getters).
 #[cfg(unix)]
 struct PresenterWriter {
@@ -5922,6 +6227,74 @@ fn write_presenter_reply(
         presenters.reply_failed(connection);
     }
 }
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Which requests in flight already had an answer taken for writing, so the host does not give a request a second
+/// answer when its handler then fails (senpi#6545 `AnsweredRequests`).
+#[derive(Default)]
+pub(crate) struct AnsweredRequests {
+    watching: std::sync::Mutex<Vec<(String, String, bool)>>,
+}
+struct AnsweredWatch<'a> {
+    ledger: &'a AnsweredRequests,
+    connection: String,
+    id: String,
+}
+impl AnsweredRequests {
+    /// Watches one request; a request sent without an id is owed no answer and is not watched.
+    fn watch(&self, connection: Option<&str>, id: Option<&str>) -> Option<AnsweredWatch<'_>> {
+        let id = id?;
+        let connection = connection.unwrap_or_default().to_owned();
+        lock(&self.watching).push((connection.clone(), id.to_owned(), false));
+        Some(AnsweredWatch {
+            ledger: self,
+            connection,
+            id: id.to_owned(),
+        })
+    }
+    /// Whether `connection` already took an answer under `id` (asked by the one place that answers a throw).
+    fn was_answered(&self, connection: Option<&str>, id: &str) -> bool {
+        let connection = connection.unwrap_or_default();
+        lock(&self.watching)
+            .iter()
+            .any(|(watched, watched_id, answered)| {
+                watched.as_str() == connection && watched_id == id && *answered
+            })
+    }
+    /// Told by the writer of each value it took into a queue for `connection`; a value refused is never told.
+    #[cfg(test)]
+    fn answered(&self, watch: &AnsweredWatch<'_>) -> bool {
+        lock(&self.watching)
+            .iter()
+            .any(|(connection, id, answered)| {
+                connection == &watch.connection && id == &watch.id && *answered
+            })
+    }
+    /// `connection` took a `type:"response"` value under `id` for writing.
+    fn taken(&self, connection: Option<&str>, id: Option<&str>) {
+        let Some(id) = id.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let connection = connection.map(str::to_owned);
+        let mut watching = lock(&self.watching);
+        for (watched, watched_id, answered) in watching.iter_mut() {
+            if Some(watched.as_str()) == connection.as_deref().or(Some("")) && watched_id == id {
+                *answered = true;
+            }
+        }
+    }
+}
+impl Drop for AnsweredWatch<'_> {
+    fn drop(&mut self) {
+        lock(&self.ledger.watching)
+            .retain(|(connection, id, _)| !(connection == &self.connection && id == &self.id));
+    }
+}
+
 /// Routes one session record (senpi `SessionEventWriter.enqueue`): responses, bash updates and
 /// blocking UI requests go to their requester only; content goes to the connections attached to
 /// the session and is remembered for late joiners; lifecycle records follow their visibility
@@ -6144,6 +6517,16 @@ mod handoff_tests {
         assert_eq!(answer["command"], "get_protocol_info");
         assert_eq!(answer["data"]["runtimeBuildId"], "sha256:loaded");
         assert!(answer["data"].get("handover").is_none());
+    }
+    /// senpi#7889: a multi-session host advertises that its session state carries `streamStartTimeoutMs`.
+    #[tokio::test]
+    async fn advertises_stream_start_timeout_state() {
+        assert!(
+            idle_core()
+                .advertised_capabilities()
+                .iter()
+                .any(|capability| capability == "stream_start_timeout_state")
+        );
     }
     /// senpi `detachConnection`: the asking connection's attachments are gone before the answer, which names
     /// no session when nothing waits on a turn; a stdio caller is refused.
@@ -8904,6 +9287,128 @@ mod tests {
             writer,
         ));
         (core, client_read, directory)
+    }
+
+    /// senpi#7307 (rpc-retain-on-disconnect.test.ts): `get_protocol_info` names only the requesting connection's
+    /// own id, and a caller without a connection gets none.
+    /// senpi#6545 `AnsweredRequests`: a watch is told which values were taken for its connection, and a finished
+    /// line leaves nothing behind, so an id a later line reuses starts unanswered.
+    #[test]
+    fn answered_requests_stay_until_the_line_is_done() {
+        let ledger = AnsweredRequests::default();
+        let watch = ledger.watch(Some("c"), Some("r1")).expect("watch");
+        assert!(!ledger.answered(&watch));
+        ledger.taken(Some("other"), Some("r1"));
+        assert!(!ledger.answered(&watch));
+        ledger.taken(Some("c"), Some("other"));
+        assert!(!ledger.answered(&watch));
+        ledger.taken(Some("c"), Some("r1"));
+        assert!(ledger.answered(&watch));
+        assert!(ledger.was_answered(Some("c"), "r1"));
+        drop(watch);
+        assert!(lock(&ledger.watching).is_empty());
+        assert!(ledger.watch(Some("c"), None).is_none());
+        let reused = ledger.watch(Some("c"), Some("r1")).expect("watch");
+        assert!(!ledger.answered(&reused));
+    }
+    /// senpi#6545 `answerLine`: a host-level command whose handler fails unexpectedly is answered
+    /// `internal_error` with the cause in `errorData.detail`, and an answer already taken under the id is not
+    /// repeated.
+    #[tokio::test]
+    async fn a_handler_failure_is_answered_internal_error_once() {
+        let (core, client_read, _directory) = test_core();
+        let (write, read) = tokio::io::duplex(1 << 16);
+        core.register_connection(
+            "caller",
+            crate::socket_event_fanout::SocketEventSinkActor::new(
+                write,
+                crate::socket_event_fanout::DEFAULT_QUEUE_BYTES,
+                crate::socket_event_fanout::DEFAULT_STALL_MS,
+                std::sync::Arc::clone(&core.blocked),
+                |_| {},
+            ),
+        );
+        let _watch = core
+            .answered
+            .watch(Some("caller"), Some("answered-1"))
+            .expect("watch");
+        core.answered.taken(Some("caller"), Some("answered-1"));
+        core.answer_line_failure(
+            Some("caller"),
+            r#"{"id":"answered-1","type":"list_sessions"}"#,
+            "boom",
+        );
+        core.answer_line_failure(
+            Some("caller"),
+            r#"{"id":"fresh","type":"list_sessions"}"#,
+            "the handler failed",
+        );
+        core.answer_line_failure(Some("caller"), r#"{"type":"list_sessions"}"#, "boom");
+        core.answer_line_failure(None, r#"{"id":"stdio","type":"list_sessions"}"#, "boom");
+        use tokio::io::AsyncBufReadExt;
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let first: serde_json::Value = serde_json::from_str(
+            &lines
+                .next_line()
+                .await
+                .expect("one answer")
+                .expect("one answer"),
+        )
+        .expect("answer json");
+        assert_eq!(first["id"], "fresh");
+        assert_eq!(first["command"], "list_sessions");
+        assert_eq!(first["success"], false);
+        assert_eq!(first["errorCode"], "internal_error");
+        assert_eq!(first["errorData"]["detail"], "the handler failed");
+        drop(lines);
+        drop(client_read);
+    }
+
+    #[tokio::test]
+    async fn protocol_info_names_only_the_requesting_connection() {
+        use tokio::io::AsyncBufReadExt;
+        let (core, client_read, _directory) = test_core();
+        for id in ["caller-a", "caller-b"] {
+            let (write, read) = tokio::io::duplex(1 << 16);
+            core.register_connection(
+                id,
+                crate::socket_event_fanout::SocketEventSinkActor::new(
+                    write,
+                    crate::socket_event_fanout::DEFAULT_QUEUE_BYTES,
+                    crate::socket_event_fanout::DEFAULT_STALL_MS,
+                    std::sync::Arc::clone(&core.blocked),
+                    |_| {},
+                ),
+            );
+            core.handle(Some(id), r#"{"id":"p","type":"get_protocol_info"}"#)
+                .await
+                .unwrap();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            let reply: serde_json::Value = serde_json::from_str(
+                &tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(reply["success"], true);
+            assert_eq!(reply["data"]["connectionId"], id);
+        }
+        core.handle(None, r#"{"id":"direct","type":"get_protocol_info"}"#)
+            .await
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(client_read).lines();
+        let direct: serde_json::Value = serde_json::from_str(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(direct["success"], true);
+        assert!(direct["data"].get("connectionId").is_none());
     }
 
     // Review MEDIUM 2: a worker-runtime open that names no persona adopts the persona its session file records onto

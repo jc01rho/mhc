@@ -82,6 +82,8 @@ pub const RPC_ERROR_RELEASE_UNSUPPORTED: &str = "release_unsupported";
 pub const RPC_ERROR_RELEASE_FAILED: &str = "release_failed";
 /// A draining host parks every session itself; `release_session` and `open_session` are refused meanwhile.
 pub const RPC_ERROR_HOST_DRAINING: &str = "host_draining";
+/// A host-level command's handler failed unexpectedly; `errorData.detail` carries the cause (senpi#6545).
+pub const RPC_ERROR_INTERNAL: &str = "internal_error";
 /// `release_session.expectSessionId` names another session than the one behind the route now (it was replaced):
 /// nothing was released. `errorData.expected` repeats the caller's id; after an interrupt, `taken_from` says the input
 /// in `dropped` came out of that session, which the handle no longer names (senpi#6484).
@@ -236,7 +238,24 @@ pub enum RpcCommandBody {
         data: Option<Value>,
         error: Option<String>,
     },
-    Abort,
+    Abort {
+        /// `true`: queued input behind the ended run starts the next turn (`abort_keep_queued`); with
+        /// `intent: "stop"` only the person's queued input does (`stop_keep_person_queued`, senpi#7985).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_queued: Option<bool>,
+        /// `stop` is a user Stop (senpi#3811); `abort` is a plain abort.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<String>,
+        /// Drain the queue before the abort (with the effect receipts); conflicts with `keepQueued`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear_queue: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effect_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        await_idle: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grace_ms: Option<Value>,
+    },
     AbortCompaction,
     Reload,
     CheckReloadVeto,
@@ -384,6 +403,9 @@ pub enum RpcCommandBody {
         intent: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         background: Option<String>,
+        /// With `intent: "stop"` the person's queued input runs next (`stop_keep_person_queued`, senpi#7985).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_queued: Option<bool>,
     },
     RequestSelfSettle,
     GetModelThinkingLevel {
@@ -415,6 +437,9 @@ pub enum RpcCommandBody {
     VerifyApiKey {
         provider: String,
         key: String,
+        /// The same optional region as `login_api_key`: the key is checked on that region's host (senpi#5649).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
     },
     AccountOrder {
         provider: String,
@@ -525,6 +550,10 @@ pub enum RpcCommandBody {
     },
     Logout {
         provider: String,
+        /// A `get_auth_providers` row's `loginId`: sign out only while that sign-in is stored, else `stale_login`
+        /// (senpi#7407).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_login_id: Option<String>,
     },
     GetProviderAccounts {
         provider: String,
@@ -623,6 +652,9 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         env: Option<Value>,
+        /// senpi#7572: only this run's designated answerer resolves its prompts; the opener's reply carries its key.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        designated_answerer: Option<bool>,
         /// This session's own instructions and tool policy `{ appendSystemPrompt?, tools?, excludeTools? }` (senpi
         /// `persona`, host capability `session_persona`). Kept raw so a malformed value is refused with
         /// `invalid_launch_profile` rather than a parse error.
@@ -790,6 +822,9 @@ pub enum RpcCommandBody {
     /// Live-only, identity-fenced attach to an open session (senpi `attach_session`); the session id travels in
     /// the routing envelope. Ids stay raw so a malformed one is refused with `session_identity_mismatch`.
     AttachSession {
+        /// The run's answer key from its `open_session` reply: the caller becomes the run's answerer (senpi#7572).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_key: Option<String>,
         #[serde(default)]
         durable_session_id: Value,
         #[serde(default, skip_serializing_if = "Value::is_null")]

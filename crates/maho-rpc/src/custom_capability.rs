@@ -33,6 +33,9 @@ pub const ATTENDED_CAPABILITY: &str = "attended";
 /// Connection role (senpi#3811): may exercise a person's authority (Stop with intent, release a pause).
 pub const TASK_PARENT_CAPABILITY: &str = "task_parent";
 pub const INTERACTIVE_USER_CAPABILITY: &str = "interactive_user";
+/// Connection role (senpi#3811): may send input with `origin: "person"`, which a Stop with `keepQueued` keeps
+/// (senpi#7985).
+pub const PERSON_INPUTS_CAPABILITY: &str = "person_inputs";
 /// Host accepts `record_user_activity`.
 pub const USER_ACTIVITY_CAPABILITY: &str = "user_activity";
 /// Both directions, like `media_placeholders`: a host advertises it in `get_protocol_info` (its sessions send
@@ -45,6 +48,12 @@ pub const GRANT_SELECT_CAPABILITY: &str = "grant_select";
 pub const OBSERVE_READS_CAPABILITY: &str = "observe_reads";
 /// `get_entries` accepts `before` and `tail` and answers `next_before` (senpi#4267).
 pub const ENTRIES_TAIL_CAPABILITY: &str = "entries_tail";
+/// Session state (`get_state`, `open_session.state`, `get_snapshot.state`) carries the effective
+/// `streamStartTimeoutMs`; 0 means the guard is off (senpi#7889).
+pub const STREAM_START_TIMEOUT_STATE_CAPABILITY: &str = "stream_start_timeout_state";
+/// A Stop (`abort`/`interrupt` with `intent: "stop"`) with `keepQueued: true` keeps the person's queued input
+/// for the next turn and names it in `keptClientMessageIds` (senpi#7985).
+pub const STOP_KEEP_PERSON_QUEUED_CAPABILITY: &str = "stop_keep_person_queued";
 /// A terminal control endpoint serves the host's observe-and-drive command set (senpi#4267).
 pub const TUI_OBSERVER_CAPABILITY: &str = "tui_observer";
 /// `get_snapshot` answers state and history captured together with a `snapshot_marker` cursor.

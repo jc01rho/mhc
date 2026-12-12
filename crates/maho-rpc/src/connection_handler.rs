@@ -646,6 +646,14 @@ fn project_trusted(agent_dir: &str, cwd: String) -> bool {
         .then(|| (store.trust_path().to_owned(), cwd, stamp, trusted));
     trusted
 }
+/// A published count as JSON: whole numbers stay integers on the wire, as a JS host writes them.
+fn wire_count(count: f64) -> serde_json::Value {
+    if count.fract() == 0.0 && count.abs() <= 9_007_199_254_740_991.0 {
+        (count as i64).into()
+    } else {
+        count.into()
+    }
+}
 /// Project one session into the wire state shape (senpi `buildRpcSessionState`).
 ///
 /// Shared with `open_session` so both surfaces answer with the SAME fields, instead of a
@@ -709,6 +717,24 @@ pub fn build_rpc_session_state_with_dialogs(
     if let Some(rate) = usage_totals.latest_cache_hit_rate {
         state["usageTotals"]["latestCacheHitRate"] = rate.into();
     }
+    // senpi#7283 `activity`: whether the session owns work and each live wake source's count, for a client
+    // that missed the extension wake events.
+    // senpi#7889: the provider stream-start timeout the next request runs with, read live from the agent (a settings
+    // change reassigns it mid-session); 0 means the guard is off.
+    state["streamStartTimeoutMs"] = session
+        .agent()
+        .stream_start_timeout_ms()
+        .unwrap_or(0)
+        .into();
+    let (busy, wake_sources) = session.owned_activity();
+    state["activity"] = serde_json::json!({
+        "busy": busy,
+        "wakeSources": wake_sources
+            .into_iter()
+            .map(|(source, count)| (source, wire_count(count)))
+            .collect::<serde_json::Map<_, _>>(),
+    });
+
     // Session-generation receipts of answered UI requests (senpi `answeredUiRequests`).
     state["answeredUiRequests"] =
         crate::ui_answer_ledger::session_ui_answer_ledger(&session.session_id())
@@ -756,7 +782,7 @@ pub fn build_rpc_session_state_with_dialogs(
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
-const CLASSIC_CAPABILITIES: [&str; 19] = [
+const CLASSIC_CAPABILITIES: [&str; 21] = [
     "multi_session",
     crate::custom_capability::SNAPSHOT_CURSOR_CAPABILITY,
     crate::custom_capability::UI_ANSWER_LEDGER_CAPABILITY,
@@ -775,6 +801,8 @@ const CLASSIC_CAPABILITIES: [&str; 19] = [
     crate::rpc_types::USER_ACTIVITY_CAPABILITY,
     crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
     crate::custom_capability::RESUME_SESSION_CAPABILITY,
+    crate::custom_capability::STOP_KEEP_PERSON_QUEUED_CAPABILITY,
+    crate::custom_capability::STREAM_START_TIMEOUT_STATE_CAPABILITY,
     crate::custom_capability::ENTRIES_TAIL_CAPABILITY,
 ];
 /// The leading capabilities of the classic `get_protocol_info` list that precede the negotiated ones.
@@ -972,6 +1000,58 @@ fn session_switch_failure(
             error_data,
         },
     }
+}
+/// senpi#7912 `nextAccountAfterRemoval`: what `account_remove` names as taking over the session's next turn on
+/// `provider`: `Some({ name })`, `Some(null)` when no remaining account could serve it, or `None` when the provider's
+/// own lane picks among several accounts per request, so nothing can be named ahead of it.
+async fn account_remove_next(
+    session: &AgentSession,
+    provider: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    use maho_core::model_runtime::SessionNextAccount;
+    let registry = session.model_registry();
+    let repository = maho_core::credential_pool::state_store::CredentialSlotRepository::new(
+        &maho_core::credential_pool::state_store::credential_pool_state_path(&session.agent_dir()),
+    );
+    let remaining = maho_core::credential_accounts::get_credential_accounts(
+        &registry.auth_storage,
+        provider,
+        &|key| std::env::var(key).ok(),
+        &repository,
+        maho_ai::utils::diagnostics::now_ms().max(0) as u64,
+    )
+    .await?;
+    if remaining.is_empty() {
+        return Ok(Some(serde_json::Value::Null));
+    }
+    // A single stored account is what the request authenticates as when the stream no longer rotates.
+    let only = match remaining.as_slice() {
+        [account] if !account.blocked => Some(serde_json::json!({"name":account.name})),
+        _ => None,
+    };
+    let current = session.model();
+    let model = if current.provider == provider {
+        Some(current)
+    } else {
+        registry
+            .get_all()
+            .into_iter()
+            .find(|model| model.provider == provider)
+    };
+    let Some(model) = model else {
+        return Ok(only);
+    };
+    Ok(
+        match session
+            .model_runtime()
+            .session_next_account(&model, &session.session_id())
+            .await?
+        {
+            SessionNextAccount::Account(name) => Some(serde_json::json!({"name":name})),
+            SessionNextAccount::NoAccount => Some(serde_json::Value::Null),
+            SessionNextAccount::NotRotated => only,
+        },
+    )
 }
 fn coded_error(command: &RpcCommand, kind: &str, error: String, code: &str) -> RpcResponse {
     RpcResponse {
@@ -1378,17 +1458,33 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::NewSession{parent_session}=>
             ("new_session",session.new_session(Some(maho_core::session_manager::NewSessionOptions{parent_session:parent_session.clone(),..Default::default()})).await.map(|changed|Some(serde_json::json!({"cancelled":!changed})))),
-        RpcCommandBody::Abort=>{
-            let mut abort=Box::pin(session.abort());
+        RpcCommandBody::Abort{keep_queued,intent,clear_queue,..}=>{
+            // senpi#7985: `keepQueued` cannot be combined with `clearQueue`; with `intent: "stop"` the person's
+            // queued input runs next and the answer names it.
+            if *keep_queued==Some(true)&&*clear_queue==Some(true){return Some(coded_error(command,"abort","keep_queued_conflict: keepQueued cannot be combined with clearQueue".into(),"keep_queued_conflict"));}
+            let is_stop=intent.as_deref()==Some("stop");
+            let mut kept_ids:Vec<String>=Vec::new();
+            let kept=if is_stop&&*keep_queued==Some(true){
+                let kept=session.keep_person_queued_through_stop();
+                kept_ids=kept.client_message_ids.clone();
+                Some(kept)
+            }else{None};
+            let stop_fut=async{
+                if is_stop{session.stop().await;}else{session.abort().await;}
+                if let Some(kept)=kept{(kept.release)();}
+            };
+            let mut abort=Box::pin(stop_fut);
             let completed=std::future::poll_fn(|context|std::task::Poll::Ready(abort.as_mut().poll(context).is_ready())).await;
             if !completed&&let Some(sink)=sink{
                 let mut record=serde_json::json!({"type":"response","command":"abort","success":true});
                 if let Some(id)=&command.id{record["id"]=id.clone().into();}
                 if let Some(id)=&command.session_id{record["sessionId"]=id.clone().into();}
+                if is_stop&&*keep_queued==Some(true){record["data"]=serde_json::json!({"keptClientMessageIds":kept_ids});}
                 sink(record);abort.await;return None;
             }
             if !completed{abort.await;}
-            ("abort",Ok(None))
+            let data=if is_stop&&*keep_queued==Some(true){Some(serde_json::json!({"keptClientMessageIds":kept_ids}))}else{None};
+            ("abort",Ok(data))
         },
         RpcCommandBody::Reload=>("reload",session.reload().await.map(|decision|Some(reload_veto_json(&decision)))),
         RpcCommandBody::SetFavoriteModels{models}|RpcCommandBody::SetScopedModels{models}=>{
@@ -1437,7 +1533,10 @@ async fn handle_session_command_with_sink(
             let kind=if matches!(&command.body,RpcCommandBody::Steer{..}){"steer"}else{"follow_up"};
             let images=images.as_ref().map(|images|images.iter().cloned().map(serde_json::from_value).collect::<Result<Vec<maho_ai::types::ImageContent>,_>>()).transpose();
             let result=match images{Err(error)=>Err(error.to_string()),Ok(images)=>{
-                let options=QueuedInputOptions{enqueue_order:enqueue_order.map(|order|order as u64),source:Some(maho_ext_api::InputSource::Rpc),from_prompt:false,client_message_id:client_message_id.clone(),..Default::default()};
+                // senpi#7985: input from an `interactive_user` connection, or marked `origin: "person"` by a
+                // `person_inputs` one, is a person's - a Stop with `keepQueued` keeps it.
+                let person_started=crate::multi_session_host::CURRENT_PERSON_INPUT.try_with(|person|*person).unwrap_or(false);
+                let options=QueuedInputOptions{enqueue_order:enqueue_order.map(|order|order as u64),source:Some(maho_ext_api::InputSource::Rpc),from_prompt:false,client_message_id:client_message_id.clone(),person_started,..Default::default()};
                 if kind=="steer"{session.steer(message,images,options).await}else{session.follow_up(message,images,options).await}
             }};
             (kind,result.map(|()|None))
@@ -1493,9 +1592,30 @@ async fn handle_session_command_with_sink(
             if let Some(refusal)=session.continue_from_leaf_refusal(){return Some(coded_error(command,"continue_from_leaf",refusal.to_string(),refusal.code.as_str()));}
             ("continue_from_leaf",session.continue_from_leaf().await.map(|()|None))
         },
-        RpcCommandBody::Interrupt{turn_id,background,..}=>{
-            let outcome=crate::session_control_actions_data::interrupt_running_turn(session,turn_id.as_ref(),background.as_deref(),||session.abort()).await;
-            ("interrupt",serde_json::to_value(outcome).map(Some).map_err(|error|error.to_string()))
+        RpcCommandBody::Interrupt{turn_id,intent,background,keep_queued}=>{
+            // senpi#7985: with `intent: "stop"` and `keepQueued`, the person's queued input runs next and the
+            // answer names it; the kept run starts before the answer is written.
+            let is_stop=intent.as_deref()==Some("stop")&&*keep_queued==Some(true);
+            let kept=std::sync::Arc::new(std::sync::Mutex::new(None::<maho_core::agent_session::KeptPersonInput>));
+            let kept_for_stop=kept.clone();
+            let outcome=crate::session_control_actions_data::interrupt_running_turn(session,turn_id.as_ref(),background.as_deref(),||{
+                let kept=kept_for_stop.clone();
+                async move{
+                    if is_stop{
+                        let input=session.keep_person_queued_through_stop();
+                        *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(input);
+                        session.stop().await;
+                    }else{
+                        session.abort().await;
+                    }
+                }
+            }).await;
+            if is_stop&&!outcome.interrupted{session.stop().await;}
+            let kept_ids=kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|input|input.client_message_ids.clone()).unwrap_or_default();
+            let mut value=serde_json::to_value(outcome).map_err(|error|error.to_string());
+            if let Ok(value)=&mut value&&is_stop{value["keptClientMessageIds"]=kept_ids.clone().into();}
+            if let Some(input)=kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(){(input.release)();}
+            ("interrupt",value.map(Some))
         },
         // senpi: without `options.retryFallbackCommand` (this binding has no such launch option, and it does not
         // advertise `retry_fallback_command`) the command is refused with upstream's text.
@@ -1513,9 +1633,20 @@ async fn handle_session_command_with_sink(
             ("resolve_path",Ok(Some(resolved_message_path_json(maho_core::message_path_resolution::resolve_message_path(path,&cwd,root.as_deref())))))
         },
         RpcCommandBody::GetSubscriptionLimits=>("get_subscription_limits",serde_json::to_value(maho_core::subscription_limits::limit_store::subscription_limits().snapshot()).map(|accounts|Some(serde_json::json!({"accounts":accounts}))).map_err(|error|error.to_string())),
-        RpcCommandBody::VerifyApiKey{provider,key}=>{
-            let verification=maho_core::verify_api_key::verify_api_key(&session.model_registry().get_all(),provider,key,maho_core::verify_api_key::fetch_probe_status).await;
-            ("verify_api_key",Ok(Some(api_key_verification_json(verification))))
+        RpcCommandBody::VerifyApiKey{provider,key,region}=>{
+            // senpi#5649: a region moves the probe to the host the region's accounts live on; without one the
+            // catalog host is probed, as before.
+            let base_url=match region{
+                None=>Ok(None),
+                Some(region)=>crate::api_key_login_credential::verify_api_key_region_base_url(session.model_runtime().get_provider(provider).as_deref(),key,region).await,
+            };
+            match base_url{
+                Err(error)=>("verify_api_key",Err(error)),
+                Ok(base_url)=>{
+                    let verification=maho_core::verify_api_key::verify_api_key_at(&session.model_registry().get_all(),provider,key,base_url.as_deref(),maho_core::verify_api_key::fetch_probe_status).await;
+                    ("verify_api_key",Ok(Some(api_key_verification_json(verification))))
+                }
+            }
         },
         RpcCommandBody::AccountOrder{provider,names}=>{
             let result=session.model_registry().order_credential_accounts(provider,names.as_deref(),&session.agent_dir()).await;
@@ -1590,6 +1721,8 @@ async fn handle_session_command_with_sink(
                 // senpi connection-handler.ts `get_auth_providers`: `...storedKeyHint(...)` and `...(origin ? { origin } : {})`.
                 if let Some(hint)=maho_core::verify_api_key::stored_key_hint(auth_type,registry.auth_storage.get(&info.id).as_ref()){provider["keyHint"]=hint.into();}
                 if let Some(origin)=registry.get_provider_origin(&info.id).and_then(|origin|serde_json::to_value(origin).ok()){provider["origin"]=origin;}
+                // senpi#7407: the stored sign-in's random, non-secret id, sent back as `logout.expectedLoginId`.
+                if let Some(login_id)=registry.auth_storage.get(&info.id).as_ref().and_then(|credential|credential.get("loginId")).and_then(serde_json::Value::as_str){provider["loginId"]=login_id.into();}
                 provider
                 }).collect::<Vec<_>>())
             }).map_err(|error|error.to_string());
@@ -1601,6 +1734,7 @@ async fn handle_session_command_with_sink(
             let controller=maho_ai::utils::abort::AbortController::new();
             if let Some(previous)=active_logins.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(provider.clone(),controller.clone()){previous.abort(None);}
             let provider=provider.clone();let storage=session.model_registry().auth_storage.clone();let mut runtime=session.model_registry().model_runtime.clone();let active_logins=active_logins.clone();let event_sink=sink.clone();let ui=ui.unwrap_or_else(||std::sync::Arc::new(crate::connection_handler::RpcExtensionUi::new(event_sink.clone(),Default::default(),Default::default(),Vec::new())));
+            let agent_dir=session.agent_dir();
             tokio::spawn(async move{
                 let settled=maho_ai::utils::abort::AbortController::new();
                 let combined=maho_ai::utils::abort::AbortController::new();
@@ -1612,7 +1746,9 @@ async fn handle_session_command_with_sink(
                 let combined_for_settled=combined.clone();
                 let _settled_listener=settled_signal.add_abort_listener(move |_|combined_for_settled.abort(None));
                 let callbacks=std::sync::Arc::new(crate::login_prompts::RpcLoginPromptCallbacks::with_sink(combined_signal,provider.clone(),event_sink.clone(),ui));
-                let result=storage.login(&provider,callbacks).await;
+                // senpi#7133: a sign-in started over RPC names this installation, as the TUI does.
+                let device_id=maho_ai::cli::get_or_create_device_id_in(std::path::Path::new(&agent_dir)).ok();
+                let result=storage.login_with_device_id(&provider,callbacks,device_id).await;
                 if result.is_ok(){let _=runtime.refresh(Default::default()).await;}
                 if provider=="anthropic-subscription"&&result.is_ok(){maho_core::emit_provider_accounts_changed(&provider);}
                 let mut end=serde_json::json!({"type":"auth_login_end","provider":provider,"success":result.is_ok()});
@@ -1630,12 +1766,24 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::LoginApiKey{provider,key,region}=>{
             let registered=session.model_runtime().get_provider(provider);
-            let credential=crate::api_key_login_credential::api_key_login_credential(registered.as_deref(),key,region.as_deref()).await.and_then(|credential|serde_json::to_value(maho_ai::auth::types::Credential::ApiKey(credential)).map_err(|error|error.to_string()));
+            // Every sign-in stores a fresh `loginId` (senpi `stampLogin`), the id `get_auth_providers` shows (senpi#7407).
+            let credential=crate::api_key_login_credential::api_key_login_credential(registered.as_deref(),key,region.as_deref()).await.and_then(|credential|serde_json::to_value(maho_ai::auth::pool::login_id::stamp_login(maho_ai::auth::types::Credential::ApiKey(credential))).map_err(|error|error.to_string()));
             let result=credential.and_then(|credential|session.model_registry().auth_storage.set(provider,Some(credential)).map(|()|{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});None}));
             ("login_api_key",result)
         },
-        RpcCommandBody::Logout{provider}=>{
-            let result=session.model_registry().auth_storage.logout(provider).map(|()|{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});None});
+        RpcCommandBody::Logout{provider,expected_login_id}=>{
+            let storage=&session.model_registry().auth_storage;
+            // senpi#7407: with `expectedLoginId` only that sign-in is signed out, compared under the store's write lock;
+            // any other stored sign-in (or none) is refused as `stale_login` and nothing changes.
+            let signed_out=match expected_login_id{
+                Some(expected)=>match storage.delete_login(provider,expected){
+                    Ok(false)=>return Some(coded_error(command,"logout",format!("The {provider} sign-in changed since it was shown; nothing was signed out"),"stale_login")),
+                    Ok(true)=>Ok(()),
+                    Err(error)=>Err(error),
+                },
+                None=>storage.logout(provider),
+            };
+            let result=signed_out.map(|()|{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});None});
             ("logout",result)
         },
         RpcCommandBody::GetProviderAccounts{provider}=>{
@@ -1655,8 +1803,11 @@ async fn handle_session_command_with_sink(
             ("account_pin",result)
         },
         RpcCommandBody::AccountRemove{provider,name}=>{
-            let result=session.model_registry().remove_credential_account(provider,name,&session.agent_dir()).await.map(|()|None);
-            ("account_remove",result)
+            let result=session.model_registry().remove_credential_account(provider,name,&session.agent_dir()).await;
+            // senpi#7900: a removal refused before anything changed carries its code (`account_not_found`, `env_account`).
+            if let Some((error,code))=result.as_ref().err().and_then(|error|Some((error,maho_core::credential_accounts::account_remove_refusal_code(error)?))){return Some(coded_error(command,"account_remove",error.clone(),code));}
+            // senpi#7912: name the account that takes over for the session's next turn on this provider.
+            ("account_remove",match result{Err(error)=>Err(error),Ok(())=>account_remove_next(session,provider).await.map(|next|next.map(|next|serde_json::json!({"next":next})))})
         },
         RpcCommandBody::AccountReset{provider,name}=>{
             let (Some(provider),Some(name))=(provider.as_ref().and_then(serde_json::Value::as_str),name.as_ref().and_then(serde_json::Value::as_str)) else {
@@ -1829,6 +1980,8 @@ pub struct RpcExtensionUi {
     retained_renderer_factories: std::sync::Mutex<
         std::collections::BTreeMap<String, (maho_ext_api::ComponentFactory, RenderedTarget)>,
     >,
+    /// senpi#7572: whether one of the run's designated answerers is attached.
+    answerer_presence: std::sync::Arc<crate::answerer_presence::AnswererPresence>,
 }
 /// Where a rendered component's lines go on the wire (senpi's three `createLiveComponentRenderer` emits).
 #[derive(Clone, Copy)]
@@ -1916,6 +2069,22 @@ impl RpcExtensionUi {
         >,
         capabilities: Vec<String>,
     ) -> Self {
+        let answerer_presence = std::sync::Arc::new(
+            crate::answerer_presence::AnswererPresence::new(std::sync::Arc::new({
+                let pending = pending.clone();
+                let questions = questions.clone();
+                move || {
+                    pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cancel_all();
+                    questions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cancel_all(0);
+                }
+            })),
+        );
         Self {
             out,
             pending,
@@ -1924,6 +2093,7 @@ impl RpcExtensionUi {
             client_width: std::sync::atomic::AtomicUsize::new(80),
             live_renderers: Default::default(),
             retained_renderer_factories: Default::default(),
+            answerer_presence,
         }
     }
     /// Live select/confirm/input/editor request frames in insertion order.
@@ -2122,6 +2292,9 @@ impl RpcExtensionUi {
     }
 }
 impl maho_ext_api::ExtensionUi for RpcExtensionUi {
+    fn answerer(&self) -> Option<&'static str> {
+        self.answerer_presence.answerer()
+    }
     fn question<'a>(
         &'a self,
         request: maho_ext_api::QuestionRequest,
@@ -2386,6 +2559,8 @@ pub struct RpcConnectionHandler {
     tool_runtime: Option<crate::host_capabilities::ToolRuntimeKind>,
     /// senpi `sessionControl`: the session's `registerControlEndpoint` host and the `wake` command's target.
     session_control: std::sync::Arc<crate::host_session_control::HostSessionControl>,
+    /// senpi#7572: whether one of the run's designated answerers is attached (host-reported for workers).
+    answerer_presence: std::sync::Arc<crate::answerer_presence::AnswererPresence>,
 }
 /// senpi connection-handler.ts `get_protocol_info` capability tail: the classic binding's own tool-runtime answer
 /// (when it has one) goes ahead of the negotiated client capabilities, and a client flag can never advertise a tool
@@ -2520,9 +2695,15 @@ impl RpcConnectionHandler {
         );
         let extension_events_subscription=extension_events.then(||{
             let event_out=out.clone();
-            session.on_extension_event(maho_core::EXTENSION_RPC_EVENT_CHANNEL,std::sync::Arc::new(move|data:&serde_json::Value|{
+            let subscription=session.on_extension_event(maho_core::EXTENSION_RPC_EVENT_CHANNEL,std::sync::Arc::new(move|data:&serde_json::Value|{
                 event_out(serde_json::json!({"type":"extension_event","name":data["name"],"data":data["data"]}));
-            }))
+            }));
+            // senpi#7212: a client that subscribes after startup is replayed the extensions' current state.
+            let replay_out=out.clone();
+            session.replay_extension_events(std::sync::Arc::new(move|name:&str,data:&serde_json::Value|{
+                replay_out(serde_json::json!({"type":"extension_event","name":name,"data":data}));
+            }));
+            subscription
         });
         let local_replacements: std::sync::Arc<std::sync::atomic::AtomicUsize> = Default::default();
         let commands_digest: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
@@ -2594,7 +2775,8 @@ impl RpcConnectionHandler {
             )
             .await;
         let loaded_surfaces_task = tokio::spawn(async move {
-            let mut fingerprint = None::<serde_json::Value>;
+            // senpi#7772 `loadedSurfacesFingerprint`: a SHA-256 digest, not the serialized inventory.
+            let mut fingerprint = None::<String>;
             while let Some(snapshot) = inventory_rx.recv().await {
                 let Some(session) = inventory_session() else {
                     break;
@@ -2609,7 +2791,11 @@ impl RpcConnectionHandler {
                 }).collect::<Vec<_>>();
                 let value = serde_json::json!({"extensions":extensions,"mcpServers":mcp_servers});
                 let skills = session.loaded_skills().unwrap_or_default().skills.into_iter().map(|skill| serde_json::json!({"name":skill.name,"path":skill.file_path,"sourceInfo":skill.source_info,"enabled":!skill.disable_model_invocation})).collect::<Vec<_>>();
-                let current = serde_json::json!({"skills":skills,"extensions":value["extensions"],"mcpServers":value["mcpServers"]});
+                let Ok(current) = crate::rpc_command_surface::content_digest(
+                    &serde_json::json!({"skills":skills,"extensions":value["extensions"],"mcpServers":value["mcpServers"]}),
+                ) else {
+                    continue;
+                };
                 let changed = fingerprint.as_ref().is_some_and(|prior| prior != &current);
                 fingerprint = Some(current);
                 if changed {
@@ -2634,7 +2820,7 @@ impl RpcConnectionHandler {
         Self {
             grant_presentation: std::sync::Mutex::new(grant_presentation),
             session,
-            ui,
+            ui: ui.clone(),
             pending,
             questions,
             shutdown_requested,
@@ -2650,6 +2836,7 @@ impl RpcConnectionHandler {
             connection_roles: Default::default(),
             tool_runtime: None,
             session_control,
+            answerer_presence: ui.answerer_presence.clone(),
         }
     }
     /// senpi `options.toolRuntime`: advertise this process's `--tool-runtime` in `get_protocol_info`.
@@ -2697,6 +2884,29 @@ impl RpcConnectionHandler {
     /// Feed one inbound JSONL line: a UI response settles a pending dialog; anything else is a command.
     pub async fn handle_input_line(&self, line: &str) -> Result<Option<String>, serde_json::Error> {
         self.handle_input_line_for_connection(line, None).await
+    }
+    /// senpi#7985: whether this command's input is a person's (`interactive_user`, or `origin: "person"` from a
+    /// `person_inputs` connection).
+    fn person_input_for(
+        &self,
+        connection: Option<&str>,
+        command: Option<&serde_json::Value>,
+    ) -> bool {
+        let roles = self
+            .connection_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if roles.has(
+            connection,
+            crate::custom_capability::INTERACTIVE_USER_CAPABILITY,
+        ) {
+            return true;
+        }
+        command.is_some_and(|command| command["origin"] == "person")
+            && roles.has(
+                connection,
+                crate::custom_capability::PERSON_INPUTS_CAPABILITY,
+            )
     }
     pub async fn handle_input_line_for_connection(
         &self,
@@ -3073,16 +3283,21 @@ impl RpcConnectionHandler {
             self.local_replacements
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        let result = handle_input_line_with_login_state(
-            &self.session,
-            line,
-            Some(self.ui.out.clone()),
-            Some(self.active_logins.clone()),
-            Some(self.ui.clone()),
-            Some(&self.last_abort_source),
-            true,
-        )
-        .await;
+        let person_input = self.person_input_for(connection, parsed.as_ref());
+        let result = crate::multi_session_host::CURRENT_PERSON_INPUT
+            .scope(
+                person_input,
+                handle_input_line_with_login_state(
+                    &self.session,
+                    line,
+                    Some(self.ui.out.clone()),
+                    Some(self.active_logins.clone()),
+                    Some(self.ui.clone()),
+                    Some(&self.last_abort_source),
+                    true,
+                ),
+            )
+            .await;
         if replaces {
             self.local_replacements
                 .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -3139,6 +3354,10 @@ impl RpcConnectionHandler {
         std::sync::Mutex<crate::session_extension_ui_requests::SessionExtensionUiRequests>,
     > {
         self.pending.clone()
+    }
+    /// senpi#7572: whether one of the run's designated answerers is attached (`AnswererPresence`).
+    pub fn set_answerer_presence(&self, present: bool) {
+        self.answerer_presence.set(present);
     }
     /// Cancel UI requests that can no longer be answered by this connection.
     pub fn cancel_pending_extension_ui_requests(&self) {
@@ -4060,6 +4279,8 @@ mod new_session_tests {
                 "user_activity",
                 "session_model_scope",
                 "resume_session",
+                "stop_keep_person_queued",
+                "stream_start_timeout_state",
                 "entries_tail"
             ]
         );
@@ -5177,6 +5398,61 @@ mod connection_events_tests {
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0]["id"], "after");
         assert_eq!(responses[0]["success"], true);
+    }
+
+    /// senpi#7212 (4669-attach-extension-state-replay.test.ts): a client that subscribes after startup - or
+    /// attaches to an already open session - is replayed the extensions' current state, to it alone.
+    #[tokio::test]
+    async fn a_late_subscriber_is_replayed_the_current_extension_state() {
+        let session = session();
+        let ui = Arc::new(RpcExtensionUi::new(
+            Arc::new(|_| {}),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+        ));
+        let runner = maho_ext_host::ExtensionRunner::new(
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            session.extension_context(ui),
+        );
+        let events = runner.events.clone();
+        session.set_extension_runner(runner).await;
+        let _subscription = events
+            .on_native::<Arc<Mutex<Option<maho_ext_host::RpcReplayReceiver>>>>(
+                maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL,
+                Arc::new(move |reply| {
+                    let Some(send) = reply
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                    else {
+                        return;
+                    };
+                    send(
+                        "terminal_monitor_state",
+                        &serde_json::json!({"activeCount":1,"monitors":[{"id":"m1"}]}),
+                    );
+                    send(
+                        "wake_source_state",
+                        &serde_json::json!({"source":"terminal-monitors","activeCount":1}),
+                    );
+                }),
+            );
+        let (handler, records) = handler(
+            &session,
+            &[crate::custom_capability::EXTENSION_EVENTS_CAPABILITY],
+        )
+        .await;
+        assert_eq!(
+            of_type(&records, "extension_event"),
+            vec![
+                serde_json::json!({"type":"extension_event","name":"terminal_monitor_state","data":{"activeCount":1,"monitors":[{"id":"m1"}]}}),
+                serde_json::json!({"type":"extension_event","name":"wake_source_state","data":{"source":"terminal-monitors","activeCount":1}}),
+            ]
+        );
+        handler.release().await;
     }
 
     #[tokio::test]

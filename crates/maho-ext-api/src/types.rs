@@ -2331,6 +2331,11 @@ pub struct CustomUiOptions {
     pub overlay_options: Option<JsonValue>,
 }
 pub trait ExtensionUi: Send + Sync {
+    /// Whether this run's designated answerer is attached (senpi `capabilities.answerer`, senpi#7572): `None`
+    /// for a run without the rule, `Some("absent")` while none of its answerers is connected. Read at ask time.
+    fn answerer(&self) -> Option<&'static str> {
+        None
+    }
     /// Optional capability: host implements private secret collection and typed refusal (`secretInput`).
     fn supports_secret_input(&self) -> bool {
         false
@@ -4695,6 +4700,9 @@ pub struct RegisteredConfigWatch {
 /// Typed delivery listener: receives the owning extension path plus each registration.
 pub type ConfigWatchRegistrationListener = Arc<dyn Fn(&str, &RegisteredConfigWatch) + Send + Sync>;
 /// Upstream wire channel for the JSON (callable-free) registration payload.
+/// Emitted on subscription with a reply function for sending state to just the new listener (senpi#7212).
+pub const EXTENSION_RPC_SUBSCRIBED_CHANNEL: &str = "senpi:extension-rpc-subscribed";
+
 pub const CONFIG_WATCH_REGISTER_CHANNEL: &str = "config-watch:register";
 /// Serializes a typed registration into the upstream `config-watch:register` wire shape.
 pub fn config_watch_registration_json(registration: &RegisteredConfigWatch) -> JsonValue {

@@ -89,6 +89,9 @@ pub fn parked_entry_from_profile(
         session_env: profile.and_then(|profile| profile.session_env.clone()),
         persona: profile.and_then(|profile| profile.persona.clone()),
         parked_by: None,
+        designated_answerer: profile
+            .and_then(|profile| profile.designated_answerer)
+            .filter(|designated| *designated),
     }
 }
 
@@ -146,6 +149,12 @@ pub fn parked_open_command(entry: &HandoverParkedEntry) -> Value {
     put("retryFallback", entry.retry_fallback.clone());
     put("env", entry.session_env.as_ref().map(|env| json!(env)));
     put(
+        "designatedAnswerer",
+        entry
+            .designated_answerer
+            .map(|designated| json!(designated)),
+    );
+    put(
         "persona",
         entry.persona.as_ref().map(|persona| json!(persona)),
     );
@@ -180,6 +189,7 @@ mod tests {
                 ("host_socket".to_owned(), "/old.sock".to_owned()),
             ])),
             attended: None,
+            designated_answerer: None,
             prompt_surface: Some("app".into()),
             browser_engine: Some("builtin".into()),
             retry_fallback: None,

@@ -24,6 +24,9 @@ pub struct RpcSessionLaunchProfile {
     /// The validated ancestry of a child session, merged into the launch profile (senpi `spawnedBy`) for the
     /// runtime factory to write into the new session's header.
     pub spawned_by: Option<maho_core::session_lifecycle_types::SpawnedBy>,
+    /// senpi#7572: the opener asked that only the run's designated answerer resolve its prompts. The flag only,
+    /// never the key.
+    pub designated_answerer: Option<bool>,
     /// The `session_start` reason the open's runtime starts with (senpi `buildOpeningEntry` `sessionStartEvent`):
     /// `Resume` when the open names an existing file, `Startup` for an unattended create, `None` otherwise.
     pub session_start_reason: Option<maho_ext_api::SessionReason>,
@@ -624,6 +627,8 @@ impl RpcSessionRegistry {
             if let Some(path)=&entry.session_path{row["sessionPath"]=path.clone().into();}
             if let Some(name)=entry.runtime.as_ref().and_then(|runtime|runtime.session().session_name()){row["name"]=name.into();}
             if let Some(runtime)=&entry.runtime && runtime.session().is_streaming() && let Some(wait)=runtime.session().retry_wait() && let Ok(redacted)=serde_json::to_value(maho_core::retry_wait::redacted_retry_wait(&wait)){row["waiting"]=redacted;}
+            // senpi#7583: a paused session reports why, since when, and how many peer deliveries wait behind the hold.
+            if let Some(runtime)=&entry.runtime && let Some(hold)=crate::session_status_source::live_row_hold(runtime.session()) && let Ok(value)=serde_json::to_value(&hold){row["hold"]=value;}
             if include_workers{row["context"]=serde_json::Value::Object(crate::session_context_patch::published_session_context(&entry.identity.context,entry.context_overlay.as_ref()));}
             row
         }).collect()
