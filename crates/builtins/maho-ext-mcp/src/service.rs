@@ -927,6 +927,16 @@ impl McpService {
                 .map_or(decl.scope.as_deref() == Some("project"), |provenance| {
                     provenance.kind != "user"
                 });
+            // A project skill of a project the person has not trusted starts no server at all, whatever it declares and
+            // whenever it declared it (senpi#8433): refused here on every turn's re-read, before any reuse, resolve or spawn.
+            if project && !self.project_trusted {
+                let refusal =
+                    crate::skill_server::untrusted_skill_server_refusal(&decl.skill_name, name);
+                if self.skill_server_warnings.insert(refusal.clone()) {
+                    warnings.push(refusal);
+                }
+                continue;
+            }
             if project
                 && let Some(existing) = existing
                 && crate::project_skill_policy::reuse_project_skill_server(
@@ -943,8 +953,12 @@ impl McpService {
                 });
             // The project environment policy materializes plain strings only, so a project skill server that
             // declares a reference object is refused before any I/O; skill-server.ts refuses the remote and
-            // untrusted ones itself (senpi#3858).
-            if project_skill
+            // untrusted ones itself (senpi#3858). The remote refusal must run for every scope here, not only
+            // project ones: a trusted remote skill server resolves to a server and would materialize the
+            // reference, and an untrusted one must surface its own refusal warning instead of the trust
+            // denial. So the remote check stands outside the project_skill gate.
+            let remote_skill = crate::skill_server::is_remote(&decl.raw);
+            if (project_skill || remote_skill)
                 && let Some(warning) = crate::config_references::reference_refusal(
                     name,
                     &decl.raw,

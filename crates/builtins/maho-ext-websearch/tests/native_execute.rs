@@ -47,6 +47,7 @@ async fn registered_function_search_recovers_from_native_bypass_for_both_provide
             prompt: "search".into(),
             responses: vec![],
         })
+        .with_project_trusted(true)
         .with_native_extension(NativeExtensionFactory {
             path: "builtin:websearch".into(),
             source_info: Default::default(),
@@ -143,6 +144,7 @@ async fn native_failure_message_restores_standalone_search_without_duplicate_ans
         prompt: "search".into(),
         responses: vec![],
     })
+    .with_project_trusted(true)
     .with_native_extension(maho_ext_host::loader::NativeExtensionFactory {
         path: "builtin:websearch".into(),
         source_info: Default::default(),
