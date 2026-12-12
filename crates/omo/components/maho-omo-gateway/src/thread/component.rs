@@ -38,6 +38,8 @@ pub struct GatewayThreadComponentOptions {
     /// The senders of those deliveries, as each delivery stated them (decision 0027 section 6).
     pub caller_reply_senders:
         Arc<dyn Fn() -> Vec<super::reply_permission::ReplySender> + Send + Sync>,
+    /// The newest engine version installed on this device (#15901); absent, no `engine_outdated` is claimed.
+    pub installed_engine_version: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
 }
 
 /// One session's gateway: its drain and the tools its model calls.
@@ -108,6 +110,7 @@ pub fn create_gateway_thread_component_with_alerts(
             options.caller_reply_senders.clone(),
             run.clone(),
         ),
+        installed_engine_version: options.installed_engine_version.clone(),
     });
     let tools = create_thread_tools(tool_options.clone());
     let send_as = create_thread_send_as(tool_options);
@@ -609,6 +612,7 @@ mod tests {
                 turn_epoch: 1,
             }),
             admit_external_message: Arc::new(|_| Err("not in this test".to_owned())),
+            reserve_turns_through: None,
             list_admitted_deliveries: Arc::new(super::super::types::AdmissionLedger::default),
         };
         create_gateway_thread_component(Arc::new(GatewayThreadComponentOptions {
@@ -645,6 +649,7 @@ mod tests {
             remote: None,
             caller_reply_targets: Arc::new(Vec::new),
             caller_reply_senders: Arc::new(Vec::new),
+            installed_engine_version: None,
         }))
     }
 
@@ -666,6 +671,9 @@ mod tests {
             "thread_rename",
             "thread_set_model",
             "thread_set_reasoning",
+            "thread_retract",
+            "harnesses",
+            "devices",
             "thread_archive",
             "thread_create",
         ] {
