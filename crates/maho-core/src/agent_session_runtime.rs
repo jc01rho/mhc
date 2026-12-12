@@ -1124,6 +1124,8 @@ impl AgentSessionRuntime {
             project_trusted,
         );
         settings.set_trust_from_full_access(trust_from_full_access);
+        // senpi `createServices`: `--approve` / `--no-approve` name the trust of every runtime this process builds.
+        settings.set_project_trust_locked(self.project_trust_override.is_some());
         if let Some(profile) = &self.retry_fallback {
             apply_retry_fallback_profile(&mut settings, profile);
         }
@@ -2765,6 +2767,26 @@ mod tests {
         assert!(!project_trusted(&runtime));
         assert!(!has_skill(&runtime, "other-skill"));
         assert_eq!(trust_store(&runtime).get(&other), Ok(None));
+    }
+
+    // senpi `createServices` locks the trust of every runtime the process builds once `--approve` / `--no-approve`
+    // named it: a "Do not trust" saved after a switch does not withdraw the switched-into project's trust.
+    #[tokio::test]
+    async fn a_switch_under_a_launch_named_trust_keeps_it_against_a_later_do_not_trust() {
+        let (_dir, mut runtime) = runtime_fixture().await;
+        runtime.set_project_trust_override(Some(true));
+        let (_other, other, path) = other_project_session();
+        switch_into(&mut runtime, &other, &path).await;
+        trust_store(&runtime)
+            .set(&other, Some(false))
+            .expect("save do not trust");
+
+        let refreshed = runtime.session().with_settings_manager_mut(
+            crate::settings_manager::SettingsManager::refresh_project_trust,
+        );
+
+        assert_eq!(refreshed, Ok(true));
+        assert!(project_trusted(&runtime));
     }
 
     #[tokio::test]
