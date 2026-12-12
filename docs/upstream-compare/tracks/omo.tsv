@@ -1,5 +1,4 @@
 source	sha	date	verdict	crate	subject	reason
-source	sha	date	verdict	crate	subject	reason
 omo	05f415e87b	2026-10-23	check	crates/omo/model-core	fix(omo-native): warn on broken catalog cache for proxy blocks and name keyed ids missing from the catalog	카탈로그 캐시 손상과 누락 id 경고 로직 변경으로, 포크의 Rust 프로바이더 설정에 동일 처리가 있는지 확인이 필요하다.
 omo	195df63521	2026-10-25	ported	crates/omo/senpi-task	fix(senpi-task): bound Windows contention and persist spawn failures	crates/omo/senpi-task/src/store/record_store.rs의 mark_spawn_failed 사이드카와 record_lock.rs의 지수 백오프·3000ms 대기로 Windows 경합을 제한했고 store_tests.rs의 mark_spawn_failed_commits_a_terminal_sidecar_readers_resolve 테스트로 검증했다.
 omo	33d3e94b3d	2026-10-26	ported	crates/omo/senpi-task	fix(senpi-task): preserve spawn persistence causes	crates/omo/senpi-task/src/manager/spawn_failure.rs의 spawn_failure_message·persist_spawn_refusal이 원인을 보존·정제해 전달하고 record_store.rs가 선택 경로 캐시를 유지하며 spawn_failure.rs 단위 테스트로 검증했다.
