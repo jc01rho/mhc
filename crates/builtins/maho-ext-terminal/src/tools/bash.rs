@@ -311,7 +311,7 @@ pub async fn execute_configured_bash_with_launch(
             }
         }
         {
-            let manager = manager
+            let mut manager = manager
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let runtime = manager.get(&id).ok_or("terminal session missing")?;
