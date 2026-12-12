@@ -87,12 +87,12 @@ mod tests {
         );
         assert_eq!(
             lines[1],
-            "  work: rate limit, available again at 2026-12-08T13:00:00.000Z"
+            "  work: rate limit, available again at 2026-11-22T15:04:00.000Z"
         );
         assert_eq!(lines[2], "  home: auth error, until someone acts");
         assert_eq!(
             lines[3],
-            "The soonest account is available again at 2026-12-08T13:00:00.000Z."
+            "The soonest account is available again at 2026-11-22T15:04:00.000Z."
         );
     }
 
