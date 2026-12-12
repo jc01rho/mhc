@@ -650,6 +650,11 @@ impl GoalRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        if owner.is_none() {
+            // Loud at registration (gate LOW-a): without an owner the idle handler can
+            // never drive the abort transition; fail here instead of silently later.
+            panic!("GoalRuntime owner not set: call set_owner() after Arc construction");
+        }
         Arc::new(move |abort_ctx| {
             let owner = owner.clone();
             Box::pin(async move {

@@ -780,7 +780,6 @@ struct AgentSessionState {
     prompt_prep_abort: Option<maho_ai::utils::abort::AbortController>,
     prompt_prep_done: Option<tokio::sync::watch::Sender<bool>>,
     had_cleared_queued_messages: bool,
-    keep_queued_abort: bool,
     /// senpi `_triggerTurnAdmissionAbortGeneration`: the user-abort generation an idle
     /// `triggerTurn` custom message is being admitted under.
     trigger_turn_admission_abort_generation: Option<u64>,
@@ -1281,6 +1280,9 @@ pub struct AgentSessionInner {
     /// senpi `_userAbortPromise`: the in-flight user abort every concurrent abort joins.
     user_abort_wait:
         Mutex<Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>>>,
+    /// A user abort begun off-runtime whose `finish_user_abort` has not run yet; the next
+    /// async entry (`wait_for_idle` / prompt settlement) completes it (gate M1).
+    pending_user_abort_finish: Mutex<Option<bool>>,
     /// Serializes MCP wire-status publish against bind so a subscriber never misses or
     /// double-receives an update (pinned subscribe-before-read ordering).
     mcp_wire_status_order: tokio::sync::Mutex<()>,
@@ -2336,12 +2338,10 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                     runtime.spawn(async move {
                         session.abort_keep_queued().await;
                     });
-                } else {
-                    session.state().keep_queued_abort = true;
-                    if let Some(pending) = session.begin_user_abort() {
-                        let _ = pending;
-                    }
-                    session.state().keep_queued_abort = false;
+                } else if let Some(pending) = session.begin_user_abort(true) {
+                    // Off-runtime (gate M1): begin synchronously and retain the finish step;
+                    // the next async entry completes it. Never drop the pending abort.
+                    *lock(&session.pending_user_abort_finish) = Some(pending);
                 }
             } else if source == Some(maho_ext_api::AbortSource::System) {
                 session.state().abort_source = source;
@@ -2355,7 +2355,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 }
                 session.abort_retry();
                 session.abort_compaction();
-            } else if let Some(pending) = session.begin_user_abort()
+            } else if let Some(pending) = session.begin_user_abort(false)
                 && let Ok(runtime) = tokio::runtime::Handle::try_current()
             {
                 runtime.spawn(async move {
@@ -4772,7 +4772,6 @@ impl AgentSession {
             prompt_prep_abort: None,
             prompt_prep_done: None,
             had_cleared_queued_messages: false,
-            keep_queued_abort: false,
             trigger_turn_admission_abort_generation: None,
             required_compaction_turn_error: None,
             required_compaction_admission_error: None,
@@ -4972,6 +4971,7 @@ impl AgentSession {
                 session_start_settled: tokio::sync::watch::Sender::new(true),
                 probe_task: Mutex::new(None),
                 user_abort_wait: Mutex::new(None),
+                pending_user_abort_finish: Mutex::new(None),
                 mcp_wire_status_order: tokio::sync::Mutex::new(()),
                 mcp_wire_status_retention: Mutex::new(None),
                 extension_rpc_event_forwarding: Mutex::new(None),
@@ -7050,6 +7050,7 @@ impl AgentSession {
         text: &str,
         mut options: PromptOptions,
     ) -> Result<PromptDisposition, String> {
+        self.complete_pending_user_abort().await;
         self.state().standing_recovery = None;
         options
             .observed_pause_seq
@@ -8897,27 +8898,64 @@ impl AgentSession {
     /// queue waiting instead of starting it.
     pub async fn abort_keep_queued(&self) {
         let had_run = self.agent_run_active.load(Ordering::SeqCst);
-        self.state().keep_queued_abort = true;
-        if let Some(pending) = self.begin_user_abort() {
+        if let Some(pending) = self.begin_user_abort(true) {
             self.finish_user_abort(pending).await;
         }
-        self.state().keep_queued_abort = false;
         if had_run
             && self.agent.has_queued_messages()
             && !self.automatic_input_hold_live()
             && let Err(error) = self.continue_session().await
         {
-            let refusal = if error.contains("already processing") {
-                maho_agent::AgentContinueError::AlreadyProcessing
-            } else {
-                maho_agent::AgentContinueError::NoMessages
-            };
-            self.settle_refused_continuation(refusal);
+            self.report_continuation_failure("keep_queued_abort", &error);
+        }
+    }
+
+    /// Typed/reporting continuation-failure path (gate M7): logs the refusal with its text and
+    /// settles the tool barrier without discarding queued input.
+    fn report_continuation_failure(&self, cause: &str, error: &str) {
+        self.session_logger.warn(
+            "continuation_refused",
+            Some(&serde_json::Map::from_iter([
+                ("cause".to_owned(), Value::String(cause.to_owned())),
+                ("error".to_owned(), Value::String(error.to_owned())),
+            ])),
+        );
+        let refusal = if error.contains("already processing") {
+            maho_agent::AgentContinueError::AlreadyProcessing
+        } else if error.contains("No messages") {
+            maho_agent::AgentContinueError::NoMessages
+        } else {
+            maho_agent::AgentContinueError::AssistantTail
+        };
+        if refusal != maho_agent::AgentContinueError::AlreadyProcessing {
+            crate::output_guard::maho_write_stderr(&format!(
+                "continuation refused after {cause}: {error}\n"
+            ));
+        }
+        if self.agent.signal().is_none() {
+            self.clear_tool_barrier();
+        }
+    }
+
+    /// Synchronous off-runtime extension abort entry (gate M3 fallback): begins a
+    /// keep-queued user abort now and retains its finish step for the next async entry.
+    pub fn abort_extension_off_runtime(&self) {
+        if let Some(pending) = self.begin_user_abort(true) {
+            *lock(&self.pending_user_abort_finish) = Some(pending);
+        }
+    }
+
+    /// Completes a user abort begun off-runtime (gate M1): runs the deferred
+    /// `finish_user_abort` left in `pending_user_abort_finish`, if any.
+    async fn complete_pending_user_abort(&self) {
+        let pending = lock(&self.pending_user_abort_finish).take();
+        if let Some(should_emit) = pending {
+            self.finish_user_abort(should_emit).await;
         }
     }
 
     pub async fn abort(&self) {
-        if let Some(pending) = self.begin_user_abort() {
+        if let Some(pending) = self.begin_user_abort(false) {
             self.finish_user_abort(pending).await;
         } else if self.agent_run_active.load(Ordering::SeqCst) {
             // senpi abort(): an Esc that joined an open agent_end boundary returns at once; a boundary
@@ -8985,7 +9023,7 @@ impl AgentSession {
         }
     }
 
-    fn begin_user_abort(&self) -> Option<bool> {
+    fn begin_user_abort(&self, keep_queued: bool) -> Option<bool> {
         *lock(&self.stop_interrupt) = Some(
             json!({"pauseSeq":self.user_abort_generation.load(Ordering::SeqCst)+1,"at":chrono::Utc::now().to_rfc3339()}),
         );
@@ -9052,7 +9090,7 @@ impl AgentSession {
                 .abort_provenance
                 .begin(maho_ext_api::AbortSource::User);
         }
-        if !self.state().keep_queued_abort {
+        if !keep_queued {
             self.agent.suppress_queued_message_drain();
         }
         self.agent.abort(None);
@@ -22592,6 +22630,7 @@ impl AgentSession {
 
     /// Resolve once the current run and all awaited event listeners have finished.
     pub async fn wait_for_idle(&self) {
+        self.complete_pending_user_abort().await;
         self.work_barrier
             .wait_for_settled(|| self.agent.wait_for_idle())
             .await;

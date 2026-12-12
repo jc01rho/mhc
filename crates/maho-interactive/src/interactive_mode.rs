@@ -5519,23 +5519,33 @@ impl InteractiveMode {
             .set_control_endpoint_host((self.control_endpoint_host_provider())());
         let session = self.session.clone();
         let abort_session = self.session.weak_accessor();
-        let abort_ui = self.extension_ui.clone();
+        // Captured here (async context) so an off-runtime ctx.abort() still schedules (gate M3).
+        let abort_runtime = tokio::runtime::Handle::try_current().ok();
         let bindings = maho_core::agent_session::ExtensionBindings {
             ui_context: Some(self.extension_ui.clone()),
             mode: Some(maho_ext_api::ExtensionMode::Tui),
             // senpi#5239/#7861: the TUI extension abort handler routes through
             // abort_keep_queued so queued input is delivered, never drafted. The handler
-            // is sync (Arc<dyn Fn()>); the async abort runs on the mode's runtime.
+            // is sync (Arc<dyn Fn()>); scheduling uses the captured runtime handle and
+            // falls back to the ambient handle, never silently dropping the abort.
             abort_handler: Some(Arc::new(move || {
                 let Some(session) = abort_session() else {
                     return;
                 };
-                let ui = abort_ui.clone();
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
-                        session.abort_keep_queued().await;
-                        let _ = &ui;
-                    });
+                let runtime = abort_runtime
+                    .clone()
+                    .or_else(|| tokio::runtime::Handle::try_current().ok());
+                match runtime {
+                    Some(runtime) => {
+                        runtime.spawn(async move {
+                            session.abort_keep_queued().await;
+                        });
+                    }
+                    None => {
+                        // No runtime anywhere: begin synchronously via the session's own
+                        // retained-pending completion (finish runs at the next async entry).
+                        session.abort_extension_off_runtime();
+                    }
                 }
             })),
             ..Default::default()

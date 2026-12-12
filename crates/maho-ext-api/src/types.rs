@@ -2131,8 +2131,9 @@ pub trait ExtensionUiActions: Send + Sync {
     ) -> ExtensionFuture<'_, QuestionResponse>;
     fn on_terminal_input(&self, handler: TerminalInputHandler) -> UiUnsubscribe;
     /// Handle otherwise-unclaimed Escape at the idle TUI editor. Return true to consume it.
-    fn on_idle_escape(&self, _handler: IdleEscapeHandler) -> UiUnsubscribe {
-        Box::new(|| {})
+    /// `None` means this host does not offer the idle-editor surface.
+    fn on_idle_escape(&self, _handler: IdleEscapeHandler) -> Option<UiUnsubscribe> {
+        None
     }
     fn set_working_message(&self, message: Option<&str>);
     fn set_working_visible(&self, visible: bool);
@@ -2370,7 +2371,7 @@ pub trait ExtensionUi: Send + Sync {
         handler: IdleEscapeHandler,
     ) -> Result<Option<UiUnsubscribe>, ExtensionFailure> {
         match self.actions() {
-            Some(actions) => Ok(Some(actions.on_idle_escape(handler))),
+            Some(actions) => Ok(actions.on_idle_escape(handler)),
             None => Ok(None),
         }
     }

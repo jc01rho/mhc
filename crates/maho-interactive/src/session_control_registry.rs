@@ -130,6 +130,11 @@ fn ensure_owned_fallback_root(directory: &Path) -> Result<(), String> {
     #[cfg(not(unix))]
     {
         std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        // Without O_NOFOLLOW, at least refuse a symlinked final component (gate LOW-c).
+        let link = std::fs::symlink_metadata(directory).map_err(|error| error.to_string())?;
+        if link.file_type().is_symlink() {
+            return Err(unsafe_root());
+        }
         let stat = std::fs::metadata(directory).map_err(|error| error.to_string())?;
         if !stat.is_dir() {
             return Err(unsafe_root());

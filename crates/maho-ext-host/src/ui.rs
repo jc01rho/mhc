@@ -332,12 +332,14 @@ impl ExtensionUiActions for LifecycleUi {
             .expect("bound UI actions")
             .on_terminal_input(handler)
     }
-    fn on_idle_escape(&self, handler: maho_ext_api::IdleEscapeHandler) -> UiUnsubscribe {
+    fn on_idle_escape(
+        &self,
+        handler: maho_ext_api::IdleEscapeHandler,
+    ) -> Option<maho_ext_api::UiUnsubscribe> {
         self.active();
         self.inner
             .actions()
-            .expect("bound UI actions")
-            .on_idle_escape(handler)
+            .and_then(|actions| actions.on_idle_escape(handler))
     }
     fn set_working_message(&self, message: Option<&str>) {
         self.active();

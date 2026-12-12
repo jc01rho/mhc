@@ -460,14 +460,23 @@ impl MonitorAwareGoalContinuation {
     /// senpi#4050: a clean turn end discards an obsolete non-monitor wait so the next monitor
     /// wait can be scheduled instead of being declined behind it.
     pub fn discard_obsolete_non_monitor_wait(&mut self) {
-        if self
+        let armed_obsolete = self
             .armed_timer
-            .is_some_and(|timer| timer.kind != GoalWaitKind::Monitor)
-            || self
-                .held_timer
-                .is_some_and(|timer| timer.kind != GoalWaitKind::Monitor)
+            .is_some_and(|timer| timer.kind != GoalWaitKind::Monitor);
+        let held_obsolete = self
+            .held_timer
+            .is_some_and(|timer| timer.kind != GoalWaitKind::Monitor);
+        if armed_obsolete {
+            self.armed_timer = None;
+        }
+        if held_obsolete {
+            self.held_timer = None;
+        }
+        if (armed_obsolete || held_obsolete)
+            && self.armed_timer.is_none()
+            && self.held_timer.is_none()
         {
-            self.cancel_wait();
+            self.scheduled_cache = None;
         }
     }
     /// `afterAgentEnd`: a turn that did not end in a provider failure resets the backoff, so a

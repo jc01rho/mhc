@@ -503,9 +503,7 @@ impl ExtensionUi for InteractiveExtensionUi {
         &self,
         handler: IdleEscapeHandler,
     ) -> Result<Option<UiUnsubscribe>, ExtensionFailure> {
-        Ok(Some(<Self as ExtensionUiActions>::on_idle_escape(
-            self, handler,
-        )))
+        Ok(<Self as ExtensionUiActions>::on_idle_escape(self, handler))
     }
     fn set_hidden_thinking_label(&self, label: Option<&str>) -> Result<(), ExtensionFailure> {
         self.send(UiRequest::HiddenThinkingLabel(label.map(str::to_owned)));
@@ -727,18 +725,18 @@ impl ExtensionUiActions for InteractiveExtensionUi {
                 .retain(|listener| !Arc::ptr_eq(listener, &handler))
         })
     }
-    fn on_idle_escape(&self, handler: IdleEscapeHandler) -> UiUnsubscribe {
+    fn on_idle_escape(&self, handler: IdleEscapeHandler) -> Option<UiUnsubscribe> {
         self.idle_escape_handlers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(handler.clone());
         let listeners = self.idle_escape_handlers.clone();
-        Box::new(move || {
+        Some(Box::new(move || {
             listeners
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|listener| !Arc::ptr_eq(listener, &handler))
-        })
+        }))
     }
     fn set_working_message(&self, message: Option<&str>) {
         self.send(UiRequest::WorkingMessage(message.map(str::to_owned)));
