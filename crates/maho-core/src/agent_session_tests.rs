@@ -18492,6 +18492,17 @@ async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty
     session.with_session_manager_mut(|manager| {
         manager.append_message(serde_json::json!({"role":"user","content":"hi","timestamp":0}))
     });
+    // Upstream's harness model has a real context window; the stub agent's has none, so any applied summary would
+    // overflow it. Give the compacted context room the way the other compaction tests here do.
+    let mut model = session.model();
+    model.context_window = 128_000;
+    session.agent.set_model(model);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"reserveTokens":0,"reserveScalingEnabled":false}),
+        )]))
+    });
     let served = Arc::new(Mutex::new(false));
     let flag = served.clone();
     let before_called = Arc::new(Mutex::new(false));
