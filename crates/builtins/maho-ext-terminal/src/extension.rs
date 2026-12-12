@@ -834,6 +834,7 @@ impl Extension for TerminalExtension {
             delivery: completion_delivery.clone(),
             recorded_background_ids: recorded_background_ids.clone(),
             ensure_persistence: ensure_persistence.clone(),
+            monitors: Arc::default(),
         };
         let sinks = crate::extension_state::bundle_sinks(&terminal_state);
         let (on_monitor_event, on_monitor_ended) = (
@@ -846,6 +847,10 @@ impl Extension for TerminalExtension {
                 move |event| on_monitor_ended(event),
             ),
         ));
+        *terminal_state
+            .monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(monitors.clone());
         let bundle = Arc::new(Mutex::new(
             crate::session_bundle::TerminalSessionBundle::from_parts(
                 manager.clone(),

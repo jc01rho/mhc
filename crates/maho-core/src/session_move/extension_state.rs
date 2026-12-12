@@ -116,12 +116,13 @@ pub struct MovedStateDelivery {
 /// recreated a copy there after the state was restored. Only this session's folders go; `.move-state` is shared by
 /// every session in the directory (senpi#3987). Cleanup is best-effort: a corrupt or unreadable residue never
 /// blocks the session from opening, and a folder is removed only when its name is `<stem>.<moveId>` — the exact
-/// shape `moved_state_dir` mints — never a sibling session whose stem merely shares this prefix.
+/// shape `moved_state_dir` mints — never a sibling session whose stem merely shares this prefix. Stems and move ids
+/// may both hold dots, so `foo.bar.m1` reads as session `foo` + move id `bar.m1` and as session `foo.bar` + move id
+/// `m1`: a folder is left alone when a sibling session file `<stem>.<head>.jsonl` exists for any dotted head of the
+/// remainder, because that session may still be waiting for the state inside it.
 async fn remove_dead_deliveries(file: &Path) -> Result<(), String> {
-    let root = file
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(".move-state/delivery");
+    let session_dir = file.parent().unwrap_or(Path::new("."));
+    let root = session_dir.join(".move-state/delivery");
     let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
         return Ok(());
     };
@@ -136,6 +137,17 @@ async fn remove_dead_deliveries(file: &Path) -> Result<(), String> {
             continue;
         };
         if move_id.is_empty() || move_id.contains('/') || move_id.contains('\\') {
+            continue;
+        }
+        let mut sibling_owned = false;
+        for (dot, _) in move_id.match_indices('.') {
+            let sibling = session_dir.join(format!("{stem}.{}.jsonl", &move_id[..dot]));
+            if super::path_exists(&sibling).await {
+                sibling_owned = true;
+                break;
+            }
+        }
+        if sibling_owned {
             continue;
         }
         let _ = super::remove(&entry.path()).await;

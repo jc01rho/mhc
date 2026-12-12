@@ -99,6 +99,9 @@ pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result
     if let Some(existing) = read_device_id(&path) {
         return Ok(existing);
     }
+    // The file's state as this call saw it: absent, or present but not a v4 UUID. The publish step below follows
+    // this observation, not a second look at the path, so a first run that landed in between is never overwritten.
+    let corrupt = path.exists();
     let temp = directory.join(format!(
         "device-id.{}.{}.tmp",
         std::process::id(),
@@ -118,8 +121,13 @@ pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result
         let _ = std::fs::remove_file(&temp);
         return Err(error.into());
     }
-    let published = if path.exists() {
-        std::fs::rename(&temp, &path)
+    let published = if corrupt {
+        // A concurrent repair may have landed a valid id since this call read the corrupt one: keep the winner.
+        if read_device_id(&path).is_some() {
+            Ok(())
+        } else {
+            std::fs::rename(&temp, &path)
+        }
     } else {
         match std::fs::hard_link(&temp, &path) {
             Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
@@ -328,6 +336,30 @@ mod tests {
                 .count();
             assert_eq!(leftovers, 0);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Concurrent first runs all return the id that ends up on disk: the first link wins and the others follow it.
+    #[test]
+    fn concurrent_first_runs_agree_on_the_published_device_id() {
+        let dir = std::env::temp_dir().join(format!("maho-ai-device-id-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (dir, start) = (dir.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    get_or_create_device_id_in(&dir).expect("device id")
+                })
+            })
+            .collect();
+        let ids: Vec<String> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join"))
+            .collect();
+        let on_disk = read_device_id(&dir.join("device-id")).expect("published id");
+        assert!(ids.iter().all(|id| *id == on_disk), "{ids:?} vs {on_disk}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

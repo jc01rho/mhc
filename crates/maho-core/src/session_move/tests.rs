@@ -434,6 +434,41 @@ async fn a_late_recreated_delivery_copy_is_removed_on_the_sessions_next_open() {
     assert!(!own.exists());
     assert!(other.join("attempt-late").exists());
 }
+/// A session whose stem extends this one's (`<stem>.sib`) mints `<stem>.sib.<moveId>` folders that also read as
+/// `<stem>.` + a dotted move id. Opening the shorter session must leave the longer session's delivery alone.
+#[tokio::test]
+async fn a_sibling_session_whose_stem_extends_this_one_keeps_its_delivery_folder() {
+    let f = Fixture::new().await;
+    let state = f._root.path().join("state");
+    std::fs::create_dir_all(state.join("probe")).expect("state");
+    std::fs::write(state.join("probe/state.json"), "original").expect("write");
+    f.export(Some(&state)).await.expect("export state");
+    let imported = f.import().await.expect("import");
+    extension_state::restore_moved_state(&imported, |_| async move { Ok(true) })
+        .await
+        .expect("restore");
+    let session_dir = imported.parent().expect("session dir");
+    let stem = imported
+        .file_stem()
+        .expect("stem")
+        .to_string_lossy()
+        .into_owned();
+    std::fs::write(session_dir.join(format!("{stem}.sib.jsonl")), "{}\n").expect("sibling session");
+    let deliveries = session_dir.join(".move-state/delivery");
+    let own = deliveries.join(format!("{stem}.m1"));
+    let sibling = deliveries.join(format!("{stem}.sib.m1"));
+    std::fs::create_dir_all(own.join("attempt-late")).expect("own late copy");
+    std::fs::create_dir_all(sibling.join("attempt-pending")).expect("sibling pending copy");
+
+    extension_state::restore_moved_state(&imported, |_| async move {
+        Err("nothing is pending, so no handler runs".to_owned())
+    })
+    .await
+    .expect("nothing pending");
+
+    assert!(!own.exists());
+    assert!(sibling.join("attempt-pending").exists());
+}
 
 /// senpi#3987: a copy that failed leaves no `delivered` marker, so the next delivery is not reported as a
 /// redelivery of state no handler saw.

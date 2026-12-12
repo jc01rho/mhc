@@ -91,7 +91,13 @@ pub struct TerminalExtensionState {
     pub recorded_background_ids: RecordedBackgroundIds,
     /// Upstream `state.ensurePersistence`.
     pub ensure_persistence: EnsurePersistence,
+    /// The live monitor registry, bound once it exists. A republish after a contended lifecycle lock reads the
+    /// current watches from it, never the snapshot it was told about before the wait.
+    pub monitors: MonitorSlot,
 }
+
+/// The shared monitor registry as the sinks see it: empty until the extension builds the registry.
+pub type MonitorSlot = Arc<Mutex<Option<Arc<Mutex<crate::monitor_registry::MonitorRegistry>>>>>;
 
 pub fn manifest_now_ms() -> f64 {
     std::time::SystemTime::now()
@@ -250,21 +256,40 @@ pub fn publish_monitor_wake_state(
     });
 }
 
-/// `publish_monitor_wake_state` for a snapshot the caller already holds, re-published once the lifecycle lock
-/// frees up: the state read while it was contended could not tell whether the writer is durable.
+/// `publish_monitor_wake_state` for a caller whose lifecycle lock was contended: re-published once the lock frees
+/// up, because the state read while it was contended could not tell whether the writer is durable. The watches are
+/// read again after the wait: a monitor may have been added or ended meanwhile, and the snapshot the caller held
+/// would then overwrite the newer counts. `held` is only the fallback while no registry is bound.
 fn republish_wake_state_of(
     sender: &Arc<ExtensionApi>,
-    snapshot: &[MonitorSnapshotEntry],
+    held: &[MonitorSnapshotEntry],
     lifecycle: &Lifecycle,
+    monitors: &MonitorSlot,
 ) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let (sender, snapshot, lifecycle) = (sender.clone(), snapshot.to_vec(), lifecycle.clone());
+    let (sender, held, lifecycle, monitors) = (
+        sender.clone(),
+        held.to_vec(),
+        lifecycle.clone(),
+        monitors.clone(),
+    );
     handle.spawn(async move {
         let durable = {
             let slot = lifecycle.lock().await;
             writer_is_durable(&slot)
+        };
+        let registry = monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let snapshot = match registry {
+            Some(registry) => registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot(),
+            None => held,
         };
         sender.events.emit(
             crate::shared::WAKE_SOURCE_STATE_EVENT,
@@ -439,6 +464,7 @@ pub fn bundle_sinks(state: &TerminalExtensionState) -> TerminalEventSinks {
                             &monitor_state.sender,
                             snapshot,
                             &monitor_state.lifecycle,
+                            &monitor_state.monitors,
                         );
                     }
                     false
@@ -626,6 +652,7 @@ mod tests {
             delivery: Arc::default(),
             recorded_background_ids: Arc::default(),
             ensure_persistence: Arc::default(),
+            monitors: Arc::default(),
         }
     }
 
@@ -707,6 +734,56 @@ mod tests {
         assert_eq!(seen[0].1, seen[1].1);
     }
 
+    /// A state event whose lifecycle lock was contended is re-published once the lock frees up, with the watches as
+    /// they are then: a monitor registered during the wait is counted, not overwritten by the snapshot taken before.
+    #[tokio::test]
+    async fn a_contended_republish_reports_the_watches_that_exist_after_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let _subscription = state.sender.events.on(
+            crate::shared::WAKE_SOURCE_STATE_EVENT,
+            Arc::new(move |data: &Value| {
+                let _ = tx.send(data.clone());
+            }),
+        );
+        let registry = Arc::new(Mutex::new(crate::monitor_registry::MonitorRegistry::new(
+            |_| {},
+        )));
+        *state.monitors.lock().unwrap() = Some(registry.clone());
+        let sinks = bundle_sinks(&state);
+        let guard = state.lifecycle.lock().await;
+        // The sink is told about no watches while the lifecycle lock is held elsewhere...
+        (sinks.on_monitor_state)(&[], true);
+        // ...and one is registered before the lock frees up.
+        registry
+            .lock()
+            .unwrap()
+            .register_persistent_file(
+                "late",
+                &dir.path().join("late"),
+                crate::terminal_manifest_model::FileEvent::Create,
+            )
+            .unwrap();
+        drop(guard);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first["activeCount"], 0,
+            "the direct event carries the snapshot it was given"
+        );
+        assert_eq!(
+            second["activeCount"], 1,
+            "the republish reads the watches after the wait"
+        );
+        registry.lock().unwrap().dispose();
+    }
     /// senpi#3872: persistent watches are restorable only while a healthy manifest writer is bound.
     #[test]
     fn restorable_count_claims_persistent_watches_only_while_a_healthy_writer_is_bound() {

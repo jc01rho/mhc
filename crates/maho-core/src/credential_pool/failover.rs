@@ -280,13 +280,56 @@ fn cooling_probe(slots: &[RunSlot], attempted: &[String], now: u64) -> Vec<RunSl
         .collect()
 }
 
+/// What the failover has listed and what became of each slot's reserved lease, so every way out of the request hands
+/// back the leases of slots it never tried (senpi#5894).
+#[derive(Default)]
+struct LeaseLedger {
+    /// The latest listing; a re-listing reserves afresh, so it also clears `released`.
+    listed: Vec<RunSlot>,
+    released: Vec<String>,
+    /// Slots whose attempt failed over; each is tried once per request.
+    tried: Vec<String>,
+    /// The slot being attempted now: it is not "never tried", whatever its attempt ends in.
+    current: Option<String>,
+}
+
+impl LeaseLedger {
+    /// Hands back the lease of every listed slot this request has not tried and not already given back.
+    async fn release_untried<H: FailoverHost>(&mut self, host: &mut H) {
+        let pending: Vec<RunSlot> = self
+            .listed
+            .iter()
+            .filter(|listed| {
+                !self.tried.contains(&listed.name)
+                    && self.current.as_deref() != Some(listed.name.as_str())
+                    && !self.released.contains(&listed.name)
+            })
+            .cloned()
+            .collect();
+        for listed in pending {
+            host.release_slot(&listed).await;
+            self.released.push(listed.name);
+        }
+    }
+}
+
 /// Generic in-lane credential failover. Runs at most one failover attempt per slot per request,
 /// retries provider-scoped faults on the SAME slot up to the classifier's bound without blocking it,
-/// and rotates only while no committed output has reached the caller.
+/// and rotates only while no committed output has reached the caller. However the request ends - served, failed,
+/// cancelled, refused or out of slots - the leases of the slots it listed but never tried are handed back once.
 pub async fn run_credential_failover<H: FailoverHost>(
     host: &mut H,
 ) -> Result<(), CredentialFailoverError> {
-    let mut attempted: Vec<String> = Vec::new();
+    let mut leases = LeaseLedger::default();
+    let outcome = drive_credential_failover(host, &mut leases).await;
+    leases.release_untried(host).await;
+    outcome
+}
+
+async fn drive_credential_failover<H: FailoverHost>(
+    host: &mut H,
+    leases: &mut LeaseLedger,
+) -> Result<(), CredentialFailoverError> {
     let mut retries_by_slot: std::collections::HashMap<String, u32> =
         std::collections::HashMap::new();
     let mut last_error: Option<CredentialFailoverError> = None;
@@ -299,6 +342,8 @@ pub async fn run_credential_failover<H: FailoverHost>(
             return Ok(());
         }
         let slots = host.list_slots().await;
+        leases.listed = slots.clone();
+        leases.released.clear();
         if host.is_cancelled() {
             return Ok(());
         }
@@ -316,14 +361,14 @@ pub async fn run_credential_failover<H: FailoverHost>(
         let available: Vec<RunSlot> = slots
             .iter()
             .filter(|slot| {
-                !attempted.contains(&slot.name)
+                !leases.tried.contains(&slot.name)
                     && is_available(slot, now)
                     && pinned_or_first.as_ref().is_none_or(|p| &slot.name == p)
             })
             .cloned()
             .collect();
         let candidates: Vec<RunSlot> = if available.is_empty() {
-            let probe = cooling_probe(&slots, &attempted, now);
+            let probe = cooling_probe(&slots, &leases.tried, now);
             if let Some(ref p) = pinned_or_first {
                 probe.into_iter().filter(|slot| &slot.name == p).collect()
             } else {
@@ -386,6 +431,7 @@ pub async fn run_credential_failover<H: FailoverHost>(
             });
         };
 
+        leases.current = Some(slot.name.clone());
         let mut committed_output = false;
         let mut terminal_event: Option<H::Event> = None;
         let failure = match host.run_attempt(&slot).await {
@@ -422,21 +468,18 @@ pub async fn run_credential_failover<H: FailoverHost>(
             }
         };
         // senpi#5894, deferred: release only now that this attempt's outcome is settled, for the slots the
-        // request will not try next. The next candidate keeps its probe lease until the failover reaches it;
-        // when the turn ends here (success, or no untried candidate left), every listed-but-unattempted slot
-        // gives its lease back exactly once. `candidates` still holds the current slot, so the next-candidate
-        // probe must run over the untried remainder, never over the whole list.
-        let already_tried = |name: &str| name == slot.name || attempted.contains(&name.to_owned());
+        // request will not try next. The next candidate keeps its probe lease until the failover reaches it; every
+        // other way out of the request ends in the sweep in `run_credential_failover`. `candidates` still holds the
+        // current slot, so the next-candidate probe runs over the untried remainder, never over the whole list.
         let untried: Vec<RunSlot> = candidates
             .iter()
-            .filter(|candidate| !already_tried(&candidate.name))
+            .filter(|candidate| {
+                candidate.name != slot.name && !leases.tried.contains(&candidate.name)
+            })
             .cloned()
             .collect();
-        let next_candidate = host.select(&untried).is_some();
-        if failure.is_none() || !next_candidate {
-            for listed in slots.iter().filter(|listed| !already_tried(&listed.name)) {
-                host.release_slot(listed).await;
-            }
+        if failure.is_none() || host.select(&untried).is_none() {
+            leases.release_untried(host).await;
         }
         let Some(failure) = failure else {
             if host.is_cancelled() {
@@ -499,7 +542,7 @@ pub async fn run_credential_failover<H: FailoverHost>(
         if host.is_cancelled() {
             return Ok(());
         }
-        attempted.push(slot.name.clone());
+        leases.tried.push(slot.name.clone());
 
         // SAFETY-DIVERGENCE(packages/coding-agent/src/core/credential-pool/failover.ts): upstream rotates across credential slots on rate limits without consent; mhc gates automatic rotation behind providerRiskConsent.<provider>:rotation.
         let is_rate_limit = matches!(block, CredentialBlock::RateLimit { .. });
@@ -555,7 +598,7 @@ pub async fn run_credential_failover<H: FailoverHost>(
         host.on_rotate(CredentialFailoverEvent {
             slot_name: slot.name.clone(),
             block,
-            attempt: attempted.len(),
+            attempt: leases.tried.len(),
             committed_output,
         })
         .await;
@@ -1121,6 +1164,24 @@ mod tests {
         assert_eq!(host.released, vec!["c"]);
     }
 
+    /// A failure that ends the request after output was committed never reaches the next candidate: the leases the
+    /// listing reserved for the slots it never tried go back exactly once, not at lease expiry.
+    #[tokio::test]
+    async fn a_request_that_ends_on_committed_output_hands_back_the_untried_leases_once() {
+        let mut host = FakeHost {
+            slots: vec![slot("a"), slot("b"), slot("c")],
+            attempts: vec![vec![
+                ok(vec!["start", "delta"]),
+                failed(json!({ "status": 401, "message": "invalid api key" })),
+            ]],
+            ..FakeHost::default()
+        };
+        run_credential_failover(&mut host)
+            .await
+            .expect_err("committed output ends the request");
+        assert_eq!(host.attempted_slots, vec!["a"]);
+        assert_eq!(host.released, vec!["b", "c"]);
+    }
     #[tokio::test]
     async fn availability_follows_permanent_blocks_and_deadlines() {
         let mut permanent = slot("a");
