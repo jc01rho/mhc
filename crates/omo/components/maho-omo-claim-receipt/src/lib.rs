@@ -17,20 +17,24 @@ pub mod verdict;
 
 pub use cell_commands::{
     CellCheckKind, CellCommandLines, CellInvokedKinds, cell_command_lines, cell_invoked_kinds,
+    cell_invoked_kinds_with,
 };
 pub use classify::{
     Claim, ClaimKind, ClaimStrength, classify_claims, join_soft_newlines, mask_quoted_prose,
     split_sentences,
 };
 pub use evidence::{
-    CheckEvidence, CheckKind, CheckOutcome, EditEvidence, Timeline, build_timeline, content_text,
+    CheckEvidence, CheckKind, CheckOutcome, EditEvidence, Timeline, build_timeline,
+    build_timeline_with, content_text,
 };
 pub use index::{CLAIM_RECEIPT_NUDGE_FLAG, ClaimReceiptComponent};
-pub use invocations::{InvokedKind, MAX_DEPTH, invoked_kinds};
+pub use invocations::{
+    InvokedKind, MAX_DEPTH, NO_CHECK_SCRIPT, ProjectScripts, invoked_kinds, invoked_kinds_with,
+};
 pub use r#match::{
     ClaimStatus, ClaimVerdict, InvalidatedBy, Receipt, UnsupportedReason, is_flagged, match_claims,
 };
-pub use runtime::{AnswerVerdicts, evaluate_answer};
+pub use runtime::{AnswerVerdicts, evaluate_answer, evaluate_answer_with, project_scripts};
 pub use shell_words::{shell_segments, strip_heredoc_bodies, without_comment};
 pub use signatures::{is_relevant_path, judge_output, judge_structured};
 pub use verdict::{
