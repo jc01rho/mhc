@@ -26,6 +26,8 @@ pub mod diagnose;
 pub mod dispatch_identity;
 #[path = "elicitation.rs"]
 pub mod elicitation;
+#[path = "era_memory.rs"]
+pub mod era_memory;
 #[path = "expose_call.rs"]
 pub mod expose_call;
 #[path = "faux_session.rs"]
