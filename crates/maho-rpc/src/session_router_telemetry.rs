@@ -94,9 +94,9 @@ pub trait TelemetryDelivery: Send + Sync {
     fn on_containment_lost(&self, session_id: &str);
 }
 
-/// The containment timers of one worker the host asked to stop: at the confirm window minus the notify lead every
-/// client is told why (best effort, never awaited); at the end of the window the last resort runs, whatever
-/// happened. An observed exit cancels both. They are armed only for a worker that exists and was told to stop.
+/// The containment timers of one stricter verdict pushed to a worker: at the bound minus the notify lead every
+/// client is told why (best effort, never awaited); at the bound the last resort runs, whatever happened. An
+/// acknowledgement or an observed exit cancels both, and so does a push that turns out to have no worker to stop.
 struct Containment {
     notify: tokio::task::AbortHandle,
     exit: tokio::task::JoinHandle<()>,
@@ -107,7 +107,7 @@ fn arm_containment(host: &Arc<dyn TelemetryDelivery>, session_id: &str) -> Conta
     let notify_id = session_id.to_owned();
     let notify = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(
-            TELEMETRY_END_CONFIRM_MS - TELEMETRY_CONTAINMENT_NOTIFY_MS,
+            TELEMETRY_CONTAINMENT_BOUND_MS - TELEMETRY_CONTAINMENT_NOTIFY_MS,
         ))
         .await;
         notify_host.broadcast_containment(&notify_id);
@@ -115,7 +115,10 @@ fn arm_containment(host: &Arc<dyn TelemetryDelivery>, session_id: &str) -> Conta
     let exit_host = host.clone();
     let exit_id = session_id.to_owned();
     let exit = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(TELEMETRY_END_CONFIRM_MS)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(
+            TELEMETRY_CONTAINMENT_BOUND_MS,
+        ))
+        .await;
         exit_host.on_containment_lost(&exit_id);
     });
     Containment {
@@ -266,10 +269,11 @@ pub struct AppliedTelemetry {
 }
 
 /// Hands the session `verdict`. An in-process session takes it synchronously. A worker must acknowledge it within
-/// `TELEMETRY_REVOKE_ACK_MS`, whatever the verdict. For a STRICTER verdict one that does not is dealt with by what it
-/// is: a session with no worker of its own (in-process, still opening, already closed) has nothing outside the host's
-/// reach, so the change is only unconfirmed; a worker is ended, and unless its exit is observed within
-/// `TELEMETRY_END_CONFIRM_MS` the last resort runs.
+/// `TELEMETRY_REVOKE_ACK_MS`, whatever the verdict. For a STRICTER verdict pushed to a worker the containment timers
+/// run from the push: one that refuses, fails or misses the window is ended, and unless its exit is observed first,
+/// the last resort runs at the bound. A session with no worker of its own (in-process, still opening, already
+/// closed) has nothing outside the host's reach, so no timer is armed for it and a change it does not confirm is
+/// only unconfirmed.
 async fn deliver(
     host: &Arc<dyn TelemetryDelivery>,
     session_id: &str,
@@ -277,18 +281,27 @@ async fn deliver(
     verdict: TelemetryCallersVerdict,
 ) -> TelemetryOutcome {
     let acknowledged = host.deliver(session_id, verdict);
+    let containment = (tightens(confirmed, verdict) && host.has_worker(session_id))
+        .then(|| arm_containment(host, session_id));
     let accepted = tokio::time::timeout(
         std::time::Duration::from_millis(TELEMETRY_REVOKE_ACK_MS),
         acknowledged,
     )
     .await;
     if matches!(accepted, Ok(true)) {
+        if let Some(containment) = containment {
+            containment.cancel();
+        }
         return TelemetryOutcome::Confirmed;
     }
-    if !tightens(confirmed, verdict) || !host.has_worker(session_id) {
+    // Only a worker that is still there can be ended or contained; dropping the timers would not stop them.
+    let Some(containment) = containment else {
+        return TelemetryOutcome::Unconfirmed;
+    };
+    if !host.has_worker(session_id) {
+        containment.cancel();
         return TelemetryOutcome::Unconfirmed;
     }
-    let containment = arm_containment(host, session_id);
     let ended = host
         .end_worker(session_id, RPC_ERROR_TELEMETRY_UPDATE_UNCONFIRMED)
         .await;
