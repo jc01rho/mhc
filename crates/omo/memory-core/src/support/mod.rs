@@ -8,4 +8,6 @@ pub mod sha256;
 pub mod time;
 
 #[cfg(test)]
+pub(crate) mod test_hooks;
+#[cfg(test)]
 pub(crate) mod test_repo;
