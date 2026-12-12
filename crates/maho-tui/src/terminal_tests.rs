@@ -1847,3 +1847,53 @@ fn osc52_clipboard_frame_does_not_trigger_external_write_observers() {
         assert!(g.wrote(frame));
     });
 }
+
+// ---- isWindowsTerminalWslSession (senpi#619) ----
+
+fn wt(pairs: &[(&str, &str)], platform: &str, socket: Option<&dyn Fn(&str) -> bool>) -> bool {
+    is_windows_terminal_wsl_session(&env_from(pairs), platform, socket)
+}
+
+#[test]
+fn windows_terminal_on_wsl_marks_direct_sessions() {
+    let yes = |_: &str| true;
+    let no = |_: &str| false;
+    let base: &[(&str, &str)] = &[
+        ("WT_SESSION", "0e7c4f3a-2b1d-4c5e-9f60-1a2b3c4d5e6f"),
+        ("WSL_INTEROP", "/run/WSL/123_interop"),
+    ];
+    assert!(wt(base, "linux", Some(&yes)));
+    assert!(!wt(base, "linux", Some(&no)));
+    assert!(!wt(
+        &[
+            ("WT_SESSION", " \t"),
+            ("WSL_INTEROP", "/run/WSL/123_interop")
+        ],
+        "linux",
+        Some(&yes)
+    ));
+    assert!(!wt(
+        &[("WT_SESSION", "s"), ("WSL_INTEROP", "")],
+        "linux",
+        Some(&yes)
+    ));
+    assert!(!wt(base, "darwin", Some(&yes)));
+    assert!(!wt(base, "win32", Some(&yes)));
+    for blocked in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX"] {
+        let mut pairs: Vec<(&str, &str)> = base.to_vec();
+        pairs.push((blocked, "x"));
+        assert!(!wt(&pairs, "linux", Some(&yes)), "{blocked}");
+    }
+    // No socket stat happens without the WT marker.
+    let checks = AtomicUsize::new(0);
+    let check = |_: &str| {
+        checks.fetch_add(1, Ordering::SeqCst);
+        true
+    };
+    assert!(!wt(
+        &[("WSL_INTEROP", "/run/WSL/321_interop")],
+        "linux",
+        Some(&check)
+    ));
+    assert_eq!(checks.load(Ordering::SeqCst), 0);
+}

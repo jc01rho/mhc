@@ -4804,6 +4804,9 @@ impl InteractiveMode {
         }
         // senpi `renderProjectTrustWarningIfNeeded`, called by `renderInitialMessages`.
         self.render_project_trust_warning_if_needed();
+        // senpi#6425: the pending region is derived each frame from the queues, so a repaint
+        // keeps still-queued input visible as queued instead of losing it from view.
+        self.frame_dirty = true;
     }
 
     /// senpi `renderProjectTrustWarningIfNeeded`: an untrusted project with resources that require
@@ -5583,9 +5586,24 @@ impl InteractiveMode {
         self.session
             .set_control_endpoint_host((self.control_endpoint_host_provider())());
         let session = self.session.clone();
+        let abort_session = self.session.weak_accessor();
+        // Captured here (async context) so an off-runtime ctx.abort() still schedules (gate M3).
+        let abort_runtime = tokio::runtime::Handle::try_current().ok();
         let bindings = maho_core::agent_session::ExtensionBindings {
             ui_context: Some(self.extension_ui.clone()),
             mode: Some(maho_ext_api::ExtensionMode::Tui),
+            // senpi#5239/#7861: the TUI extension abort handler routes through
+            // keep-queued abort so queued input is delivered, never drafted. Same path as
+            // ctx.abort(User): the begin and live-run sample happen synchronously here, so a
+            // turn the queue starts later is never the one aborted; only the finish+deliver
+            // tail is spawned (captured handle as fallback), and with no runtime anywhere the
+            // pending is retained for the next async entry.
+            abort_handler: Some(Arc::new(move || {
+                let Some(session) = abort_session() else {
+                    return;
+                };
+                session.begin_and_spawn_keep_queued_abort(abort_runtime.clone());
+            })),
             ..Default::default()
         };
         async move { session.bind_extensions(bindings).await }
@@ -6627,6 +6645,10 @@ impl InteractiveMode {
             return;
         }
         if !text.trim().is_empty() {
+            return;
+        }
+        if self.extension_ui.consume_idle_escape() {
+            self.last_escape_ms = None;
             return;
         }
         let action = self
