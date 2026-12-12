@@ -138,11 +138,12 @@ impl ModelCatalogRefreshCoordinator {
 
     fn acquire(&self, runtime_key: u64) -> (Arc<ActiveRefresh>, bool) {
         let mut active = self.lock();
-        if let Some(existing) = active.get(&runtime_key) {
+        // Clone the `Arc` out first so the map guard can drop before the bump (E0505).
+        if let Some(existing) = active.get(&runtime_key).cloned() {
             existing.waiters.fetch_add(1, Ordering::SeqCst);
             drop(active);
             self.bump_waiters();
-            return (Arc::clone(existing), false);
+            return (existing, false);
         }
         let created = Arc::new(ActiveRefresh::new(
             self.next_token.fetch_add(1, Ordering::SeqCst),

@@ -6029,7 +6029,7 @@ impl AgentSession {
             .to_owned();
         match self
             .external_admission
-            .reserve_admission(&delivery_id, || accept())
+            .reserve_admission(&delivery_id, accept)
         {
             ReserveOutcome::OwnershipRefused => Err(Self::CODE_OWNERSHIP_REFUSED.to_owned()),
             ReserveOutcome::DuplicateOrClosed => {
