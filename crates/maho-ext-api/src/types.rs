@@ -3263,7 +3263,6 @@ pub struct ResourcesDiscoverEvent {
     pub reason: SessionReason,
     pub scoped_entries: bool,
 }
-#[derive(Clone, Debug)]
 /// Fired by manual compaction (`/compact`, RPC, `ctx.compact()`) when native preparation finds nothing to
 /// summarize, so `session_before_compact` cannot fire. An extension that owns compaction returns a `compaction`
 /// to serve the request; with no result the native "Already compacted" / "Nothing to compact" refusal stands.
