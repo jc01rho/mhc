@@ -20,7 +20,7 @@ fn decode_json_escaped_unit(unit: &[u16]) -> Option<Vec<u16>> {
             // A rotation can only be a valid JSON string when what it ends with cannot dangle an escape or a split
             // surrogate: the char before the cut is not a backslash and not a high surrogate.
             let before = chars[(shift + chars.len() - 1) % chars.len()];
-            !matches!(before, '\\') && !(0xd800..=0xdbff).contains(&before as u32)
+            !matches!(before, '\\') && !(0xd800..=0xdbff).contains(&(before as u32))
         })
         .collect();
     // The unrotated form is the overwhelmingly common one.
