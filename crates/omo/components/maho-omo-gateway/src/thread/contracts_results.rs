@@ -142,11 +142,11 @@ pub struct ThreadResultSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum ThreadDelivery {
-    #[serde(rename = "steer")]
+    #[serde(rename = "steer", alias = "steered")]
     Steer { turn_id: String },
-    #[serde(rename = "new_turn")]
+    #[serde(rename = "new_turn", alias = "started")]
     NewTurn { turn_id: String },
-    #[serde(rename = "follow_up")]
+    #[serde(rename = "follow_up", alias = "queued")]
     FollowUp {
         queue_position: i64,
         /// What the receiver waits on while the delivery is queued (#13014).
@@ -377,6 +377,8 @@ pub struct ThreadInterruptOk {
 #[serde(rename_all = "snake_case")]
 pub enum ThreadCloseReason {
     Closed,
+    // FAP name (#16509) serializes; the pre-rename `not_live` still reads for a mixed-version peer's answer.
+    #[serde(alias = "not_live")]
     AlreadyClosed,
 }
 
@@ -518,6 +520,8 @@ pub fn thread_link(thread_id: &str, title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     #[test]
@@ -557,6 +561,50 @@ mod tests {
             serde_json::to_value(&closed).unwrap_or_default(),
             serde_json::json!({ "thread": "t-1", "closed": false, "reason": "already_closed", "dropped_deliveries": [] })
         );
+        // A peer still answering the pre-rename reason reads as already_closed.
+        let peer: ThreadCloseReason =
+            serde_json::from_str("\"not_live\"").expect("pre-rename reason reads");
+        assert_eq!(peer, ThreadCloseReason::AlreadyClosed);
+        assert_eq!(
+            serde_json::to_value(peer).unwrap_or_default(),
+            serde_json::json!("already_closed")
+        );
+    }
+
+    #[test]
+    fn a_delivery_answered_before_the_fap_rename_still_reads_and_serializes_in_fap_names() {
+        let cases: Vec<(Value, ThreadDelivery, &str)> = vec![
+            (
+                serde_json::json!({ "kind": "started", "turn_id": "7" }),
+                ThreadDelivery::NewTurn {
+                    turn_id: "7".into(),
+                },
+                "new_turn",
+            ),
+            (
+                serde_json::json!({ "kind": "steered", "turn_id": "7" }),
+                ThreadDelivery::Steer {
+                    turn_id: "7".into(),
+                },
+                "steer",
+            ),
+            (
+                serde_json::json!({ "kind": "queued", "queue_position": 2 }),
+                ThreadDelivery::FollowUp {
+                    queue_position: 2,
+                    waiting_on: None,
+                    turn_id: None,
+                },
+                "follow_up",
+            ),
+        ];
+        for (stored, expected, fap_name) in cases {
+            let read: ThreadDelivery =
+                serde_json::from_value(stored).expect("pre-rename delivery reads");
+            assert_eq!(read, expected);
+            let written = serde_json::to_value(&read).expect("serialize");
+            assert_eq!(written["kind"], serde_json::json!(fap_name));
+        }
     }
 
     #[test]

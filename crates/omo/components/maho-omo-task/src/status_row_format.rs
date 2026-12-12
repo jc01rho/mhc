@@ -11,8 +11,10 @@ use senpi_task::{
 };
 use std::collections::BTreeMap;
 
-pub const LIVE_STATUS_REFRESH_MS: u64 = 250;
-const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Legacy name for the live-row repaint cadence. The shared profile is
+/// 90ms from the epoch origin (omo abb79507f4); the delay to the next
+/// boundary is computed by the scheduler, not a fixed interval.
+pub const LIVE_STATUS_REFRESH_MS: u64 = 90;
 const PAUSED_MARK: &str = "‖";
 
 pub fn is_terminal(status: TaskStatus) -> bool {
@@ -228,11 +230,10 @@ fn live_row(
             format!("{}m {}s", seconds / 60, seconds % 60)
         }
     });
-    let frame_index = usize::try_from(now.max(0) / 250).unwrap_or(0) % 10;
     let frame = if paused {
         PAUSED_MARK
     } else {
-        SPINNER_FRAMES[frame_index]
+        utils::loading_spinner_frame(now)
     };
     let identity = task_status_description(record);
     let target = record_status_target(record);
