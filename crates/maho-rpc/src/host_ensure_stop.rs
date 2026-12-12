@@ -66,6 +66,7 @@ pub fn announce_stop(target: &StopTarget, target_pid: u32) -> HostStopIntent {
         reason: target.reason.clone(),
         signal: "SIGTERM".into(),
         at: now_iso(),
+        immediate: false,
     };
     write_stop_intent(&target.generation, &intent, |line| eprintln!("{line}"));
     intent

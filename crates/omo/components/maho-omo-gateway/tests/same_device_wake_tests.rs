@@ -124,6 +124,7 @@ fn sample_admitted_row(admission_kind: &str, turn_epoch: i64) -> DeliveryRow {
         verbatim_text: None,
         verbatim_display_text: None,
         collapse_key: None,
+        reserved_turn_epoch: None,
     }
 }
 
@@ -174,12 +175,13 @@ fn same_device_switch_controls_wake_request_and_offline_reason() {
                 if expect_carrier {
                     assert_eq!(
                         delivery,
-                        GatewayDeliveryDelivery::Queued {
+                        GatewayDeliveryDelivery::FollowUp {
                             queue_position: 1,
                             waiting_on: Some(DeliveryWait {
                                 kind: "wake".into(),
                                 device: None,
                             }),
+                            turn_id: None,
                         }
                     );
                 } else {
@@ -188,6 +190,7 @@ fn same_device_switch_controls_wake_request_and_offline_reason() {
                         GatewayDeliveryDelivery::QueuedOffline {
                             queue_position: 1,
                             reason: expect_reason.map(str::to_owned),
+                            turn_id: None,
                         }
                     );
                 }
@@ -239,6 +242,7 @@ fn an_sdk_send_to_a_parked_interactive_session_requests_its_wake() {
             GatewayDeliveryDelivery::QueuedOffline {
                 queue_position: 1,
                 reason: Some("wake_unavailable".into()),
+                turn_id: None,
             }
         ),
         other => panic!("unexpected result: {other:?}"),
@@ -344,7 +348,7 @@ fn queued_waiting_order_and_held_result_from_row_follow_upstream_precedence() {
     assert!(matches!(
         result_from_row_with_wait(&started, 1, None, false, false, Some(device_hold.clone())),
         GatewayDeliveryResult::Ok {
-            delivery: GatewayDeliveryDelivery::Queued {
+            delivery: GatewayDeliveryDelivery::FollowUp {
                 waiting_on: Some(ref w),
                 ..
             },
@@ -356,9 +360,10 @@ fn queued_waiting_order_and_held_result_from_row_follow_upstream_precedence() {
     assert!(matches!(
         result_from_row(&held, 1, None, false, false),
         GatewayDeliveryResult::Ok {
-            delivery: GatewayDeliveryDelivery::Queued {
+            delivery: GatewayDeliveryDelivery::FollowUp {
                 queue_position: 1,
                 waiting_on: Some(ref w),
+                ..
             },
             ..
         } if w.kind == "hold"
@@ -384,6 +389,7 @@ fn runtime_for_drain(admitted: Arc<Mutex<Vec<String>>>) -> SessionRuntimePort {
                 turn_epoch: 1,
             })
         }),
+        reserve_turns_through: None,
         list_admitted_deliveries: Arc::new(AdmissionLedger::default),
     }
 }
@@ -647,6 +653,7 @@ fn setup_parked_resume(parked_id: &str, hand_back_snapshot: Value) -> ParkedResu
                     turn_epoch: 1,
                 })
             }),
+            reserve_turns_through: None,
             list_admitted_deliveries: {
                 let emitted = emitted_ids.clone();
                 Arc::new(move || AdmissionLedger {
@@ -763,7 +770,7 @@ fn given_a_parked_session_when_local_send_wakes_it_then_it_answers_queued_waitin
         GatewayDeliveryResult::Ok {
             delivery_id,
             delivery:
-                GatewayDeliveryDelivery::Queued {
+                GatewayDeliveryDelivery::FollowUp {
                     waiting_on: Some(wait),
                     ..
                 },
@@ -819,7 +826,7 @@ fn given_a_parked_session_when_local_send_wakes_it_then_it_answers_queued_waitin
         GatewayDeliveryResult::Ok {
             delivery_id,
             delivery:
-                GatewayDeliveryDelivery::Queued {
+                GatewayDeliveryDelivery::FollowUp {
                     waiting_on: Some(wait),
                     ..
                 },
@@ -856,7 +863,7 @@ fn given_a_session_handed_back_held_unattended_when_a_later_send_arrives_then_it
     assert!(matches!(
         first,
         GatewayDeliveryResult::Ok {
-            delivery: GatewayDeliveryDelivery::Queued {
+            delivery: GatewayDeliveryDelivery::FollowUp {
                 waiting_on: Some(ref w),
                 ..
             },
@@ -889,7 +896,7 @@ fn given_a_session_handed_back_held_unattended_when_a_later_send_arrives_then_it
         GatewayDeliveryResult::Ok {
             delivery_id,
             delivery:
-                GatewayDeliveryDelivery::Queued {
+                GatewayDeliveryDelivery::FollowUp {
                     waiting_on: Some(wait),
                     ..
                 },

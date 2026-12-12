@@ -92,6 +92,8 @@ pub enum ReuseReason {
 pub enum HandoffReason {
     NewerEngine,
     Profile,
+    /// The host runs this client's engine from an install no longer on disk (senpi#7086).
+    InstallGone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,11 +306,33 @@ pub fn decide_host_action(
             upgradeable: true,
         };
     }
+    if policy == HostDecisionPolicy::Upgrade && replaces_gone_install(client, host) {
+        return HostDecision::Handoff {
+            reason: HandoffReason::InstallGone,
+            upgradeable: true,
+        };
+    }
     HostDecision::Reuse {
         reason: ReuseReason::Compatible,
         upgradeable,
         warning,
     }
+}
+/// The same engine, serving from an install that is gone, and an extension set that covers the host's (senpi#7086).
+fn replaces_gone_install(client: &HostDecisionClient, host: &HostProtocolInfo) -> bool {
+    let Some(ordinal) = host.engine_ordinal else {
+        return false;
+    };
+    if !crate::host_install::install_gone_replaces(host.install_present) {
+        return false;
+    }
+    let running = maho_core::engine_build_identity::engine_identity_of(
+        host.engine_version.as_deref().unwrap_or_default(),
+        ordinal,
+    );
+    maho_core::engine_build_identity::comparable_engines(&client.identity, &running)
+        && maho_core::engine_build_identity::compare_engine_ordinal(&client.identity, &running) == 0
+        && covers(client.launch_profile.as_ref(), host.launch_profile.as_ref())
 }
 
 #[cfg(test)]
@@ -360,6 +384,9 @@ mod tests {
             memory_pressure: None,
             agent_dir: None,
             handover: None,
+            install_path: None,
+            install_present: None,
+            runtime_build_id: None,
         }
     }
     #[test]
@@ -480,6 +507,69 @@ mod tests {
                 ..
             }
         ));
+    }
+    fn same_engine(version: &str) -> HostDecisionClient {
+        let mut c = client();
+        c.identity = engine_build_identity_from(&EngineBuildInput {
+            version: version.into(),
+            ..Default::default()
+        });
+        c.launch_profile = Some(profile(&["/plugin", "/members"]));
+        c
+    }
+    fn serving(install_present: Option<bool>) -> HostProtocolInfo {
+        HostProtocolInfo {
+            install_present,
+            ..host()
+        }
+    }
+    // senpi#7086: another install of the same engine never displaces a host whose own install is still on disk, so two
+    // live installs cannot hand the host back and forth; once the serving install is gone, a present one replaces it.
+    #[test]
+    fn the_same_engine_replaces_the_host_only_once_its_install_is_gone() {
+        let decide = |client: &HostDecisionClient, present, policy| {
+            serde_json::to_value(decide_host_action(client, Some(&serving(present)), policy))
+                .expect("decision")
+        };
+        let same = same_engine("2026.9.16-3");
+        assert_eq!(
+            decide(&same, Some(true), HostDecisionPolicy::Upgrade),
+            serde_json::json!({"action":"reuse","reason":"compatible","upgradeable":true,"warning":"profile_mismatch_attached"})
+        );
+        assert_eq!(
+            decide(&same, Some(false), HostDecisionPolicy::Upgrade),
+            serde_json::json!({"action":"handoff","reason":"install_gone","upgradeable":true})
+        );
+        assert_eq!(
+            decide(&same, Some(false), HostDecisionPolicy::Never)["action"],
+            "reuse"
+        );
+        assert_eq!(
+            decide(&same, None, HostDecisionPolicy::Upgrade)["action"],
+            "reuse"
+        );
+        let older = same_engine("2026.9.16");
+        assert_eq!(
+            decide(&older, Some(false), HostDecisionPolicy::Upgrade)["action"],
+            "reuse"
+        );
+    }
+    // senpi#7086: two live installs of one build alternating ensure decide reuse every time.
+    #[test]
+    fn two_present_installs_of_one_build_alternating_ensure_reuse_every_time() {
+        let installs = [profile(&["/plugin"]), profile(&["/plugin", "/members"])];
+        for round in 0..6 {
+            let mut asking = same_engine("2026.9.16-3");
+            asking.launch_profile = Some(installs[(round + 1) % 2].clone());
+            let host = HostProtocolInfo {
+                launch_profile: Some(installs[round % 2].clone()),
+                ..serving(Some(true))
+            };
+            assert!(matches!(
+                decide_host_action(&asking, Some(&host), HostDecisionPolicy::Upgrade),
+                HostDecision::Reuse { .. }
+            ));
+        }
     }
     #[test]
     fn newer_engine_hands_off() {

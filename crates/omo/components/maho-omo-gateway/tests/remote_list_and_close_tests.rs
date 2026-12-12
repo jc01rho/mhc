@@ -320,6 +320,7 @@ fn make_component(
                 turn_epoch: 1,
             })
         }),
+        reserve_turns_through: None,
         list_admitted_deliveries: Arc::new(AdmissionLedger::default),
     };
     create_gateway_thread_component(Arc::new(GatewayThreadComponentOptions {
@@ -351,6 +352,10 @@ fn make_component(
         remote: Some(locator),
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
+
+        installed_engine_version: Some(Arc::new(|| {
+            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+        })),
     }))
 }
 
@@ -963,7 +968,7 @@ fn thread_create_for_live_remote_thread_sends_prompt_without_opening_and_support
     assert_eq!(started["thread"], B_ID);
     assert_eq!(started["deduplicated"], true);
     assert_eq!(started["device"], "b");
-    assert_eq!(started["prompt"]["delivery"]["kind"], "started");
+    assert_eq!(started["prompt"]["delivery"]["kind"], "new_turn");
     assert_eq!(started["prompt"]["delivery"]["turn_id"], "t-9");
     assert_eq!(started["prompt"]["effective_mode"], "start");
 
@@ -976,7 +981,7 @@ fn thread_create_for_live_remote_thread_sends_prompt_without_opening_and_support
     assert_eq!(queued["thread"], B_ID);
     assert_eq!(queued["deduplicated"], true);
     assert_eq!(queued["device"], "b");
-    assert_eq!(queued["prompt"]["delivery"]["kind"], "queued");
+    assert_eq!(queued["prompt"]["delivery"]["kind"], "follow_up");
 
     let sent = lock(&remote.sent_commands);
     assert_eq!(sent.len(), 4);

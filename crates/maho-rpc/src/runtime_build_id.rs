@@ -8,6 +8,7 @@
 //! host's id unchanged while a client started from the new binary computes a different one.
 pub use crate::host_handover_request::RUNTIME_IDENTITY_HANDOVER_CAPABILITY;
 use crate::host_protocol_info::{RpcLaunchProfileCore, SessionRuntimeKind};
+use crate::runtime_digest_cache::RuntimeDigestCache;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -44,6 +45,9 @@ pub struct RuntimeBuildIdInput {
     pub platform: Option<String>,
     pub arch: Option<String>,
     pub engine: Option<String>,
+    /// Where file digests are remembered across starts; defaults to the agent dir's
+    /// `rpc-host-daemon/runtime-digests.json` (senpi#7810).
+    pub digest_cache_path: Option<PathBuf>,
 }
 
 impl RuntimeBuildIdInput {
@@ -55,6 +59,20 @@ impl RuntimeBuildIdInput {
             ..Self::default()
         }
     }
+}
+
+/// This process's runtime build id over its own launch profile, or `None` when unreadable
+/// (omo b9a4f146d5): a `host ensure` that reused a stale host asks for the idle handover to it.
+pub fn client_runtime_build_id() -> Option<String> {
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let cwd = std::env::current_dir()
+        .map(|cwd| cwd.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let profile = crate::protocol_identity::host_launch_profile(&argv, &cwd).ok()?;
+    compute_runtime_build_id(&RuntimeBuildIdInput::from_profile(&profile.core)).ok()
 }
 
 /// A well-formed id, or `None`: anything else proves nothing.
@@ -109,10 +127,16 @@ pub fn compute_runtime_build_id(input: &RuntimeBuildIdInput) -> std::io::Result<
         Some(source) => source.clone(),
         None => loaded_runtime_source()?,
     };
+    let cache_path = input.digest_cache_path.clone().unwrap_or_else(|| {
+        PathBuf::from(maho_core::config::get_agent_dir())
+            .join("rpc-host-daemon")
+            .join("runtime-digests.json")
+    });
+    let mut cache = RuntimeDigestCache::open(&cache_path);
     let mut plugins = input
         .extensions
         .iter()
-        .map(|path| extension_digest(path))
+        .map(|path| extension_digest(path, &mut cache))
         .collect::<std::io::Result<Vec<_>>>()?;
     plugins.sort();
     let manifest = Manifest {
@@ -128,13 +152,15 @@ pub fn compute_runtime_build_id(input: &RuntimeBuildIdInput) -> std::io::Result<
                 .text
                 .clone()
         }),
-        runtime: tree_digest(&source.root)?,
+        runtime: tree_digest(&source.root, &mut cache)?,
         plugins,
         profile: ManifestProfile {
             multi_session: input.multi_session,
             session_runtime: input.session_runtime,
         },
     };
+    // Only the next start's speed depends on the cache file, so a write that fails changes nothing here.
+    cache.save();
     let text = serde_json::to_string(&manifest).map_err(std::io::Error::other)?;
     Ok(format!("sha256:{}", sha256(text.as_bytes())))
 }
@@ -148,7 +174,7 @@ pub fn loaded_runtime_source() -> std::io::Result<RuntimeSource> {
 }
 
 /// A `builtin:<name>` extension is code inside the runtime, already in its digest; only its name counts.
-fn extension_digest(path: &str) -> std::io::Result<String> {
+fn extension_digest(path: &str, cache: &mut RuntimeDigestCache) -> std::io::Result<String> {
     let name = Path::new(path).file_name().map_or_else(
         || path.to_owned(),
         |name| name.to_string_lossy().into_owned(),
@@ -156,10 +182,10 @@ fn extension_digest(path: &str) -> std::io::Result<String> {
     if name.starts_with(BUILTIN_PATH_PREFIX) {
         return Ok(sha256(name.as_bytes()));
     }
-    tree_digest(Path::new(path))
+    tree_digest(Path::new(path), cache)
 }
 
-fn tree_digest(root: &Path) -> std::io::Result<String> {
+fn tree_digest(root: &Path, cache: &mut RuntimeDigestCache) -> std::io::Result<String> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     if std::fs::metadata(root)?.is_file() {
         files.push((String::new(), root.to_path_buf()));
@@ -173,7 +199,7 @@ fn tree_digest(root: &Path) -> std::io::Result<String> {
     }
     let mut digests = files
         .into_iter()
-        .map(|(path, file)| Ok((path, file_sha256(&file)?)))
+        .map(|(path, file)| Ok((path, cache.digest(&file)?)))
         .collect::<std::io::Result<Vec<(String, String)>>>()?;
     digests.sort_by(|(left, _), (right, _)| left.cmp(right));
     let text = serde_json::to_string(&digests).map_err(std::io::Error::other)?;
@@ -228,21 +254,6 @@ fn sha256(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-/// A file's digest, streamed: a compiled runtime is its own (large) executable, never held in memory whole.
-fn file_sha256(path: &Path) -> std::io::Result<String> {
-    use std::io::Read as _;
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut chunk = vec![0u8; 1 << 20];
-    loop {
-        let read = file.read(&mut chunk)?;
-        if read == 0 {
-            return Ok(hex::encode(hasher.finalize()));
-        }
-        hasher.update(&chunk[..read]);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +270,8 @@ mod tests {
             platform: Some("linux".into()),
             arch: Some("x64".into()),
             engine: Some("2026.10.1".into()),
+            // Dot-named, so the digested tree skips it; never the real agent dir's cache.
+            digest_cache_path: Some(root.join(".runtime-digests.json")),
         }
     }
 
@@ -280,9 +293,38 @@ mod tests {
         );
         assert!(parse_runtime_build_id(&serde_json::json!(first)).is_some());
         std::fs::write(two.path().join("lib/a.js"), "b").expect("write");
+        // Same size, same cache path: the rewrite moved ctime, so the cached digest is not reused and the id moves.
         assert_ne!(
             first,
             compute_runtime_build_id(&input(two.path(), vec![])).expect("id")
+        );
+    }
+
+    // A same-size rewrite that restores the old mtime (tar / cp -p) at the SAME cache path must still change the id:
+    // ctime moved, so the digest cache cannot serve the previous entry.
+    #[cfg(unix)]
+    #[test]
+    fn a_preserved_mtime_rewrite_changes_the_id_through_the_same_cache() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let file = root.path().join("a.js");
+        std::fs::write(&file, "a").expect("write");
+        let original_mtime = std::fs::metadata(&file)
+            .expect("stat")
+            .modified()
+            .expect("mtime");
+        let first = compute_runtime_build_id(&input(root.path(), vec![])).expect("id");
+
+        std::fs::write(&file, "b").expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .expect("open")
+            .set_modified(original_mtime)
+            .expect("restore mtime");
+
+        assert_ne!(
+            first,
+            compute_runtime_build_id(&input(root.path(), vec![])).expect("id")
         );
     }
 
@@ -312,5 +354,21 @@ mod tests {
         );
         assert!(parse_runtime_build_id(&serde_json::json!("sha1:abc")).is_none());
         assert!(parse_runtime_build_id(&serde_json::json!(1)).is_none());
+    }
+
+    // senpi#7810: an id computed through the cache equals one computed without it, and the cache remembers the files.
+    #[test]
+    fn the_id_is_unchanged_by_the_digest_cache_and_the_cache_is_written() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("a.js"), "a").expect("write");
+        let first = compute_runtime_build_id(&input(root.path(), vec![])).expect("id");
+        let cache = root.path().join(".runtime-digests.json");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cache).expect("cache written")).expect("json");
+        assert_eq!(saved["entries"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            compute_runtime_build_id(&input(root.path(), vec![])).expect("id"),
+            first
+        );
     }
 }

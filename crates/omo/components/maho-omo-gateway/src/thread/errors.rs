@@ -50,6 +50,7 @@ pub const THREAD_ERROR_CODES: &[&str] = &[
     "relay_requires_paid_plan",
     "alias_taken",
     "gateway_schema_too_new",
+    "not_applied",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +87,9 @@ pub struct ThreadToolFailure {
     pub next_action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    /// True when the call left this device and its effect could not be read back (#14939); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertain: Option<bool>,
 }
 
 /// Builds a failure for a known code; an unknown code panics exactly as upstream throws.
@@ -102,6 +106,7 @@ pub fn thread_tool_failure(
         message: message.into(),
         next_action: next_action.into(),
         details,
+        uncertain: None,
     }
 }
 
