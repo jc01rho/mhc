@@ -6,7 +6,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use maho_tui::components::text::Text;
-use maho_tui::terminal::{InputHandler, ResizeHandler, Terminal, TerminalError};
 use maho_tui::tui::{Component, Container, ScrollbackReplayHold, TuiBase};
 
 use crate::common::CountingTerminal;

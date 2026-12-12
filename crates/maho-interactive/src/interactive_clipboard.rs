@@ -79,12 +79,19 @@ fn emit_osc52_with(
     if encoded.len() > 100_000 {
         return Err("Clipboard unavailable: text exceeds the OSC 52 size limit".into());
     }
-    let captured = std::cell::RefCell::new(None);
-    options.write = Some(Box::new(|frame: &str| {
-        *captured.borrow_mut() = Some(frame.to_string());
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let sink = std::sync::Arc::clone(&captured);
+    options.write = Some(Box::new(move |frame: &str| {
+        *sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame.to_string());
     }));
     maho_tui::clipboard::write_clipboard_osc52(text, options);
-    Ok(captured.into_inner())
+    let frame = captured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    Ok(frame)
 }
 
 pub async fn copy(text: &str) -> Result<Option<String>, String> {
