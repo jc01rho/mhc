@@ -1098,8 +1098,17 @@ async fn answer_session_control_inputs(
     );
     extension.handlers.insert(
         maho_ext_api::EventKind::InputDisposition,
-        vec![Arc::new(move |_, _| {
-            let _ = settled.send(());
+        vec![Arc::new(move |event, _| {
+            // Only the offer's own outcome: the prompt that opened the run reports `Started` first.
+            if matches!(
+                event,
+                maho_ext_api::ExtensionEvent::InputDisposition {
+                    disposition: maho_ext_api::InputDisposition::Queued,
+                    ..
+                }
+            ) {
+                let _ = settled.send(());
+            }
             Box::pin(async { Ok(maho_ext_api::EventResult::None) })
         })],
     );
