@@ -246,6 +246,78 @@ pub fn get_trust_path() -> String {
     join(&get_agent_dir(), "trust.json")
 }
 
+/// senpi `ensureAgentDir` (#6560): agent dir와 없는 조상을 top-down으로 만들고, 새로 만든 것만
+/// 0700으로 chmod한다. 이미 있는 디렉터리는 건드리지 않는다(느슨한 디렉터리를 조용히 조이지 않음).
+/// Windows에서는 mode를 적용하지 않는다.
+pub fn ensure_agent_dir(agent_dir: &str) -> std::io::Result<()> {
+    let path = Path::new(agent_dir);
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut current: Option<&Path> = Some(path);
+    while let Some(dir) = current {
+        // 상대 경로의 조상은 결국 빈 Path("")에서 멈춘다. 빈 경로는 missing에 넣지 않는다.
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => {
+                // 링크를 따라가 판정한다: 디렉터리를 가리키는 심링크는 유효한 agent dir다.
+                if dir == path && !path_is_dir(path) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("agent dir is not a directory: {}", dir.display()),
+                    ));
+                }
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(dir.to_path_buf());
+                current = dir.parent();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    for dir in missing.iter().rev() {
+        let created = create_dir_0700(dir);
+        match created {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if dir == path && !path_is_dir(path) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("agent dir is not a directory: {}", dir.display()),
+                    ));
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !path_is_dir(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("agent dir is not a directory: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn path_is_dir(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Unix에서는 DirBuilderExt::mode(0o700)으로 원자적으로 만들고, 그 외 플랫폼은 일반 create_dir다.
+fn create_dir_0700(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir)
+    }
+}
+
 pub fn get_debug_log_path() -> String {
     join(&get_agent_dir(), &format!("{}-debug.log", app_name()))
 }
@@ -417,6 +489,116 @@ mod tests {
             resolved,
             home.join(config_dir_name()).join("agent").to_string_lossy()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_agent_dir_creates_missing_ancestors_0700_and_keeps_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join("config").join("agent");
+        ensure_agent_dir(agent.to_str().expect("utf8")).expect("ensure");
+        for dir in [tmp.path().join("config"), agent.clone()] {
+            assert_eq!(
+                std::fs::metadata(&dir)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "{}",
+                dir.display()
+            );
+        }
+        // 이미 있는 디렉터리는 다시 모드하지 않는다.
+        let loose = tmp.path().join("loose");
+        std::fs::create_dir(&loose).expect("mkdir");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ensure_agent_dir(loose.to_str().expect("utf8")).expect("ensure existing");
+        assert_eq!(
+            std::fs::metadata(&loose)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn ensure_agent_dir_accepts_relative_paths_without_creating_the_empty_ancestor() {
+        // 상대 경로는 프로세스 cwd를 바꿔야 검증할 수 있는데, 테스트는 병렬 실행이라 전역 cwd를 건드리면
+        // 다른 테스트가 흔들린다. 이 테스트 바이너리를 cwd를 가진 자식으로 다시 띄워 검증한다.
+        // (serial_test 패턴이 repo에 없어 자식 프로세스 방식을 택했다.)
+        const CHILD_ENV: &str = "MAHO_CORE_TEST_RELATIVE_AGENT_DIR";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            ensure_agent_dir("agent").expect("relative single component");
+            assert!(Path::new("agent").is_dir());
+            ensure_agent_dir("a/b").expect("relative nested");
+            assert!(Path::new("a/b").is_dir());
+            // 자식이 실제로 이 본문을 탔다는 증거를 남긴다(0개 테스트 실행 시 침묵 통과 방지).
+            std::fs::write(Path::new("agent").join("child-marker"), "ran")
+                .expect("write child marker");
+            println!("relative-agent-dir-child-ran");
+            std::process::exit(0);
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonicalize");
+        let test_exe = std::env::current_exe().expect("test binary");
+        let output = std::process::Command::new(test_exe)
+            .env(CHILD_ENV, "1")
+            // --exact는 전체 경로가 필요하므로 모듈 경로를 붙인다. fn 이름만으론 0개가 실행된다.
+            .args([
+                "config::tests::ensure_agent_dir_accepts_relative_paths_without_creating_the_empty_ancestor",
+                "--exact",
+                "--nocapture",
+            ])
+            .current_dir(&root)
+            .output()
+            .expect("run relative agent dir child");
+        assert!(
+            output.status.success(),
+            "child: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // 자식이 실제로 본문을 탔는지(마커·stdout) 먼저 고정한다.
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("relative-agent-dir-child-ran"),
+            "child did not run the body: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(root.join("agent").join("child-marker").is_file());
+        assert!(root.join("agent").is_dir());
+        assert!(root.join("a/b").is_dir());
+    }
+
+    #[test]
+    fn ensure_agent_dir_rejects_a_non_directory_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("agent-file");
+        std::fs::write(&file, "not a dir").expect("write");
+        let error = ensure_agent_dir(file.to_str().expect("utf8")).expect_err("file is not a dir");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_agent_dir_follows_a_symlink_to_a_directory_and_refuses_a_symlink_to_a_file() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real-agent");
+        std::fs::create_dir(&real_dir).expect("mkdir");
+        let dir_link = tmp.path().join("agent-link-dir");
+        symlink(&real_dir, &dir_link).expect("symlink dir");
+        ensure_agent_dir(dir_link.to_str().expect("utf8")).expect("link to a directory");
+        let real_file = tmp.path().join("real-file");
+        std::fs::write(&real_file, "not a dir").expect("write");
+        let file_link = tmp.path().join("agent-link-file");
+        symlink(&real_file, &file_link).expect("symlink file");
+        let error = ensure_agent_dir(file_link.to_str().expect("utf8"))
+            .expect_err("link to a file is not a directory");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
     }
 
     #[test]
