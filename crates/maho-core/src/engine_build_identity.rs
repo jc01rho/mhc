@@ -121,9 +121,25 @@ pub fn engine_build_identity() -> &'static EngineBuildIdentity {
 /// No senpi release predates 2000, so a CalVer ordinal's first part is a year at or after it (senpi#7040).
 pub const FIRST_CALVER_YEAR: i64 = 2000;
 
-/// Whether both ordinals are senpi CalVer, the only vocabulary two builds are ordered in (senpi#7040).
+/// An omo dev build: its version carries the prerelease part `omob` (`0.0.0-omob.<omo>.<senpi>`, omo's own stamp, or a
+/// dated base with an `-omob.` suffix). That version names no release position (senpi#7428).
+fn is_dev_build(identity: &EngineBuildIdentity) -> bool {
+    let version = identity.text.split('+').next().unwrap_or_default();
+    version.split(['-', '.']).skip(1).any(|part| part == "omob")
+}
+
+/// A pair with a dev build is ordered by the engine-build epoch alone, and only when both sides carry one.
+fn ordered_by_epoch(a: &EngineBuildIdentity, b: &EngineBuildIdentity) -> bool {
+    (is_dev_build(a) || is_dev_build(b))
+        && a.scheme == EngineOrdinalScheme::Epoch
+        && b.scheme == EngineOrdinalScheme::Epoch
+}
+
+/// Whether two builds name positions in one order: both senpi CalVer (senpi#7040), or a dev build beside any build
+/// when both carry a build epoch (senpi#7428).
 pub fn comparable_engines(a: &EngineBuildIdentity, b: &EngineBuildIdentity) -> bool {
-    a.ordinal[0] >= FIRST_CALVER_YEAR && b.ordinal[0] >= FIRST_CALVER_YEAR
+    ordered_by_epoch(a, b)
+        || (a.ordinal[0] >= FIRST_CALVER_YEAR && b.ordinal[0] >= FIRST_CALVER_YEAR)
 }
 
 /// A host's advertised version text and ordinal as an identity (senpi `engineIdentityOf`). The scheme follows the
@@ -143,10 +159,18 @@ pub fn engine_identity_of(text: &str, ordinal: [f64; 5]) -> EngineBuildIdentity 
 
 /// Orders two builds: -1 older, 1 newer, 0 equal OR uncomparable. The build epoch breaks a tie ONLY
 /// when BOTH sides carry one, so a build of unknown age can never outrank a known one.
-/// A pair with an ordinal outside senpi CalVer (an omo version, an unparseable version) is uncomparable (senpi#7040).
+/// A pair with an omo dev build is ordered by the build epoch alone (senpi#7428). Any other pair with an ordinal outside
+/// senpi CalVer (an omo version, an unparseable version) is uncomparable (senpi#7040).
 pub fn compare_engine_ordinal(a: &EngineBuildIdentity, b: &EngineBuildIdentity) -> i32 {
     if !comparable_engines(a, b) {
         return 0;
+    }
+    if ordered_by_epoch(a, b) {
+        return match a.ordinal[4].cmp(&b.ordinal[4]) {
+            std::cmp::Ordering::Greater => 1,
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+        };
     }
     for index in 0..4 {
         if a.ordinal[index] != b.ordinal[index] {
@@ -309,5 +333,67 @@ mod tests {
         assert_eq!(compare_engine_ordinal(&older, &unknown), 0);
         assert_eq!(compare_engine_ordinal(&unknown, &newer), 0);
         assert_eq!(compare_engine_ordinal(&older, &older), 0);
+    }
+
+    // senpi#7428: an omo dev build is stamped `0.0.0-omob.<omo sha>.<senpi sha>`, so its version names no release
+    // position; a dated build outranked every one of them, and a later dev build was refused `older_engine`.
+    fn dev_pair() -> (EngineBuildIdentity, EngineBuildIdentity) {
+        (
+            identity(
+                "2026.11.19-2-1-omob.6d05a3b.1975499",
+                Some(1_795_063_675),
+                Some("1975499"),
+            ),
+            identity(
+                "0.0.0-omob.2a41028.6cbd012",
+                Some(1_795_530_578),
+                Some("6cbd012"),
+            ),
+        )
+    }
+
+    #[test]
+    fn a_dev_build_is_ordered_against_any_build_by_the_epoch_both_carry() {
+        let (running, successor) = dev_pair();
+        assert_eq!(
+            running.text,
+            "2026.11.19-2-1-omob.6d05a3b.1975499+1795063675.1975499"
+        );
+        assert_eq!(
+            successor.text,
+            "0.0.0-omob.2a41028.6cbd012+1795530578.6cbd012"
+        );
+        assert!(older_engine_detail(&successor, &running).is_none());
+        assert_eq!(compare_engine_ordinal(&successor, &running), 1);
+        assert!(
+            older_engine_detail(&running, &successor)
+                .is_some_and(|detail| detail.contains("is older than"))
+        );
+    }
+
+    #[test]
+    fn a_dev_build_is_ordered_by_the_epoch_read_back_from_a_hosts_advertised_ordinal() {
+        let (running, successor) = dev_pair();
+        let advertised = engine_identity_of(&running.text, running.ordinal.map(|part| part as f64));
+        assert!(older_engine_detail(&successor, &advertised).is_none());
+    }
+
+    #[test]
+    fn a_dev_build_without_an_epoch_stays_unordered_and_a_release_pair_orders_by_version() {
+        let (running, _) = dev_pair();
+        let unstamped = identity("0.0.0-omob.2a41028.6cbd012", None, None);
+        assert_eq!(compare_engine_ordinal(&unstamped, &running), 0);
+        assert!(
+            older_engine_detail(&unstamped, &running)
+                .is_some_and(|detail| detail.contains("cannot be ordered"))
+        );
+        let epoch = 1_795_000_000;
+        assert_eq!(
+            compare_engine_ordinal(
+                &identity("2026.11.19", Some(epoch + 500_000), None),
+                &identity("2026.11.19-2", Some(epoch), None)
+            ),
+            -1
+        );
     }
 }

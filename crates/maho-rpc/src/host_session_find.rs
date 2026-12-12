@@ -27,6 +27,9 @@ use tokio::io::AsyncReadExt;
 pub const FIND_SESSION_FILE_LIMIT: usize = 20_000;
 /// A session header is the file's first line; it carries the id and the folder and nothing else is read.
 const HEADER_READ_BYTES: usize = 64 * 1024;
+/// A header is a few hundred bytes, so the first read is this chunk and only a first line that does not end inside it
+/// extends to [`HEADER_READ_BYTES`] (senpi#6553).
+const HEADER_FIRST_READ_BYTES: usize = 4 * 1024;
 const READERS: usize = 16;
 
 /// A host built with no agent directory at all keeps no session files to look in; every host this crate starts has
@@ -75,9 +78,27 @@ enum Lookup {
 /// Returns the header's `id` and `cwd` (empty when the header names none).
 async fn header_of(file: &Path) -> Option<(String, String)> {
     let handle = tokio::fs::File::open(file).await.ok()?;
-    let mut limited = handle.take(HEADER_READ_BYTES as u64);
+    header_of_reader(handle).await
+}
+
+/// The same read over any byte source: the first chunk, then the rest of the header budget only when the first line
+/// did not end inside it (senpi#6553).
+async fn header_of_reader<R: tokio::io::AsyncRead + Unpin>(
+    mut handle: R,
+) -> Option<(String, String)> {
     let mut data = Vec::with_capacity(HEADER_READ_BYTES);
-    limited.read_to_end(&mut data).await.ok()?;
+    (&mut handle)
+        .take(HEADER_FIRST_READ_BYTES as u64)
+        .read_to_end(&mut data)
+        .await
+        .ok()?;
+    if !data.contains(&b'\n') && data.len() == HEADER_FIRST_READ_BYTES {
+        (&mut handle)
+            .take((HEADER_READ_BYTES - HEADER_FIRST_READ_BYTES) as u64)
+            .read_to_end(&mut data)
+            .await
+            .ok()?;
+    }
     let newline = data.iter().position(|byte| *byte == b'\n');
     if newline.is_none() && data.len() == HEADER_READ_BYTES {
         return None;
@@ -170,15 +191,13 @@ async fn carrying(files: &[PathBuf], durable_session_id: &str) -> Vec<(PathBuf, 
     matches
 }
 
-/// senpi `findSessionFile`: the hosted rows first (an engine holds those), then the session files named for the id whose
-/// header carries it, or when none does every session file whose header carries it (senpi#7136). One file answers
-/// `found`; two answer `ambiguous` and name neither.
-async fn find_session_file(
+/// The session files of this host whose header carries `durable_session_id`, with the folder each header names: files
+/// named for the id are read first, every other header only when none of them carries it (senpi#7136).
+async fn files_carrying(
     agent_dir: &Path,
     durable_session_id: &str,
-    hosted: &[Value],
     limit: usize,
-) -> Result<Lookup, TooMany> {
+) -> Result<Vec<(PathBuf, String)>, TooMany> {
     let files = session_files(agent_dir, limit).await?;
     let suffix = format!("_{durable_session_id}.jsonl");
     let named: Vec<PathBuf> = files
@@ -189,10 +208,44 @@ async fn find_session_file(
         })
         .cloned()
         .collect();
-    let mut matches = carrying(&named, durable_session_id).await;
-    if matches.is_empty() {
-        matches = carrying(&files, durable_session_id).await;
+    let matches = carrying(&named, durable_session_id).await;
+    if !matches.is_empty() {
+        return Ok(matches);
     }
+    Ok(carrying(&files, durable_session_id).await)
+}
+
+/// senpi `sessionFilesCarrying` (senpi#6973): the one durable-id lookup `find_session` and the CLI's session references
+/// share, so `host session <durable id>` finds the same files, the session root included, under the same file bound.
+/// `Err` is the too-many detail.
+pub async fn session_files_carrying(
+    agent_dir: &Path,
+    durable_session_id: &str,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    session_files_carrying_within(agent_dir, durable_session_id, FIND_SESSION_FILE_LIMIT).await
+}
+
+/// [`session_files_carrying`] with the file bound given: the bound a lookup answers `TooMany` past.
+pub async fn session_files_carrying_within(
+    agent_dir: &Path,
+    durable_session_id: &str,
+    limit: usize,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    files_carrying(agent_dir, durable_session_id, limit)
+        .await
+        .map_err(TooMany::detail)
+}
+
+/// senpi `findSessionFile`: the hosted rows first (an engine holds those), then the session files named for the id whose
+/// header carries it, or when none does every session file whose header carries it (senpi#7136). One file answers
+/// `found`; two answer `ambiguous` and name neither.
+async fn find_session_file(
+    agent_dir: &Path,
+    durable_session_id: &str,
+    hosted: &[Value],
+    limit: usize,
+) -> Result<Lookup, TooMany> {
+    let matches = files_carrying(agent_dir, durable_session_id, limit).await?;
     let mut by_path: BTreeMap<PathBuf, Candidate> = BTreeMap::new();
     for row in hosted {
         if row.get("durableSessionId").and_then(Value::as_str) != Some(durable_session_id) {
@@ -670,6 +723,88 @@ mod tests {
 
         assert_eq!(answered["success"], false);
         assert_eq!(answered["errorCode"], RPC_ERROR_FIND_SESSION_UNSUPPORTED);
+    }
+
+    /// A byte source that records how much each read returned, as senpi#6553's test double does.
+    struct RecordingReader {
+        data: Vec<u8>,
+        position: usize,
+        reads: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl tokio::io::AsyncRead for RecordingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let start = this.position.min(this.data.len());
+            let end = (start + buffer.remaining()).min(this.data.len());
+            let chunk = this.data.get(start..end).unwrap_or_default().to_vec();
+            buffer.put_slice(&chunk);
+            this.position = end;
+            if let Ok(mut reads) = this.reads.lock() {
+                reads.push(chunk.len());
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn recording(
+        text: String,
+    ) -> (
+        RecordingReader,
+        std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    ) {
+        let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            RecordingReader {
+                data: text.into_bytes(),
+                position: 0,
+                reads: reads.clone(),
+            },
+            reads,
+        )
+    }
+
+    fn read_sizes(reads: &std::sync::Arc<std::sync::Mutex<Vec<usize>>>) -> Vec<usize> {
+        // A read past the end returns nothing; only the reads that returned bytes are the header's cost.
+        reads
+            .lock()
+            .map(|reads| reads.iter().copied().filter(|size| *size > 0).collect())
+            .unwrap_or_default()
+    }
+
+    // senpi#6553: a long session file whose header fits in the first chunk costs that chunk, never the 64 KiB budget.
+    #[tokio::test]
+    async fn a_header_that_fits_the_first_chunk_reads_no_more_than_it() {
+        let header = json!({"type":"session","version":3,"id":ID,"cwd":"/w"}).to_string();
+        let text = format!("{header}\n{}\n", "x".repeat(70 * 1024));
+        let (reader, reads) = recording(text);
+
+        assert_eq!(
+            header_of_reader(reader).await,
+            Some((ID.to_owned(), "/w".to_owned()))
+        );
+        assert_eq!(read_sizes(&reads), vec![HEADER_FIRST_READ_BYTES]);
+    }
+
+    // senpi#6553: a first line longer than the first chunk still reads the whole header budget, and is found.
+    #[tokio::test]
+    async fn a_header_longer_than_the_first_chunk_extends_to_the_same_limit() {
+        let header =
+            json!({"type":"session","version":3,"id":ID,"cwd":"/w","padding":"p".repeat(8 * 1024)})
+                .to_string();
+        let text = format!("{header}\n{}\n", "x".repeat(70 * 1024));
+        let (reader, reads) = recording(text);
+
+        assert_eq!(
+            header_of_reader(reader).await,
+            Some((ID.to_owned(), "/w".to_owned()))
+        );
+        let read: usize = read_sizes(&reads).iter().sum();
+        assert_eq!(read, HEADER_READ_BYTES);
     }
 
     // A first line that is not a session header, or no newline within the header budget, is no candidate.
