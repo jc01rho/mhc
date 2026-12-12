@@ -355,12 +355,13 @@ fn path_only_consent_binds_the_observed_executable_path() {
     let sink = RecordingSink::default();
     let mut s = session(&moved, &sink, None);
     grant(&mut s);
-    capture(&mut s, "1");
+    // The read is consent-gated like the exec: another executable under the approved app key is
+    // refused at the capture, so no frame exists for a click to map through.
     let refused = s
-        .click(params(json!({ "target": "1", "x": 5, "y": 5 })))
+        .capture(params(json!({ "target": "1" })))
         .expect_err("another executable");
     assert_eq!(
-        (refused.refusal.code.wire(), refused.refusal.reason),
+        (refused.code.wire(), refused.reason),
         ("ControlRequired", Some(Reason::IdentityChanged))
     );
     assert!(sink.is_empty(), "nothing sent: {:?}", sink.lines());
