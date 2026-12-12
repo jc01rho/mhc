@@ -1051,34 +1051,26 @@ async fn prompt_admission_receipt_precedes_provider_completion() {
     assert_eq!(admitted, [PromptDisposition::Started]);
 }
 
-/// A session-control delivery message carrying a freshly opened custody ticket, as the queue path stamps it.
-fn ticketed_delivery(
-    session: &AgentSession,
-    input: &serde_json::Value,
-    key: &str,
-) -> (maho_agent::types::AgentMessage, String) {
-    let ticket = session
-        .with_work_obligations(|registry| {
-            let token = registry.open(
-                key,
-                crate::work_custody_record::ObligationKind::Background,
-                None,
-            );
-            token.ticket(registry)
-        })
-        .expect("ticket");
-    let mut value = crate::external_admission::delivery_message(input);
-    value["details"]["ticketId"] = json!(ticket);
-    (serde_json::from_value(value).expect("message"), ticket)
-}
+type SeenInput = (
+    maho_ext_api::InputSource,
+    Option<maho_ext_api::StreamingBehavior>,
+    String,
+);
 
-#[tokio::test]
-async fn a_handled_session_control_delivery_is_settled_out_of_the_queue() {
-    let session = retry_session(Vec::new(), 0);
+/// Installs an `input` handler that takes session-control text (`handled`) or lets it through, and returns what it
+/// saw plus a channel that receives once per `input_disposition` event.
+async fn answer_session_control_inputs(
+    session: &AgentSession,
+    handled: bool,
+) -> (
+    Arc<Mutex<Vec<SeenInput>>>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let recorded = seen.clone();
+    let (settled, settled_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut extension = maho_ext_api::LoadedExtension::new(
-        "<inline:session-control-handled>",
+        "<inline:session-control-offer>",
         session.cwd().into(),
         Default::default(),
     );
@@ -1087,17 +1079,24 @@ async fn a_handled_session_control_delivery_is_settled_out_of_the_queue() {
         vec![Arc::new(move |event, _| {
             let recorded = recorded.clone();
             Box::pin(async move {
-                if let maho_ext_api::ExtensionEvent::Input(input) = event {
-                    lock(&recorded).push((
-                        input.source,
-                        input.streaming_behavior,
-                        input.text.clone(),
-                    ));
+                let mut result = maho_ext_api::InputEventResult::Continue;
+                if let maho_ext_api::ExtensionEvent::Input(input) = event
+                    && input.source == maho_ext_api::InputSource::SessionControl
+                {
+                    lock(&recorded).push((input.source, input.streaming_behavior, input.text));
+                    if handled {
+                        result = maho_ext_api::InputEventResult::Handled;
+                    }
                 }
-                Ok(maho_ext_api::EventResult::Input(
-                    maho_ext_api::InputEventResult::Handled,
-                ))
+                Ok(maho_ext_api::EventResult::Input(result))
             })
+        })],
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::InputDisposition,
+        vec![Arc::new(move |_, _| {
+            let _ = settled.send(());
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
         })],
     );
     session
@@ -1105,24 +1104,97 @@ async fn a_handled_session_control_delivery_is_settled_out_of_the_queue() {
             vec![extension],
             Default::default(),
             Default::default(),
-            test_extension_context(&session),
+            test_extension_context(session),
         ))
         .await;
-    session.external_admission.begin_turn();
+    (seen, settled_rx)
+}
+
+/// How many session-control deliveries still wait for the turn to end, wherever admission stored them.
+fn waiting_deliveries(session: &AgentSession) -> Vec<String> {
+    let mut waiting: Vec<String> = session
+        .state()
+        .pending_custom_messages
+        .iter()
+        .filter_map(custom_delivery_id)
+        .collect();
+    for queue in [
+        maho_agent::types::PendingQueue::Steering,
+        maho_agent::types::PendingQueue::FollowUp,
+    ] {
+        waiting.extend(
+            session
+                .agent
+                .queued_messages(queue)
+                .iter()
+                .filter_map(queued_delivery_id),
+        );
+    }
+    waiting
+}
+
+fn pending_provider_session() -> AgentSession {
+    let session = retry_session(Vec::new(), 0);
+    session.agent.set_stream_function(Arc::new(|_, _, _| {
+        maho_ai::utils::event_stream::create_assistant_message_event_stream()
+    }));
+    session
+}
+
+#[tokio::test]
+async fn a_delivery_admitted_while_a_question_waits_is_taken_as_its_answer() {
+    use std::{future::Future, task::Poll};
+    let session = pending_provider_session();
+    let (seen, _dispositions) = answer_session_control_inputs(&session, true).await;
+    let mut prompt = Box::pin(session.prompt(
+        "input",
+        PromptOptions {
+            session_title_prompt: Some(SessionTitlePrompt::Disabled),
+            ..Default::default()
+        },
+    ));
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(prompt.as_mut().poll(cx).is_pending())).await;
+    assert!(
+        pending && session.is_streaming(),
+        "a run waits on its provider"
+    );
+    let retire_reader =
+        maho_ext_api::register_blocking_question_reader(&session.session_id(), Arc::new(|| true));
+    let (emitted, mut emitted_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.external_admission.on_emitted(Arc::new(move |id| {
+        let _ = emitted.send(id.to_owned());
+    }));
     let mut input = json!({"delivery_id":"ctl-1","text":"answer it","deliverAs":"steer"});
     input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
     let admitted = session
-        .external_admission
-        .admit(&input, &json!({}), true, |_, _| Ok(()))
+        .admit_external_message(&input, &json!({}))
         .expect("admit");
-    let lane = crate::external_admission::ledger_lane_for_kind(
-        admitted["kind"].as_str().unwrap_or_default(),
-    );
-    let (message, ticket) = ticketed_delivery(&session, &input, "delivery:ctl-1");
-    session.agent.steer(message.clone());
-    session.agent_run_active.store(true, Ordering::SeqCst);
-    session.offer_delivery_as_input(message, lane).await;
-    session.agent_run_active.store(false, Ordering::SeqCst);
+    assert_eq!(admitted["kind"], "steered");
+    assert_eq!(waiting_deliveries(&session), ["ctl-1"]);
+    // Custody opens a ticket for the delivery and stamps it on the stored message, as the queue path does.
+    let ticket = session
+        .with_work_obligations(|registry| {
+            let token = registry.open(
+                "delivery:ctl-1",
+                crate::work_custody_record::ObligationKind::Background,
+                None,
+            );
+            token.ticket(registry)
+        })
+        .expect("ticket");
+    {
+        let mut state = session.state();
+        let stored = state
+            .pending_custom_messages
+            .first_mut()
+            .expect("the delivery waits among the pending custom messages");
+        stored.details.as_mut().expect("delivery details")["ticketId"] = json!(ticket);
+    }
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), emitted_rx.recv())
+        .await
+        .expect("the handled delivery settles");
+    assert_eq!(settled.as_deref(), Some("ctl-1"));
     assert_eq!(
         *lock(&seen),
         vec![(
@@ -1131,77 +1203,76 @@ async fn a_handled_session_control_delivery_is_settled_out_of_the_queue() {
             "answer it".to_owned()
         )]
     );
+    assert!(
+        waiting_deliveries(&session).is_empty(),
+        "an answer is not also a steer"
+    );
+    assert!(!session.external_admission.holds_queued("ctl-1"));
     assert!(matches!(
         session.with_work_obligations(|registry| registry.admission(&ticket)),
         crate::work_obligations::TicketAdmission::Closed
     ));
-    assert!(!session.external_admission.holds_queued("ctl-1"));
-    assert_eq!(
-        session.external_admission.list()["emitted"],
-        json!(["ctl-1"])
-    );
-    assert!(!session.agent.has_queued_messages());
+    drop(prompt);
+    retire_reader();
     session.dispose().await;
 }
 
 #[tokio::test]
-async fn an_unhandled_session_control_delivery_is_restored_to_its_lane() {
-    let session = retry_session(Vec::new(), 0);
-    let mut extension = maho_ext_api::LoadedExtension::new(
-        "<inline:session-control-unhandled>",
-        session.cwd().into(),
-        Default::default(),
-    );
-    extension.handlers.insert(
-        maho_ext_api::EventKind::Input,
-        vec![Arc::new(|_, _| {
-            Box::pin(async {
-                Ok(maho_ext_api::EventResult::Input(
-                    maho_ext_api::InputEventResult::Continue,
-                ))
-            })
-        })],
-    );
-    session
-        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
-            vec![extension],
-            Default::default(),
-            Default::default(),
-            test_extension_context(&session),
-        ))
-        .await;
-    session.external_admission.begin_turn();
-    let mut input = json!({"delivery_id":"ctl-2","text":"wait your turn","deliverAs":"steer"});
-    input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
-    let admitted = session
-        .external_admission
-        .admit(&input, &json!({}), true, |_, _| Ok(()))
-        .expect("admit");
-    let lane = crate::external_admission::ledger_lane_for_kind(
-        admitted["kind"].as_str().unwrap_or_default(),
-    );
-    assert_eq!(lane, "steer");
-    let (message, ticket) = ticketed_delivery(&session, &input, "delivery:ctl-2");
-    session.agent.steer(message.clone());
-    session.agent_run_active.store(true, Ordering::SeqCst);
-    session.offer_delivery_as_input(message.clone(), lane).await;
-    session.agent_run_active.store(false, Ordering::SeqCst);
-    assert!(matches!(
-        session.with_work_obligations(|registry| registry.admission(&ticket)),
-        crate::work_obligations::TicketAdmission::Admitted
+async fn an_unhandled_delivery_returns_to_the_place_it_left() {
+    use std::{future::Future, task::Poll};
+    let session = pending_provider_session();
+    let (seen, mut dispositions) = answer_session_control_inputs(&session, false).await;
+    let mut prompt = Box::pin(session.prompt(
+        "input",
+        PromptOptions {
+            session_title_prompt: Some(SessionTitlePrompt::Disabled),
+            ..Default::default()
+        },
     ));
-    assert!(session.external_admission.holds_queued("ctl-2"));
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(prompt.as_mut().poll(cx).is_pending())).await;
     assert!(
-        session
-            .agent
-            .queued_messages(maho_agent::types::PendingQueue::Steering)
-            .contains(&message),
-        "the delivery is back in the steer lane while the run is active"
+        pending && session.is_streaming(),
+        "a run waits on its provider"
     );
-    assert_ne!(
-        session.external_admission.list()["emitted"],
-        json!(["ctl-2"])
+    // Only the first delivery is admitted while a question waits, so only it is offered; the second must keep
+    // its place behind it.
+    let question_waits = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reading = question_waits.clone();
+    let retire_reader = maho_ext_api::register_blocking_question_reader(
+        &session.session_id(),
+        Arc::new(move || reading.load(Ordering::SeqCst)),
     );
+    for (id, text) in [("ctl-2", "first"), ("ctl-3", "second")] {
+        let mut input = json!({"delivery_id":id,"text":text,"deliverAs":"steer"});
+        input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
+        let admitted = session
+            .admit_external_message(&input, &json!({}))
+            .expect("admit");
+        assert_eq!(admitted["kind"], "steered");
+        question_waits.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(waiting_deliveries(&session), ["ctl-2", "ctl-3"]);
+    tokio::time::timeout(std::time::Duration::from_secs(5), dispositions.recv())
+        .await
+        .expect("the unhandled delivery is reported queued");
+    assert_eq!(
+        *lock(&seen),
+        vec![(
+            maho_ext_api::InputSource::SessionControl,
+            Some(maho_ext_api::StreamingBehavior::Steer),
+            "first".to_owned()
+        )]
+    );
+    assert_eq!(
+        waiting_deliveries(&session),
+        ["ctl-2", "ctl-3"],
+        "the offered delivery is back in front of the one admitted after it"
+    );
+    assert!(session.external_admission.holds_queued("ctl-2"));
+    assert!(session.external_admission.holds_queued("ctl-3"));
+    drop(prompt);
+    retire_reader();
     session.dispose().await;
 }
 
