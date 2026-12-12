@@ -9015,12 +9015,7 @@ impl AgentSession {
     async fn complete_pending_user_abort(&self) {
         let pending = lock(&self.pending_user_abort_finish).take();
         if let Some((should_emit, had_run)) = pending {
-            // Boxed (gate Send fix): finish_keep_queued_abort now reaches
-            // emit_agent_settled's spawn await chain; boxing keeps this future
-            // Send regardless of the callee's concrete state machine.
-            let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
-                Box::pin(self.finish_keep_queued_abort(should_emit, had_run));
-            fut.await;
+            self.finish_keep_queued_abort(should_emit, had_run).await;
         }
     }
 
@@ -19152,7 +19147,7 @@ impl AgentSession {
                     return;
                 }
             }
-            session.wait_for_idle().await;
+            session.wait_for_settled_work().await;
             if !session.state().disposed
                 && session.monitor_generation.load(Ordering::SeqCst) == runtime_generation
                 && session.settlement_epoch.load(Ordering::SeqCst) == epoch
@@ -22733,6 +22728,14 @@ impl AgentSession {
     /// Resolve once the current run and all awaited event listeners have finished.
     pub async fn wait_for_idle(&self) {
         self.complete_pending_user_abort().await;
+        self.wait_for_settled_work().await;
+    }
+
+    /// The barrier half of `wait_for_idle`, without completing a retained off-runtime abort.
+    /// `emit_agent_settled`'s idle task uses it: completing the retained abort there would run
+    /// `continue_session` -> `emit_agent_settled` inside its own spawned future, a cycle whose
+    /// `Send` proof rustc cannot resolve.
+    async fn wait_for_settled_work(&self) {
         self.work_barrier
             .wait_for_settled(|| self.agent.wait_for_idle())
             .await;
