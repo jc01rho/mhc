@@ -196,6 +196,49 @@ fn later_preset_layer_does_not_silence_user_ask() {
     assert_eq!(action, Action::Ask);
 }
 #[test]
+fn ask_and_dispatch_decide_a_user_allow_the_same_way_under_auto() {
+    let mut rules = rules_for_preset(PermissionPresetName::Auto);
+    rules.push(Rule {
+        preset: false,
+        permission: "thread_close".into(),
+        pattern: "*".into(),
+        action: Action::Allow,
+    });
+    let mut service = PermissionService::with_preset(
+        rules,
+        vec![],
+        PermissionEventEmitter::default(),
+        Some(ActivePermissionPreset {
+            name: PermissionPresetName::Auto,
+            layer: PermissionPresetLayer::Global,
+        }),
+    );
+    let dispatched = service
+        .decide(
+            "thread_close",
+            "t-1",
+            &DecisionOptions {
+                preset_bound: true,
+                ..Default::default()
+            },
+        )
+        .action;
+    let asked = service.ask_with(
+        thread_request(),
+        AskOptions {
+            preset_bound: true,
+            ..Default::default()
+        },
+    );
+    let mut asked = std::pin::pin!(asked);
+    let settled = asked
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready();
+    assert_eq!(dispatched, Action::Ask);
+    assert!(!settled, "the ask path puts the same question to the user");
+}
+#[test]
 fn later_deny_beats_user_ask() {
     let mut rules = vec![user_ask_rule()];
     rules.push(Rule {
@@ -223,7 +266,7 @@ fn full_access_collapses_user_ask_only_when_user_chose_it() {
     for (layer, expected) in [
         (PermissionPresetLayer::Cli, Action::Allow),
         (PermissionPresetLayer::Global, Action::Allow),
-        (PermissionPresetLayer::Default, Action::Allow),
+        (PermissionPresetLayer::Default, Action::Ask),
         (PermissionPresetLayer::Project, Action::Ask),
     ] {
         let action = decide_action(

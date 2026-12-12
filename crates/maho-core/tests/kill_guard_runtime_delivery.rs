@@ -4,7 +4,7 @@
 
 use maho_core::kill_guard::{
     ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardSetting,
-    activate_kill_guard_runtime, active_kill_guard_environment, active_kill_guard_environment_in,
+    activate_kill_guard_runtime, active_kill_guard_environment, active_kill_guard_environment_for,
     kill_guard_protected_pids, read_kill_guard_setting, release_kill_guard_runtime,
 };
 use maho_core::sdk::{CreateAgentSessionOptions, create_agent_session};
@@ -100,8 +100,8 @@ fn an_agent_dir_gets_its_own_runtime_layer_while_another_activated_later() {
     let _second_guard = HolderGuard::new(&second);
     let base = BTreeMap::from([("PATH".to_owned(), String::new())]);
 
-    let own = active_kill_guard_environment_in(&base, Some(&first));
-    let latest = active_kill_guard_environment_in(&base, None);
+    let own = active_kill_guard_environment_for(&base, &first).expect("the session's own layer");
+    let latest = active_kill_guard_environment(&base);
 
     assert!(own["BASH_ENV"].starts_with(&shim_root(&first)));
     assert!(latest["BASH_ENV"].starts_with(&shim_root(&second)));

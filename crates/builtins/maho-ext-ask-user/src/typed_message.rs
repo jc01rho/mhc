@@ -13,23 +13,22 @@ pub struct QuestionAnsweredByMessage {
 pub fn question_answered_by_message(response: QuestionResponse) -> QuestionAnsweredByMessage {
     QuestionAnsweredByMessage { response }
 }
-fn typed_message_images() -> &'static Mutex<HashMap<usize, Vec<ImageContent>>> {
-    static IMAGES: OnceLock<Mutex<HashMap<usize, Vec<ImageContent>>>> = OnceLock::new();
+/// Images a typed message attached, held until the question's result is built. Keyed by the question's request id:
+/// the response is cloned on its way to the tool result, so its address names no one thing.
+fn typed_message_images() -> &'static Mutex<HashMap<String, Vec<ImageContent>>> {
+    static IMAGES: OnceLock<Mutex<HashMap<String, Vec<ImageContent>>>> = OnceLock::new();
     IMAGES.get_or_init(|| Mutex::new(HashMap::new()))
 }
-fn response_key(response: &QuestionResponse) -> usize {
-    response as *const QuestionResponse as usize
-}
-pub fn store_typed_message_images(response: &QuestionResponse, images: Vec<ImageContent>) {
+pub fn store_typed_message_images(request_id: &str, images: Vec<ImageContent>) {
     typed_message_images()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(response_key(response), images);
+        .insert(request_id.to_owned(), images);
 }
-pub fn take_typed_message_images(response: &QuestionResponse) -> Vec<ImageContent> {
+pub fn take_typed_message_images(request_id: &str) -> Vec<ImageContent> {
     typed_message_images()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&response_key(response))
+        .remove(request_id)
         .unwrap_or_default()
 }

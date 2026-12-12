@@ -6144,7 +6144,10 @@ impl AgentSession {
                 serde_json::from_value::<maho_agent::types::AgentMessage>(message_value)
         {
             let session = self.clone();
-            let lane = result["kind"].as_str().unwrap_or("followUp").to_owned();
+            let lane = crate::external_admission::ledger_lane_for_kind(
+                result["kind"].as_str().unwrap_or_default(),
+            )
+            .to_owned();
             self.spawn_session_task(async move {
                 session.offer_delivery_as_input(message, &lane).await;
             });

@@ -13,13 +13,8 @@ async fn native_permission_factory_enforces_provider_tool_admission() {
         std::fs::create_dir(&agent_dir).expect("agent directory");
         std::fs::write(
             agent_dir.join("settings.json"),
-            // senpi#2465/#6918: under a person's own Full access a settings ask collapses to allow, so the
-            // admission is checked under a preset that keeps asks.
-            serde_json::json!({
-                "permissionPreset": "workspace",
-                "permission": {"read": if allowed { "allow" } else { "ask" }},
-            })
-            .to_string(),
+            serde_json::json!({"permission":{"read":if allowed { "allow" } else { "ask" }}})
+                .to_string(),
         )
         .expect("permission rules");
         let path = directory

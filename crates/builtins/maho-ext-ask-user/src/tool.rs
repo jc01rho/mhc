@@ -70,7 +70,7 @@ fn result(
         text_signature: None,
     })];
     content.extend(
-        crate::typed_message::take_typed_message_images(response)
+        crate::typed_message::take_typed_message_images(&request.request_id)
             .into_iter()
             .map(ContentBlock::Image),
     );
@@ -394,11 +394,17 @@ pub(crate) async fn start_question(
                 {
                     return false;
                 }
-                if let Some(images) = images.filter(|images| !images.is_empty()) {
-                    crate::typed_message::store_typed_message_images(&response, images);
-                }
+                let has_images = if let Some(images) = images.filter(|images| !images.is_empty()) {
+                    crate::typed_message::store_typed_message_images(
+                        &request_for_answer.request_id,
+                        images,
+                    );
+                    true
+                } else {
+                    false
+                };
                 response.comment = Some(comment.clone());
-                answer_terminal.send_if_modified(|value| {
+                let settled = answer_terminal.send_if_modified(|value| {
                     if value.is_some() {
                         false
                     } else {
@@ -406,6 +412,10 @@ pub(crate) async fn start_question(
                         true
                     }
                 });
+                if !settled && has_images {
+                    // Another answer won the race: nothing will build a result from these images.
+                    crate::typed_message::take_typed_message_images(&request_for_answer.request_id);
+                }
                 true
             }),
             cancel: Arc::new(move |origin, message, report_detached_loss| {

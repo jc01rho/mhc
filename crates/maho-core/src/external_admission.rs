@@ -516,6 +516,16 @@ pub fn delivery_id_of(message: &Value) -> Option<&str> {
     .then(|| message["details"]["delivery_id"].as_str())
     .flatten()
 }
+/// The ledger lane an admission result's `kind` left a delivery in: a steered one waits in the steer lane, any
+/// other queued one in the follow-up lane. `kind` is not a lane name, so it must not reach the ledger as one.
+pub fn ledger_lane_for_kind(kind: &str) -> &'static str {
+    if kind == "steered" {
+        "steer"
+    } else {
+        "followUp"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +594,33 @@ mod delivery_tests {
         admission.observe_persisted(&delivery_message(&other));
         assert_eq!(admission.list()["emitted"], json!(["d", "e"]));
         assert_eq!(*seen.lock().unwrap(), vec!["d".to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+
+    #[test]
+    fn an_unhandled_delivery_goes_back_under_the_lane_the_ledger_knows() {
+        let admission = ExternalAdmission::default();
+        admission.begin_turn();
+        let input = json!({"delivery_id":"d","text":"hi","deliverAs":"steer","expected_turn_id":1});
+        let admitted = admission
+            .admit(&input, &json!({}), true, |_, _| Ok(()))
+            .expect("admit");
+        let kind = admitted["kind"].as_str().expect("kind");
+        assert_eq!(kind, "steered");
+        assert_eq!(ledger_lane_for_kind(kind), "steer");
+        assert_eq!(ledger_lane_for_kind("queued"), "followUp");
+        assert!(admission.holds_queued("d"));
+
+        admission.restore_queued_lane("d", ledger_lane_for_kind(kind));
+
+        assert!(admission.holds_queued("d"));
+        admission.observe_handled("d");
+        assert!(!admission.holds_queued("d"));
+        assert_eq!(admission.list()["emitted"], json!(["d"]));
     }
 }
 

@@ -142,14 +142,15 @@ async fn authorize_tool_call(
             call_id: event.tool_call_id.clone(),
             parent_call_id: event.parent_tool_call_id.clone(),
         });
-        let ask = service::AskOptions {
-            auto_approve_ask: parsed.auto_approve_ask,
-            rule_aliases: parsed.rule_aliases,
-        };
         let (future, pending, preset_bound) = {
             let mut guard = lock_state(state);
             let Some(policy) = guard.as_mut() else {
                 return Ok(None);
+            };
+            let ask = service::AskOptions {
+                auto_approve_ask: parsed.auto_approve_ask,
+                rule_aliases: parsed.rule_aliases,
+                preset_bound: policy.preset_bound,
             };
             let future = policy.service.ask_with(request.clone(), ask);
             let pending = policy

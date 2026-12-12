@@ -30,8 +30,6 @@ pub struct DecisionOptions {
     pub auto_approve_ask: bool,
     /// The `auto` preset is active, so preset and user rules combine by restrictiveness instead of last match.
     pub preset_bound: bool,
-    /// A preset's blanket ask is approved without prompting.
-    pub approve_blanket_ask: bool,
 }
 /// Options for [`PermissionService::ask_with`].
 #[derive(Clone, Debug, Default)]
@@ -39,6 +37,9 @@ pub struct AskOptions {
     /// Only a deny decides; an ask is approved without prompting (unparsed-bash deny-only check).
     pub auto_approve_ask: bool,
     pub rule_aliases: Option<Vec<String>>,
+    /// The `auto` preset is active: the same restrictiveness-combined decision a dispatch gets, so a request is
+    /// not decided one way when dispatched and another when asked.
+    pub preset_bound: bool,
 }
 
 struct PendingEntry {
@@ -200,12 +201,11 @@ impl PermissionService {
         let preset_layer = self
             .preset
             .map_or(PermissionPresetLayer::Project, |preset| preset.layer);
-        // An allowlist of the layers a person chooses: any other value, a missing one included, fails closed.
+        // An allowlist of the layers a person chooses: any other value fails closed, the unchosen default and a
+        // missing layer included, so a settings ask is never collapsed by a preset nobody picked.
         let user_chosen = matches!(
             preset_layer,
-            PermissionPresetLayer::Cli
-                | PermissionPresetLayer::Global
-                | PermissionPresetLayer::Default
+            PermissionPresetLayer::Cli | PermissionPresetLayer::Global
         );
         let full_access =
             preset_name == Some(crate::types::PermissionPresetName::FullAccess) && user_chosen;
@@ -230,7 +230,7 @@ impl PermissionService {
             let preset_rule = evaluate_last_match(permission, targets, &[&preset_rules], None);
             let user_rule = evaluate_last_match(permission, targets, &[&user_rules], None);
             let blanket = matches!(
-                (&preset_rule, options.approve_blanket_ask || options.auto_approve_ask),
+                (&preset_rule, options.auto_approve_ask),
                 (Some(rule), true) if rule.action == Action::Ask
             );
             let preset_action = if blanket {
@@ -385,6 +385,7 @@ impl PermissionService {
             rule_aliases: ask.rule_aliases,
             original_paths: info.original_paths.clone(),
             auto_approve_ask: ask.auto_approve_ask,
+            preset_bound: ask.preset_bound,
             ..Default::default()
         };
         let mut denied = Vec::new();

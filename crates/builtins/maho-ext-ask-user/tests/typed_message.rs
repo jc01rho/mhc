@@ -84,20 +84,13 @@ fn image_only_typed_answer_carries_the_image_comment() {
 }
 
 #[test]
-fn typed_images_round_trip_through_the_side_table() {
-    let mut pending = pending(true);
-    let response = pending
-        .submit_with_resolved_by(
-            BTreeMap::new(),
-            Some("look".into()),
-            Some(QuestionResolvedBy::TypedMessage),
-        )
-        .expect("typed message settles");
+fn typed_images_are_keyed_by_the_question_not_by_a_response_object() {
     let images = vec![ImageContent {
         data: "aGVsbG8=".into(),
         mime_type: "image/png".into(),
     }];
-    maho_ext_ask_user::typed_message::store_typed_message_images(&response, images.clone());
-    assert_eq!(take_typed_message_images(&response), images);
-    assert!(take_typed_message_images(&response).is_empty());
+    maho_ext_ask_user::typed_message::store_typed_message_images("request-a", images.clone());
+    assert!(take_typed_message_images("request-b").is_empty());
+    assert_eq!(take_typed_message_images("request-a"), images);
+    assert!(take_typed_message_images("request-a").is_empty());
 }

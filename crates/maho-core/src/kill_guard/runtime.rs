@@ -372,6 +372,8 @@ pub fn release_kill_guard_runtime(holder: KillGuardHolder) {
 
 /// Shim directories this copy already reported it could not restore, so the warning is said once per directory.
 static UNRESTORED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Agent directories whose refused runtime layer was already reported.
+static REFUSED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// The restore check running per shim directory: at most one at a time.
 static RESTORING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -550,7 +552,14 @@ pub fn held_kill_guard_runtime(agent_dir: &Path) -> Result<Option<KillGuardRunti
         "[senpi:kill-guard] refusing the runtime layer for {}: this copy holds no runtime for it; another session's layer is never used in its place",
         agent_dir.display()
     );
-    eprintln!("{message}");
+    // Said once per directory: the same refusal comes back on every hand-out.
+    let first_refusal = REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(agent_dir.to_path_buf());
+    if first_refusal {
+        eprintln!("{message}");
+    }
     Err(message)
 }
 
@@ -571,18 +580,6 @@ pub fn active_kill_guard_environment(base: &BTreeMap<String, String>) -> BTreeMa
     kill_guard_environment(base, &active)
 }
 
-/// Like [`active_kill_guard_environment`]; with `agent_dir`, the session's own layer when a holder
-/// holds one for that dir, else the active one (senpi#5369). A dir whose layer cannot be resolved gets no
-/// layer at all rather than another session's (see [`active_kill_guard_environment_for`], senpi#7311).
-pub fn active_kill_guard_environment_in(
-    base: &BTreeMap<String, String>,
-    agent_dir: Option<&Path>,
-) -> BTreeMap<String, String> {
-    match agent_dir {
-        None => active_kill_guard_environment(base),
-        Some(dir) => active_kill_guard_environment_for(base, dir).unwrap_or_default(),
-    }
-}
 /// The runtime layer's variables for a kernel session environment built on `base`, scoped to `agent_dir`
 /// (senpi#5369): the session's own layer when a holder holds one for that dir, else the active one when no holder
 /// does; fails closed (`Err`) when a held layer for that dir cannot be resolved (senpi#7311).
