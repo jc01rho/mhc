@@ -6236,6 +6236,7 @@ impl AgentSession {
         human.extend(ledger.attention.reconcile(&synthetic));
         waits["human"] = json!(human);
         waits["background"] = json!(background);
+        crate::lifecycle_children::cap_background_waits(&mut waits);
         ledger.current["waitingOn"] = waits;
         ledger.current["persisted"] = json!(false);
         drop(ledger);
@@ -6402,6 +6403,7 @@ impl AgentSession {
                 || activity.has_session_work,
         );
         waits["background"] = json!(facts.background);
+        crate::lifecycle_children::cap_background_waits(&mut waits);
         let previous_synthetic = ledger.attention.synthetic();
         let mut human = waits["human"].as_array().cloned().unwrap_or_default();
         human.retain(|h| {
@@ -15075,6 +15077,11 @@ impl AgentSession {
     }
 
     async fn rebuild_runtime_for_reload(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
+        // A rebuild queued behind another must not run on a session disposed while it waited: nothing would ever
+        // retire the runner it installed (senpi#2852 review).
+        if self.state().disposed {
+            return Ok(maho_ext_api::ReloadVetoDecision::default());
+        }
         self.ensure_extension_recreation().await?;
         self.abort().await;
         let previous_flag_values = self
