@@ -508,6 +508,7 @@ impl HostCore {
                     })
                 }),
                 poll_ms: None,
+                wait_limit_ms: None,
                 log: Some(Box::new(|line: &str| eprintln!("senpi rpc host: {line}"))),
             },
         );
