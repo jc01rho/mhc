@@ -650,11 +650,9 @@ fn three_failed_close_attempts_escalate_once_at_the_handle_layer() {
     // Drive the handle at the machine's own schedule: each step asks `next_wake` first, and only
     // steps when due. The first due step after the 120 s deadline enters terminal-pending and
     // starts a close; subsequent closes are due every MAX_BACKOFF_MS after the previous one.
-    let mut now = start + 170_000;
-    for attempt in 0..3 {
-        let _ = now;
+    for attempt in 0_usize..3 {
         handle
-            .liveness_step_at(start + 170_000 + attempt * 30_000)
+            .liveness_step_at(start + 170_000 + (attempt as i64) * 30_000)
             .expect("terminal-pending / close step");
         let (release_tx, entered_rx) = releases.pop().expect("armed attempt");
         entered_rx
@@ -663,7 +661,7 @@ fn three_failed_close_attempts_escalate_once_at_the_handle_layer() {
         // A tick while this attempt is in flight collects nothing and starts nothing new:
         // `start_close` keeps the single pending close.
         handle
-            .liveness_step_at(start + 170_000 + attempt * 30_000)
+            .liveness_step_at(start + 170_000 + (attempt as i64) * 30_000)
             .expect("a tick while the attempt is in flight joins it");
         assert_eq!(
             port.attempts(),
