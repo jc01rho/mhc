@@ -963,21 +963,28 @@ fn cancel_run(
     result
 }
 
-/// A settled run keeps its status when cancelled, but a node revived by a message runs a child of
-/// its own: cancelling the run stops that child, and the revival watcher records how it ended.
+/// A settled run keeps its status when cancelled, but it can still own live children: the child of
+/// a node a message revived (the revival watcher records how it ended), and a finished node's child
+/// that resumed on its own, which no node runs. Cancelling stops every one of them, and a repeated
+/// cancel is what finishes a stop that was refused.
 fn cancel_revived_children(
     context: &DagSchedulerContext,
     snapshot: &DagRunRecordV1,
     reason: Option<&str>,
 ) -> Result<(), String> {
-    let mut failure: Option<String> = None;
-    for node in &snapshot.nodes {
-        if node.state != DagNodeState::Running {
-            continue;
+    let mut task_ids: Vec<String> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.state == DagNodeState::Running)
+        .filter_map(|node| node.task_id.clone())
+        .collect();
+    for task in context.task_manager.live_owned_tasks(&snapshot.run_id) {
+        if !task_ids.contains(&task.task_id) {
+            task_ids.push(task.task_id);
         }
-        let Some(task_id) = &node.task_id else {
-            continue;
-        };
+    }
+    let mut failure: Option<String> = None;
+    for task_id in &task_ids {
         if let Err(error) = cancel_task(context, task_id, reason)
             && failure.is_none()
         {
@@ -2057,7 +2064,7 @@ fn owner(context: &DagSchedulerContext, node_id: &DagNodeId) -> DagTaskOwner {
     owner_of(&context.journal.snapshot(), node_id)
 }
 
-fn owner_of(record: &DagRunRecordV1, node_id: &DagNodeId) -> DagTaskOwner {
+pub(crate) fn owner_of(record: &DagRunRecordV1, node_id: &DagNodeId) -> DagTaskOwner {
     let exec_attempt = node_by_id(record, node_id)
         .ok()
         .and_then(|node| node.exec_attempt);

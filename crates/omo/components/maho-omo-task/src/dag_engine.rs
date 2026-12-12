@@ -982,12 +982,14 @@ impl TaskDagEngine {
             .manager
             .record(&run.to_owned(), &session)
             .map_err(|error| error.to_string())?;
-        // A settled run still owns the child of a node a message revived.
-        let revived_child_runs = record
+        // A settled run can still own live children: the child of a node a message revived, or a
+        // finished node's child that resumed on its own.
+        let owns_live_child = record
             .nodes
             .iter()
-            .any(|node| node.state == senpi_task::dag::types::DagNodeState::Running);
-        if TERMINAL_RUN_STATUSES.contains(&record.status) && !revived_child_runs {
+            .any(|node| node.state == senpi_task::dag::types::DagNodeState::Running)
+            || !self.task_manager.live_owned_tasks(run).is_empty();
+        if TERMINAL_RUN_STATUSES.contains(&record.status) && !owns_live_child {
             return Ok(());
         }
         self.scheduler(run, &session)

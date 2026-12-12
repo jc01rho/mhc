@@ -1619,3 +1619,45 @@ fn given_a_failed_run_with_a_node_revived_by_a_message_when_amended_then_it_is_r
     })
     .expect("amend works once the revived node finished");
 }
+
+#[cfg(unix)]
+#[test]
+fn given_a_failed_run_held_by_another_live_process_when_amended_then_it_is_refused() {
+    let project = temp_project();
+    let store = open_store(&project);
+    let dag = manager_over(&store);
+    let started = dag
+        .start(DagStartParams {
+            parent_model: None,
+            definition: diamond("build b", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+        })
+        .expect("start");
+    let run_id = started.snapshot.run_id.clone();
+    let mut held = complete_diamond(&store, &run_id);
+    held.status = DagRunStatus::Failed;
+    let other = i64::from(std::os::unix::process::parent_id());
+    held.lease_holder_pid = Some(other);
+    store
+        .write_checkpoint(&run_id, &held)
+        .expect("held checkpoint");
+
+    let error = dag
+        .amend(DagAmendParams {
+            run_id: Some(run_id),
+            key: None,
+            definition: diamond("changed", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+        })
+        .expect_err("a run another live process holds refuses an amendment");
+
+    assert_eq!(error.code, DagManagerErrorCode::RunStillActive);
+    assert!(
+        error
+            .message
+            .contains(&format!("held by live process {other}")),
+        "{}",
+        error.message
+    );
+}

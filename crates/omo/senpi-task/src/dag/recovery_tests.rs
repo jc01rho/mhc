@@ -1520,3 +1520,36 @@ fn claim_never_takes_a_user_stopped_run_unless_the_resume_names_that_stop() {
     let named_stop = claim_paused_run(&recovery.context, &run_id(), PARENT_SESSION_ID, Some(7));
     assert!(matches!(named_stop, ClaimedRun::Claimed(_)));
 }
+
+#[test]
+fn orphaned_claim_never_takes_a_user_stopped_run() {
+    let store = temp_store();
+    let mut record = base_record(&definition(vec![node("only", &[])]), &[]);
+    record.record.parent_session_id = "foreign-session".to_string();
+    record.previous_lease_holder_pid = Some(9001);
+    record.record.pause = Some(crate::dag::types::DagRunPause {
+        reason: "user_stop".to_string(),
+        pause_seq: 3,
+    });
+    store
+        .write_checkpoint(&run_id(), &record)
+        .expect("checkpoint");
+    let harness = make_manager(HarnessOptions::default());
+    let recovery = recovery_for(&store, Arc::new(harness.manager));
+
+    let claim = claim_orphaned_run(&recovery.context, &record, PARENT_SESSION_ID);
+
+    assert!(matches!(
+        claim,
+        ClaimedRun::Skipped(DagRecoverySkipReason::NotPaused, None)
+    ));
+    assert_eq!(
+        store
+            .read_checkpoint::<RecoverableRecord>(&run_id())
+            .expect("read")
+            .expect("record")
+            .record
+            .parent_session_id,
+        "foreign-session"
+    );
+}

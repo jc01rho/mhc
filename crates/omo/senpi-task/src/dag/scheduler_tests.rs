@@ -1736,3 +1736,34 @@ fn given_a_failed_run_with_a_revived_node_when_cancelled_then_the_revived_child_
     assert_eq!(*port.cancelled.lock().unwrap(), vec!["revived-task"]);
     assert_eq!(scheduler.snapshot().status, DagRunStatus::Failed);
 }
+
+#[test]
+fn given_a_failed_run_that_owns_an_unattached_live_child_when_cancelled_then_the_child_is_stopped_and_the_run_stays_failed()
+ {
+    use crate::manager::manager_tests::fakes::{base_spec, wait_terminal};
+
+    let fixture = fixture(definition(vec![node("a", &[])]), 5);
+    let mut record = fixture.scheduler.snapshot();
+    record.status = DagRunStatus::Failed;
+    record.nodes[0].state = DagNodeState::Completed;
+    fixture
+        .store
+        .write_checkpoint(&run_id(), &record)
+        .expect("failed checkpoint");
+    let owner = owner_of(&record, &"a".into());
+    let manager = Arc::clone(&fixture.scheduler.options.task_manager);
+    let OwnedStartResult::Started { task, .. } = manager.start_owned(&base_spec(), &owner) else {
+        panic!("the owned child did not start");
+    };
+
+    fixture
+        .scheduler
+        .cancel(&run_id(), Some("stop now"))
+        .expect("cancel");
+
+    assert_eq!(
+        wait_terminal(&manager, &task.task_id).status,
+        TaskStatus::Cancelled
+    );
+    assert_eq!(fixture.scheduler.snapshot().status, DagRunStatus::Failed);
+}

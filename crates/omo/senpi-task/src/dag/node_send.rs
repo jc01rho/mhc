@@ -147,10 +147,13 @@ pub fn send_to_dag_node(
             ));
         }
     };
-    if leased && !matches!(outcome, SendOutcome::Revived { .. }) {
+    let revived = matches!(outcome, SendOutcome::Revived { .. });
+    let folded = fold_send_outcome(options, &record, &node, &task_id, outcome);
+    // Only the revival watcher of a revive that folded gives the run back later.
+    if leased && (!revived || folded.is_err()) {
         release_revival_lease(options, run_id);
     }
-    fold_send_outcome(options, &record, &node, &task_id, outcome)
+    folded
 }
 
 /// Why a workflow child no longer takes a `task_send`, or `None` when it does: it is no longer its
@@ -176,13 +179,20 @@ pub fn dag_send_refusal(
             owner.node_id, owner.run_id
         ));
     };
-    match node.task_id.as_deref() {
-        Some(current) if current != task_id => Some(format!(
+    // The owner stamp carries the attempt the child was started for, so a node a retry or an
+    // amendment moved on supersedes the child even while the node names no task.
+    let current_fingerprint = crate::dag::scheduler::owner_of(&record, &owner.node_id).fingerprint;
+    let superseded = current_fingerprint != owner.fingerprint
+        || node
+            .task_id
+            .as_deref()
+            .is_some_and(|current| current != task_id);
+    superseded.then(|| {
+        format!(
             "this child is no longer the current attempt of node \"{}\" in workflow run \"{}\".",
             owner.node_id, owner.run_id
-        )),
-        _ => None,
-    }
+        )
+    })
 }
 
 pub fn fold_send_outcome(

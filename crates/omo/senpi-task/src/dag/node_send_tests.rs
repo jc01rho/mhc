@@ -342,10 +342,11 @@ fn given_a_workflow_child_when_task_send_reaches_a_superseded_removed_or_cancell
     let refusal = |owner: &crate::dag::owner::DagTaskOwner, task_id: &str| {
         dag_send_refusal(&options.store, owner, task_id)
     };
+    let current = crate::dag::scheduler::owner_of(&record, &"node".to_string());
 
-    assert_eq!(refusal(&owner_stamp("node"), "task-1"), None);
+    assert_eq!(refusal(&current, "task-1"), None);
     assert!(
-        refusal(&owner_stamp("node"), "task-0")
+        refusal(&current, "task-0")
             .expect("superseded child is refused")
             .contains("no longer the current attempt")
     );
@@ -356,9 +357,29 @@ fn given_a_workflow_child_when_task_send_reaches_a_superseded_removed_or_cancell
     );
     let unknown = crate::dag::owner::DagTaskOwner {
         run_id: "other-run".into(),
-        ..owner_stamp("node")
+        ..current.clone()
     };
     assert_eq!(refusal(&unknown, "task-0"), None);
+
+    // A retry or an amendment moved the node on: the node names no task, but the child's stamp
+    // belongs to an earlier attempt.
+    let retried = DagRunRecordV1 {
+        nodes: vec![DagNode {
+            task_id: None,
+            exec_attempt: Some(1),
+            ..record.nodes[0].clone()
+        }],
+        ..record.clone()
+    };
+    options
+        .store
+        .write_checkpoint(&record.run_id, &retried)
+        .expect("retried checkpoint");
+    assert!(
+        refusal(&current, "task-1")
+            .expect("a child of an earlier attempt is refused")
+            .contains("no longer the current attempt")
+    );
 
     record.status = crate::dag::types::DagRunStatus::Cancelled;
     options
@@ -366,7 +387,7 @@ fn given_a_workflow_child_when_task_send_reaches_a_superseded_removed_or_cancell
         .write_checkpoint(&record.run_id, &record)
         .expect("cancelled checkpoint");
     assert!(
-        dag_send_refusal(&options.store, &owner_stamp("node"), "task-1")
+        dag_send_refusal(&options.store, &current, "task-1")
             .expect("cancelled run is refused")
             .contains("was cancelled")
     );
