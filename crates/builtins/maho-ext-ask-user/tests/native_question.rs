@@ -611,7 +611,8 @@ async fn a_typed_message_with_an_image_settles_the_blocking_question_and_reaches
     );
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), work)
         .await
-        .expect("the tool call settles once the typed message lands");
+        .expect("the tool call settles once the typed message lands")
+        .expect("the tool call succeeds");
     let (status, texts, images) = result.content.iter().fold(
         (None, Vec::new(), Vec::new()),
         |(status, mut texts, mut images), block| {
