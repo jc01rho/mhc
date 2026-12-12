@@ -41,6 +41,9 @@ pub type CancelTaskCallback = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sy
 /// drops the participant from custody; `Ok(false)` leaves it for its owner.
 pub type EndLostTaskCallback =
     Arc<dyn Fn(&str, Option<u64>, &str) -> Result<bool, String> + Send + Sync>;
+/// Whether the participant's task record is a confirmed terminal epoch (d3076fc909):
+/// (task id, participant run epoch) -> terminal proof.
+pub type IsTerminalTaskCallback = Arc<dyn Fn(&str, Option<u64>) -> bool + Send + Sync>;
 use senpi_task::pause::registry::PauseError;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -55,6 +58,23 @@ use senpi_task::pause::{
         RunPauseEffects, RunResumeResult,
     },
 };
+
+/// d3076fc909 `isTerminal`: only a terminal record of the participant's OWN run epoch proves the
+/// participant can never rejoin the Stop. A record that moved to a newer run (a re-launch), a
+/// participant that names no epoch, and a missing record are not proof.
+pub fn is_terminal_for_epoch(
+    record: Option<&senpi_task::state::TaskRecord>,
+    run_epoch: Option<u64>,
+) -> bool {
+    match (record, run_epoch) {
+        (Some(record), Some(epoch)) => {
+            record.status.is_terminal()
+                && u64::try_from(record.notification.run_epoch)
+                    .is_ok_and(|current| current == epoch)
+        }
+        _ => false,
+    }
+}
 
 /// What a pause source contributes to one parent's custody.
 pub trait RunPauseSource: Send + Sync {
@@ -101,6 +121,7 @@ pub struct EngineRunPauseEffects {
     pub release_fences: FenceRunCallback,
     pub cancel_task: CancelTaskCallback,
     pub end_lost_task: EndLostTaskCallback,
+    pub is_terminal_task: IsTerminalTaskCallback,
 }
 
 impl RunPauseEffects for EngineRunPauseEffects {
@@ -386,6 +407,12 @@ impl RunPauseEffects for EngineRunPauseEffects {
             };
             (self.end_lost_task)(task, participant.run_epoch, reason).map_err(PauseError::message)
         })
+    }
+    fn is_terminal(&self, participant: &PauseParticipant) -> bool {
+        participant
+            .task_id
+            .as_deref()
+            .is_some_and(|task| (self.is_terminal_task)(task, participant.run_epoch))
     }
     fn observe_hold<'a>(
         &'a self,
@@ -909,6 +936,12 @@ impl EngineRunPause {
             }),
             cancel_task,
             end_lost_task,
+            is_terminal_task: {
+                let manager = manager.clone();
+                Arc::new(move |task_id: &str, run_epoch: Option<u64>| {
+                    is_terminal_for_epoch(manager.get(task_id).as_ref(), run_epoch)
+                })
+            },
         });
         let engine = EngineRunPause::new_with_barrier(state_dir, effects, barrier);
         (engine, run_pause)
@@ -1024,6 +1057,44 @@ mod parity_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn record_at(
+        status: senpi_task::state::TaskStatus,
+        run_epoch: i64,
+    ) -> senpi_task::state::TaskRecord {
+        let mut record = senpi_task::state::create_task_record(
+            senpi_task::state::TaskRecordInput {
+                execution_mode: "in-process".into(),
+                ..Default::default()
+            },
+            Some(0),
+        )
+        .expect("record");
+        record.status = status;
+        record.notification.run_epoch = run_epoch;
+        record
+    }
+
+    #[test]
+    fn only_a_terminal_record_of_the_participants_own_epoch_is_terminal_evidence() {
+        use senpi_task::state::TaskStatus;
+        let failed = record_at(TaskStatus::Error, 2);
+        assert!(is_terminal_for_epoch(Some(&failed), Some(2)));
+        // A re-launched task (newer epoch) is not proof about the paused run.
+        assert!(!is_terminal_for_epoch(Some(&failed), Some(1)));
+        assert!(!is_terminal_for_epoch(
+            Some(&record_at(TaskStatus::Completed, 3)),
+            Some(2)
+        ));
+        // A live record of the same epoch is not terminal.
+        assert!(!is_terminal_for_epoch(
+            Some(&record_at(TaskStatus::Running, 2)),
+            Some(2)
+        ));
+        // No epoch on the participant, or no record at all, proves nothing.
+        assert!(!is_terminal_for_epoch(Some(&failed), None));
+        assert!(!is_terminal_for_epoch(None, Some(2)));
+    }
+
     fn effects() -> EngineRunPauseEffects {
         EngineRunPauseEffects {
             sources: Arc::new(Mutex::new(vec![])),
@@ -1036,6 +1107,7 @@ mod parity_tests {
             release_fences: Arc::new(|_| Ok(())),
             cancel_task: Arc::new(|_| Ok(())),
             end_lost_task: Arc::new(|_, _, _| Ok(false)),
+            is_terminal_task: Arc::new(|_, _| false),
         }
     }
     struct Source;

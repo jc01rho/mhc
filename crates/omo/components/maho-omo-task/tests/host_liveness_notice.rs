@@ -74,8 +74,11 @@ fn text_names_the_state_and_what_the_host_is_doing() {
         "unresponsive since 2023-11-14T22:13:20.000Z, retrying; the session may still be running"
     );
     assert!(
-        host_liveness_text(HostLivenessStatus::TerminalPending { since: SINCE })
-            .contains("close pending")
+        host_liveness_text(HostLivenessStatus::TerminalPending {
+            since: SINCE,
+            escalated: false
+        })
+        .contains("close pending")
     );
 }
 
@@ -165,7 +168,13 @@ fn the_manager_hook_notifies_only_this_sessions_children_and_follows_the_turn_st
         Some(2),
     )
     .expect("own record");
-    hook(&own, HostLivenessStatus::TerminalPending { since: SINCE });
+    hook(
+        &own,
+        HostLivenessStatus::TerminalPending {
+            since: SINCE,
+            escalated: false,
+        },
+    );
     let queued = queue.queued.lock().expect("queued");
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].key, format!("task-status:{}", own.task_id));

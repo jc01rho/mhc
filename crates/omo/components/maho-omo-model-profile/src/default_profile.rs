@@ -55,7 +55,9 @@ mod tests {
             (vec!["anthropic/claude-fable-5-1"], "daily-heavy", 2),
             (vec!["chatgpt-subscription/gpt-6.2-sol"], "geeky-normal", 3),
             (vec!["chatgpt-subscription/gpt-6.1-sol"], "geeky-normal", 3),
-            (vec!["chatgpt-subscription/gpt-6-astra"], "geeky-normal", 3),
+            // omo a081fe1547: GPT-6 Astra is no longer a geeky rung, so nothing here resolves
+            // and the walk reports the primary (daily-normal) after all 4 lanes.
+            (vec!["chatgpt-subscription/gpt-6-astra"], "daily-normal", 4),
             (vec![], "daily-normal", 4),
         ] {
             let available: Vec<String> = models.into_iter().map(str::to_owned).collect();
@@ -86,7 +88,7 @@ mod tests {
         }
 
         // When geeky-normal fails to resolve, the walk falls through to geeky-heavy.
-        let available = vec!["chatgpt-subscription/gpt-6-astra".to_owned()];
+        let available = vec!["chatgpt-subscription/gpt-6.2-astra".to_owned()];
         let profiles = serde_json::json!({
             "geeky-normal": { "models": ["openai/nonexistent"] }
         });

@@ -45,7 +45,7 @@ pub(crate) fn append_task_event(
     task_id: TaskId,
     event: &PersistedTaskEvent,
 ) -> Result<PathBuf, StoreError> {
-    std::fs::create_dir_all(state_dir.join("logs"))?;
+    super::private_directory::ensure_private_directory(&state_dir.join("logs"))?;
     let path = event_log_path(state_dir, task_id);
     let line = json!({ "type": event.event_type, "payload": redact_event_payload(&event.payload) });
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
