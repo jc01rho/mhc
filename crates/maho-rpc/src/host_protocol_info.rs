@@ -38,6 +38,10 @@ pub struct HostProtocolInfo {
     /// replace it (#3560).
     pub agent_dir: Option<String>,
     pub handover: Option<Value>,
+    /// The runtime root the host runs (senpi#7086); absent on older hosts.
+    pub install_path: Option<String>,
+    /// Whether that runtime root is still on disk when the host answered; absent on older hosts.
+    pub install_present: Option<bool>,
     /// The runtime build id this host loaded (`runtimeBuildId` on the wire), when it reports one.
     pub runtime_build_id: Option<String>,
 }
@@ -119,6 +123,12 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
             .and_then(Value::as_str)
             .filter(|dir| !dir.is_empty())
             .map(str::to_owned),
+        install_path: object
+            .get("installPath")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned),
+        install_present: object.get("installPresent").and_then(Value::as_bool),
         handover: object
             .get("handover")
             .filter(|value| value.is_object())
