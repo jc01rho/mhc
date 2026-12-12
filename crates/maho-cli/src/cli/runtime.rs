@@ -93,6 +93,64 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     super::setup::register_builtin_apis();
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
+    // senpi main.ts (#3521): print/json은 stdin을 모델·세션 생성 전에 읽고, stdin·positional·@file 어디에도
+    // 프롬프트가 없으면 어떤 provider 설정보다 먼저 usage 오류로 끝낸다. TTY stdin은 read_piped_stdin이
+    // 곧바로 None을 돌려주므로 같은 판정을 탄다. --print-prompt-sizes도 stdin을 읽어 크기 계산에 넣지만,
+    // 턴을 열지 않아 빈 프롬프트 가드만 면제한다.
+    let prompt_run = matches!(mode, AppMode::Print | AppMode::Json);
+    let early_stdin = if prompt_run {
+        // senpi main.ts `readPipedStdin`: skip a silent pipe after the grace window when a prompt
+        // argument was given, unless `-` forces the read.
+        let stdin_options = super::piped_stdin_options::piped_stdin_options(&parsed);
+        let mut on_skip = || super::piped_stdin_options::write_skip_hint(&mut std::io::stderr());
+        let stdin = crate::utils::piped_stdin::read_piped_stdin(
+            &mut tokio::io::stdin(),
+            crate::utils::piped_stdin::ReadPipedStdinOptions {
+                is_tty: stdin_tty,
+                has_prompt_argument: stdin_options.has_prompt_argument,
+                force_read: stdin_options.force_read,
+                grace: std::time::Duration::from_millis(
+                    crate::utils::piped_stdin::PIPED_STDIN_GRACE_MS,
+                ),
+                is_regular_file: crate::utils::piped_stdin::stdin_is_regular_file(),
+                on_skip: Some(&mut on_skip),
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        maho_core::timings::time("readPipedStdin", maho_core::timings::TimingLabel::Main);
+        stdin
+    } else {
+        None
+    };
+    // @file도 provider 설정 전에 확장해 판정한다. 확장 실패(파일 없음 등)는 조기 가드를 건너뛰어 기존 경로가
+    // 그 오류를 보고하게 둔다(sole @missing.txt에서 usage 오류가 파일 오류를 가리지 않는다).
+    let early_files = if prompt_run && !parsed.print_prompt_sizes && !parsed.file_args.is_empty() {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        super::file_processor::process_file_arguments(&parsed.file_args, &cwd, None)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    // 확장 실패 시 early_files가 None이라 가드를 건너뛴다. 이미지는 텍스트가 비어 있어도 프롬프트다.
+    let files_failed = prompt_run
+        && !parsed.print_prompt_sizes
+        && !parsed.file_args.is_empty()
+        && early_files.is_none();
+    if prompt_run
+        && !parsed.print_prompt_sizes
+        && !files_failed
+        && let Some(error) = startup::print_mode_empty_prompt_error(
+            mode,
+            startup::has_nonempty_prompt(early_stdin.as_deref(), &parsed.messages)
+                || early_files.as_ref().is_some_and(|files| {
+                    startup::has_nonempty_file_text(&files.text) || !files.images.is_empty()
+                }),
+        )
+    {
+        return Err(error);
+    }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let cwd_text = cwd.to_string_lossy();
     let agent_dir = maho_core::config::get_agent_dir();
@@ -1112,32 +1170,12 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                         ..Default::default()
                     })
                     .await;
-                // senpi main.ts `readPipedStdin`: skip a silent pipe after the grace window when a prompt
-                // argument was given, unless `-` forces the read.
-                let stdin_options = super::piped_stdin_options::piped_stdin_options(&parsed);
-                let mut on_skip =
-                    || super::piped_stdin_options::write_skip_hint(&mut std::io::stderr());
-                let stdin = crate::utils::piped_stdin::read_piped_stdin(
-                    &mut tokio::io::stdin(),
-                    crate::utils::piped_stdin::ReadPipedStdinOptions {
-                        is_tty: stdin_tty,
-                        has_prompt_argument: stdin_options.has_prompt_argument,
-                        force_read: stdin_options.force_read,
-                        grace: std::time::Duration::from_millis(
-                            crate::utils::piped_stdin::PIPED_STDIN_GRACE_MS,
-                        ),
-                        is_regular_file: crate::utils::piped_stdin::stdin_is_regular_file(),
-                        on_skip: Some(&mut on_skip),
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-                maho_core::timings::time("readPipedStdin", maho_core::timings::TimingLabel::Main);
+                // stdin은 모델·세션 생성 전에 이미 읽었다(run 진입부 early_stdin, senpi#3521).
                 let initial = startup::prepare_initial_message(
                     &mut parsed,
                     &cwd,
                     session.with_settings_manager(|settings| settings.get_image_auto_resize()),
-                    stdin.as_deref(),
+                    early_stdin.as_deref(),
                 )
                 .await?;
                 maho_core::timings::time(
@@ -1145,6 +1183,22 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                     maho_core::timings::TimingLabel::Main,
                 );
                 maho_core::timings::print_timings();
+                // senpi main.ts (#3521): print/json 빈 실행은 성공이 아니라 usage 오류다. stdin·@file이
+                // 초기 메시지를 만들면 프롬프트가 있는 것으로 본다. --print-prompt-sizes는 턴을 열지 않아 면제다.
+                if !parsed.print_prompt_sizes
+                    && let Some(error) = startup::print_mode_empty_prompt_error(
+                        mode,
+                        startup::has_nonempty_prompt(
+                            initial.initial_message.as_deref(),
+                            &parsed.messages,
+                        ) || initial
+                            .initial_images
+                            .as_ref()
+                            .is_some_and(|images| !images.is_empty()),
+                    )
+                {
+                    return Err(error);
+                }
                 // senpi print-mode.ts `runPrintMode`: the session header, session events (not raw agent
                 // events) as JSON lines, fallback diagnostics and the text result all come from the
                 // shared native print runner.

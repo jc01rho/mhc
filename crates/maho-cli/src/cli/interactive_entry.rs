@@ -1067,6 +1067,8 @@ async fn resolve_interactive_startup_theme(
             theme_diagnostics.push(maho_core::diagnostics::ResourceDiagnostic {
                 category: None,
                 diagnostic_type: maho_core::diagnostics::ResourceDiagnosticType::Error,
+                kind: None,
+                hint: None,
                 message: "Theme path does not exist".into(),
                 path: Some(path),
                 collision: None,
