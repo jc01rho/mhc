@@ -455,7 +455,7 @@ impl RpcSessionRelocation {
                 // before agent_idle: the move is dropped before it is announced, at once when the run has settled,
                 // else at settlement.
                 let mut due = lock(&self.scheduled);
-                if due.is_some_and(|due| due.drop_reason.is_none()) {
+                if due.as_ref().is_some_and(|due| due.drop_reason.is_none()) {
                     if *lock(&self.settled_awaiting_idle) {
                         drop(due);
                         self.drop_scheduled(DropReason::Aborted);

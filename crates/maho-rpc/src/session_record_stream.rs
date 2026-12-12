@@ -39,10 +39,22 @@ pub fn session_record(record: Value) -> Value {
 
 /// senpi `subscribeSessionRecords`' per-event projection.
 pub fn session_record_with(mut record: Value, facts: &TurnFacts) -> Value {
+    let kind = record
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if kind.as_deref() == Some("message_end") {
+        // with_handoffs reads the whole record, so this branch runs before the object borrow below.
+        let value = crate::json_event::with_handoffs(&record);
+        if let Value::Object(with) = value.into_owned() {
+            record = Value::Object(with);
+        }
+        return record;
+    }
     let Some(object) = record.as_object_mut() else {
         return record;
     };
-    match object.get("type").and_then(Value::as_str) {
+    match kind.as_deref() {
         Some("session_lifecycle") => {
             object.remove("sessionId");
             if let Some(lifecycle) = object.get_mut("lifecycle") {
@@ -68,12 +80,6 @@ pub fn session_record_with(mut record: Value, facts: &TurnFacts) -> Value {
             }
             if let Some(deadline) = &facts.deadline {
                 object.insert("deadline".into(), deadline.clone());
-            }
-        }
-        Some("message_end") => {
-            let value = crate::json_event::with_handoffs(&record);
-            if let Value::Object(with) = value.into_owned() {
-                *object = with;
             }
         }
         Some("session_abort") => {
