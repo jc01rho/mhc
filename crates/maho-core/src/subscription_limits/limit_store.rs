@@ -480,12 +480,17 @@ pub fn subscription_limits() -> &'static SubscriptionLimitStore {
     STORE.get_or_init(SubscriptionLimitStore::new)
 }
 
-/// The account a request ran under, as the store names it.
-pub fn limit_account_of(slot_name: Option<&str>, api_key: Option<&str>) -> String {
-    match (slot_name, api_key) {
-        (Some(name), _) => name.to_owned(),
-        (None, Some(_)) => "env".to_owned(),
-        (None, None) => "default".to_owned(),
+/// The account a request ran under, as the store names it: a stored slot by its name, an environment slot by its own
+/// slot name (`env`, `env-2`, ...), so each slot's readings stay its own.
+pub fn limit_account_of(
+    slot_name: Option<&str>,
+    env_slot_name: Option<&str>,
+    api_key: Option<&str>,
+) -> String {
+    match (slot_name, env_slot_name, api_key) {
+        (Some(name), _, _) | (None, Some(name), _) => name.to_owned(),
+        (None, None, Some(_)) => "env".to_owned(),
+        (None, None, None) => "default".to_owned(),
     }
 }
 
@@ -821,7 +826,7 @@ mod tests {
                 ..Default::default()
             },
             "chatgpt-subscription",
-            &limit_account_of(Some("work"), None),
+            &limit_account_of(Some("work"), None, None),
             store,
         );
         let model = maho_ai::providers::faux::faux_provider(Default::default())
@@ -858,10 +863,11 @@ mod tests {
         );
         assert_eq!(
             [
-                limit_account_of(None, None),
-                limit_account_of(None, Some("k"))
+                limit_account_of(None, None, None),
+                limit_account_of(None, None, Some("k")),
+                limit_account_of(None, Some("env-2"), Some("k"))
             ],
-            ["default".to_owned(), "env".to_owned()]
+            ["default", "env", "env-2"].map(str::to_owned)
         );
     }
 }

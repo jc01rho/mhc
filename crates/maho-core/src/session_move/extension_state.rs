@@ -112,6 +112,48 @@ pub struct MovedStateDelivery {
     pub dir: PathBuf,
     pub redelivered: bool,
 }
+/// With nothing pending, every delivery folder of this session is dead: a handler that outlived its attempt may have
+/// recreated a copy there after the state was restored. Only this session's folders go; `.move-state` is shared by
+/// every session in the directory (senpi#3987). Cleanup is best-effort: a corrupt or unreadable residue never
+/// blocks the session from opening, and a folder is removed only when its name is `<stem>.<moveId>` — the exact
+/// shape `moved_state_dir` mints — never a sibling session whose stem merely shares this prefix. Stems and move ids
+/// may both hold dots, so `foo.bar.m1` reads as session `foo` + move id `bar.m1` and as session `foo.bar` + move id
+/// `m1`: a folder is left alone when a sibling session file `<stem>.<head>.jsonl` exists for any dotted head of the
+/// remainder, because that session may still be waiting for the state inside it.
+async fn remove_dead_deliveries(file: &Path) -> Result<(), String> {
+    let session_dir = file.parent().unwrap_or(Path::new("."));
+    let root = session_dir.join(".move-state/delivery");
+    let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
+        return Ok(());
+    };
+    let stem = file
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(move_id) = name.strip_prefix(&format!("{stem}.")) else {
+            continue;
+        };
+        if move_id.is_empty() || move_id.contains('/') || move_id.contains('\\') {
+            continue;
+        }
+        let mut sibling_owned = false;
+        for (dot, _) in move_id.match_indices('.') {
+            let sibling = session_dir.join(format!("{stem}.{}.jsonl", &move_id[..dot]));
+            if super::path_exists(&sibling).await {
+                sibling_owned = true;
+                break;
+            }
+        }
+        if sibling_owned {
+            continue;
+        }
+        let _ = super::remove(&entry.path()).await;
+    }
+    Ok(())
+}
 pub async fn restore_moved_state<F, Fut>(file: &Path, deliver: F) -> Result<(), String>
 where
     F: FnOnce(MovedStateDelivery) -> Fut,
@@ -149,7 +191,7 @@ where
     MarkFut: std::future::Future<Output = Result<(), String>>,
 {
     let Some(pending) = pending_moved_state(file).await? else {
-        return Ok(());
+        return remove_dead_deliveries(file).await;
     };
     let bookkeeping = pending
         .dir
@@ -173,20 +215,29 @@ where
     tokio::fs::create_dir_all(&bookkeeping)
         .await
         .map_err(|e| e.to_string())?;
+    let copy = bookkeeping.join(format!("attempt-{}", new_attempt()));
+    let copied: Result<(), String> = async {
+        tokio::fs::create_dir_all(&copy)
+            .await
+            .map_err(|e| e.to_string())?;
+        for from in super::files_under(&pending.dir).await? {
+            super::copy(
+                &from,
+                &copy.join(from.strip_prefix(&pending.dir).map_err(|e| e.to_string())?),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = copied {
+        let _ = super::remove(&copy).await;
+        return Err(error);
+    }
+    // Only a copy a handler can actually see counts as a delivery (senpi#3987).
     tokio::fs::write(marker, "")
         .await
         .map_err(|e| e.to_string())?;
-    let copy = bookkeeping.join(format!("attempt-{}", new_attempt()));
-    tokio::fs::create_dir_all(&copy)
-        .await
-        .map_err(|e| e.to_string())?;
-    for from in super::files_under(&pending.dir).await? {
-        super::copy(
-            &from,
-            &copy.join(from.strip_prefix(&pending.dir).map_err(|e| e.to_string())?),
-        )
-        .await?;
-    }
     let result = deliver(MovedStateDelivery {
         move_id: pending.move_id.clone(),
         dir: copy.clone(),

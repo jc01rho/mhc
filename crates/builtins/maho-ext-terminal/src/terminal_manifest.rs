@@ -33,6 +33,8 @@ pub struct TerminalManifestWriter {
     /// Shared so a live rpc watch can checkpoint without the writer lock (`rpc_checkpoint_sink`).
     pending_rpc: std::sync::Arc<std::sync::Mutex<BTreeMap<String, TerminalManifestRpcCheckpoint>>>,
     pub persist_failure: Option<SidecarError>,
+    /// Told after `persist_failure` is set, so durability already reported to the host can be withdrawn.
+    pub on_persist_failure: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Where a restored rpc watch looks for endpoints (upstream `CheckpointedRpcRestoreDeps.agentDir`);
     /// `None` is `getAgentDir()`.
     pub rpc_agent_dir: Option<std::path::PathBuf>,
@@ -64,6 +66,7 @@ impl TerminalManifestWriter {
             pending: BTreeMap::new(),
             pending_rpc: Default::default(),
             persist_failure: None,
+            on_persist_failure: None,
             rpc_agent_dir: None,
             reaped: BTreeMap::new(),
             reap_orphan: None,
@@ -674,6 +677,9 @@ impl TerminalManifestWriter {
         };
         if let Err(error) = result {
             self.persist_failure = Some(error);
+            if let Some(callback) = &self.on_persist_failure {
+                callback();
+            }
         }
     }
 }

@@ -134,7 +134,7 @@ fn limit_rows(limits: Option<&AccountLimits>, now: i64, zone: &ListZone) -> Vec<
             if resets_at.is_some_and(|at| at <= now) {
                 return row(&window.label, "reset since this reading".to_owned());
             }
-            let used = format!("{:>4} used", format!("{}%", window.used_percent.round()));
+            let used = format!("{:>4} used", format!("{}%", window.used_percent.floor()));
             let value = match resets_at {
                 Some(at) => format!("{used}, resets {}", format_when(at, now, zone)),
                 None => used,
@@ -146,11 +146,11 @@ fn limit_rows(limits: Option<&AccountLimits>, now: i64, zone: &ListZone) -> Vec<
         .error
         .as_ref()
         .map_or_else(String::new, |error| format!("; last check failed: {error}"));
-    let reported_at = instant_ms(&limits.reported_at).unwrap_or(now);
-    rows.push(row(
-        "updated",
-        format!("{}{failed}", reading_age(now - reported_at)),
-    ));
+    let age = instant_ms(&limits.reported_at).map_or_else(
+        || "unknown".to_owned(),
+        |reported| reading_age(now - reported),
+    );
+    rows.push(row("updated", format!("{age}{failed}")));
     rows
 }
 

@@ -194,6 +194,13 @@ pub async fn ensure_outcome(
     agent_dir: &std::path::Path,
     request: EnsureRequest,
 ) -> std::io::Result<HostOutcome> {
+    let client_profile =
+        request.client.launch_profile.as_ref().map(|profile| {
+            crate::runtime_build_id::RuntimeBuildIdInput::from_profile(&profile.core)
+        });
+    // senpi 2026.11.23 (upstream 1169f4681): the fallback gate only asks whether the running host can
+    // serve this client at all; FallbackReason has no launch-profile case. The full client, profile
+    // included, goes to prepare_ensure_host below, which decides reuse versus replace.
     // Where the ensure's time went (senpi#7818): its own steps, each one of a second or more named on stderr the
     // moment it finishes (senpi#7898), and the phases of a generation it started.
     let origin = std::time::Instant::now();
@@ -210,7 +217,14 @@ pub async fn ensure_outcome(
     if request.policy == crate::host_decision::HostDecisionPolicy::Fallback
         && let crate::host_decision::HostDecision::Fallback { reason, .. } =
             crate::host_decision::decide_host_action(
-                &request.client,
+                &crate::host_decision::HostDecisionClient {
+                    launch_profile: None,
+                    required_capabilities: crate::host_decision::REQUIRED_HOST_CAPABILITIES
+                        .iter()
+                        .map(|capability| (*capability).into())
+                        .collect(),
+                    ..request.client.clone()
+                },
                 before.as_ref(),
                 request.policy,
             )
@@ -323,6 +337,31 @@ pub async fn ensure_outcome(
             .await?;
     }
     let mut payload = identity_payload(socket, pid, host.as_ref());
+    add_unit_payload(&mut payload, pid, host.as_ref());
+    let client_runtime_build_id = if let Some(input) = client_profile {
+        match tokio::task::spawn_blocking(move || {
+            crate::runtime_build_id::compute_runtime_build_id(&input)
+        })
+        .await
+        {
+            Ok(Ok(id)) => Some(id),
+            Ok(Err(error)) => {
+                eprintln!("host: runtime identity unreadable: {error}");
+                None
+            }
+            Err(error) => {
+                eprintln!("host: runtime identity unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // The launch profile's own build id is the more precise answer; without one, keep the running
+    // client's build that identity_payload already reported (omo b9a4f146d5).
+    if let Some(id) = client_runtime_build_id {
+        payload["clientRuntimeBuildId"] = id.into();
+    }
     payload["action"] = ensure_action(reused, before.as_ref(), host.as_ref()).into();
     payload["reused"] = reused.into();
     payload["startup"] = startup_answer(&timer, &startup);
@@ -358,6 +397,7 @@ pub async fn handoff_outcome(
                 .map_err(|error| error.source)?;
             let pid = successor.child.id().unwrap_or_default();
             let mut payload = identity_payload(socket, pid, Some(&successor.protocol));
+            add_unit_payload(&mut payload, pid, Some(&successor.protocol));
             payload["action"] = "handoff".into();
             payload["reused"] = false.into();
             Ok(HostOutcome {
@@ -366,6 +406,21 @@ pub async fn handoff_outcome(
             })
         }
     }
+}
+/// The cgroup the host runs in; `lifetime_tied_to` names a unit that is not the host's own scope.
+fn add_unit_payload(payload: &mut serde_json::Value, pid: u32, host: Option<&HostProtocolInfo>) {
+    let unit = crate::host_unit_placement::read_host_unit(
+        pid,
+        host.and_then(|host| host.instance_id.as_deref()),
+    );
+    if let Some(name) = unit
+        .as_ref()
+        .filter(|unit| !unit.own)
+        .and_then(|unit| unit.name.as_deref())
+    {
+        payload["lifetime_tied_to"] = name.into();
+    }
+    payload["unit"] = serde_json::json!(unit);
 }
 /// The registration the operator saw and authorized (senpi `HostStopGeneration`), shared with `host_stop`.
 pub use crate::host_stop_generation::{
@@ -803,13 +858,15 @@ mod tests {
     }
     #[test]
     fn identity_payload_names_the_host_lifecycle() {
+        let runtime = format!("sha256:{}", "f".repeat(64));
         let host = crate::host_protocol_info::parse_host_protocol_info(
-            &serde_json::json!({"serverVersion":"1","capabilities":[],"lifecycle":"stopping","instanceId":"i"}),
+            &serde_json::json!({"serverVersion":"1","capabilities":[],"lifecycle":"stopping","instanceId":"i","runtimeBuildId":runtime}),
         )
         .unwrap();
         let payload = identity_payload("s", 7, Some(&host));
         assert_eq!(payload["lifecycle"], "stopping");
         assert_eq!(payload["instanceId"], "i");
+        assert_eq!(payload["runtimeBuildId"], runtime);
         assert!(identity_payload("s", 7, None)["lifecycle"].is_null());
     }
     #[test]

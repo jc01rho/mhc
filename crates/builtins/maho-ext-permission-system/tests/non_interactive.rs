@@ -57,7 +57,7 @@ fn unmatched_headless_request_rejects_and_emits_only_asked() {
     assert_eq!(outcome.request_id, request.id);
     assert_eq!(outcome.reply, Reply::Reject);
     assert_eq!(
-        outcome.message.as_deref(),
+        outcome.refusal.as_deref(),
         Some(format!("Permission required for bash (rm -rf /), and there is no UI to ask, so the call did not run. {DENIAL_IS_FINAL} The user can allow it with --permission bash=allow.").as_str())
     );
     assert_eq!(
@@ -75,7 +75,7 @@ fn every_pattern_is_named_in_the_refusal() {
     )
     .expect("emit");
     assert_eq!(
-        outcome.message.as_deref(),
+        outcome.refusal.as_deref(),
         Some(format!("Permission required for bash (ls, pwd), and there is no UI to ask, so the call did not run. {DENIAL_IS_FINAL} The user can allow it with --permission bash=allow.").as_str())
     );
 }
@@ -90,7 +90,7 @@ fn auto_preset_refusal_says_allow_rules_do_not_widen_it() {
     .expect("emit");
     assert_eq!(outcome.reply, Reply::Reject);
     assert_eq!(
-        outcome.message.as_deref(),
+        outcome.refusal.as_deref(),
         Some(format!("Permission required for bash (git status), and there is no UI to ask, so the call did not run. {DENIAL_IS_FINAL} Under the auto preset, allow rules do not widen what it approves; the user can run it interactively or choose another preset.").as_str())
     );
 }
@@ -142,7 +142,7 @@ fn first_command_allowed_later_command_asks_is_refused_and_settled() {
             panic!("{command}: the call is still pending after the no-UI reply");
         };
         assert!(
-            matches!(result, Err(PermissionError::Corrected(ref message)) if message.contains(DENIAL_IS_FINAL)),
+            matches!(result, Err(PermissionError::Refused(ref message)) if message.contains(DENIAL_IS_FINAL)),
             "{command}: {result:?}"
         );
         assert!(

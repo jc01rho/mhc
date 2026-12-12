@@ -64,12 +64,34 @@ fn is_remote_session() -> bool {
         .iter()
         .any(|key| std::env::var(key).is_ok_and(|value| !value.is_empty()))
 }
-fn encode_osc52(text: &str) -> Result<String, String> {
+fn emit_osc52(text: &str) -> Result<Option<String>, String> {
+    emit_osc52_with(text, maho_tui::clipboard::ClipboardOsc52Options::default())
+}
+
+/// OSC 52 copy: delivered to the controlling tty when there is one (`Ok(None)`); otherwise
+/// the frame (tmux-wrapped when needed) is returned as `Ok(Some(frame))` for the caller to
+/// write on its own terminal route, never written to process stdout here.
+fn emit_osc52_with(
+    text: &str,
+    mut options: maho_tui::clipboard::ClipboardOsc52Options<'_>,
+) -> Result<Option<String>, String> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
     if encoded.len() > 100_000 {
         return Err("Clipboard unavailable: text exceeds the OSC 52 size limit".into());
     }
-    Ok(format!("\x1b]52;c;{encoded}\x07"))
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let sink = std::sync::Arc::clone(&captured);
+    options.write = Some(Box::new(move |frame: &str| {
+        *sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame.to_string());
+    }));
+    maho_tui::clipboard::write_clipboard_osc52(text, options);
+    let frame = captured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    Ok(frame)
 }
 
 pub async fn copy(text: &str) -> Result<Option<String>, String> {
@@ -135,10 +157,10 @@ pub async fn copy(text: &str) -> Result<Option<String>, String> {
         && std::env::var_os("WSL_INTEROP").is_some()
         && std::env::var_os("WT_SESSION").is_some();
     if !copied && use_wsl_osc52 {
-        return encode_osc52(text).map(Some);
+        return emit_osc52(text);
     }
     if !copied && (is_remote_session() || headless) {
-        return encode_osc52(text).map(Some);
+        return emit_osc52(text);
     }
     if copied {
         return Ok(None);
@@ -169,11 +191,50 @@ mod clipboard_fallback_tests {
     use super::*;
     #[test]
     fn osc52_enforces_encoded_size_limit() {
-        let encoded = encode_osc52("hello").expect("small clipboard text");
-        assert!(encoded.starts_with("\x1b]52;c;"));
-        assert!(encoded.ends_with('\u{7}'));
         let large = "x".repeat(75_001);
-        assert!(encode_osc52(&large).is_err());
+        assert!(emit_osc52(&large).is_err());
+    }
+
+    fn no_tty() -> maho_tui::clipboard::ClipboardOsc52Options<'static> {
+        maho_tui::clipboard::ClipboardOsc52Options {
+            platform: Some("linux".to_string()),
+            tmux: Some(false),
+            open_tty: Some(Box::new(|| {
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no tty"))
+            })),
+            write: None,
+        }
+    }
+
+    #[test]
+    fn osc52_without_a_tty_returns_the_frame_for_the_caller_route() {
+        let frame = emit_osc52_with("hello", no_tty())
+            .expect("small clipboard text")
+            .expect("no tty: the caller writes the frame");
+        assert!(frame.starts_with("\x1b]52;c;"));
+        assert!(frame.ends_with('\u{7}'));
+        assert_eq!(frame, "\x1b]52;c;aGVsbG8=\x07");
+    }
+
+    #[test]
+    fn osc52_with_a_tty_is_delivered_there_and_returns_none() {
+        struct Sink(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+        impl maho_tui::clipboard::ClipboardTty for Sink {
+            fn write(&mut self, data: &str) -> std::io::Result<()> {
+                self.0.borrow_mut().push(data.to_string());
+                Ok(())
+            }
+            fn close(&mut self) {}
+        }
+        let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = std::rc::Rc::clone(&writes);
+        let mut options = no_tty();
+        options.open_tty = Some(Box::new(move || {
+            Ok(Box::new(Sink(std::rc::Rc::clone(&sink)))
+                as Box<dyn maho_tui::clipboard::ClipboardTty>)
+        }));
+        assert_eq!(emit_osc52_with("hello", options), Ok(None));
+        assert_eq!(*writes.borrow(), ["\x1b]52;c;aGVsbG8=\x07"]);
     }
 }
 

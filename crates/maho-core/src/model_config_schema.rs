@@ -89,6 +89,9 @@ pub struct ModelsJsonModel {
     pub input_limits: Option<ModelInputLimits>,
     pub cost: Option<ModelCost>,
     pub context_window: Option<f64>,
+    /// The context length the endpoint's model listing advertised (`models discover`); the user's own
+    /// `contextWindow` wins over it.
+    pub discovered_context_window: Option<u64>,
     pub max_tokens: Option<f64>,
     pub headers: Option<BTreeMap<String, crate::config_reference_resolver::ConfigValue>>,
     pub extra_body: Option<Map<String, Value>>,
