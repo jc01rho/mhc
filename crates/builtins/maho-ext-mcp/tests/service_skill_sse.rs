@@ -106,7 +106,7 @@ async fn skill_service_uses_sse_without_discovery_and_times_out_real_catalog_req
         let registry = Arc::new(HostMcpRegistry::default());
         let mut service = McpService::new(registry.clone(), 1);
         service
-            .attach_session(cwd.path(), agent.path(), &BTreeMap::new(), false, &[])
+            .attach_session(cwd.path(), agent.path(), &BTreeMap::new(), true, &[])
             .await
             .unwrap();
         service
