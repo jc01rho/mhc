@@ -341,14 +341,28 @@ pub async fn run(
     socket: &str,
     agent_dir: &Path,
 ) -> Result<HostOutcome, HostCommandError> {
-    run_with(parsed, socket, agent_dir, |request, options| {
-        Box::pin(run_host_request_with(request, options))
-    })
-    .await
+    // The real transport cannot be a caller-supplied closure: `run_host_request_with` captures
+    // its future by value, and an internal closure inside it is tied to one concrete lifetime,
+    // so it satisfies no `Fn`/`FnMut` trait-object bound. Fold the real call in here instead of
+    // wrapping it: `run_with` keeps the handover wiring testable behind a `Clone + FnMut` seam.
+    let request = build_host_request(parsed, socket, agent_dir)?;
+    let outcome = run_host_request_with(request, request_options(parsed))
+        .await
+        .map_err(|error| HostCommandError::Host(error.to_string()))?;
+    // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build asks
+    // the host's conditional idle handover for the installed build. The host keeps serving, so
+    // the run's exit code does not change.
+    if let Some(handover_request) = stale_handover_request(parsed, socket, agent_dir, &outcome)
+        && let Err(error) = run_host_request_with(handover_request, request_options(parsed)).await
+    {
+        eprintln!("host handover for the stale host could not be asked: {error}");
+    }
+    Ok(outcome)
 }
 
-/// `run` with an injectable transport: the second (handover) RPC goes through the same transport,
-/// and any failure there is reported on stderr without changing the ensure's outcome or exit code.
+/// `run` with an injectable transport, for tests: the second (handover) RPC goes through the
+/// same transport, and any failure there is reported on stderr without changing the ensure's
+/// outcome or exit code. The transport is called up to twice, so it must be `Clone + FnMut`.
 pub async fn run_with<F>(
     parsed: &ParsedHostArgs,
     socket: &str,
@@ -356,23 +370,21 @@ pub async fn run_with<F>(
     transport: F,
 ) -> Result<HostOutcome, HostCommandError>
 where
-    F: FnOnce(
-        HostRequest,
-        RunHostRequestOptions,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
-    >,
+    F: Clone
+        + FnMut(
+            HostRequest,
+            RunHostRequestOptions,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
+        >,
 {
-    let request = build_host_request(parsed, socket, agent_dir)?;
     let mut transport = transport;
+    let request = build_host_request(parsed, socket, agent_dir)?;
     let outcome = transport(request, request_options(parsed))
         .await
         .map_err(|error| HostCommandError::Host(error.to_string()))?;
-    // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build asks
-    // the host's conditional idle handover for the installed build. The host keeps serving, so
-    // the run's exit code does not change.
     if let Some(handover_request) = stale_handover_request(parsed, socket, agent_dir, &outcome)
-        && let Err(error) = transport(handover_request, request_options(parsed)).await
+        && let Err(error) = transport.clone()(handover_request, request_options(parsed)).await
     {
         eprintln!("host handover for the stale host could not be asked: {error}");
     }
@@ -712,7 +724,8 @@ mod run_handover_wiring_tests {
     fn recording_transport(
         outcomes: Vec<std::io::Result<HostOutcome>>,
     ) -> (
-        impl FnOnce(
+        impl Clone
+        + FnMut(
             HostRequest,
             RunHostRequestOptions,
         ) -> std::pin::Pin<
@@ -721,41 +734,51 @@ mod run_handover_wiring_tests {
         Arc<Mutex<Vec<&'static str>>>,
     ) {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&calls);
-        let transport = move |request: HostRequest, _options: RunHostRequestOptions| {
-            let calls = Arc::clone(&seen);
-            let outcomes = outcomes.clone();
-            let pinned: std::pin::Pin<
-                Box<
-                    dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static,
-                >,
-            > = Box::pin(async move {
-                let index = {
-                    let mut locked = calls.lock().expect("calls");
-                    locked.push(match request {
-                        HostRequest::Ensure { .. } => "ensure",
-                        HostRequest::Handoff { .. } => "handoff",
-                        _ => "other",
-                    });
-                    locked.len() - 1
-                };
-                outcomes
-                    .get(index)
-                    .map(|outcome| {
-                        outcome.as_ref().map(|value| HostOutcome {
-                            exit_code: value.exit_code,
-                            payload: value.payload.clone(),
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        Ok(HostOutcome {
-                            exit_code: HOST_EXIT_OK,
-                            payload: serde_json::json!({}),
-                        })
-                    })
-                    .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
-            });
-            pinned
+        let shared = Arc::new((Arc::clone(&calls), Mutex::new(outcomes)));
+        let transport = {
+            let shared = Arc::clone(&shared);
+            move |request: HostRequest, _options: RunHostRequestOptions| {
+                let shared = Arc::clone(&shared);
+                let pinned: std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<Output = std::io::Result<HostOutcome>>
+                            + Send
+                            + 'static,
+                    >,
+                > = Box::pin(async move {
+                    let (index, outcome) = {
+                        let mut calls_locked = shared.0.lock().expect("calls");
+                        calls_locked.push(match request {
+                            HostRequest::Ensure { .. } => "ensure",
+                            HostRequest::Handoff { .. } => "handoff",
+                            _ => "other",
+                        });
+                        let index = calls_locked.len() - 1;
+                        let outcome = shared
+                            .1
+                            .lock()
+                            .expect("outcomes")
+                            .get(index)
+                            .map(|outcome| {
+                                outcome.as_ref().map(|value| HostOutcome {
+                                    exit_code: value.exit_code,
+                                    payload: value.payload.clone(),
+                                })
+                            })
+                            .unwrap_or_else(|| {
+                                Ok(HostOutcome {
+                                    exit_code: HOST_EXIT_OK,
+                                    payload: serde_json::json!({}),
+                                })
+                            })
+                            .map_err(|error| std::io::Error::new(error.kind(), error.to_string()));
+                        (index, outcome)
+                    };
+                    let _ = index;
+                    outcome
+                });
+                pinned
+            }
         };
         (transport, calls)
     }
