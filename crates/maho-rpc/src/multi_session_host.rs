@@ -8738,7 +8738,9 @@ mod tests {
     // Review LOW 6: a claim naming a persona never takes a speculative park; a claim without one does.
     #[tokio::test]
     async fn a_claim_naming_a_persona_misses_a_parked_session() {
-        let (core, _client, directory) = test_core();
+        // Parking opens a real (faux) session, which the session-less `test_core` host refuses.
+        let directory = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(directory.path());
         let cwd = directory.path().to_string_lossy().into_owned();
         let parked = core
             .park_speculative_session(Some(&cwd), None, None)
