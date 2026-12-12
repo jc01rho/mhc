@@ -475,9 +475,8 @@ where
                     if let Err(reason) = auth.deadline() { auth.drop_connection(reason); break 'pump; }
                 }
                 () = &mut budget, if !budget_done && auth.challenge_pending() => {
-                    if let Some(PublicLine::Reply(reply)) = auth.overloaded() {
-                        if socket_output.try_send(reply.into_bytes()).is_err() { break 'pump; }
-                    }
+                    if let Some(PublicLine::Reply(reply)) = auth.overloaded()
+                        && socket_output.try_send(reply.into_bytes()).is_err() { break 'pump; }
                     break 'pump;
                 }
                 () = socket_output.closed() => break 'pump,

@@ -124,45 +124,43 @@ impl SpareHop {
         }
     }
 
+    /// Starts the one refill, after `delay_ms`. The state lock is held across the spawn so the task cannot settle
+    /// before its handle is recorded, and `refilling` stays set until the open it runs has settled: one spare, one
+    /// refill in flight.
     fn arm(self: &Arc<Self>, delay_ms: u64) {
-        {
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.disposed || state.refilling.is_some() || state.spare.is_some() {
-                return;
-            }
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.disposed || state.refilling.is_some() || state.spare.is_some() {
+            return;
         }
         let this = self.clone();
         let handle = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             this.refill().await;
         });
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.disposed || state.spare.is_some() {
-            handle.abort_handle().abort();
-            return;
-        }
         state.refilling = Some(handle.abort_handle());
     }
 
     async fn refill(self: &Arc<Self>) {
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.refilling = None;
             if state.disposed || state.spare.is_some() {
+                state.refilling = None;
                 return;
             }
         }
-        match self.open_spare().await {
-            Some(spare) => {
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if state.disposed {
-                    drop(state);
-                    spare.destroy();
-                    return;
-                }
-                state.spare = Some(spare);
+        let opened = self.open_spare().await;
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.refilling = None;
+        match opened {
+            Some(spare) if state.disposed => {
+                drop(state);
+                spare.destroy();
             }
-            None => self.lost(),
+            Some(spare) => state.spare = Some(spare),
+            None => {
+                drop(state);
+                self.lost();
+            }
         }
     }
 
@@ -331,7 +329,17 @@ mod tests {
         .expect("the spare probes the engine");
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
-        let mut first = spare.take().await.expect("the ready spare");
+        // The probe is answered before the spare is stored, so the hand-out waits for it.
+        let mut first = tokio::time::timeout(bound, async {
+            loop {
+                if let Some(hop) = spare.take().await {
+                    break hop;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the ready spare");
         first
             .write_all(b"{\"id\":\"x\",\"type\":\"get_protocol_info\",\"observe\":true}\n")
             .await

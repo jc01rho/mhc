@@ -159,7 +159,7 @@ pub struct HostCoreOptions {
     pub close_grace_ms: u64,
     /// Called when a worker told to stop after a telemetry revocation was not seen to stop (senpi#7446): an
     /// observer in tests, the process exit (79) by default.
-    pub on_telemetry_containment_lost: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+    pub on_telemetry_containment_lost: Option<crate::host_telemetry_delivery::ContainmentObserver>,
 }
 /// Process-local lifecycle owner for multi-session RPC runtimes (senpi's `createHostCore`
 /// result): one registry, one binding per session, and one event fanout every connection is
@@ -5396,6 +5396,10 @@ impl HostCore {
         Ok(())
     }
     /// senpi `attachSession`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "senpi attachSession's inputs, one per attach field"
+    )]
     async fn attach_session(
         self: &std::sync::Arc<Self>,
         connection: Option<&str>,

@@ -328,8 +328,8 @@ mod tests {
         ended: Arc<AtomicBool>,
         ends: Arc<AtomicUsize>,
         seen: std::sync::Mutex<Vec<TelemetryCallersVerdict>>,
-        contained: Arc<Mutex<Vec<String>>>,
-        lost: Arc<Mutex<Vec<String>>>,
+        contained: Arc<std::sync::Mutex<Vec<String>>>,
+        lost: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl StandIn {
@@ -339,8 +339,8 @@ mod tests {
                 ended: Arc::new(AtomicBool::new(false)),
                 ends: Arc::new(AtomicUsize::new(0)),
                 seen: std::sync::Mutex::new(Vec::new()),
-                contained: Arc::new(Mutex::new(Vec::new())),
-                lost: Arc::new(Mutex::new(Vec::new())),
+                contained: Arc::new(std::sync::Mutex::new(Vec::new())),
+                lost: Arc::new(std::sync::Mutex::new(Vec::new())),
             })
         }
         fn set_mode(&self, mode: &'static str) {
@@ -353,10 +353,10 @@ mod tests {
             self.seen.lock().unwrap().clone()
         }
         fn contained(&self) -> Vec<String> {
-            self.contained.blocking_lock().clone()
+            self.contained.lock().unwrap().clone()
         }
         fn lost(&self) -> Vec<String> {
-            self.lost.blocking_lock().clone()
+            self.lost.lock().unwrap().clone()
         }
     }
 
@@ -382,10 +382,10 @@ mod tests {
             })
         }
         fn broadcast_containment(&self, session_id: &str) {
-            self.contained.blocking_lock().push(session_id.to_owned());
+            self.contained.lock().unwrap().push(session_id.to_owned());
         }
         fn on_containment_lost(&self, session_id: &str) {
-            self.lost.blocking_lock().push(session_id.to_owned());
+            self.lost.lock().unwrap().push(session_id.to_owned());
         }
     }
 

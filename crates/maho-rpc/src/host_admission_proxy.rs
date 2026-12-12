@@ -185,6 +185,7 @@ async fn proxy_frames<C, I>(
                 } else {
                     lines.push(&chunk[..count])
                 };
+                let had_records = !records.is_empty();
                 for entry in records {
                     let line = match entry {
                         LineRecord::Oversized => {
@@ -245,6 +246,11 @@ async fn proxy_frames<C, I>(
                         internal.write_all(format!("{line}\n").as_bytes()).await?;
                         internal.flush().await?;
                     }
+                }
+                // A client whose hop failed can never reach the host: everything it sent was answered above, so its
+                // connection ends here and leaves the supervisor's occupancy count with it (senpi#7425).
+                if had_records && hop_failure.is_some() && internal_write.is_none() {
+                    return Ok::<(), std::io::Error>(());
                 }
                 if count == 0 {
                     if let Some(internal) = internal_write.as_mut() {

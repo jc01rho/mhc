@@ -192,7 +192,8 @@ mod tests {
         tokio::time::pause();
         let mut on_time = Box::pin(pre_auth_deadline(WINDOW));
         assert!(futures::poll!(&mut on_time).is_pending());
-        tokio::time::advance(WINDOW).await;
+        // The timer rounds a deadline up to the next millisecond, so on time means within `PAST` of the window.
+        tokio::time::advance(WINDOW + PAST).await;
         assert!(futures::poll!(&mut on_time).is_ready());
 
         let mut starved = Box::pin(pre_auth_deadline(WINDOW));

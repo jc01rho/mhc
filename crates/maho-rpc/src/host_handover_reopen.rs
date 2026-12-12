@@ -180,17 +180,19 @@ pub async fn reopen_handover_parked_sessions(
             if let Some(agent_dir) = holder.and_then(|holder| holder.agent_dir.as_deref()) {
                 let id = maho_core::session_retirement::session_id_from_file(&entry.session_path)
                     .or_else(|| entry.durable_session_id.clone());
-                match id.as_deref().and_then(|id| {
+                let retired = id.as_deref().and_then(|id| {
                     maho_core::session_retirement::read_session_retirement(agent_dir, id).ok()
-                }) {
+                });
+                match retired {
                     Some(Some(_)) => {
                         store.clear(&entry.session_path).await;
                         continue;
                     }
                     Some(None) => {}
-                    None => match id {
-                        Some(id) => {
-                            match maho_core::session_retirement::read_session_retirement(agent_dir, &id) {
+                    // The read failed: a broken store ends the whole restore, any other failure skips this park.
+                    None => {
+                        if let Some(id) = id.as_deref() {
+                            match maho_core::session_retirement::read_session_retirement(agent_dir, id) {
                                 Err(maho_core::session_retirement::RetirementFault::StoreUnavailable { .. }) => {
                                     done();
                                     return;
@@ -199,8 +201,7 @@ pub async fn reopen_handover_parked_sessions(
                                 Ok(_) => {}
                             }
                         }
-                        None => {}
-                    },
+                    }
                 }
             }
             reopen_one(store, open, entry, &mut attempts, &mut held_polls, holder).await;

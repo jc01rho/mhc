@@ -618,6 +618,7 @@ pub enum RpcCommandBody {
         telemetry: Option<Value>,
         /// Explicitly reopen the retired identity (senpi#7577, capability `session_retirement`): ordinary opens of a
         /// retired session are refused `session_retired`; only this admits it, and the marker is consumed on success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reopen_retired: Option<bool>,
         /// Where this session's replies render: `terminal`, `app` or `chat` (validated at the router).
         #[serde(skip_serializing_if = "Option::is_none")]
