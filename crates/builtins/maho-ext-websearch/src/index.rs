@@ -84,7 +84,9 @@ impl maho_ext_api::Extension for WebsearchExtension {
                             native.failed(ctx.model.as_ref())
                         };
                         let state = if bypass || failed {
-                            let mut loaded = refresh_state(&ctx.cwd, &home, false).await?;
+                            let mut loaded =
+                                refresh_state(&ctx.cwd, &home, false, ctx.is_project_trusted())
+                                    .await?;
                             if let ConfigLoadResult::Ok { config, .. } = &mut loaded {
                                 config.auto = false;
                             }
@@ -97,6 +99,20 @@ impl maho_ext_api::Extension for WebsearchExtension {
                         } else {
                             state
                         };
+                        // senpi `state = await searchableConfig(state, ...)`: a search on the project's own config
+                        // reads the trust fresh first, and the config it settles on stays the extension's state.
+                        let loaded = crate::websearch::project_config_trust::searchable_config(
+                            state(),
+                            &ctx.cwd,
+                            &home,
+                            ctx.refresh_project_trust(),
+                        )
+                        .await?;
+                        *config_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = loaded.clone();
+                        let state = std::sync::Arc::new(move || loaded.clone())
+                            as std::sync::Arc<dyn Fn() -> ConfigLoadResult + Send + Sync>;
                         let tool = crate::websearch::tool::create_web_search_tool_with_registry(
                             state,
                             ctx.model.clone(),
@@ -199,7 +215,7 @@ impl maho_ext_api::Extension for WebsearchExtension {
                     if session_start {*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;}
                     let model=match event {maho_ext_api::ExtensionEvent::ModelSelect(event)=>Some(&event.model),_=>ctx.model.as_ref()};
                     let failed={let mut native=native.lock().unwrap_or_else(std::sync::PoisonError::into_inner);if session_start{*native=Default::default();}else{native.new_turn();}native.failed(model)};
-                    let mut next=refresh_state(&ctx.cwd,&home,!failed && bypass(model)).await?;
+                    let mut next=refresh_state(&ctx.cwd,&home,!failed && bypass(model),ctx.is_project_trusted()).await?;
                     let moonshot=!failed && crate::server_search::additional_server_search(model)==Some(crate::server_search::AdditionalServerSearch::Moonshot);
                     if let Ok(actions)=runtime.session_actions() && let Some(next)=moonshot_active_tools(actions.get_active_tools()?,moonshot) {actions.set_active_tools(next)?;}
                     if failed && let ConfigLoadResult::Ok{config,..}=&mut next {config.auto=false;}
@@ -312,7 +328,8 @@ fn register_fallback(
                         && current.id == model.id
                         && current.base_url == model.base_url
                 }) {
-                    let mut loaded = refresh_state(&ctx.cwd, &home, false).await?;
+                    let mut loaded =
+                        refresh_state(&ctx.cwd, &home, false, ctx.is_project_trusted()).await?;
                     if let ConfigLoadResult::Ok { config, .. } = &mut loaded {
                         config.auto = false;
                     }
@@ -424,6 +441,7 @@ async fn refresh_state(
     cwd: &std::path::Path,
     home: &std::path::Path,
     bypass: bool,
+    project_trusted: bool,
 ) -> Result<ConfigLoadResult, maho_ext_api::ExtensionFailure> {
     if bypass {
         Ok(ConfigLoadResult::Err {
@@ -433,7 +451,7 @@ async fn refresh_state(
             source: None,
         })
     } else {
-        crate::websearch::config::load_websearch_config(cwd, home)
+        crate::websearch::config::load_websearch_config_for(cwd, home, project_trusted)
             .await
             .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))
     }
@@ -618,14 +636,14 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            refresh_state(&cwd, &home, true).await.unwrap(),
+            refresh_state(&cwd, &home, true, true).await.unwrap(),
             ConfigLoadResult::Err {
                 reason: ConfigLoadFailureReason::ProviderNativeBypass,
                 ..
             }
         ));
         assert!(matches!(
-            refresh_state(&cwd, &home, false).await.unwrap(),
+            refresh_state(&cwd, &home, false, true).await.unwrap(),
             ConfigLoadResult::Err {
                 reason: ConfigLoadFailureReason::InvalidConfig,
                 ..

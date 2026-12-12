@@ -199,9 +199,6 @@ impl WorkerSessionRegistry {
     pub fn reservation_count(&self, handle: &str) -> usize {
         lock(&self.state).ownership.reservations.count(handle)
     }
-    /// senpi#7979 `adoptRuntimePersona`, worker side: the persona the session's file records, recovered by the host
-    /// at admit, is the profile the entry carries, so the attach check and the host-side `bash` refusal see the
-    /// persona the worker session actually runs under even when the open named none of it.
     /// Test-only entry insertion (review MEDIUM 2): a worker entry whose profile was built without a persona.
     #[cfg(test)]
     pub fn insert_worker_entry_for_test(
@@ -245,17 +242,40 @@ impl WorkerSessionRegistry {
             entry.durable_session_id = Some(durable.to_owned());
         }
     }
-
+    /// senpi#7979 `adoptRuntimePersona`, worker side: the persona the session's file records, recovered by the host
+    /// at admit, is the profile the entry carries, so the attach check and the host-side `bash` refusal see the
+    /// persona the worker session actually runs under even when the open named none of it. The file and folder are
+    /// the ones the open settled on (`entry.session_path`, `entry.cwd`: a durable-id reopen names no path and a moved
+    /// folder is reopened from its own), falling back to the requested profile's only before the open recorded them.
     pub fn adopt_recorded_persona(&self, handle: &str, profile: &RpcSessionLaunchProfile) {
-        let Some(session_path) = profile.session_path.as_deref() else {
-            return;
+        let (session_path, cwd) = {
+            let state = lock(&self.state);
+            let Some(entry) = state.entries.get(handle) else {
+                return;
+            };
+            if entry.profile.persona.is_some() {
+                return;
+            }
+            let Some(session_path) = entry
+                .session_path
+                .clone()
+                .or_else(|| profile.session_path.clone())
+            else {
+                return;
+            };
+            let cwd = if entry.cwd.is_empty() {
+                profile.runtime.cwd.clone()
+            } else {
+                entry.cwd.clone()
+            };
+            (session_path, cwd)
         };
         let Some(Ok((persona, recorded_cwd))) =
-            crate::session_persona::recorded_session_persona_entries(session_path)
+            crate::session_persona::recorded_session_persona_entries(&session_path)
         else {
             return;
         };
-        if !crate::session_persona::same_folder(&recorded_cwd, &profile.runtime.cwd) {
+        if !crate::session_persona::same_folder(&cwd, &recorded_cwd) {
             return;
         }
         if let Some(entry) = lock(&self.state).entries.get_mut(handle)
