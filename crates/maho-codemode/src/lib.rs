@@ -41,6 +41,9 @@ pub type ContextCompletion = Arc<
         + Sync,
 >;
 
+/// File probe `resolve_kernel_bash` uses to accept a configured bash (senpi#3989).
+pub type KernelShellIsFile = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub struct CodemodeExtensionOptions {
     pub image_sdk: Arc<dyn tool::image_resize::EvalImageSdk>,
     pub complete: ContextCompletion,
@@ -55,7 +58,7 @@ pub struct CodemodeExtensionOptions {
     /// Forces the file probe `resolve_kernel_bash` uses to accept a configured bash;
     /// `None` probes the real filesystem. Tests pass an always-true probe so fake Windows
     /// paths resolve on any CI host.
-    pub kernel_shell_is_file: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    pub kernel_shell_is_file: Option<KernelShellIsFile>,
 }
 
 struct ExtensionState {
