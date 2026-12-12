@@ -236,6 +236,12 @@ impl WorkerSessionRegistry {
             },
         );
     }
+    #[cfg(test)]
+    pub fn set_durable_for_test(&self, handle: &str, durable: &str) {
+        if let Some(entry) = lock(&self.state).entries.get_mut(handle) {
+            entry.durable_session_id = Some(durable.to_owned());
+        }
+    }
     /// senpi#7979 `adoptRuntimePersona`, worker side: the persona the session's file records, recovered by the host
     /// at admit, is the profile the entry carries, so the attach check and the host-side `bash` refusal see the
     /// persona the worker session actually runs under even when the open named none of it. The file and folder are
@@ -769,6 +775,8 @@ impl WorkerSessionRegistry {
             row["idleMs"]=(now-entry.last_command_at).max(0.0).into();
             // senpi: a worker isolate's session has no tool child of its own yet (senpi#3566 todo 4 serves the in-process host), so the row stays `none`.
             row["retain_on_disconnect"]=entry.close.retain_on_disconnect.into();
+            // senpi#7580: a memory-only session's row says so; it still counts as a live session.
+            if entry.profile.memory_only{row["persistence"]="none".into();}
             if let Some(id)=state.and_then(|state|state["sessionId"].as_str()).map(str::to_owned).or_else(||entry.durable_session_id.clone()){row["durableSessionId"]=id.into();}
             if let Some(path)=state.and_then(|state|state["sessionFile"].as_str()).map(str::to_owned).or_else(||entry.session_path.clone()){row["sessionPath"]=path.into();}
             if let Some(name)=state.and_then(|state|state["sessionName"].as_str()){row["name"]=name.into();}
