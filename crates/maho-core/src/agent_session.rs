@@ -9410,13 +9410,33 @@ impl AgentSession {
             Some(self.model().provider.as_str()),
             Some(reason),
         );
-        let preparation = prepare_compaction(
+        let native_preparation = prepare_compaction(
             &entries,
             &settings,
             reason == "overflow",
             allow_summary_only,
         );
         let request_id = uuid::Uuid::new_v4().to_string();
+        let mut preparation = native_preparation.clone();
+        // senpi `_requestOwnerCompaction` (senpi#3354): manual compaction with an empty native preparation asks a
+        // registered compaction owner to serve it through the normal precomputed path before the refusal stands.
+        let mut owner_compaction: Option<CompactionResult> = None;
+        if preparation.is_none()
+            && matches!(reason, "manual" | "extension")
+            && let Some(result) = self
+                .request_owner_compaction(&entries, instructions)
+                .await?
+        {
+            owner_compaction = Some(result);
+            if preparation.is_none() {
+                preparation = crate::compaction::compaction::prepare_compaction(
+                    &entries,
+                    &settings,
+                    reason == "overflow",
+                    true,
+                );
+            }
+        }
         let Some(preparation) = preparation else {
             let error = if entries
                 .last()
@@ -9590,68 +9610,71 @@ impl AgentSession {
                 } else {
                     Vec::new()
                 };
-            let (mut result, from_extension) = match before {
-                maho_ext_api::EventResult::SessionBefore(
-                    maho_ext_api::SessionBeforeEventResult {
-                        cancel: Some(true),
-                        rejection_cause,
-                        reason,
-                        ..
-                    },
-                ) => {
-                    rejection =
-                        Some(rejection_cause.unwrap_or(
+            let (mut result, from_extension) = if let Some(result) = owner_compaction.clone() {
+                (result, true)
+            } else {
+                match before {
+                    maho_ext_api::EventResult::SessionBefore(
+                        maho_ext_api::SessionBeforeEventResult {
+                            cancel: Some(true),
+                            rejection_cause,
+                            reason,
+                            ..
+                        },
+                    ) => {
+                        rejection = Some(rejection_cause.unwrap_or(
                             maho_ext_api::CompactionRejectionCause::CancelledByExtension,
                         ));
-                    rejection_aborted = true;
-                    rejection_reason = reason
-                        .map(|reason| reason.trim().to_owned())
-                        .filter(|reason| !reason.is_empty());
-                    return Err(rejection_reason.as_ref().map_or_else(
-                        || describe_compaction_rejection(rejection.expect("cause")).to_owned(),
-                        |reason| format!("Compaction rejected: {reason}"),
-                    ));
-                }
-                maho_ext_api::EventResult::SessionBefore(
-                    maho_ext_api::SessionBeforeEventResult {
-                        compaction: Some(result),
-                        ..
-                    },
-                ) => (
-                    CompactionResult {
-                        summary: result.summary,
-                        first_kept_entry_id: result.first_kept_entry_id,
-                        tokens_before: result.tokens_before as i64,
-                        details: result.details,
-                        usage: None,
-                        estimated_tokens_after: None,
-                    },
-                    true,
-                ),
-                _ => {
-                    let model = compaction_model;
-                    signal
-                        .throw_if_aborted()
-                        .map_err(|error| error.to_string())?;
-                    if !self
-                        .state()
-                        .compaction_lifecycle
-                        .is_current(&request_id, &controller)
-                    {
-                        return Err("Compaction cancelled".to_owned());
+                        rejection_aborted = true;
+                        rejection_reason = reason
+                            .map(|reason| reason.trim().to_owned())
+                            .filter(|reason| !reason.is_empty());
+                        return Err(rejection_reason.as_ref().map_or_else(
+                            || describe_compaction_rejection(rejection.expect("cause")).to_owned(),
+                            |reason| format!("Compaction rejected: {reason}"),
+                        ));
                     }
-                    let auth = self.get_compaction_request_auth(&model).await?;
-                    (
-                        self.run_default_compaction(
-                            &preparation,
-                            auth,
-                            instructions,
-                            signal.clone(),
-                            compact_reason,
+                    maho_ext_api::EventResult::SessionBefore(
+                        maho_ext_api::SessionBeforeEventResult {
+                            compaction: Some(result),
+                            ..
+                        },
+                    ) => (
+                        CompactionResult {
+                            summary: result.summary,
+                            first_kept_entry_id: result.first_kept_entry_id,
+                            tokens_before: result.tokens_before as i64,
+                            details: result.details,
+                            usage: None,
+                            estimated_tokens_after: None,
+                        },
+                        true,
+                    ),
+                    _ => {
+                        let model = compaction_model;
+                        signal
+                            .throw_if_aborted()
+                            .map_err(|error| error.to_string())?;
+                        if !self
+                            .state()
+                            .compaction_lifecycle
+                            .is_current(&request_id, &controller)
+                        {
+                            return Err("Compaction cancelled".to_owned());
+                        }
+                        let auth = self.get_compaction_request_auth(&model).await?;
+                        (
+                            self.run_default_compaction(
+                                &preparation,
+                                auth,
+                                instructions,
+                                signal.clone(),
+                                compact_reason,
+                            )
+                            .await?,
+                            false,
                         )
-                        .await?,
-                        false,
-                    )
+                    }
                 }
             };
             result.details = Some(structural_yield_details(
@@ -12756,6 +12779,54 @@ impl AgentSession {
             }
         }
         Ok(Some(stay(skipped_models)))
+    }
+
+    /// senpi `_requestOwnerCompaction` (senpi#3354): manual compaction with an empty native preparation asks a
+    /// registered compaction owner to serve it; the first handler returning a compaction wins.
+    async fn request_owner_compaction(
+        &self,
+        entries: &[serde_json::Value],
+        instructions: Option<&str>,
+    ) -> Result<Option<crate::compaction::compaction::CompactionResult>, String> {
+        if !self
+            .has_extension_handlers(maho_ext_api::EventKind::SessionCompactRequested)
+            .await
+        {
+            return Ok(None);
+        }
+        let event = maho_ext_api::ExtensionEvent::SessionCompactRequested(
+            maho_ext_api::SessionCompactRequestedEvent {
+                branch_entries: entries
+                    .iter()
+                    .cloned()
+                    .map(session_entry_from_value)
+                    .collect(),
+                custom_instructions: instructions.map(str::to_owned),
+            },
+        );
+        let mut runner = self.extension_runner.lock().await.clone();
+        let Some(runner) = runner.as_mut() else {
+            return Ok(None);
+        };
+        match runner
+            .emit(event)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            maho_ext_api::EventResult::SessionBefore(result) => {
+                Ok(result.compaction.map(|result| {
+                    crate::compaction::compaction::CompactionResult {
+                        summary: result.summary,
+                        first_kept_entry_id: result.first_kept_entry_id,
+                        tokens_before: i64::try_from(result.tokens_before).unwrap_or(i64::MAX),
+                        details: result.details,
+                        usage: None,
+                        estimated_tokens_after: None,
+                    }
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     async fn session_before(

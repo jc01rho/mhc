@@ -18432,6 +18432,52 @@ async fn local_bash_records_native_custom_context_and_history() {
     assert_eq!(entry["message"]["excludeFromContext"], true);
 }
 
+/// senpi#3354: with nothing to summarize natively, a registered compaction owner's result serves manual /compact.
+#[tokio::test]
+async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty() {
+    let session = test_session();
+    let served = Arc::new(Mutex::new(false));
+    let flag = served.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:owner-compact>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionCompactRequested,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionCompactRequested(request) = event else {
+                panic!("compact requested");
+            };
+            assert!(!request.branch_entries.is_empty());
+            *lock(&flag) = true;
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(maho_ext_api::CompactionResult {
+                            summary: "owner summary".into(),
+                            first_kept_entry_id: "entry-1".into(),
+                            tokens_before: 0,
+                            details: None,
+                        }),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let result = session.compact(None).await;
+    assert!(*lock(&served), "the owner must be asked");
+    assert_eq!(result.expect("served").summary, "owner summary");
+}
 #[tokio::test]
 async fn a_queued_prompt_keeps_its_client_message_id() {
     // The hub attributes a lane's events from the clientMessageId echoed on the user message_start, so the id has to
