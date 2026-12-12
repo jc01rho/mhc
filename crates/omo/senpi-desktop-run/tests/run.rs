@@ -628,3 +628,80 @@ async fn test_times_out_a_run_that_loops_forever_at_timeout_ms_and_cancels_in_fl
 
     service.close().await.unwrap();
 }
+
+// MEDIUM 1 (PR #264 merge-gate 2차): the facade's capabilities path extracts the result payload
+// through expect_result, then narrows unknown interventionWatch states. The engine channel
+// (scope.call) returns the unwrapped result payload; errors surface as DesktopError.
+#[tokio::test]
+async fn facade_capabilities_narrows_unknown_intervention_watch_and_surfaces_engine_errors() {
+    use std::sync::Arc as StdArc;
+
+    use senpi_desktop_run::context::{RunContext, RunScope};
+    use senpi_desktop_run::facade::DesktopFacade;
+    use serde_json::json;
+
+    fn facade_returning(payload: serde_json::Value) -> DesktopFacade {
+        let call: senpi_desktop_run::context::EngineCall = StdArc::new(move |_, _| {
+            let payload = payload.clone();
+            Box::pin(async move { Ok(payload) })
+        });
+        let context = RunContext::new(test_snapshot(false));
+        DesktopFacade::new(RunScope::new(context, call))
+    }
+
+    let base = json!({
+        "backend": "fake", "capture": true, "input": true, "ax": true,
+        "backgroundWindowInput": true, "deliveryModes": ["background"],
+        "capturePermission": "granted", "inputPermission": "granted",
+        "axPermission": "granted", "displayCount": 1, "focusGuard": true,
+        "stopPath": "global", "screenLocked": false,
+    });
+
+    // Unknown interventionWatch state from a newer engine reads as Unknown, never a known state.
+    let mut unknown = base.clone();
+    unknown["interventionWatch"] = json!("paused");
+    let read = facade_returning(unknown)
+        .capabilities()
+        .await
+        .expect("capabilities");
+    assert_eq!(
+        read.intervention_watch,
+        Some(senpi_desktop_core::types::InterventionWatch::Unknown)
+    );
+    assert!(!read.cursor_overlay);
+
+    // A known state passes through unchanged.
+    let mut known = base.clone();
+    known["interventionWatch"] = json!("on");
+    let read = facade_returning(known)
+        .capabilities()
+        .await
+        .expect("capabilities");
+    assert_eq!(
+        read.intervention_watch,
+        Some(senpi_desktop_core::types::InterventionWatch::On)
+    );
+
+    // A malformed payload is an engine error, not a silent default.
+    let failed = facade_returning(json!({"backend": 3})).capabilities().await;
+    assert!(
+        failed.is_err(),
+        "malformed capabilities must error: {failed:?}"
+    );
+
+    // An engine-channel error surfaces as an engine error.
+    let call: senpi_desktop_run::context::EngineCall = StdArc::new(move |_, _| {
+        Box::pin(async {
+            Err(senpi_desktop_service::rpc_client::DesktopError::Service(
+                senpi_desktop_service::rpc_client::DesktopServiceError::internal(
+                    "engine unavailable".to_owned(),
+                ),
+            ))
+        })
+    });
+    let context = RunContext::new(test_snapshot(false));
+    let failed = DesktopFacade::new(RunScope::new(context, call))
+        .capabilities()
+        .await;
+    assert!(failed.is_err(), "engine error must surface: {failed:?}");
+}

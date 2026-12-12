@@ -10,6 +10,11 @@ pub struct SessionWorkerLimits {
     pub reservations: usize,
     pub open_ms: u64,
     pub control_ms: u64,
+    /// senpi#4696: a worker waiting for host credit keeps waiting while the host lives: a host stall (GC, CPU
+    /// starvation) only delays the answer. This is only the deadlock backstop, far past any real stall, and it fails as
+    /// `session_worker_credit_deadlock`. It is also the only Rust-side interruption: a host that ends the worker ends
+    /// its thread under the wait, while a host that merely stalls is cut off at this bound.
+    pub credit_deadlock_ms: u64,
 }
 pub const SESSION_WORKER_LIMITS: SessionWorkerLimits = SessionWorkerLimits {
     workers: 20,
@@ -21,6 +26,7 @@ pub const SESSION_WORKER_LIMITS: SessionWorkerLimits = SessionWorkerLimits {
     reservations: 64,
     open_ms: 30000,
     control_ms: 5000,
+    credit_deadlock_ms: 120000,
 };
 /// The isolate's transcript journal up to bootstrap (senpi `SessionBootstrap` on the worker wire). Upstream's
 /// `epochSignal` SharedArrayBuffer has no Rust counterpart: the replacement nonce is the host's, and the host

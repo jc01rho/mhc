@@ -385,7 +385,9 @@ impl AttachedTui {
         ask(attach, "attach_session")?;
         self.attached = true;
         let subscribed = ask(
-            json!({"type": "subscribe_sessions", "sessions": {"ids": [session_id]}, "mirror": "all"}),
+            // senpi#5638: settles carry who answered, so a dialog another device answered
+            // can say so here.
+            json!({"type": "subscribe_sessions", "sessions": {"ids": [session_id]}, "mirror": "all", "dialogs": true}),
             "subscribe_sessions",
         )?;
         let state = ask(
@@ -530,7 +532,13 @@ impl AttachedTui {
             }
             Some("question_resolved" | "secret_input_settled") => {
                 if let Some(id) = record["id"].as_str() {
-                    self.dialogs.borrow_mut().resolve(id);
+                    self.dialogs.borrow_mut().resolve(id, None);
+                }
+            }
+            Some("ui_request_settled") => {
+                if let Some(id) = record["uiRequestId"].as_str() {
+                    let answered_by = record.get("answeredBy").cloned();
+                    self.dialogs.borrow_mut().resolve(id, answered_by.as_ref());
                 }
             }
             Some("session_status") => {
@@ -858,6 +866,7 @@ mod tests {
             "durable"
         );
         assert_eq!(endpoint.command("subscribe_sessions")["mirror"], "all");
+        assert_eq!(endpoint.command("subscribe_sessions")["dialogs"], true);
         assert_eq!(view.transcript.borrow().row_count(), 1);
         assert_eq!(view.status(), "Attached");
         assert!(!view.finished());
@@ -967,6 +976,50 @@ mod tests {
         endpoint.send(&json!({"type": "question_resolved", "id": "d1"}));
         wait_until(&mut view, |view| !view.dialogs.borrow().active());
         assert_eq!(view.status(), "Attached");
+    }
+
+    #[test]
+    fn a_dialog_answered_on_another_device_is_dismissed_and_names_that_device() {
+        // senpi#5638.
+        let (endpoint, mut view) = attached(EndpointOptions::default());
+        assert_eq!(endpoint.command("subscribe_sessions")["dialogs"], true);
+        endpoint.send(&json!({
+            "type": "extension_ui_request", "method": "confirm", "id": "permission",
+            "title": "Allow operation?",
+        }));
+        wait_until(&mut view, |view| view.dialogs.borrow().active());
+        endpoint.send(&json!({
+            "type": "ui_request_settled",
+            "sessionId": "live",
+            "uiRequestId": "permission",
+            "disposition": "answered",
+            "answeredBy": {"deviceId": "dev-1", "deviceName": "Work laptop"},
+        }));
+        wait_until(&mut view, |view| !view.dialogs.borrow().active());
+        wait_until(&mut view, |view| view.status().starts_with("Answered on"));
+        assert!(
+            view.status().starts_with("Answered on Work laptop"),
+            "{}",
+            view.status()
+        );
+    }
+
+    #[test]
+    fn a_dialog_settled_without_an_answering_device_names_none() {
+        let (endpoint, mut view) = attached(EndpointOptions::default());
+        endpoint.send(&json!({
+            "type": "extension_ui_request", "method": "confirm", "id": "permission",
+            "title": "Allow operation?",
+        }));
+        wait_until(&mut view, |view| view.dialogs.borrow().active());
+        endpoint.send(&json!({
+            "type": "ui_request_settled",
+            "sessionId": "live",
+            "uiRequestId": "permission",
+            "disposition": "cancelled",
+        }));
+        wait_until(&mut view, |view| !view.dialogs.borrow().active());
+        assert!(!view.status().starts_with("Answered on"));
     }
 
     #[test]

@@ -20,6 +20,14 @@ pub fn reading_age(ms: i64) -> String {
     }
 }
 
+/// When a reading was taken, for account lists; a reading time that does not parse says so instead of a bogus age.
+pub fn reading_updated(reported_at: &str, now: i64) -> String {
+    match instant_ms(reported_at) {
+        Some(reported) => format!("updated {}", reading_age(now - reported)),
+        None => "update time unknown".to_owned(),
+    }
+}
+
 fn instant_ms(iso: &str) -> Option<i64> {
     iso.parse::<jiff::Timestamp>()
         .ok()
@@ -47,23 +55,20 @@ pub fn describe_account_limits(limits: Option<&AccountLimits>, now: i64) -> Stri
             if resets_at.is_some_and(|at| at <= now) {
                 return format!("{} reset since this reading", window.label);
             }
-            let used = format!("{} {}% used", window.label, window.used_percent.round());
+            let used = // Floored, so a window that is not used up never reads "100% used".
+            format!("{} {}% used", window.label, window.used_percent.floor());
             match resets_at {
                 Some(at) => format!("{used}, resets {}", format_account_retry_time(at)),
                 None => used,
             }
         })
         .collect();
-    let reported_at = instant_ms(&limits.reported_at).unwrap_or(now);
+    let reading = reading_updated(&limits.reported_at, now);
     let failed = limits
         .error
         .as_ref()
         .map_or_else(String::new, |error| format!("; last check failed: {error}"));
-    format!(
-        "limits: {} (updated {}{failed})",
-        windows.join("; "),
-        reading_age(now - reported_at)
-    )
+    format!("limits: {} ({reading}{failed})", windows.join("; "))
 }
 
 /// `accountLimitsFor`: the latest limits the process holds for one provider account.
@@ -156,6 +161,22 @@ mod tests {
         assert_eq!(
             describe_account_limits(Some(&stale), NOW),
             "limits: 5h reset since this reading; 7d 10% used (updated 5 min ago; last check failed: rate limited)"
+        );
+    }
+
+    /// senpi#5100: a window that is not used up never rounds to "100% used", and a reading time that does not parse
+    /// says so instead of printing a bogus age.
+    #[test]
+    fn a_nearly_full_window_is_floored_and_an_unparseable_reading_time_is_named() {
+        let mut reported = limits(vec![window("5h", 99.6, None)], NOW - 2 * 60_000, None);
+        assert_eq!(
+            describe_account_limits(Some(&reported), NOW),
+            "limits: 5h 99% used (updated 2 min ago)"
+        );
+        reported.reported_at = "not-a-time".to_owned();
+        assert_eq!(
+            describe_account_limits(Some(&reported), NOW),
+            "limits: 5h 99% used (update time unknown)"
         );
     }
 

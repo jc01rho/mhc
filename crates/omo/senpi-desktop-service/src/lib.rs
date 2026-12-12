@@ -24,6 +24,7 @@ pub use notifications::{DesktopNotificationError, Listener, NotificationHub, Sub
 pub use parse::{
     HelloHandshake, SessionOpened, is_desktop_capabilities, is_stop_path_status, parse_audit_event,
     parse_capabilities, parse_error_data, parse_hello, parse_permission, parse_session_opened,
+    to_capabilities,
 };
 pub use rpc_client::{
     CallOptions, DesktopEngineRpcError, DesktopError, DesktopLaunchContextError,

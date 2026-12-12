@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::contracts_permission_presets::PERMISSION_PRESETS;
+use super::contracts_permission_presets::{PERMISSION_PRESETS, is_permission_preset};
 use super::control_tools::THINKING_LEVELS;
 use super::errors::{ThreadToolFailure, thread_tool_failure};
 use super::worktree::thread_worktree::WorktreeRequest;
@@ -238,6 +238,22 @@ impl ThreadCreateInput {
         {
             return Err(unknown_field(field));
         }
+        // FAP (#15931): an approval mode this host does not run is answered `unsupported` naming the modes it runs,
+        // not as a generic validation failure; the schema keeps the explicit list above.
+        if let Some(Value::String(asked)) = object.get("permission_preset")
+            && !is_permission_preset(asked)
+        {
+            return Err(Box::new(thread_tool_failure(
+                "unsupported",
+                format!("permission_preset {asked:?} is not a mode this host runs."),
+                "Pass one of the supported modes, or leave permission_preset unset.",
+                Some(json!({
+                    "reason": "preset_unsupported",
+                    "requested": asked,
+                    "supported": PERMISSION_PRESETS,
+                })),
+            )));
+        }
         Ok(Self {
             thread: text(object, "thread", 1, usize::MAX)?,
             device: text(object, "device", 1, usize::MAX)?,
@@ -396,7 +412,7 @@ pub fn thread_create_parameters() -> Value {
     put(
         "permission_preset",
         enum_property(
-            "Approval mode the new thread runs in: this session's own mode or one that allows less (full-access > workspace > accept-edits > read-only > ask; auto sits between full-access and ask only). A wider mode refuses the create with scope_denied. Default: this session's own mode. Only for a new thread.",
+            "Approval mode the new thread runs in: this session's own mode or one that allows less (full-access > workspace > accept-edits > read-only > ask; auto sits between full-access and ask only). A wider mode refuses the create with scope_denied. Default: full-access when this session's mode allows it, else the first of auto, accept-edits, read-only it allows, else this session's own mode. Only for a new thread.",
             PERMISSION_PRESETS,
         ),
     );
@@ -515,7 +531,7 @@ mod tests {
             (json!({ "alias": "a".repeat(65) }), "/alias"),
             (json!({ "model": "ab" }), "/model"),
             (json!({ "reasoning": "extreme" }), "/reasoning"),
-            (json!({ "permission_preset": "yolo" }), "/permission_preset"),
+            (json!({ "permission_preset": 3 }), "/permission_preset"),
             (json!({ "delivery": "later" }), "/delivery"),
             (json!({ "skills": [] }), "/skills"),
             (json!({ "skills": [1] }), "/skills/0"),
@@ -536,6 +552,22 @@ mod tests {
                 .code
                 .as_str(),
             "invalid_arguments"
+        );
+    }
+
+    #[test]
+    fn a_preset_this_host_does_not_run_is_unsupported_naming_the_supported_modes() {
+        let refused =
+            ThreadCreateInput::parse(&json!({ "name": "x", "permission_preset": "yolo" }))
+                .expect_err("refused");
+        assert_eq!(refused.code.as_str(), "unsupported");
+        assert_eq!(
+            refused.details.expect("details"),
+            json!({
+                "reason": "preset_unsupported",
+                "requested": "yolo",
+                "supported": ["full-access", "workspace", "accept-edits", "auto", "read-only", "ask"],
+            })
         );
     }
 }

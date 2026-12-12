@@ -269,6 +269,7 @@ mod tests {
                     request,
                     reserved_at: None,
                     launcher_pid: None,
+                    launcher_machine_id: None,
                     launcher_hostname: None,
                     launcher_process_start: None,
                 },

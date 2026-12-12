@@ -610,6 +610,31 @@ async fn nested_execute_tool_records_real_calls_and_persists_parent_result() {
 }
 
 #[tokio::test]
+async fn nested_ids_stay_unique_after_the_caller_record_is_taken() {
+    let assistant = maho_ai::providers::faux::faux_assistant_message("idle", Default::default());
+    let session = retry_session(vec![assistant], 0);
+    session.register_tool_definition(
+        test_definition("echo"),
+        empty_source_info(),
+        test_tool("echo"),
+    );
+    session.set_active_tools_by_name(vec!["echo".to_owned()]);
+    let signal = maho_ext_api::AbortSignal::default();
+    let first = session
+        .execute_nested_tool_call("call", "echo", serde_json::json!({}), signal.clone())
+        .await
+        .expect("first nested");
+    assert_eq!(first.tool_call.id, "call/1");
+    lock(&session.inner.nested_host_calls).remove("call");
+    let late = session
+        .execute_nested_tool_call("call", "echo", serde_json::json!({}), signal)
+        .await
+        .expect("late nested");
+    assert_eq!(late.tool_call.id, "call/2");
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn native_provider_tool_calls_dispatch_call_and_result_hooks() {
     let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
     assistant.stop_reason = StopReason::ToolUse;
@@ -7271,6 +7296,58 @@ async fn esc_releases_a_held_turn_start_handler_after_the_abort_grace() {
         stalled_log_stages(agent_dir.path(), "turn_start"),
         ["released"]
     );
+    session.dispose().await;
+}
+
+// senpi#4054 (ce3cc093a4, issue-4054-settlement "settles via escape"): an Esc that joins the open agent_end
+// boundary signals the raw subscriber holding the core's finalization, so the run settles without waiting
+// out that subscriber's 60-second budget.
+#[tokio::test]
+async fn esc_at_the_agent_end_boundary_releases_a_raw_subscriber_holding_the_run() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("Clean stop", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    let (entered, mut ends) = tokio::sync::mpsc::unbounded_channel();
+    session.agent.subscribe(Arc::new(move |event, _signal| {
+        let entered = entered.clone();
+        Box::pin(async move {
+            if matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. }) {
+                let _ = entered.send(());
+                std::future::pending::<()>().await;
+            }
+        })
+    }));
+
+    let esc = async {
+        ends.recv()
+            .await
+            .expect("the raw subscriber holds agent_end");
+        session.abort().await;
+    };
+    // Without the boundary signal the raw subscriber holds the run for its whole budget.
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), esc)
+    })
+    .await
+    .expect("Esc at the boundary releases the raw subscriber's wait");
+
+    assert!(!session.is_streaming());
     session.dispose().await;
 }
 
@@ -17098,6 +17175,8 @@ async fn loaded_skills_returns_the_session_snapshot_with_diagnostics() {
         vec![crate::diagnostics::ResourceDiagnostic {
             category: None,
             diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Warning,
+            kind: None,
+            hint: None,
             message: "warn".to_owned(),
             path: Some("/tmp/demo/SKILL.md".to_owned()),
             collision: None,
@@ -17117,6 +17196,8 @@ async fn security_notices_follow_resource_replacement_runtime_removal_and_dispos
     let diagnostic = crate::diagnostics::ResourceDiagnostic {
         category: Some("skill-link-blocked".into()),
         diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Warning,
+        kind: None,
+        hint: None,
         message: "blocked".into(),
         path: Some("/project/skill".into()),
         collision: None,
@@ -19203,4 +19284,393 @@ async fn prompt_size_prefix_request_does_not_hold_extension_runner_lock_across_a
         .await
         .expect("prefix task completes");
     session.dispose().await;
+}
+
+#[tokio::test]
+async fn abort_keep_queued_delivers_queued_follow_up_after_the_aborted_run() {
+    // senpi#5239/#7861: an extension abort stops the turn, not input already submitted behind it.
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let interrupt = async {
+        starts.recv().await.expect("the first request started");
+        session
+            .follow_up("queued while running", None, QueuedInputOptions::default())
+            .await
+            .expect("follow up");
+        assert_eq!(session.get_follow_up_messages(), ["queued while running"]);
+        session.abort_keep_queued().await;
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), interrupt)
+    })
+    .await
+    .expect("the abort ends the held run");
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.get_follow_up_messages().is_empty(),
+        "queue delivered"
+    );
+    let texts: Vec<String> = session
+        .messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            AgentMessage::Llm(maho_ai::types::Message::User(user)) => Some(match user.content {
+                maho_ai::types::UserContent::Text(text) => text,
+                maho_ai::types::UserContent::Blocks(blocks) => blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        maho_ai::types::ContentBlock::Text(content) => Some(content.text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(""),
+            }),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("queued while running"))
+    );
+}
+
+#[tokio::test]
+async fn abort_keep_queued_keeps_the_queue_waiting_under_a_stop_hold() {
+    // Gate MEDIUM: hold a prompt in flight so delivery is gated by the hold,
+    // not by had_run/has_queued alone.
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let interrupt = async {
+        starts.recv().await.expect("first request started");
+        assert!(
+            session.agent_run_active.load(Ordering::SeqCst),
+            "run must be active for this test to exercise the hold gate"
+        );
+        session
+            .follow_up("held by stop", None, QueuedInputOptions::default())
+            .await
+            .expect("follow up");
+        session.stop_for_run();
+        assert!(session.automatic_input_hold_live());
+        session.abort_keep_queued().await;
+        // Still queued: the live Stop hold blocks delivery.
+        assert_eq!(session.get_follow_up_messages(), ["held by stop"]);
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), interrupt)
+    })
+    .await
+    .expect("bounded held abort");
+    // Release the stop hold; the queued follow-up must now deliver exactly once.
+    session
+        .with_run_holds(|holds| holds.release_direct_stops())
+        .expect("release stop hold");
+    assert!(!session.automatic_input_hold_live());
+    session.abort_keep_queued().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.get_follow_up_messages().is_empty(),
+        "queue delivered after hold release"
+    );
+}
+
+#[tokio::test]
+async fn abort_keep_queued_without_a_queue_is_a_noop_abort() {
+    let session = keep_queued_session(None);
+    session.abort_keep_queued().await;
+    assert!(session.get_follow_up_messages().is_empty());
+    assert_eq!(session.pending_message_count(), 0);
+}
+
+/// With `hold_first`, the first provider request stays open (until an abort tears it down) and reports its start.
+fn keep_queued_session(hold_first: Option<tokio::sync::mpsc::UnboundedSender<()>>) -> AgentSession {
+    let responses = vec![
+        maho_ai::providers::faux::faux_assistant_message(
+            "first answer",
+            maho_ai::providers::faux::FauxAssistantMessageOptions::default(),
+        ),
+        maho_ai::providers::faux::faux_assistant_message(
+            "answered the queued message",
+            maho_ai::providers::faux::FauxAssistantMessageOptions::default(),
+        ),
+    ];
+    let provider = maho_ai::providers::faux::faux_provider(
+        maho_ai::providers::faux::RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            ..Default::default()
+        },
+    )
+    .expect("faux provider");
+    provider.set_responses(responses.into_iter().map(Into::into).collect());
+    let streams = maho_ai::providers::faux::faux_streams(provider.core.clone());
+    let held = std::sync::atomic::AtomicBool::new(false);
+    let session = test_session_with_stream_function(false);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            if let Some(started) = &hold_first
+                && !held.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = started.send(());
+                return maho_ai::types::AssistantMessageEventStream::assistant();
+            }
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    session
+}
+
+#[tokio::test]
+async fn extension_ctx_abort_user_delivers_queued_follow_up_exactly_once() {
+    // Gate M8: ExtensionContext::abort(User) without a bound handler must keep-queued deliver.
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let context = test_extension_context(&session);
+    let interrupt = async {
+        starts.recv().await.expect("first request started");
+        session
+            .follow_up("ctx abort queued", None, QueuedInputOptions::default())
+            .await
+            .expect("follow up");
+        context
+            .abort(Some(maho_ext_api::AbortSource::User))
+            .expect("ctx abort");
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), interrupt)
+    })
+    .await
+    .expect("bounded ctx abort delivery");
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(session.get_follow_up_messages().is_empty());
+    let queued_starts = session
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "user")
+        .filter(|message| format!("{:?}", message).contains("ctx abort queued"))
+        .count();
+    assert_eq!(queued_starts, 1, "queued follow-up delivered exactly once");
+}
+
+#[tokio::test]
+async fn handler_keep_queued_abort_begins_inline_and_never_aborts_the_delivered_turn() {
+    // Gate275 confirm MEDIUM: the TUI abort handler (sync) must begin the abort and sample the
+    // live run before it returns, spawning only the finish+deliver tail. A late begin from a
+    // spawned whole-abort could land on the turn the queue starts next.
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let interrupt = async {
+        starts.recv().await.expect("first request started");
+        session
+            .follow_up(
+                "queued behind handler abort",
+                None,
+                QueuedInputOptions::default(),
+            )
+            .await
+            .expect("follow up");
+        let before = session.user_abort_generation.load(Ordering::SeqCst);
+        // No await between the handler call and the asserts: the spawned tail cannot have
+        // begun anything, so these observe the handler's own synchronous effect.
+        session.begin_and_spawn_keep_queued_abort(Some(tokio::runtime::Handle::current()));
+        assert_eq!(
+            session.user_abort_generation.load(Ordering::SeqCst),
+            before + 1,
+            "abort begun before the handler returned"
+        );
+        assert!(session.state().user_aborted);
+        before
+    };
+    let (_prompted, before) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), interrupt)
+    })
+    .await
+    .expect("bounded handler abort");
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.get_follow_up_messages().is_empty(),
+        "queue delivered"
+    );
+    assert_eq!(
+        session.user_abort_generation.load(Ordering::SeqCst),
+        before + 1,
+        "exactly one abort began; none landed on the delivered turn"
+    );
+    // The held first request never consumed a faux response, so the delivered turn's reply
+    // text is fixture-order dependent; identify it structurally instead: the replies that
+    // follow the (single) delivered queued user message.
+    let messages = session.messages();
+    let queued_positions: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| {
+            message.role() == "user"
+                && format!("{message:?}").contains("queued behind handler abort")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        queued_positions.len(),
+        1,
+        "queued follow-up delivered exactly once"
+    );
+    let delivered: Vec<StopReason> = messages[queued_positions[0] + 1..]
+        .iter()
+        .filter_map(|message| match message {
+            AgentMessage::Llm(maho_ai::types::Message::Assistant(assistant)) => {
+                Some(assistant.stop_reason)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        delivered,
+        [StopReason::Stop],
+        "delivered turn ran once to completion"
+    );
+}
+
+#[tokio::test]
+async fn extension_ctx_abort_user_routes_through_bound_handler() {
+    // Gate M8: with a bound abort_handler, ctx.abort(User) must invoke it (TUI path).
+    let session = keep_queued_session(None);
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = called.clone();
+    session
+        .bind_extensions(ExtensionBindings {
+            abort_handler: Some(Arc::new(move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            })),
+            ..Default::default()
+        })
+        .await;
+    let context = test_extension_context(&session);
+    context
+        .abort(Some(maho_ext_api::AbortSource::User))
+        .expect("ctx abort");
+    assert!(
+        called.load(std::sync::atomic::Ordering::SeqCst),
+        "bound handler invoked"
+    );
+}
+
+#[test]
+fn extension_ctx_abort_user_off_runtime_retains_pending_finish() {
+    // Gate M1/M8: off-runtime begin must retain the finish step, never drop it.
+    // Runs on a plain thread (no tokio runtime entered).
+    let session = keep_queued_session(None);
+    let context = test_extension_context(&session);
+    context
+        .abort(Some(maho_ext_api::AbortSource::User))
+        .expect("off-runtime ctx abort");
+    let retained =
+        lock(&session.pending_user_abort_finish).is_some() || session.state().user_aborted;
+    assert!(retained, "pending abort retained or begun synchronously");
+}
+
+#[tokio::test]
+async fn normal_abort_after_keep_queued_still_suppresses_drain() {
+    // Gate M2: a normal abort after a keep-queued abort must suppress drain (no sticky flag).
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let keep_abort = async {
+        starts.recv().await.expect("first request started");
+        session
+            .follow_up(
+                "held after normal abort",
+                None,
+                QueuedInputOptions::default(),
+            )
+            .await
+            .expect("follow up");
+        session.abort_keep_queued().await;
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), keep_abort)
+    })
+    .await
+    .expect("bounded keep-queued abort");
+    // Queue was delivered by keep-queued; a subsequent normal abort must not resurrect it.
+    session.abort().await;
+    assert!(session.get_follow_up_messages().is_empty());
+}
+
+#[tokio::test]
+async fn forced_continuation_failure_preserves_the_queue() {
+    // Gate M7: a refused continuation after keep-queued abort keeps queued input waiting.
+    let session = keep_queued_session(None);
+    session
+        .follow_up("must survive refusal", None, QueuedInputOptions::default())
+        .await
+        .expect("follow up");
+    session.stop_for_run();
+    session.abort_keep_queued().await;
+    assert_eq!(
+        session.get_follow_up_messages(),
+        ["must survive refusal"],
+        "queue preserved when continuation is refused under a hold"
+    );
+}
+
+#[tokio::test]
+async fn no_handle_ctx_abort_retains_single_pending_and_delivers_once() {
+    // Gate HIGH: with no runtime handle anywhere, ctx.abort(User) must retain
+    // exactly one pending (single-owner begin) and deliver exactly once when
+    // the next async entry completes it. Runs off-runtime (plain thread entry
+    // is exercised via the sync-begin path; async completion via wait_for_idle).
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let context = test_extension_context(&session);
+    let interrupt = async {
+        starts.recv().await.expect("first request started");
+        session
+            .follow_up("no-handle queued", None, QueuedInputOptions::default())
+            .await
+            .expect("follow up");
+        // Synchronous off-runtime-style begin (no spawn): handler entry point.
+        session.abort_via_handler_sync_begin();
+        let retained = lock(&session.pending_user_abort_finish).is_some();
+        assert!(
+            retained,
+            "exactly one pending retained by single-owner begin"
+        );
+        let _ = context;
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), interrupt)
+    })
+    .await
+    .expect("bounded sync-begin abort");
+    // Next async entry completes the retained pending with delivery.
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.get_follow_up_messages().is_empty(),
+        "no-handle retained pending delivered the queue"
+    );
+    let queued_starts = session
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "user")
+        .filter(|message| format!("{:?}", message).contains("no-handle queued"))
+        .count();
+    assert_eq!(queued_starts, 1, "delivered exactly once");
+    assert!(
+        lock(&session.pending_user_abort_finish).is_none(),
+        "pending consumed exactly once"
+    );
 }

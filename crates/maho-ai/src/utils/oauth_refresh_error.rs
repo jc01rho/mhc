@@ -43,6 +43,33 @@ impl OAuthTokenEndpointError {
     }
 }
 
+/// `OAuthReauthorizationRequiredError extends OAuthTokenEndpointError`: `credentialRefused: true`, so a
+/// refused grant is a permanent verdict on the credential, never a transient retry (senpi#2919).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("OAuth refresh requires reauthorization ({code})")]
+pub struct OAuthReauthorizationRequiredError {
+    pub code: String,
+    pub status: u16,
+}
+
+impl OAuthReauthorizationRequiredError {
+    pub fn new(code: impl Into<String>, status: u16) -> Self {
+        Self {
+            code: code.into(),
+            status,
+        }
+    }
+
+    pub fn endpoint_error(&self) -> OAuthTokenEndpointError {
+        OAuthTokenEndpointError::with_facts(
+            format!("OAuth refresh requires reauthorization ({})", self.code),
+            self.status,
+            Some(self.code.clone()),
+            true,
+        )
+    }
+}
+
 /// An error carrying a transport `code` (`ECONNREFUSED`, `UND_ERR_SOCKET`, ...), the shape senpi
 /// reads from Bun/Node/undici errors.
 #[derive(Debug, thiserror::Error)]
@@ -95,7 +122,17 @@ fn io_code(kind: std::io::ErrorKind) -> Option<&'static str> {
 }
 
 fn link_cause(error: &(dyn StdError + 'static)) -> Option<String> {
+    if let Some(reauth) = error.downcast_ref::<OAuthReauthorizationRequiredError>() {
+        // Its endpoint facts carry `credentialRefused: true`, so a refused grant stays permanent even
+        // on a transient-looking status; only a non-refused one reaches the status rule below.
+        if reauth.endpoint_error().credential_refused {
+            return None;
+        }
+    }
     if let Some(endpoint) = error.downcast_ref::<OAuthTokenEndpointError>() {
+        if endpoint.credential_refused {
+            return None;
+        }
         let status = endpoint.status;
         return (status == 408 || status == 429 || (500..600).contains(&status))
             .then(|| format!("http_{status}"));

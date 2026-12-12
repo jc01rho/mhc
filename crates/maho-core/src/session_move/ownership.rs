@@ -182,6 +182,21 @@ impl std::fmt::Display for SessionMovedAwayError {
 
 impl std::error::Error for SessionMovedAwayError {}
 
+/// The refusal an input path answers before admitting into a session this process no longer owns
+/// (senpi `movedAwayError`, senpi#5889/#6074). `None` while the file is writable.
+pub fn moved_away_error(
+    ownership: SessionOwnership,
+    session_file: Option<&str>,
+) -> Option<SessionMovedAwayError> {
+    match ownership {
+        SessionOwnership::Writable => None,
+        SessionOwnership::Refused(refused) => Some(SessionMovedAwayError::new(
+            session_file.unwrap_or_default(),
+            refused,
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

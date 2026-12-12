@@ -5,7 +5,7 @@
 //! senpi passes the public filter as `auth` (every reply through `auth.response()`, reads from `auth.input`, no
 //! batched fast path). Here a public client arrives already wrapped by `rpc_public_auth::public_rpc_stream`, whose
 //! reads are the released frames and whose writes pass `response()`, so the same contract holds for any `client`.
-use crate::host_admission::{HostAdmission, host_stopping_response};
+use crate::host_admission::{HostAdmission, host_stopping_response, host_unavailable_response};
 use crate::jsonl::{JsonlLineReader, LineRecord, MAX_RPC_LINE_CHARACTERS, serialize_json_line};
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,15 @@ fn record(line: &[u8]) -> Option<Map<String, Value>> {
             Value::Object(map) => Some(map),
             _ => None,
         })
+}
+
+/// The command a reply names: the request's `type`, or `parse` when it has none.
+fn command_of(kind: Option<&Value>) -> String {
+    kind.map(|kind| {
+        kind.as_str()
+            .map_or_else(|| kind.to_string(), str::to_owned)
+    })
+    .unwrap_or_else(|| "parse".into())
 }
 
 fn line_of(value: &Value) -> Vec<u8> {
@@ -116,7 +125,17 @@ pub async fn proxy_with_admission<C, I>(
     C: AsyncRead + AsyncWrite + Send + 'static,
     I: AsyncRead + AsyncWrite + Send + 'static,
 {
-    proxy_frames(client, internal, admission, true).await;
+    proxy_frames(client, internal, admission, true, None).await;
+}
+
+/// senpi `proxyWithAdmission(..., hopFailure)` (senpi#7388): a client whose hop to the host could not be set up. Every
+/// request is answered `host_unavailable` naming `detail` (a stopping host still answers as stopping), instead of a
+/// bare reset; returns when the client ends.
+pub async fn proxy_with_hop_failure<C>(client: C, admission: Arc<HostAdmission>, detail: String)
+where
+    C: AsyncRead + AsyncWrite + Send + 'static,
+{
+    proxy_frames::<C, tokio::io::DuplexStream>(client, None, admission, true, Some(detail)).await;
 }
 
 #[cfg(windows)]
@@ -125,7 +144,7 @@ pub(crate) async fn proxy_named_pipe(
     internal: Option<tokio::net::windows::named_pipe::NamedPipeClient>,
     admission: Arc<HostAdmission>,
 ) {
-    proxy_frames(client, internal, admission, false).await;
+    proxy_frames(client, internal, admission, false, None).await;
 }
 
 async fn proxy_frames<C, I>(
@@ -133,6 +152,7 @@ async fn proxy_frames<C, I>(
     internal: Option<I>,
     admission: Arc<HostAdmission>,
     half_close: bool,
+    hop_failure: Option<String>,
 ) where
     C: AsyncRead + AsyncWrite + Send + 'static,
     I: AsyncRead + AsyncWrite + Send + 'static,
@@ -187,6 +207,9 @@ async fn proxy_frames<C, I>(
                     } else if admission.stopping()
                         && (kind == Some(&json!("open_session")) || internal_write.is_none())
                     {
+                        // Stopping is judged first, hop failure second (senpi#7388 review): a client that connects
+                        // as admission stops gets `host_stopping`, never `host_unavailable` for a host that is
+                        // deliberately ending.
                         let command = kind
                             .map(|kind| {
                                 kind.as_str()
@@ -196,6 +219,14 @@ async fn proxy_frames<C, I>(
                         reply(
                             &client,
                             &line_of(&host_stopping_response(id, &command, &admission)),
+                        )
+                        .await?;
+                    } else if let Some(detail) =
+                        hop_failure.as_deref().filter(|_| internal_write.is_none())
+                    {
+                        reply(
+                            &client,
+                            &line_of(&host_unavailable_response(id, &command_of(kind), detail)),
                         )
                         .await?;
                     } else if let Some(internal) = internal_write.as_mut() {
@@ -406,7 +437,13 @@ mod tests {
     async fn a_full_close_proxy_ends_when_only_the_client_leaves() {
         let (client, proxied) = tokio::io::duplex(4096);
         let (internal, mut child) = tokio::io::duplex(4096);
-        let proxy = tokio::spawn(proxy_frames(proxied, Some(internal), admission(), false));
+        let proxy = tokio::spawn(proxy_frames(
+            proxied,
+            Some(internal),
+            admission(),
+            false,
+            None,
+        ));
         drop(client);
         tokio::time::timeout(std::time::Duration::from_secs(10), proxy)
             .await
@@ -421,7 +458,13 @@ mod tests {
     async fn a_half_close_proxy_outlives_its_client_until_the_hop_ends() {
         let (client, proxied) = tokio::io::duplex(4096);
         let (internal, mut child) = tokio::io::duplex(4096);
-        let proxy = tokio::spawn(proxy_frames(proxied, Some(internal), admission(), true));
+        let proxy = tokio::spawn(proxy_frames(
+            proxied,
+            Some(internal),
+            admission(),
+            true,
+            None,
+        ));
         drop(client);
         let mut rest = Vec::new();
         child.read_to_end(&mut rest).await.expect("half closed");
@@ -485,5 +528,59 @@ mod tests {
         assert!(fin_at.elapsed() >= std::time::Duration::from_millis(PROXY_CLIENT_END_GRACE_MS));
         proxy.await.expect("proxy");
         drop(host);
+    }
+
+    // senpi#7388 review: a stopping host answers as stopping even when the hop also failed - `host_stopping`, never
+    // `host_unavailable`, for a client that connects as admission stops.
+    #[tokio::test]
+    async fn a_stopping_host_answers_stopping_even_when_the_hop_failed() {
+        let (mut client, proxied) = tokio::io::duplex(4096);
+        let admission = admission();
+        admission.stop();
+        let proxy = tokio::spawn(proxy_with_hop_failure(
+            proxied,
+            admission,
+            "connection refused".into(),
+        ));
+        client
+            .write_all(b"{\"id\":\"o\",\"type\":\"open_session\"}\n{\"id\":\"l\",\"type\":\"list_sessions\"}\n")
+            .await
+            .expect("w");
+        let open = read_line(&mut client).await;
+        assert_eq!(
+            (open["command"].clone(), open["errorCode"].clone()),
+            (json!("open_session"), json!("host_stopping"))
+        );
+        let list = read_line(&mut client).await;
+        assert_eq!(
+            (list["command"].clone(), list["errorCode"].clone()),
+            (json!("list_sessions"), json!("host_stopping"))
+        );
+        drop(client);
+        proxy.await.expect("proxy");
+    }
+
+    // senpi#7388: without a stop, a failed hop answers every request `host_unavailable` naming the cause.
+    #[tokio::test]
+    async fn a_failed_hop_without_a_stop_answers_host_unavailable() {
+        let (mut client, proxied) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_with_hop_failure(
+            proxied,
+            admission(),
+            "connection refused".into(),
+        ));
+        client
+            .write_all(b"{\"id\":\"o\",\"type\":\"open_session\"}\n")
+            .await
+            .expect("w");
+        let refused = read_line(&mut client).await;
+        assert_eq!(refused["errorCode"], "host_unavailable");
+        assert_eq!(refused["error"], "host_unavailable: connection refused");
+        assert_eq!(
+            refused["errorData"],
+            json!({"reason": "internal_connection_failed", "detail": "connection refused"})
+        );
+        drop(client);
+        proxy.await.expect("proxy");
     }
 }

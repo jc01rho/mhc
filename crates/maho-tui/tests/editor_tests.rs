@@ -1957,6 +1957,39 @@ mod editor_dollar_autocomplete {
         assert_eq!(editor.get_text(), "$d");
         assert_eq!(requests.borrow().len(), 2);
     }
+
+    #[test]
+    fn does_not_open_an_empty_prefix_listing_past_a_token() {
+        // senpi#5249: typing past a token must not refresh into an unasked empty-prefix listing.
+        let (mut editor, _, _) = editor_with(Some(AutocompleteSuggestions {
+            items: vec![AutocompleteItem {
+                value: "some-file.rs".to_string(),
+                label: "some-file.rs".to_string(),
+                description: None,
+            }],
+            prefix: String::new(),
+        }));
+        type_text(&mut editor, "look at ");
+        editor.poll_autocomplete_at(after_debounce());
+        assert!(!editor.is_showing_autocomplete());
+    }
+
+    #[test]
+    fn enter_submits_past_a_token_instead_of_picking_from_a_stale_list() {
+        let (mut editor, _, _) = editor_with(Some(debugging("$")));
+        type_text(&mut editor, "$d");
+        editor.poll_autocomplete_at(after_debounce());
+        assert!(editor.is_showing_autocomplete());
+        let submitted = Rc::new(RefCell::new(String::new()));
+        let sink = Rc::clone(&submitted);
+        editor.on_submit = Some(Box::new(move |text: &str| {
+            *sink.borrow_mut() = text.to_string();
+        }));
+        type_text(&mut editor, " ");
+        editor.handle_editor_input("\r");
+        assert_eq!(*submitted.borrow(), "$d");
+        assert!(!editor.is_showing_autocomplete());
+    }
 }
 
 // senpi editor.test.ts "Sticky column" (preferredVisualCol).

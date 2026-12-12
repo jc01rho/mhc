@@ -24,6 +24,7 @@ use super::interrupt::{InterruptOutcome, interrupt_outcome, interrupt_request};
 use super::port::{
     CloseAnswer, CloseOptions, ControlError, ControlResult, ModelCatalog,
     SESSION_ONLY_THINKING_SCOPE, SessionControl, SessionModelState, refuse, session_model_state,
+    session_permission_preset,
 };
 
 const THINKING_LEVEL_UNSUPPORTED: &str = "thinking_level_unsupported:";
@@ -217,6 +218,14 @@ impl SessionControl for LocalControl {
         Box::pin(async move {
             let data = command(port, "get_state", session_id, Map::new()).await?;
             Ok(session_model_state(&Value::Object(data)))
+        })
+    }
+
+    fn get_permission_preset(&self) -> BoxFuture<ControlResult<Option<String>>> {
+        let (port, session_id) = self.routed();
+        Box::pin(async move {
+            let data = command(port, "get_state", session_id, Map::new()).await?;
+            Ok(session_permission_preset(&Value::Object(data)))
         })
     }
 
@@ -453,6 +462,7 @@ mod tests {
             "success": true,
             "data": {
                 "model": { "provider": "anthropic", "id": "claude-opus" },
+                "pendingModelSwitch": { "provider": "anthropic", "id": "claude-haiku" },
                 "thinkingLevel": "medium",
             }
         }))]);
@@ -465,7 +475,28 @@ mod tests {
                     id: "claude-opus".into(),
                 },
                 thinking_level: "medium".into(),
+                pending_model: Some(ThreadModel {
+                    provider: "anthropic".into(),
+                    id: "claude-haiku".into(),
+                }),
             }))
         );
+    }
+
+    #[test]
+    fn get_permission_preset_reads_the_mode_from_get_state() {
+        let port = ScriptedPort::new(vec![Ok(json!({
+            "success": true,
+            "data": { "permissionPreset": "accept-edits", "permissionPresetSource": "client" }
+        }))]);
+        let control = control_for(GatewayEndpointKind::RpcHost, port);
+        assert_eq!(
+            block_on(control.get_permission_preset()),
+            Ok(Some("accept-edits".to_owned()))
+        );
+
+        let port = ScriptedPort::new(vec![Ok(json!({ "success": true, "data": {} }))]);
+        let control = control_for(GatewayEndpointKind::RpcHost, port);
+        assert_eq!(block_on(control.get_permission_preset()), Ok(None));
     }
 }

@@ -1,4 +1,7 @@
-use super::collapse_scalars::{is_ascii_alphanumeric, is_box_drawing};
+use super::{
+    collapse_novelty::ParagraphNovelty,
+    collapse_scalars::{is_ascii_alphanumeric, is_box_drawing},
+};
 use crate::{
     stream_utils::{CharCode, FixedRing, ScalarEntry, is_ascii_whitespace},
     types::{DetailValue, DetectorMatch, DetectorRule},
@@ -32,6 +35,8 @@ pub struct ParagraphRepeatState {
     word_chars: u32,
     start_offset: usize,
     retained: Vec<u16>,
+    novelty: ParagraphNovelty,
+    last_novel_offset: Option<usize>,
 }
 pub fn create_paragraph_repeat_state() -> ParagraphRepeatState {
     ParagraphRepeatState {
@@ -49,6 +54,8 @@ pub fn create_paragraph_repeat_state() -> ParagraphRepeatState {
         word_chars: 0,
         start_offset: 0,
         retained: Vec::new(),
+        novelty: ParagraphNovelty::default(),
+        last_novel_offset: None,
     }
 }
 fn complete_paragraph(state: &mut ParagraphRepeatState) -> Option<DetectorMatch> {
@@ -61,6 +68,12 @@ fn complete_paragraph(state: &mut ParagraphRepeatState) -> Option<DetectorMatch>
     };
     let eligible =
         state.length >= PARAGRAPH_MIN_CHARS && state.word_chars >= PARAGRAPH_MIN_WORD_CHARS;
+    if state
+        .novelty
+        .observe(&String::from_utf16_lossy(&state.retained))
+    {
+        state.last_novel_offset = Some(state.start_offset);
+    }
     state.hash_a = HASH_A_OFFSET;
     state.hash_b = HASH_B_OFFSET;
     state.length = 0;
@@ -70,10 +83,12 @@ fn complete_paragraph(state: &mut ParagraphRepeatState) -> Option<DetectorMatch>
     if !eligible {
         return None;
     }
-    let mut occurrences = 1_u32;
-    let mut first = None;
-    let mut second = None;
-    for back in (0..state.ring.size()).rev() {
+    // A loop writes nothing new between its repeats. Only the occurrences after the message last wrote a new
+    // paragraph count, plus the one occurrence just before it that they repeat: a template restated under a new
+    // recipient line each time starts over at every recipient (omo#12213). `chain` runs newest to oldest, so its
+    // last entry is the repeated occurrence and the one before it the first repeat.
+    let mut chain: Vec<(usize, Option<Vec<u16>>)> = Vec::new();
+    for back in 0..state.ring.size() {
         let Some(previous) = state.ring.get_back(back) else {
             continue;
         };
@@ -83,13 +98,21 @@ fn complete_paragraph(state: &mut ParagraphRepeatState) -> Option<DetectorMatch>
         {
             continue;
         }
-        occurrences += 1;
-        if first.is_none() {
-            first = Some((previous.start_offset, previous.text.clone()));
-        } else if second.is_none() {
-            second = Some(previous.start_offset);
+        chain.push((previous.start_offset, previous.text.clone()));
+        if state
+            .last_novel_offset
+            .is_some_and(|novel| previous.start_offset <= novel)
+        {
+            break;
         }
     }
+    let occurrences = u32::try_from(chain.len() + 1).unwrap_or(u32::MAX);
+    let first = chain.last().cloned();
+    let second = chain
+        .len()
+        .checked_sub(2)
+        .and_then(|index| chain.get(index))
+        .map(|(offset, _)| *offset);
     let length = paragraph.utf16_length;
     state.ring.push(paragraph);
     let (first_offset, text) = first?;
@@ -212,6 +235,53 @@ mod tests {
             .iter()
             .find_map(|entry| update_paragraph_repeats(&mut state, entry))
     }
+    const TEMPLATE: [&str; 2] = [
+        "Thank you for reaching out about your account. We have reviewed the request and the details you shared with our support team.",
+        "If the problem continues after these steps, reply to this message with a screenshot and the time it happened so we can investigate further.",
+    ];
+    const RECIPIENTS: [&str; 6] = [
+        "Alice Moreau",
+        "Bob Tanaka",
+        "Carla Diaz",
+        "Dmitri Volkov",
+        "Esme Lindqvist",
+        "Farah Haddad",
+    ];
+    fn draft(header: impl Fn(usize) -> String) -> String {
+        let replies = (0..RECIPIENTS.len())
+            .map(|index| format!("{}\n\n{}\n\n{}", header(index), TEMPLATE[0], TEMPLATE[1]))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        format!("{replies}\n\n")
+    }
+    /// omo#12213: drafting several replies from one template quotes the same paragraphs once per reply, each
+    /// under its own recipient line, so the output is repetitive by design and not a runaway loop.
+    #[test]
+    fn a_template_restated_under_new_recipient_lines_is_not_a_loop() {
+        let templated = draft(|index| format!("Reply to {}:", RECIPIENTS[index]));
+        assert!(feed(&templated).is_none());
+    }
+    #[test]
+    fn the_same_paragraphs_with_nothing_new_between_repeats_still_fire() {
+        let bare = draft(|_| "---".to_owned());
+        let result = feed(&bare).expect("a loop");
+        assert_eq!(
+            result.detail["mechanism"],
+            DetailValue::String("paragraph-repeat".into())
+        );
+        let first = bare.find(TEMPLATE[0]).unwrap();
+        let second = first + 1 + bare[first + 1..].find(TEMPLATE[0]).unwrap();
+        assert_eq!(result.garbage_start_offset, second);
+    }
+    #[test]
+    fn a_counter_between_repeats_is_not_new_content() {
+        let counted = draft(|index| format!("Attempt {}:", index + 1));
+        let result = feed(&counted).expect("a loop");
+        assert_eq!(
+            result.detail["mechanism"],
+            DetailValue::String("paragraph-repeat".into())
+        );
+    }
     #[test]
     fn third_paragraph_repeat_points_to_first_and_second() {
         let paragraph = "the same long paragraph describing our work and observations in enough detail to exceed the threshold";
@@ -222,10 +292,18 @@ mod tests {
     }
     #[test]
     fn nonconsecutive_repetitions_are_counted() {
+        // A repeated interjection between the repeats is not new content, so the loop keeps counting (omo#12213).
         let paragraph = "the same long paragraph describing our work and observations in enough detail to exceed the threshold";
-        let input = format!("{paragraph}\n\nother\n\n{paragraph}\n\ndifferent\n\n{paragraph}\n\n");
+        let input = format!("{paragraph}\n\nother\n\n{paragraph}\n\nother\n\n{paragraph}\n\n");
         let result = feed(&input);
         assert!(result.is_some());
+    }
+    #[test]
+    fn new_content_between_repeats_restarts_the_count() {
+        // A paragraph the message never wrote before is new content: the repeats around it are a template restated.
+        let paragraph = "the same long paragraph describing our work and observations in enough detail to exceed the threshold";
+        let input = format!("{paragraph}\n\nother\n\n{paragraph}\n\ndifferent\n\n{paragraph}\n\n");
+        assert!(feed(&input).is_none());
     }
     #[test]
     fn two_paragraphs_are_below_threshold() {

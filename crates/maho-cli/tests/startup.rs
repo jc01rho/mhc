@@ -104,6 +104,293 @@ fn mode_selection_respects_explicit_protocols_and_terminal_state() {
     );
 }
 #[test]
+fn empty_print_or_json_run_is_a_usage_error() {
+    // senpi#3521: print/json에서 프롬프트가 없으면 빈 성공이 아니라 usage 오류다.
+    for mode in [AppMode::Print, AppMode::Json] {
+        let error = print_mode_empty_prompt_error(mode, false).expect("empty prompt is an error");
+        assert!(error.contains("Print mode requires a prompt"), "{error}");
+        // 따옴표 위치까지 포함해 전체 표기를 고정한다: `Use "mhc --help" for usage.`
+        assert!(error.ends_with("for usage."), "{error}");
+        let command = maho_core::config::app_command();
+        assert!(
+            error.contains(&format!("Use \"{command} --help\" for usage.")),
+            "{error}"
+        );
+        assert!(print_mode_empty_prompt_error(mode, true).is_none());
+    }
+    assert!(print_mode_empty_prompt_error(AppMode::Interactive, false).is_none());
+    assert!(print_mode_empty_prompt_error(AppMode::Rpc, false).is_none());
+}
+#[test]
+fn empty_strings_do_not_count_as_a_prompt() {
+    // #3521 리뷰: Some("")·[""]·공백만 있는 입력은 프롬프트가 아니다.
+    assert!(!has_nonempty_prompt(Some(""), &[]));
+    assert!(!has_nonempty_prompt(None, &[String::new(), String::new()]));
+    assert!(!has_nonempty_prompt(None, &[]));
+    assert!(!has_nonempty_prompt(Some("  \t\n"), &[]));
+    assert!(!has_nonempty_prompt(None, &["   ".to_owned()]));
+    assert!(!has_nonempty_file_text("  \n\t"));
+    assert!(has_nonempty_file_text("hi"));
+    assert!(has_nonempty_prompt(Some("hi"), &[]));
+    assert!(has_nonempty_prompt(None, &["hi".to_owned()]));
+    assert!(has_nonempty_prompt(Some(""), &["hi".to_owned()]));
+}
+#[test]
+fn help_creates_the_agent_dir_0700_before_answering() {
+    // #6560 리뷰: 임시 HOME에서 실제 바이너리로 --help를 답하면 agent dir가 0700으로 먼저 생긴다.
+    // 캐시가 없는 첫 실행이라 확장 로딩 경로(ensure 후)를 탄다.
+    let home = tempfile::tempdir().expect("isolated home");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["--help"])
+        .output()
+        .expect("run --help");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Usage"),
+        "help text must print"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let agent = maho_core::config::get_agent_dir_with(
+            &home.path().to_string_lossy(),
+            &home.path().to_string_lossy(),
+            &std::collections::HashMap::new(),
+        );
+        let mode = std::fs::metadata(&agent)
+            .expect("agent dir created before --help answers")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "agent dir {agent}");
+    }
+}
+#[test]
+fn help_still_prints_when_the_agent_dir_cannot_be_created() {
+    // #6560 리뷰(LOW 1): agent dir를 만들 수 없어도 cache-miss help는 경고만 남기고 답한다.
+    // HOME 아래에 파일을 만들고 그 아래 agent dir를 가리키면 생성이 NotADirectory로 실패한다.
+    let home = tempfile::tempdir().expect("isolated home");
+    std::fs::write(home.path().join("blocker"), "not a dir").expect("write blocker");
+    let agent = home.path().join("blocker").join("agent");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("MAHO_CODING_AGENT_DIR", &agent)
+        .env("SENPI_CODING_AGENT_DIR", &agent)
+        .current_dir(home.path())
+        .args(["--help"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run --help with uncreatable agent dir");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Usage"),
+        "help text must print even when the agent dir cannot be created"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("could not create agent dir"),
+        "the failure must be reported, not hidden: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+#[test]
+fn empty_print_run_fails_at_the_binary_level() {
+    // #3521: 프롬프트 없는 print 실행은 바이너리 수준에서도 usage 오류로 실패한다.
+    // (모델이 없어도 빈 프롬프트 가드는 세션 실행 전에 걸려야 한다.)
+    let home = tempfile::tempdir().expect("isolated home");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["-p", "--no-extensions", "--offline"])
+        // 빈 non-TTY stdin을 명시해 CI 러너가 물려주는 stdin에 기대지 않는다.
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run empty print");
+    assert!(!output.status.success(), "empty print must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Print mode requires a prompt"), "{stderr}");
+    // usage 오류는 모델 설정보다 먼저 남는다.
+    assert!(!stderr.contains("No models available"), "{stderr}");
+}
+#[test]
+fn nonempty_piped_stdin_counts_as_a_print_prompt() {
+    // #3521: 내용 있는 파이프 stdin은 프롬프트다. 모델이 없는 임시 HOME이라 실패는 하지만
+    // usage 오류가 아니라 모델 단계까지 간다.
+    use std::io::Write;
+    let home = tempfile::tempdir().expect("isolated home");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["-p", "--no-extensions", "--offline"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn print");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"Reply with OK.\n").expect("write prompt");
+    drop(stdin);
+    let output = child.wait_with_output().expect("process exits");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Print mode requires a prompt"), "{stderr}");
+    // usage 오류가 아닌 다른 조기 실패가 아니라 모델 단계까지 도달했음을 고정한다.
+    assert!(stderr.contains("No models available"), "{stderr}");
+}
+#[test]
+fn empty_at_file_counts_as_no_prompt_at_the_binary_level() {
+    // #3521: 공백만 있는 @file은 프롬프트가 아니므로 모델 단계보다 먼저 usage 오류다.
+    let home = tempfile::tempdir().expect("isolated home");
+    std::fs::write(home.path().join("prompt.txt"), "  \n\t ").expect("write @file");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["-p", "--no-extensions", "--offline", "@prompt.txt"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run empty @file print");
+    assert!(!output.status.success(), "empty @file must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Print mode requires a prompt"), "{stderr}");
+    assert!(!stderr.contains("No models available"), "{stderr}");
+}
+#[test]
+fn nonempty_at_file_reaches_the_model_step_at_the_binary_level() {
+    // #3521: 내용 있는 @file은 프롬프트다 — 모델 단계까지 가서 "No models available"로 실패한다.
+    let home = tempfile::tempdir().expect("isolated home");
+    std::fs::write(home.path().join("prompt.txt"), "Reply with OK.").expect("write @file");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["-p", "--no-extensions", "--offline", "@prompt.txt"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run nonempty @file print");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Print mode requires a prompt"), "{stderr}");
+    assert!(stderr.contains("No models available"), "{stderr}");
+}
+#[test]
+fn empty_print_prompt_sizes_does_not_produce_the_usage_error() {
+    // #3521·--print-prompt-sizes 면제: 빈 입력이어도 usage 오류가 아니라 리포트 단계로 간다.
+    let home = tempfile::tempdir().expect("isolated home");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["--print-prompt-sizes", "--no-extensions", "--offline"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run print-prompt-sizes");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Print mode requires a prompt"), "{stderr}");
+}
+#[test]
+fn print_prompt_sizes_reads_piped_stdin_into_the_report() {
+    // HIGH 1: --print-prompt-sizes도 파이프 stdin을 읽는다(면제는 가드뿐).
+    // 리포트는 모델 확인(runtime.rs format_no_models_available_message) 뒤에 나오므로, brand_startup.rs가
+    // CI에서 쓰는 것과 같은 `--model openai/gpt-4o --no-session` 픽스처로 모델을 해석시킨다.
+    use std::io::Write;
+    let home = tempfile::tempdir().expect("isolated home");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args([
+            "--print-prompt-sizes",
+            "--no-extensions",
+            "--offline",
+            "--no-session",
+            "--model",
+            "openai/gpt-4o",
+            "-p",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn print-prompt-sizes");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"Reply with OK.\n").expect("write stdin");
+    drop(stdin);
+    let output = child.wait_with_output().expect("process exits");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("systemPrompt"), "{stdout}");
+    assert!(!stdout.contains("Print mode requires a prompt"), "{stdout}");
+}
+#[test]
+fn missing_at_file_reports_the_file_error_not_the_usage_error() {
+    // MEDIUM: 확장 실패는 조기 가드를 건너뛰어 기존 파일 오류가 보고된다. 기존 순서상 파일 오류는
+    // 모델 확인 뒤 prepare_initial_message에서 나오므로 brand_startup.rs와 같은 모델 픽스처를 준다.
+    let home = tempfile::tempdir().expect("isolated home");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args([
+            "-p",
+            "--no-extensions",
+            "--offline",
+            "--no-session",
+            "--model",
+            "openai/gpt-4o",
+            "@missing.txt",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run missing @file print");
+    assert!(!output.status.success(), "missing @file must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Print mode requires a prompt"), "{stderr}");
+    assert!(stderr.contains("File not found"), "{stderr}");
+}
+#[test]
+fn image_only_at_file_counts_as_a_prompt_at_the_binary_level() {
+    // HIGH 2: 이미지만 있는 @image는 프롬프트다 — usage 오류가 아니라 모델 단계까지 간다.
+    let home = tempfile::tempdir().expect("isolated home");
+    let bytes = photon_rs::PhotonImage::new(vec![255; 4], 1, 1).get_bytes();
+    std::fs::write(home.path().join("image.png"), bytes).expect("write @image");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["-p", "--no-extensions", "--offline", "@image.png"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run @image print");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Print mode requires a prompt"), "{stderr}");
+}
+#[test]
 fn auto_title_preserves_context_and_session_override_precedence() {
     let parsed = Args::default();
     assert!(resolve_auto_title_sessions(

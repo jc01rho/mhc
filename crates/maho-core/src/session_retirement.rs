@@ -232,8 +232,9 @@ impl RetirementLock {
             let _synced = sync_path(&agent_dir).or_else(|_| sync_path(&store));
         }
         let marker = marker_file(&agent_dir, &id);
+        let marker_path = marker.to_string_lossy().into_owned();
         let (guard, held) = crate::file_lock::lock_with_loss_handling(
-            &marker.to_string_lossy(),
+            &marker_path,
             Some(Arc::new(move |_lost| {
                 eprintln!(
                     "senpi retirement lock lost before release: {}",
@@ -472,7 +473,7 @@ impl RetirementAdmission {
     }
 
     /// The open failed: put a consumed marker back, then release the lock.
-    pub fn rollback(mut self) -> Result<(), RetirementFault> {
+    pub fn rollback(self) -> Result<(), RetirementFault> {
         let outcome = if self.consuming {
             match (&self.lock, &self.recorded) {
                 (Some(lock), Some(recorded)) => lock.persist(recorded),

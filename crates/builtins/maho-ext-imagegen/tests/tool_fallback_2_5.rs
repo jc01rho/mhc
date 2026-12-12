@@ -15,6 +15,7 @@ fn structured(
         code: code.map(str::to_owned),
         evidence: ProviderDiagnosticEvidence::StructuredCode,
         resets_at: None,
+        account_pool: None,
     }
 }
 
@@ -46,6 +47,7 @@ fn model_not_found_status(model: &str, status: u16) -> support::StubReply {
             code: Some("model_not_found".into()),
             evidence: ProviderDiagnosticEvidence::StructuredCode,
             resets_at: None,
+            account_pool: None,
         }),
     }
 }
@@ -187,6 +189,7 @@ async fn never_retries_billing_auth_limits_transport_transient_or_moderation_fai
                     code: None,
                     evidence: ProviderDiagnosticEvidence::StructuredStatus,
                     resets_at: None,
+                    account_pool: None,
                 }),
             },
         ),
@@ -200,6 +203,7 @@ async fn never_retries_billing_auth_limits_transport_transient_or_moderation_fai
                     code: Some("ECONNRESET".into()),
                     evidence: ProviderDiagnosticEvidence::StructuredTransport,
                     resets_at: None,
+                    account_pool: None,
                 }),
             },
         ),
@@ -216,6 +220,7 @@ async fn never_retries_billing_auth_limits_transport_transient_or_moderation_fai
                     code: None,
                     evidence: ProviderDiagnosticEvidence::StructuredStatus,
                     resets_at: None,
+                    account_pool: None,
                 }),
             },
         ),
@@ -240,6 +245,7 @@ async fn never_retries_billing_auth_limits_transport_transient_or_moderation_fai
                     code: None,
                     evidence: ProviderDiagnosticEvidence::StructuredStatus,
                     resets_at: None,
+                    account_pool: None,
                 }),
             },
         ),
@@ -335,6 +341,7 @@ async fn a_gateway_without_an_images_endpoint_still_moves_to_the_next_candidate(
                 code: None,
                 evidence: ProviderDiagnosticEvidence::StructuredStatus,
                 resets_at: None,
+                account_pool: None,
             }),
         },
     ));
@@ -411,6 +418,7 @@ async fn a_retry_that_also_misses_the_images_endpoint_still_falls_through() {
                         code: None,
                         evidence: ProviderDiagnosticEvidence::StructuredStatus,
                         resets_at: None,
+                        account_pool: None,
                     }),
                 },
             ),
