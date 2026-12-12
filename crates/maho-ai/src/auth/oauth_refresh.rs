@@ -649,12 +649,13 @@ async fn exchange_and_store(args: ExchangeArgs) -> Result<Option<Credential>, Re
                 move |stored: Option<Credential>| {
                     Box::pin(async move {
                         let slot = refresh_view(stored.as_ref(), slot_name.as_deref());
-                        // senpi#3407: a concurrent replacement that changed account is never adopted.
-                        let changed_account = slot_name.is_none()
-                            && slot.as_ref().is_some_and(|slot| {
-                                compare_oauth_accounts(&stale_for_compare, slot, Some(&identity_fn))
-                                    == OAuthAccountComparison::Changed
-                            });
+                        // senpi#3407: a concurrent replacement that changed account is never adopted. `slot`
+                        // is the named slot's projection for a named refresh, so a slot swapped to another
+                        // account mid-exchange fails closed like the flat case.
+                        let changed_account = slot.as_ref().is_some_and(|slot| {
+                            compare_oauth_accounts(&stale_for_compare, slot, Some(&identity_fn))
+                                == OAuthAccountComparison::Changed
+                        });
                         if slot.is_none_or(|slot| slot.refresh != current_refresh)
                             || changed_account
                         {
@@ -1223,6 +1224,58 @@ mod tests {
         oauth.release.as_ref().unwrap().notify_one();
         assert_eq!(bounded(refresh).await.unwrap().unwrap(), Some(written));
         assert!(oauth.revoked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_named_slot_swapped_to_another_account_mid_exchange_fails_closed() {
+        // Gate M2: mirrors the flat case for a named refresh. The slot is replaced by a different SIWC
+        // registration while the exchange runs; the CAS refuses it with AccountChanged and keeps the
+        // replacement instead of returning or overwriting it.
+        let store = Arc::new(GateStore::default());
+        let oauth = Arc::new(ControlledOAuth {
+            release: Some(Notify::new()),
+            ..Default::default()
+        });
+        let pool = |login_2: serde_json::Value| {
+            serde_json::json!({
+                "type": "oauth", "access": "first-a", "refresh": "first-r", "expires": 800.0,
+                "accounts": [
+                    { "name": "default", "access": "first-a", "refresh": "first-r", "expires": 800.0 },
+                    login_2
+                ]
+            })
+        };
+        let original = seed(
+            store.as_ref(),
+            pool(serde_json::json!({
+                "name": "login-2", "access": "second-a", "refresh": "second-r", "expires": 0.0,
+                "route": "siwc", "issuer": "issuer", "subject": "member", "clientId": "client-a"
+            })),
+        )
+        .await;
+        let stale = project_oauth_slot(&original.into(), "login-2").unwrap();
+        let refresh = tokio::spawn(refresh_oauth_credential(request(
+            store.clone(),
+            oauth.clone(),
+            stale,
+            Some("login-2"),
+        )));
+        bounded(oauth.started.notified()).await;
+        seed(
+            store.as_ref(),
+            pool(serde_json::json!({
+                "name": "login-2", "access": "other-a", "refresh": "other-r", "expires": 800.0,
+                "route": "siwc", "issuer": "issuer", "subject": "member", "clientId": "client-b"
+            })),
+        )
+        .await;
+        oauth.release.as_ref().unwrap().notify_one();
+        let result = bounded(refresh).await.unwrap();
+        assert!(matches!(result, Err(RefreshError::AccountChanged(_))));
+        let stored = store.read("p", None).await.unwrap().unwrap();
+        let login_2 = project_oauth_slot(&stored.into(), "login-2").unwrap();
+        assert_eq!(login_2.refresh, "other-r");
+        assert_eq!(login_2.get_extra_str("clientId"), Some("client-b"));
     }
 
     struct FauxOAuth {
