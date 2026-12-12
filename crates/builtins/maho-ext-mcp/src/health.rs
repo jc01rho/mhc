@@ -143,9 +143,11 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, McpError>>,
 {
-    retry_failed_send(connection, operation, |error| {
-        crate::errors::is_connection_failure_mcp_error(error)
-    })
+    retry_failed_send(
+        connection,
+        operation,
+        crate::errors::is_connection_failure_mcp_error,
+    )
     .await
 }
 async fn retry_failed_send<T, F, Fut>(
