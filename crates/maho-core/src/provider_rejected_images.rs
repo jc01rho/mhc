@@ -96,7 +96,11 @@ fn scan_rejected_images(messages: &[Value]) -> HashMap<usize, Vec<RejectedImage>
                 }
                 let stop_reason = message.get("stopReason").and_then(Value::as_str);
                 let error_message = message.get("errorMessage").and_then(Value::as_str);
-                if stop_reason == Some("error") && is_provider_image_rejection(error_message) {
+                // A local failure (senpi#3866) carries an OS error, never a provider's verdict on an image (senpi#3890).
+                if stop_reason == Some("error")
+                    && message.get("failureSource").and_then(Value::as_str) != Some("local")
+                    && is_provider_image_rejection(error_message)
+                {
                     if !unconfirmed.is_empty() {
                         rejections.insert(message_index, std::mem::take(&mut unconfirmed));
                     }
@@ -222,5 +226,20 @@ mod tests {
         assert_eq!(omit_provider_rejected_images(messages.clone()), messages);
         assert!(!is_provider_image_rejection(None));
         assert!(is_provider_image_rejection(Some("Could not process image")));
+    }
+
+    // senpi#3890 review: a local failure whose OS text reads like a provider image rejection rejects no image.
+    #[test]
+    fn never_takes_a_local_failure_for_a_provider_image_rejection() {
+        let user =
+            json!({"role":"user","content":[{"type":"text","text":"look"}, image()],"timestamp":1});
+        let provider = failed("EIO: invalid_image, fsync");
+        let mut local = provider.clone();
+        local["failureSource"] = json!("local");
+        assert_eq!(
+            rejected_image_sources(&[user.clone(), provider], 1),
+            vec!["an attached image".to_owned()]
+        );
+        assert!(rejected_image_sources(&[user, local], 1).is_empty());
     }
 }

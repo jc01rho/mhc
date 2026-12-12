@@ -9985,7 +9985,8 @@ impl AgentSession {
 
     /// `_willRetryAfterAgentEnd`: whether the agent_end handler will start another attempt.
     async fn will_retry(&self, message: Option<&maho_ai::types::AssistantMessage>) -> bool {
-        let Some(message) = message else {
+        // The predictor agrees with the agent_end handler: a local failure never retries (senpi#3890).
+        let Some(message) = message.filter(|message| !Self::is_local_failure(message)) else {
             return false;
         };
         if self
@@ -10059,7 +10060,8 @@ impl AgentSession {
     /// `retryCanAdmitProvider` in the agent_end handler: whether the retry handler runs at all.
     /// Unlike `will_retry` it ignores the budget, so an exhausted turn still reaches `auto_retry_end`.
     async fn retry_can_admit_provider(&self, message: &maho_ai::types::AssistantMessage) -> bool {
-        if !self.resolve_retry_profile().turn.enabled {
+        // A local failure's OS text can read like any provider classifier's wording (senpi#3890).
+        if Self::is_local_failure(message) || !self.resolve_retry_profile().turn.enabled {
             return false;
         }
         if self.state().user_aborted
@@ -10106,6 +10108,9 @@ impl AgentSession {
         &self,
         message: &maho_ai::types::AssistantMessage,
     ) -> crate::retry_fallback::request_shape::RequestShapeDecision {
+        if Self::is_local_failure(message) {
+            return crate::retry_fallback::request_shape::RequestShapeDecision::NotRequestShape;
+        }
         lock(&self.request_shape_recovery).decide(message, self.model().context_window)
     }
 
@@ -10414,6 +10419,10 @@ impl AgentSession {
         same_model: bool,
         current_context_needs_compaction: bool,
     ) -> bool {
+        // A local failure (senpi#3866) is never a provider overflow, whatever its OS text reads like (senpi#3890).
+        if Self::is_local_failure(message) {
+            return false;
+        }
         let model = self.model();
         let recoverable_length = same_model
             && maho_ai::utils::overflow::is_recoverable_length(message, model.max_tokens);
@@ -11234,6 +11243,7 @@ impl AgentSession {
                     self.report_model_config_error(&message);
                 }
                 if let Some(error) = message.error_message.clone()
+                    && !Self::is_local_failure(&message)
                     && maho_ai::utils::overflow::is_cursor_quota_resource_exhausted(
                         &maho_ai::utils::overflow::CursorExhaustionProbe::from_message(&message),
                         model.context_window,

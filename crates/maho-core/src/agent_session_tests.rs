@@ -13695,6 +13695,94 @@ async fn subscription_session_errors_admit_same_model_recovery_only_on_subscript
     }
 }
 
+// senpi#3890: the provider-scoped classifiers read only the error text. A local failure on that provider whose OS
+// text carries their wording must still reach none of them: no same-model recovery, remint or retry, and the
+// agent_end predictor agrees with the handler (senpi#8153 review).
+#[tokio::test]
+async fn a_local_failure_reading_like_a_provider_classifier_never_reaches_it() {
+    for (api, provider, text) in [
+        ("anthropic-messages", "anthropic", "invalid_request_error"),
+        ("", "cursor", "resource_exhausted"),
+        (
+            "",
+            "anthropic-subscription",
+            "Lock file is already being held",
+        ),
+    ] {
+        let session = retry_session(Vec::new(), 3);
+        let mut model = test_model();
+        model.provider = provider.to_owned();
+        session.agent.set_model(model);
+        let mut provider_failure = maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(format!("EIO: {text}, fsync")),
+                ..Default::default()
+            },
+        );
+        provider_failure.provider = provider.to_owned();
+        if !api.is_empty() {
+            provider_failure.api = api.to_owned();
+        }
+        // Control: the same text from the provider reaches its classifier.
+        assert!(
+            session.request_shape_decision(&provider_failure)
+                != crate::retry_fallback::request_shape::RequestShapeDecision::NotRequestShape
+                || session.retry_can_admit_provider(&provider_failure).await,
+            "provider failure: {text}"
+        );
+        let mut local = provider_failure.clone();
+        local.failure_source = Some(maho_ai::types::AssistantFailureSource::Local);
+        assert!(!session.will_retry(Some(&local)).await, "local: {text}");
+        assert!(
+            !session.retry_can_admit_provider(&local).await,
+            "local: {text}"
+        );
+        assert_eq!(
+            session.request_shape_decision(&local),
+            crate::retry_fallback::request_shape::RequestShapeDecision::NotRequestShape
+        );
+        assert!(!session.is_overflow_for_compaction(&local, true, true));
+
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(serde_json::json!({"role":"user","content":[{"type":"text","text":"hello"}],"timestamp":0}));
+            manager.append_message(serde_json::to_value(&local).expect("local failure"));
+        });
+        session.rebuild_session_context().expect("context");
+        let retries = Arc::new(Mutex::new(0));
+        let captured = retries.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+                *lock(&captured) += 1;
+            }
+        }));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.finish_provider_turn(),
+        )
+        .await
+        .expect("bounded local failure")
+        .expect("local failure settles");
+        assert_eq!(*lock(&retries), 0, "local: {text}");
+        let tail = session
+            .messages()
+            .last()
+            .and_then(AgentMessage::as_assistant)
+            .cloned()
+            .expect("failed tail");
+        assert_eq!(
+            tail.failure_source,
+            Some(maho_ai::types::AssistantFailureSource::Local)
+        );
+        assert!(
+            tail.error_message
+                .as_deref()
+                .is_some_and(|error| error.contains(text))
+        );
+    }
+}
+
 #[tokio::test]
 async fn zero_token_resource_exhaustion_recovers_on_same_model() {
     let session = retry_session(
