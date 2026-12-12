@@ -200,6 +200,9 @@ pub struct AuthResolutionOverrides {
     pub env: Option<ProviderEnv>,
     pub min_oauth_validity_ms: Option<u64>,
     pub slot_name: Option<String>,
+    /// The environment slot (`env`, `env-2`, ...) an environment-lane key came from, so its limit readings stay its
+    /// own (senpi#5100).
+    pub env_slot_name: Option<String>,
     pub signal: Option<AbortSignal>,
 }
 

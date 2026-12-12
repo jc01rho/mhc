@@ -50,24 +50,62 @@ fn owner_name(owner: DetectionOwner) -> &'static str {
         DetectionOwner::ControlTokenLeak => "control-token-leak",
     }
 }
+/// Which stream a detector fired in, its own explanation of the hit and its scalar measurements, so a false
+/// positive can be told from a real loop in the rule-activation entry.
+fn detection_hit(pending: &StreamRemediationInput) -> serde_json::Value {
+    let detection = &pending.resolution.detection;
+    let detail: serde_json::Map<String, serde_json::Value> = detection
+        .detail
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                DetailValue::String(text) => serde_json::json!(text),
+                DetailValue::Boolean(flag) => serde_json::json!(flag),
+                DetailValue::Number(number)
+                    if number.fract() == 0.0 && number.abs() < 9_007_199_254_740_992.0 =>
+                {
+                    serde_json::json!(*number as i64)
+                }
+                DetailValue::Number(number) => serde_json::json!(number),
+            };
+            (key.clone(), value)
+        })
+        .collect();
+    let mut hit = serde_json::json!({
+        "stream": match pending.stream_kind {
+            TtsrStreamSource::Text => "text",
+            TtsrStreamSource::Thinking => "thinking",
+            TtsrStreamSource::Tool => "tool",
+        },
+        "reason": detection.reason,
+    });
+    if !detail.is_empty() {
+        hit["detail"] = serde_json::Value::Object(detail);
+    }
+    hit
+}
 fn record_injection(
     api: &ExtensionApi,
     owner: &str,
     rules: &[String],
     mode: &str,
+    hit: Option<serde_json::Value>,
 ) -> Result<(), ExtensionFailure> {
-    api.append_entry(
-        "rule-activation",
-        Some(serde_json::json!({"kind":"ttsr","owner":owner,"rules":rules,"remediation":mode})),
-    )
+    let mut data =
+        serde_json::json!({"kind":"ttsr","owner":owner,"rules":rules,"remediation":mode});
+    if let (Some(serde_json::Value::Object(hit)), Some(object)) = (hit, data.as_object_mut()) {
+        object.extend(hit);
+    }
+    api.append_entry("rule-activation", Some(data))
 }
 fn record_remediation_injection(
     api: &ExtensionApi,
     owner: &str,
     rules: &[String],
     mode: &str,
+    hit: Option<serde_json::Value>,
 ) -> Result<bool, ExtensionFailure> {
-    if let Err(error) = record_injection(api, owner, rules, mode) {
+    if let Err(error) = record_injection(api, owner, rules, mode, hit) {
         api.append_entry(
             "ttsr-remediation-error",
             Some(serde_json::json!({"message":error.message,"at":now()})),
@@ -86,6 +124,7 @@ impl State {
             self.pending_remediation = None;
             self.pending_rule = None;
             self.pending_nudge = None;
+            self.repetitive_turns.disarm();
         }
     }
     fn reset_generation(&mut self) {
@@ -93,6 +132,7 @@ impl State {
         self.generation_state = GenerationDetectionState::default();
         self.pending_remediation = None;
         self.pending_rule = None;
+        self.repetitive_turns.reset_turn();
         if let Some(watcher) = &mut self.watcher {
             watcher.reset();
         }
@@ -255,6 +295,19 @@ fn handle(
                 ctx.abort(Some(AbortSource::System))?;
                 return Ok(EventResult::None);
             }
+            if delta.source == TtsrStreamSource::Text
+                && state.repetitive_turns.observe_text_delta(
+                    delta.delta,
+                    state.pending_rule.is_none() && !state.generation_state.abort_claimed,
+                )
+                && !state.generation_state.abort_claimed
+            {
+                state.generation_state.abort_claimed = true;
+                state.generation_state.abort_owner = Some(DetectionOwner::CollapseRepetition);
+                state.generation_state.self_abort_at = Some(now());
+                ctx.abort(Some(AbortSource::System))?;
+                return Ok(EventResult::None);
+            }
             if state.pending_rule.is_none()
                 && !state.generation_state.abort_claimed
                 && let Some(rule) = outcome
@@ -288,12 +341,29 @@ fn handle(
                 })
                 .collect::<String>();
             let text = (!text.is_empty()).then_some(text);
-            if let Some(rule) = state.pending_rule.take() {
-                queue_rule_nudge(api, ctx, state, &rule.name, &rule.content)?;
+            if state.repetitive_turns.armed() {
+                state.repetitive_turns.commit_armed_turn(text.as_deref());
+                let names = vec![REPETITIVE_TURNS_RULE_NAME.into()];
+                if let Some(watcher) = &mut state.watcher {
+                    watcher.manager.mark_injected_by_names(&names);
+                }
+                record_injection(api, REPETITIVE_TURNS_RULE_NAME, &names, "nudge", None)?;
+                state.pending_nudge = Some(build_nudge_message(
+                    REPETITIVE_TURNS_RULE_NAME,
+                    REPETITIVE_TURNS_RULE_CONTENT,
+                ));
+            } else if let Some(rule) = state.pending_rule.take() {
+                let names = vec![rule.name.clone()];
+                if let Some(watcher) = &mut state.watcher {
+                    watcher.manager.mark_injected_by_names(&names);
+                }
+                record_injection(api, &rule.name, &names, "nudge", None)?;
+                state.pending_nudge = Some(build_nudge_message(&rule.name, &rule.content));
             } else if let Some(pending) = state.pending_remediation.take() {
                 if let Some(text) = &text {
-                    state.repetitive_turns.complete_turn(text);
+                    state.repetitive_turns.record_completed_turn(text);
                 }
+                let hit = detection_hit(&pending);
                 let outcome = build_stream_remediation(pending, assistant.clone());
                 if !record_remediation_injection(
                     api,
@@ -304,6 +374,7 @@ fn handle(
                         .map(|owner| owner_name(owner).into())
                         .collect::<Vec<_>>(),
                     outcome.retry_mode,
+                    Some(hit),
                 )? {
                     return Ok(EventResult::None);
                 }
@@ -336,16 +407,8 @@ fn handle(
             {
                 state.repetitive_turns.note_tool_work();
                 return Ok(EventResult::None);
-            } else if let Some(text) = text
-                && state.repetitive_turns.complete_turn(&text)
-            {
-                queue_rule_nudge(
-                    api,
-                    ctx,
-                    state,
-                    REPETITIVE_TURNS_RULE_NAME,
-                    REPETITIVE_TURNS_RULE_CONTENT,
-                )?;
+            } else if let Some(text) = text {
+                state.repetitive_turns.record_completed_turn(&text);
             }
         }
         ExtensionEvent::AgentSettled => {
@@ -385,32 +448,6 @@ fn handle(
         _ => {}
     }
     Ok(EventResult::None)
-}
-/// Queues a rule's corrective nudge for the settle point. The activation notice says a nudge was queued, so it is
-/// written only when the nudge will be sent; a rule already corrected in this episode is stopped at settle instead
-/// (senpi#4537).
-fn queue_rule_nudge(
-    api: &ExtensionApi,
-    ctx: &ExtensionContext,
-    state: &mut State,
-    rule: &str,
-    content: &str,
-) -> Result<(), ExtensionFailure> {
-    let names = vec![rule.to_owned()];
-    if let Some(watcher) = &mut state.watcher {
-        watcher.manager.mark_injected_by_names(&names);
-    }
-    let entries = ctx
-        .session_manager
-        .get_entries()
-        .into_iter()
-        .map(|entry| entry.data)
-        .collect::<Vec<_>>();
-    if !rule_already_corrected(&entries, rule) {
-        record_injection(api, rule, &names, "nudge")?;
-    }
-    state.pending_nudge = Some(build_nudge_message(rule, content));
-    Ok(())
 }
 /// senpi#2967/#3014: a rule that already sent its one correction since the user's last message stops
 /// the loop instead of nudging again. The stop entry, event and warning come first, so a failing
@@ -594,7 +631,8 @@ mod tests {
                 &api,
                 "collapse-repetition",
                 &["collapse-repetition".into()],
-                "nudge"
+                "nudge",
+                None
             )
             .unwrap()
         );

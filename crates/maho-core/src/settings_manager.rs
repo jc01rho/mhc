@@ -3600,4 +3600,43 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn settings_writes_are_synchronous_so_exit_needs_no_flush() {
+        // senpi#5080/#9630 (row 20): fork writes publish synchronously before `set` returns
+        // (visible on disk immediately after the call); no deferred flush queue exists. This
+        // test proves uncontended visibility only, not contended-lock durability.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let mut manager = SettingsManager::create(
+            &dir.path().to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            false,
+        );
+        let mut values = Settings::new();
+        values.insert(
+            "defaultThinkingLevel".to_owned(),
+            serde_json::json!("medium"),
+        );
+        manager
+            .set(SettingsScope::Global, &values)
+            .expect("settings write");
+        // Exact file/key: `defaultThinkingLevel` is not in `settings_state::STATE_KEYS`, so a
+        // Global `set` writes it through `storage.with_lock(Global)` to the global settings file
+        // (`<agent_dir>/settings.json`; no `settings.jsonc` exists here), never to `state.json`.
+        assert!(!crate::settings_state::is_state_key("defaultThinkingLevel"));
+        let settings_path = agent_dir.join("settings.json");
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).expect("settings.json"))
+                .expect("settings.json parses");
+        assert_eq!(
+            on_disk["defaultThinkingLevel"], "medium",
+            "exact global settings key visible on return"
+        );
+        assert!(
+            !agent_dir.join("state.json").exists(),
+            "config key must not be routed to the state store"
+        );
+    }
 }

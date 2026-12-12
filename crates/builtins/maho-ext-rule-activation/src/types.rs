@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Map, Value};
 pub const RULE_ACTIVATION_ENTRY_TYPE: &str = "rule-activation";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Remediation {
@@ -24,6 +24,13 @@ pub enum RuleActivationDetails {
         owner: String,
         rules: Vec<String>,
         remediation: Remediation,
+        /// Which stream the detector fired in (`text`, `thinking` or `tool`); absent on entries written before it
+        /// existed and for pattern rules.
+        stream: Option<String>,
+        /// The detector's own explanation of the hit, so a false positive can be told from a real loop.
+        reason: Option<String>,
+        /// Scalar facts the detector measured, such as `mechanism`, counts and a capped `sample`.
+        detail: Option<Map<String, Value>>,
     },
 }
 pub fn parse_rule_activation_details(value: &Value) -> Option<RuleActivationDetails> {
@@ -63,9 +70,29 @@ pub fn parse_rule_activation_details(value: &Value) -> Option<RuleActivationDeta
                 "provider-error" => Remediation::ProviderError,
                 _ => return None,
             },
+            stream: object
+                .get("stream")
+                .and_then(Value::as_str)
+                .filter(|stream| matches!(*stream, "text" | "thinking" | "tool"))
+                .map(str::to_owned),
+            reason: object
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty())
+                .map(str::to_owned),
+            detail: scalar_record(object.get("detail")),
         }),
         _ => None,
     }
+}
+/// Malformed optional detail is dropped; it never invalidates the activation that carries it.
+fn scalar_record(value: Option<&Value>) -> Option<Map<String, Value>> {
+    let record = value?.as_object()?;
+    (!record.is_empty()
+        && record
+            .values()
+            .all(|field| field.is_string() || field.is_number() || field.is_boolean()))
+    .then(|| record.clone())
 }
 impl RuleActivationDetails {
     pub fn to_json(&self) -> Value {
@@ -85,8 +112,21 @@ impl RuleActivationDetails {
                 owner,
                 rules,
                 remediation,
+                stream,
+                reason,
+                detail,
             } => {
-                serde_json::json!({"kind":"ttsr", "owner":owner, "rules":rules, "remediation":remediation.as_str()})
+                let mut data = serde_json::json!({"kind":"ttsr", "owner":owner, "rules":rules, "remediation":remediation.as_str()});
+                if let Some(stream) = stream {
+                    data["stream"] = Value::String(stream.clone());
+                }
+                if let Some(reason) = reason {
+                    data["reason"] = Value::String(reason.clone());
+                }
+                if let Some(detail) = detail {
+                    data["detail"] = Value::Object(detail.clone());
+                }
+                data
             }
         }
     }

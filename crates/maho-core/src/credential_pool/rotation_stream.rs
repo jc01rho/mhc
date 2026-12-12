@@ -750,6 +750,51 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
         }
     }
 
+    /// senpi#5894: a probe lease the listing took for a slot this request did not select goes back, so the slot is not
+    /// stranded until the reservation expires.
+    async fn release_slot(&mut self, slot: &RunSlot) {
+        let Some(held) = slot.lease.as_ref().map(|lease| lease.id.clone()) else {
+            return;
+        };
+        // Match the slot by name and lease id: the id is unique per acquisition, so a same-named candidate in
+        // another lane cannot take this lease's release.
+        let Some(rotation) = self.slots.iter().find(|candidate| {
+            candidate.slot.name == slot.name
+                && candidate
+                    .slot
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.id == held)
+        }) else {
+            return;
+        };
+        if let Err(error) = self
+            .sources
+            .repository
+            .mutate_slot_state(
+                &self.sources.provider_id,
+                rotation.lane.as_str(),
+                &slot.name,
+                |current| {
+                    current.map(|current| match &current.lease {
+                        Some(lease) if lease.id == held => CredentialSlotState {
+                            lease: None,
+                            ..current.clone()
+                        },
+                        _ => current.clone(),
+                    })
+                },
+            )
+            .await
+        {
+            // Swallowing the failure would strand the lease until its expiry with no trace; surface it.
+            maho_ext_api::diagnostic(&format!(
+                "credential pool: could not release the probe lease of {}: {error}",
+                slot.name
+            ));
+        }
+    }
+
     fn with_pool_retry_at(&self, event: Self::Event, retry_at: u64) -> Self::Event {
         with_pool_retry_at_event(event, retry_at)
     }

@@ -514,6 +514,7 @@ impl MemoryWiring {
                                         error.unwrap_or("deadline reached")
                                     ))
                                 },
+                                Some(context),
                             )
                             .await;
                         Ok(())
@@ -1069,7 +1070,16 @@ impl MemoryWiring {
         deadline: f64,
         now: &(dyn Fn() -> f64 + Sync),
         warn: &mut (dyn FnMut(&str, Option<&str>) + Send),
+        event_ctx: Option<&maho_ext_api::ExtensionContext>,
     ) {
+        // Launch the shutdown reflection with the CURRENT session context (#7114): when this
+        // session is the last outstanding bind, the shutdown event's ctx becomes the live one,
+        // so evaluators read its model registry/session instead of a stale predecessor's.
+        if self.reflection_live.retire(session)
+            && let Some(context) = event_ctx
+        {
+            self.runtime.set_last_event_context(Some(context));
+        }
         // A memory-write-denied session runs no shutdown evaluator (the shutdown dream): closing it
         // never reserves nor launches memory work (`crate::write_policy`).
         let denied = self
@@ -1272,6 +1282,7 @@ mod tests {
                 1500.0,
                 &|| 0.0,
                 &mut |step, error| panic!("{step}: {error:?}"),
+                None,
             )
             .await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -1283,6 +1294,7 @@ mod tests {
                     1500.0,
                     &|| 0.0,
                     &mut |step, error| panic!("{step}: {error:?}"),
+                    None,
                 )
                 .await;
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), count);
@@ -1312,6 +1324,7 @@ mod tests {
                 1500.0,
                 &|| 0.0,
                 &mut |step, error| panic!("{step}: {error:?}"),
+                None,
             )
             .await;
         assert_eq!(
@@ -1328,6 +1341,7 @@ mod tests {
                 1500.0,
                 &|| 0.0,
                 &mut |step, error| panic!("{step}: {error:?}"),
+                None,
             )
             .await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1378,6 +1392,7 @@ mod tests {
                 1500.0,
                 &|| 0.0,
                 &mut |step, error| panic!("{step}: {error:?}"),
+                None,
             )
             .await;
         assert!(calls.lock().unwrap().is_empty());
@@ -1388,6 +1403,7 @@ mod tests {
                 1500.0,
                 &|| 0.0,
                 &mut |step, error| panic!("{step}: {error:?}"),
+                None,
             )
             .await;
         let calls = calls.lock().unwrap();

@@ -542,6 +542,28 @@ impl MonitorAwareGoalContinuation {
     pub fn note_continuation_started(&mut self) {
         self.ended_turn_was_user_initiated = false;
     }
+    /// senpi#4050: a clean turn end discards an obsolete non-monitor wait so the next monitor
+    /// wait can be scheduled instead of being declined behind it.
+    pub fn discard_obsolete_non_monitor_wait(&mut self) {
+        let armed_obsolete = self
+            .armed_timer
+            .is_some_and(|timer| timer.kind != GoalWaitKind::Monitor);
+        let held_obsolete = self
+            .held_timer
+            .is_some_and(|timer| timer.kind != GoalWaitKind::Monitor);
+        if armed_obsolete {
+            self.armed_timer = None;
+        }
+        if held_obsolete {
+            self.held_timer = None;
+        }
+        if (armed_obsolete || held_obsolete)
+            && self.armed_timer.is_none()
+            && self.held_timer.is_none()
+        {
+            self.scheduled_cache = None;
+        }
+    }
     /// `afterAgentEnd`: a turn that did not end in a provider failure resets the backoff, so a
     /// later outage starts over at an immediate first retry.
     pub fn reset_provider_retry_backoff(&mut self) {
@@ -603,13 +625,13 @@ impl MonitorAwareGoalContinuation {
             self.toolless_continuation_streak += 1;
         }
     }
-    /// Cancel parked work before asynchronous user-abort accounting can yield (senpi#4050).
+    /// senpi `cancelWait`: retire the armed/held wait and its schedule without touching recovery staging. The
+    /// independent deadline retry goes with it, so a cancelled wait can never be delivered by the second arm (senpi#4050).
     pub fn cancel_wait(&mut self) {
         self.armed_timer = None;
         self.deadline_timer = None;
         self.held_timer = None;
         self.scheduled_cache = None;
-        self.reset_continuation_state();
     }
     pub fn reset_continuation_state(&mut self) {
         self.pending_system_recovery = None;

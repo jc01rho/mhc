@@ -399,6 +399,14 @@ pub fn stream_anthropic_subscription(
             if options.as_ref().is_none_or(|options| options.tool_choice != Some(maho_ai::types::ToolChoice::None)) && !resolved.custom_tools.is_empty() { configuration["customTools"] = json!(resolved.custom_tools); }
             let resident = options.as_ref().filter(|_| resident_lane).and_then(|options| options.stream.session_id.as_deref());
             if resident.is_none() && options.as_ref().is_some_and(|options| options.stream.request.stream_kind == Some(maho_ai::types::StreamKind::Main)) {
+                // Settings are read per turn, so this is the first admission to see a reload or edit that turned the lane
+                // off: close the resident process it left now, not at the idle reaper (senpi#5580).
+                if deps.settings.values.get("resumeMode").and_then(serde_json::Value::as_str) == Some("off")
+                    && let Some(session) = options.as_ref().and_then(|options| options.stream.session_id.as_deref())
+                    && let Err(error) = deps.registry.lock().await.close(session).await
+                {
+                    maho_ext_api::diagnostic(&format!("Anthropic Subscription could not close the resident session after resumeMode turned off: {error}"));
+                }
                 mapper.output.diagnostics.get_or_insert_with(Vec::new).push(maho_ai::utils::diagnostics::AssistantMessageDiagnostic { kind: "claude_sdk_oauth_session_continuity".into(), timestamp: (deps.now)(), error: None, details: Some({ let off = deps.settings.values.get("resumeMode").and_then(serde_json::Value::as_str) == Some("off"); let mut details = json!({"kind":"disabled","reason":if off {"resume_mode_off"} else {"registry_miss"}}); if off { details["settingSource"] = json!(deps.settings.resume_mode_source.unwrap_or("global")); } details }.as_object().expect("details").clone()) });
             }
             if let Some(session) = resident {

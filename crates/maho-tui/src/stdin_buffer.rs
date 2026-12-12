@@ -17,6 +17,10 @@ use std::time::Instant;
 use regex::Regex;
 
 use crate::escape_window::is_stale_escape;
+use crate::terminal_string_tail::{
+    STRING_TAIL_WINDOW_MS, StringTailScan, continues_string_sequence, introducer_remainder_length,
+    normalize_c1_string_controls, scan_string_tail,
+};
 
 const ESC: &str = "\x1b";
 const DEFAULT_SEQUENCE_TIMEOUT_MS: u64 = 50;
@@ -28,6 +32,53 @@ const MAX_PASTE_BYTES: usize = 8 * 1024 * 1024;
 const MOUSE_FRAGMENT_MAX_LEN: usize = 64;
 const MOUSE_FRAGMENT_GRACE_MS: u64 = 750;
 const DEFAULT_BURST_WINDOW_MS: u64 = 20;
+
+/// The end of `held` that the next read can still complete into a bracketed paste opener.
+fn held_paste_opener_prefix(held: &str) -> &str {
+    let max = BRACKETED_PASTE_START.len().saturating_sub(1);
+    for length in (1..=max.min(held.len())).rev() {
+        let prefix = &BRACKETED_PASTE_START[..length];
+        if held.ends_with(prefix) {
+            return prefix;
+        }
+    }
+    ""
+}
+
+/// 8-bit string controls become their 7-bit form only outside bracketed paste bodies, which stay
+/// verbatim. `held` is input already buffered from earlier reads: an opener split across reads
+/// starts there, so the scan runs over its partial opener joined to `text` and returns only the
+/// part that came from `text` (senpi#4352).
+fn normalize_outside_pastes(text: &str, in_paste: bool, held: &str) -> String {
+    let context: &str = if in_paste {
+        ""
+    } else {
+        held_paste_opener_prefix(held)
+    };
+    let mut normalized = String::new();
+    let mut rest = format!("{context}{text}");
+    let mut pasting = in_paste;
+    loop {
+        let marker = if pasting {
+            BRACKETED_PASTE_END
+        } else {
+            BRACKETED_PASTE_START
+        };
+        let index = rest.find(marker);
+        let segment_end = index.map_or(rest.len(), |i| i + marker.len());
+        let segment = &rest[..segment_end];
+        if pasting {
+            normalized.push_str(segment);
+        } else {
+            normalized.push_str(&normalize_c1_string_controls(segment));
+        }
+        if index.is_none() {
+            return normalized[context.len()..].to_string();
+        }
+        rest = rest[segment_end..].to_string();
+        pasting = !pasting;
+    }
+}
 
 /// Millisecond clock; tests inject a manual one.
 pub trait Clock: Send + Sync {
@@ -320,6 +371,8 @@ pub struct StdinBuffer {
     last_burst_paste_uses_cr_line_breaks: bool,
     mouse_fragment_started_at: Option<u64>,
     discarding_mouse_fragment: bool,
+    timer_released: Option<(String, u64)>,
+    string_tail: Option<(bool, u64)>,
     paste_mode: bool,
     discarding_paste: bool,
     paste_marker_len: usize,
@@ -349,6 +402,8 @@ impl StdinBuffer {
             last_burst_paste_uses_cr_line_breaks: false,
             mouse_fragment_started_at: None,
             discarding_mouse_fragment: false,
+            timer_released: None,
+            string_tail: None,
             paste_mode: false,
             discarding_paste: false,
             paste_marker_len: 0,
@@ -383,6 +438,7 @@ impl StdinBuffer {
             self.release_held_newline(&mut events);
             if !self.buffer.is_empty() {
                 let flushed = self.flush();
+                self.note_timer_released(flushed.last().cloned());
                 for sequence in flushed {
                     self.emit_data_sequence(sequence, &mut events);
                 }
@@ -390,6 +446,7 @@ impl StdinBuffer {
             return events;
         }
         let flushed = self.flush();
+        self.note_timer_released(flushed.last().cloned());
         let mut events = Vec::new();
         if !flush_only {
             for sequence in flushed {
@@ -397,6 +454,10 @@ impl StdinBuffer {
             }
         }
         events
+    }
+
+    fn note_timer_released(&mut self, sequence: Option<String>) {
+        self.timer_released = sequence.map(|sequence| (sequence, self.clock.now_ms()));
     }
 
     fn set_timer(&mut self, ms: u64, flush_only: bool) {
@@ -449,6 +510,10 @@ impl StdinBuffer {
             StdinInput::Text(text) => text.to_string(),
         };
 
+        if !self.paste_mode {
+            s = normalize_outside_pastes(&s, self.paste_mode, &self.buffer);
+        }
+
         if self.paste_mode {
             if !s.is_empty() {
                 self.last_input_at = Some(self.clock.now_ms());
@@ -465,6 +530,48 @@ impl StdinBuffer {
             }
             self.restore_held_release_deadline(held_release_deadline);
             return;
+        }
+
+        if !s.is_empty() {
+            let released = self.timer_released.take();
+            if let Some((sequence, at)) = released
+                && self.clock.now_ms().saturating_sub(at) < STRING_TAIL_WINDOW_MS
+                && continues_string_sequence(&sequence, &s)
+            {
+                let after_esc = sequence.chars().count() > 2 && sequence.ends_with(ESC);
+                self.string_tail = Some((after_esc, self.clock.now_ms()));
+                let skip = introducer_remainder_length(&sequence);
+                s = s.chars().skip(skip).collect();
+            }
+        }
+        if self.string_tail.is_some_and(|(_, at)| {
+            !s.is_empty() && self.clock.now_ms().saturating_sub(at) >= STRING_TAIL_WINDOW_MS
+        }) {
+            self.string_tail = None;
+        }
+        if let Some((after_esc, at)) = self.string_tail {
+            match scan_string_tail(&s, after_esc) {
+                StringTailScan::Pending {
+                    after_esc: next_after,
+                } => {
+                    self.string_tail = Some((
+                        next_after,
+                        if s.is_empty() {
+                            at
+                        } else {
+                            self.clock.now_ms()
+                        },
+                    ));
+                    return;
+                }
+                StringTailScan::End { index } => {
+                    self.string_tail = None;
+                    s = s[index..].to_string();
+                    if s.is_empty() {
+                        return;
+                    }
+                }
+            }
         }
 
         if self.discarding_mouse_fragment {
@@ -487,11 +594,13 @@ impl StdinBuffer {
         if let Some(now) = chunk_at {
             self.last_input_at = Some(now);
         }
-        if is_stale_escape(
+        let stale_escape = is_stale_escape(
             &self.buffer,
             burst_gap.map(|gap| gap as f64),
             self.escape_timeout_ms as f64,
-        ) {
+        ) && !(burst_gap.is_some_and(|gap| gap < STRING_TAIL_WINDOW_MS)
+            && continues_string_sequence(ESC, &s));
+        if stale_escape {
             self.buffer.clear();
             self.emit_data_sequence(ESC.to_string(), events);
         }
@@ -814,6 +923,8 @@ impl StdinBuffer {
         self.paste_buffer.clear();
         self.mouse_fragment_started_at = None;
         self.discarding_mouse_fragment = false;
+        self.timer_released = None;
+        self.string_tail = None;
         self.pending_kitty_printable_codepoint = None;
         self.decoder = Utf8Decoder::default();
     }

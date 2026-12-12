@@ -1561,6 +1561,30 @@ impl InteractiveMode {
             u16::try_from(rows).unwrap_or(u16::MAX),
         ));
     }
+    /// An aborted run may never emit `AgentEnd`; move the scrollback hold to `until-input`
+    /// there too so it cannot stay armed past the turn (#2836).
+    fn release_scrollback_hold_after_abort(&mut self) {
+        self.with_mounted_renderer(|renderer| {
+            renderer
+                .base_mut()
+                .set_scrollback_replay_hold(maho_tui::tui::ScrollbackReplayHold::UntilInput);
+        });
+    }
+
+    fn with_mounted_renderer(
+        &mut self,
+        apply: impl FnOnce(&mut crate::tui_renderer::InteractiveTui),
+    ) {
+        if let Some(renderer) = self
+            .mounted_renderer
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+            && let Ok(mut renderer) = renderer.try_borrow_mut()
+        {
+            apply(&mut renderer);
+        }
+    }
+
     pub(crate) fn set_mounted_renderer(
         &mut self,
         renderer: Rc<RefCell<crate::tui_renderer::InteractiveTui>>,
@@ -4780,6 +4804,9 @@ impl InteractiveMode {
         }
         // senpi `renderProjectTrustWarningIfNeeded`, called by `renderInitialMessages`.
         self.render_project_trust_warning_if_needed();
+        // senpi#6425: the pending region is derived each frame from the queues, so a repaint
+        // keeps still-queued input visible as queued instead of losing it from view.
+        self.frame_dirty = true;
     }
 
     /// senpi `renderProjectTrustWarningIfNeeded`: an untrusted project with resources that require
@@ -4843,14 +4870,13 @@ impl InteractiveMode {
     /// in their transcript position among the context messages; messages without a matching entry
     /// follow in order. `skip_compaction` drops compaction entries (senpi's compaction_end path
     /// appends the latest summary below instead). Cache-miss notices are re-derived from the full
-    /// entry list and compaction/branch-summary cost notices follow their summary.
+    /// entry list without materializing spilled payloads, and compaction/branch-summary cost
+    /// notices follow their summary.
     fn render_session_entries(&mut self, skip_compaction: bool) {
-        // A fork to a pre-compaction leaf can discard the compaction without clearing the
-        // trimmed flag. Keep entries() (the full disk history when trimmed) authoritative.
-        let (all_entries, entries) = self
+        let entries = self
             .session
-            .with_session_manager(Self::local_replay_entries);
-        self.history_cache_misses = self.collect_history_cache_misses(&all_entries);
+            .with_session_manager(Self::local_replay_context_entries);
+        self.history_cache_misses = self.collect_history_cache_misses_from_session();
         let mut messages = self.session.messages().into_iter();
         for entry in &entries {
             if entry["type"] == "custom" {
@@ -4879,12 +4905,18 @@ impl InteractiveMode {
         self.history_cache_misses.clear();
     }
 
-    fn local_replay_entries(
+    fn local_replay_context_entries(
         manager: &maho_core::session_manager::SessionManager,
-    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
-        let all = manager.entries();
-        let context = maho_core::session_manager::build_context_entries(&all, manager.leaf_id());
-        (all, context)
+    ) -> Vec<serde_json::Value> {
+        // A fork to a pre-compaction leaf can discard the compaction without clearing the
+        // trimmed flag; only when the in-memory mirror is trimmed do we need the full disk
+        // history. Freshly opened/resumed sessions are untrimmed and materialize only the active
+        // context entries.
+        if manager.entries_after(0).is_none() {
+            let all = manager.entries();
+            return maho_core::session_manager::build_context_entries(&all, manager.leaf_id());
+        }
+        manager.current_context_entries()
     }
 
     /// Cardinality of `session_entry_to_context_messages` without constructing its sole message.
@@ -4898,10 +4930,10 @@ impl InteractiveMode {
     }
 
     /// senpi `collectCacheMisses` (only when `showCacheMissNotices` is on), keyed by the assistant
-    /// message's timestamp and model.
-    fn collect_history_cache_misses(
+    /// message's timestamp and model. Streams unmaterialized history entries so spilled blobs are
+    /// never rehydrated during startup or resume.
+    fn collect_history_cache_misses_from_session(
         &self,
-        entries: &[serde_json::Value],
     ) -> Vec<(
         serde_json::Value,
         serde_json::Value,
@@ -4914,14 +4946,12 @@ impl InteractiveMode {
             self.host_find_model(provider, model)
                 .map(|model| model.cost.cache_read)
         };
-        maho_core::cache_stats::collect_cache_misses(entries, &prices)
-            .map(|misses| {
-                misses
-                    .into_iter()
-                    .map(|(message, miss)| {
-                        (message["timestamp"].clone(), message["model"].clone(), miss)
-                    })
-                    .collect()
+        self.session
+            .with_session_manager(|manager| {
+                maho_core::cache_stats::collect_cache_misses_visiting(
+                    |visit| manager.visit_history_unmaterialized(visit),
+                    &prices,
+                )
             })
             .unwrap_or_default()
     }
@@ -4941,23 +4971,28 @@ impl InteractiveMode {
         let Ok(value) = serde_json::to_value(message) else {
             return;
         };
-        let entries: Vec<serde_json::Value> = self
-            .session
-            .with_session_manager(|manager| manager.entries())
-            .into_iter()
-            .filter(|entry| {
-                !(entry["type"] == "message"
-                    && entry["message"]["role"] == "assistant"
-                    && entry["message"]["timestamp"] == value["timestamp"]
-                    && entry["message"]["model"] == value["model"])
-            })
-            .collect();
         let prices = |provider: &str, model: &str| {
             self.host_find_model(provider, model)
                 .map(|model| model.cost.cache_read)
         };
-        if let Ok(Some(miss)) = maho_core::cache_stats::detect_cache_miss(&entries, &value, &prices)
-        {
+        let miss = self.session.with_session_manager(|manager| {
+            maho_core::cache_stats::detect_cache_miss_visiting(
+                |visit| {
+                    manager.visit_history_unmaterialized(&mut |entry| {
+                        if !(entry["type"] == "message"
+                            && entry["message"]["role"] == "assistant"
+                            && entry["message"]["timestamp"] == value["timestamp"]
+                            && entry["message"]["model"] == value["model"])
+                        {
+                            visit(entry);
+                        }
+                    });
+                },
+                &value,
+                &prices,
+            )
+        });
+        if let Ok(Some(miss)) = miss {
             self.add_cache_miss_notice(&miss);
         }
     }
@@ -5551,9 +5586,24 @@ impl InteractiveMode {
         self.session
             .set_control_endpoint_host((self.control_endpoint_host_provider())());
         let session = self.session.clone();
+        let abort_session = self.session.weak_accessor();
+        // Captured here (async context) so an off-runtime ctx.abort() still schedules (gate M3).
+        let abort_runtime = tokio::runtime::Handle::try_current().ok();
         let bindings = maho_core::agent_session::ExtensionBindings {
             ui_context: Some(self.extension_ui.clone()),
             mode: Some(maho_ext_api::ExtensionMode::Tui),
+            // senpi#5239/#7861: the TUI extension abort handler routes through
+            // keep-queued abort so queued input is delivered, never drafted. Same path as
+            // ctx.abort(User): the begin and live-run sample happen synchronously here, so a
+            // turn the queue starts later is never the one aborted; only the finish+deliver
+            // tail is spawned (captured handle as fallback), and with no runtime anywhere the
+            // pending is retained for the next async entry.
+            abort_handler: Some(Arc::new(move || {
+                let Some(session) = abort_session() else {
+                    return;
+                };
+                session.begin_and_spawn_keep_queued_abort(abort_runtime.clone());
+            })),
             ..Default::default()
         };
         async move { session.bind_extensions(bindings).await }
@@ -6597,6 +6647,10 @@ impl InteractiveMode {
         if !text.trim().is_empty() {
             return;
         }
+        if self.extension_ui.consume_idle_escape() {
+            self.last_escape_ms = None;
+            return;
+        }
         let action = self
             .session
             .with_settings_manager(|settings| settings.get_string("doubleEscapeAction"))
@@ -7175,8 +7229,27 @@ impl InteractiveMode {
             };
             self.park_action(
                 async move {
-                    let target =
-                        crate::resume_rebind::choose_resume_path(&path, &source, &ui).await;
+                    let native = maho_core::schedule::native_probes::NativeProbes::new(
+                        std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+                    );
+                    let target = match native {
+                        Ok(native) => {
+                            let probes =
+                                maho_rpc::session_held::HostGenerationProbes::from_process_env(
+                                    &native,
+                                );
+                            crate::resume_rebind::choose_resume_path(&path, &source, &ui, &probes)
+                                .await
+                        }
+                        // Without process probes the holder check cannot run; refuse visibly
+                        // rather than resuming a session another process may hold.
+                        Err(error) => {
+                            *ui.error.borrow_mut() = Some(format!(
+                                "Cannot check whether another process holds this session: {error}"
+                            ));
+                            None
+                        }
+                    };
                     (target, ui.error.into_inner())
                 },
                 |mode, (target, error)| {
@@ -9071,6 +9144,7 @@ impl InteractiveMode {
             .is_some_and(|abort| abort.as_mut().poll(&mut context).is_ready());
         if abort_done {
             self.pending_abort = None;
+            self.release_scrollback_hold_after_abort();
         }
         let turn_result = if self.defer_turn_poll {
             None
@@ -9201,6 +9275,7 @@ impl InteractiveMode {
             });
             if abort_done {
                 self.pending_abort = None;
+                self.release_scrollback_hold_after_abort();
             }
             tokio::select! {
                 result = &mut turn => break result,
@@ -14771,6 +14846,13 @@ impl InteractiveMode {
             AgentEvent::AgentStart => {
                 self.provisional_working = false;
                 self.agent_idle = false;
+                // Keep a scrolled-up reader in place for this turn (#2836 review): no catch-up at
+                // agent_start — a turn nobody typed can start while the reader is still scrolled up.
+                self.with_mounted_renderer(|renderer| {
+                    renderer
+                        .base_mut()
+                        .set_scrollback_replay_hold(maho_tui::tui::ScrollbackReplayHold::On);
+                });
                 self.active_tool_executions.clear();
                 self.refresh_active_tool_execution_terminal_title();
                 self.pending_tools.clear();
@@ -14782,6 +14864,12 @@ impl InteractiveMode {
                 if self.theme_rebuild_pending {
                     self.rebuild_history_keeping_status();
                 }
+                // Keep holding until the next key press (#2836).
+                self.with_mounted_renderer(|renderer| {
+                    renderer.base_mut().set_scrollback_replay_hold(
+                        maho_tui::tui::ScrollbackReplayHold::UntilInput,
+                    );
+                });
                 self.agent_idle = true;
                 self.keyword_turn_glow = false;
                 // Clearing the glow changes the prompt's rendered border, so ask for the repaint
@@ -16691,10 +16779,13 @@ pub fn missing_session_cwd_issue(
     if !std::path::Path::new(path).exists() {
         return None;
     }
-    let entries = maho_core::session_manager::load_entries_from_file(path);
-    let session_cwd = entries
-        .first()
-        .and_then(|header| header.get("cwd"))
+    let header = maho_core::session_manager::read_session_header(path).or_else(|| {
+        maho_core::session_manager::load_entries_from_file(path)
+            .into_iter()
+            .next()
+    })?;
+    let session_cwd = header
+        .get("cwd")
         .and_then(serde_json::Value::as_str)?
         .to_owned();
     if session_cwd.is_empty() || std::path::Path::new(&session_cwd).exists() {
@@ -16859,7 +16950,7 @@ mod tests {
         assert!(manager.create_branched_session(id).expect("fork").is_some());
         let expected = build_context_entries(&manager.entries(), manager.leaf_id());
 
-        let (_, replay) = InteractiveMode::local_replay_entries(&manager);
+        let replay = InteractiveMode::local_replay_context_entries(&manager);
 
         assert_eq!(replay, expected);
     }

@@ -1124,6 +1124,8 @@ mod tests {
         let resolver: crate::accounting_hooks::GoalStoreReference =
             Arc::new(move |_| stored.clone());
         let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 0.0)));
+        // Production registration (extension.rs) sets the owner before SessionStart.
+        runtime.set_owner();
         let goal = crate::store::create_goal(&reference, "work", None, 0)
             .await
             .unwrap();
