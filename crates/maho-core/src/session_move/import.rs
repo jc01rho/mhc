@@ -223,7 +223,11 @@ pub async fn import_moved_session_with_sent(
         return Err(err_str);
     }
     move_step(MoveStep::ImportReceived)?;
-    let staging = session_dir.join(".move-staging").join(&manifest.move_id);
+    // One staging folder per import attempt (senpi#4016): concurrent retries of one move must not remove what
+    // another attempt is still copying.
+    let staging =
+        super::import_staging::make_attempt_staging(&session_dir, &manifest.move_id).await?;
+    let move_folder = super::import_staging::move_staging_folder(&session_dir, &manifest.move_id);
     let result: Result<PathBuf, String> = async {
         let staged = stage(
             options.bundle_dir,
@@ -252,7 +256,7 @@ pub async fn import_moved_session_with_sent(
             .await
             .map_err(|e| e.to_string())?;
         move_step(MoveStep::ImportAccepted)?;
-        super::remove(&staging).await?;
+        super::import_staging::discard_attempt_staging(&staging, &move_folder).await;
         Ok(file)
     }
     .await;
@@ -260,7 +264,7 @@ pub async fn import_moved_session_with_sent(
         if (error.contains("move_fenced") || error.contains("can no longer be imported"))
             && landed().await
         {
-            let _ = super::remove(&staging).await;
+            let _ = super::discard_move_staging(&session_dir, &manifest.move_id).await;
             options
                 .ledger
                 .confirm_landed(
