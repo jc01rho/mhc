@@ -900,6 +900,7 @@ fn api_key_from_auth(
                     code: Some(error.code.as_str().to_owned()),
                     evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredCode,
                     resets_at: None,
+                    account_pool: None,
                 },
             ),
             ModelsErrorCode::ModelSource

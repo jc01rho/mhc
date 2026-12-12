@@ -134,6 +134,7 @@ pub fn account(name: &str, pinned: bool) -> CredentialAccountSummary {
         pinned,
         blocked_models: Vec::new(),
         unused: false,
+        signed_out: false,
     }
 }
 

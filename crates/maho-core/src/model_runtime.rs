@@ -2354,6 +2354,7 @@ impl ModelRuntime {
             code: Some(crate::provider_consent::CONSENT_REQUIRED_CODE.to_owned()),
             evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredCode,
             resets_at: None,
+            account_pool: None,
         });
         let stream = AssistantMessageEventStream::assistant();
         stream.push(maho_ai::types::AssistantMessageEvent::Error {
@@ -2481,6 +2482,14 @@ impl ModelRuntime {
             options.stream.request.auth_slots = self
                 .stored_oauth_request_slots(model, &options.stream.request)
                 .unwrap_or_default();
+        }
+        // senpi#5025 (via ModelsRequestTransforms.slot_name): a rotation request resolved to one
+        // account authenticates as that account, so another account's sign-out cannot refuse it.
+        let mut transforms = transforms;
+        if transforms.slot_name.is_none()
+            && let [only] = options.stream.request.auth_slots.as_slice()
+        {
+            transforms.slot_name = Some(only.clone());
         }
         let models = self.models.clone();
         let context = context.clone();

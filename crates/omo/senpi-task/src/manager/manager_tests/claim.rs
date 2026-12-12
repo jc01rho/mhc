@@ -431,3 +431,28 @@ fn given_whitespace_requested_name_when_collision_claimed_then_fallback_follows_
     assert_eq!(task.name, task.task_id);
     assert_ne!(task.name, "task-1");
 }
+
+// upstream `#failSpawn` (844cc01d4c): a refused spawn whose record ends terminal frees the
+// requested name, so the next spawn may take it again (released once, not twice).
+#[test]
+fn an_isolation_refusal_frees_the_requested_name_once_its_record_is_terminal() {
+    let harness = make_manager(HarnessOptions::default());
+    let refused = harness.manager.start(&ManagerStartSpec {
+        isolated: Some(true),
+        ..named("todo11")
+    });
+    let StartResult::StartFailed(failure) = refused else {
+        panic!("expected start_failed, got {refused:?}");
+    };
+    assert!(
+        failure.error_message.starts_with("isolation_unavailable"),
+        "{}",
+        failure.error_message
+    );
+    assert_eq!(
+        super::fakes::status_of(&harness.store, &failure.task_id),
+        Some(TaskStatus::Error)
+    );
+    let retried = started(harness.manager.start(&named("todo11")));
+    assert_eq!(retried.name, "todo11");
+}

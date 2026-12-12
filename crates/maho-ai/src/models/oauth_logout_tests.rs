@@ -218,7 +218,7 @@ async fn slot_logout_leaves_other_slots_available() {
 }
 
 #[tokio::test]
-async fn slot_logout_does_not_abort_every_unscoped_stream() {
+async fn slot_logout_aborts_unnamed_streams_but_not_other_slots() {
     tokio::time::timeout(DEADLINE, async {
         let (entered, mut revocations) = mpsc::unbounded_channel();
         let stream_signal = Arc::new(Mutex::new(None));
@@ -252,11 +252,9 @@ async fn slot_logout_does_not_abort_every_unscoped_stream() {
                 let revocation = revocations.recv().await.expect("remote revocation");
                 let aborted = revocation.stream_aborted;
                 revocation.finish.send(()).expect("release revocation");
-                assert_eq!(
-                    aborted,
-                    Some(false),
-                    "a slot logout must not abort every provider stream"
-                );
+                // senpi#5025: an unnamed request uses the default projection this sign-out rewrites,
+                // so it is interrupted; a request named for another account is not (other test).
+                assert_eq!(aborted, Some(true));
             }
         );
         logout.expect("logout");
