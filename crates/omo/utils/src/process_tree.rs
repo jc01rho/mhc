@@ -464,6 +464,7 @@ fn terminate_process_tree(
 
 /// How a taskkill plan attempt maps to an outcome: listing failure, an empty (refused/gone)
 /// plan, or the arguments to send. Extracted so the mapping is unit-testable without a process.
+#[cfg(any(not(unix), test))]
 fn taskkill_plan(
     pid: u32,
     plan: &Result<Vec<String>, String>,
@@ -525,7 +526,11 @@ mod taskkill_plan_tests {
     #[test]
     fn nonempty_plan_passes_through() {
         let plan: Result<Vec<String>, String> = Ok(vec!["/PID".to_string(), "4242".to_string()]);
-        assert_eq!(taskkill_plan(4242, &plan).expect("args"), plan.unwrap());
+        let expected = vec!["/PID".to_string(), "4242".to_string()];
+        assert_eq!(
+            taskkill_plan(4242, &Ok(expected.clone())).expect("args"),
+            expected
+        );
     }
 }
 

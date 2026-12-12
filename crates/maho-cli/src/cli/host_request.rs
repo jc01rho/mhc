@@ -341,39 +341,14 @@ pub type TransportFuture = std::pin::Pin<
 >;
 
 /// A host RPC transport for `run_with`. Manual `FnMut` impls are unstable, so the seam is an
-/// owned callable trait: `run()` supplies [`ProductionTransport`], tests supply a recording
-/// adapter over their closure. Called up to twice (ensure, then handover), hence `Clone`.
+/// owned callable trait: `run()` supplies [`ProductionTransport`], tests supply their own
+/// recording type. Called up to twice (ensure, then handover), hence `Clone`.
 pub trait HostTransport: Clone {
     fn call_transport(
         &mut self,
         request: HostRequest,
         options: RunHostRequestOptions,
     ) -> TransportFuture;
-}
-
-/// Adapts any `Clone + FnMut` closure to [`HostTransport`] (how tests inject their transport).
-#[derive(Clone)]
-pub struct FnTransport<F> {
-    inner: F,
-}
-
-impl<F> FnTransport<F> {
-    pub fn new(inner: F) -> Self {
-        Self { inner }
-    }
-}
-
-impl<F> HostTransport for FnTransport<F>
-where
-    F: Clone + FnMut(HostRequest, RunHostRequestOptions) -> TransportFuture,
-{
-    fn call_transport(
-        &mut self,
-        request: HostRequest,
-        options: RunHostRequestOptions,
-    ) -> TransportFuture {
-        (self.inner)(request, options)
-    }
 }
 
 /// The production transport: a named `HostTransport`, so `run()` and the wiring tests exercise
@@ -778,78 +753,72 @@ mod run_handover_wiring_tests {
 
     type RecordedCalls = Arc<Mutex<Vec<&'static str>>>;
 
-    struct RecordedTransport<F> {
-        transport: F,
-        calls: RecordedCalls,
+    struct RecordedTransport {
+        shared: Arc<(RecordedCalls, Mutex<Vec<std::io::Result<HostOutcome>>>)>,
     }
 
-    impl<F> HostTransport for RecordedTransport<F>
-    where
-        F: Clone + FnMut(HostRequest, RunHostRequestOptions) -> TransportFuture,
-    {
+    impl Clone for RecordedTransport {
+        fn clone(&self) -> Self {
+            Self {
+                shared: Arc::clone(&self.shared),
+            }
+        }
+    }
+
+    impl HostTransport for RecordedTransport {
         fn call_transport(
             &mut self,
             request: HostRequest,
-            options: RunHostRequestOptions,
+            _options: RunHostRequestOptions,
         ) -> TransportFuture {
-            (self.transport)(request, options)
+            let shared = Arc::clone(&self.shared);
+            let pinned: TransportFuture = Box::pin(async move {
+                let (index, outcome) = {
+                    let mut calls_locked = shared.0.lock().expect("calls");
+                    calls_locked.push(match request {
+                        HostRequest::Ensure { .. } => "ensure",
+                        HostRequest::Handoff { .. } => "handoff",
+                        _ => "other",
+                    });
+                    let index = calls_locked.len() - 1;
+                    let outcome = shared
+                        .1
+                        .lock()
+                        .expect("outcomes")
+                        .get(index)
+                        .map(|outcome| {
+                            outcome.as_ref().map(|value| HostOutcome {
+                                exit_code: value.exit_code,
+                                payload: value.payload.clone(),
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            Ok(HostOutcome {
+                                exit_code: HOST_EXIT_OK,
+                                payload: serde_json::json!({}),
+                            })
+                        })
+                        .map_err(|error| std::io::Error::new(error.kind(), error.to_string()));
+                    (index, outcome)
+                };
+                let _ = index;
+                outcome
+            });
+            pinned
         }
     }
 
-    impl<F: Clone> Clone for RecordedTransport<F> {
-        fn clone(&self) -> Self {
-            Self {
-                transport: self.transport.clone(),
-                calls: Arc::clone(&self.calls),
-            }
-        }
-    }
-
-    fn recording_transport(
-        outcomes: Vec<std::io::Result<HostOutcome>>,
-    ) -> RecordedTransport<impl FnMut(HostRequest, RunHostRequestOptions) -> TransportFuture> {
+    fn recording_transport(outcomes: Vec<std::io::Result<HostOutcome>>) -> RecordedTransport {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let shared = Arc::new((Arc::clone(&calls), Mutex::new(outcomes)));
-        let transport = {
-            let shared = Arc::clone(&shared);
-            move |request: HostRequest, _options: RunHostRequestOptions| {
-                let shared = Arc::clone(&shared);
-                let pinned: TransportFuture = Box::pin(async move {
-                    let (index, outcome) = {
-                        let mut calls_locked = shared.0.lock().expect("calls");
-                        calls_locked.push(match request {
-                            HostRequest::Ensure { .. } => "ensure",
-                            HostRequest::Handoff { .. } => "handoff",
-                            _ => "other",
-                        });
-                        let index = calls_locked.len() - 1;
-                        let outcome = shared
-                            .1
-                            .lock()
-                            .expect("outcomes")
-                            .get(index)
-                            .map(|outcome| {
-                                outcome.as_ref().map(|value| HostOutcome {
-                                    exit_code: value.exit_code,
-                                    payload: value.payload.clone(),
-                                })
-                            })
-                            .unwrap_or_else(|| {
-                                Ok(HostOutcome {
-                                    exit_code: HOST_EXIT_OK,
-                                    payload: serde_json::json!({}),
-                                })
-                            })
-                            .map_err(|error| std::io::Error::new(error.kind(), error.to_string()));
-                        (index, outcome)
-                    };
-                    let _ = index;
-                    outcome
-                });
-                pinned
-            }
-        };
-        RecordedTransport { transport, calls }
+        RecordedTransport {
+            shared: Arc::new((calls, Mutex::new(outcomes))),
+        }
+    }
+
+    impl RecordedTransport {
+        fn calls(&self) -> Vec<&'static str> {
+            self.shared.0.lock().expect("calls").clone()
+        }
     }
 
     fn parsed(args: &[&str]) -> ParsedHostArgs {
@@ -877,16 +846,13 @@ mod run_handover_wiring_tests {
             &parsed(&["ensure"]),
             "/s.sock",
             std::path::Path::new("/agent"),
-            recorded,
+            recorded.clone(),
         )
         .await
         .expect("run");
         assert_eq!(outcome.exit_code, HOST_EXIT_OK);
         assert_eq!(outcome.payload, ensure.payload);
-        assert_eq!(
-            *recorded.calls.lock().expect("calls"),
-            ["ensure", "handoff"]
-        );
+        assert_eq!(recorded.calls(), ["ensure", "handoff"]);
     }
 
     #[tokio::test]
@@ -906,16 +872,13 @@ mod run_handover_wiring_tests {
             &parsed(&["ensure"]),
             "/s.sock",
             std::path::Path::new("/agent"),
-            recorded,
+            recorded.clone(),
         )
         .await
         .expect("run keeps the ensure outcome");
         assert_eq!(outcome.exit_code, HOST_EXIT_OK);
         assert_eq!(outcome.payload, ensure.payload);
-        assert_eq!(
-            *recorded.calls.lock().expect("calls"),
-            ["ensure", "handoff"]
-        );
+        assert_eq!(recorded.calls(), ["ensure", "handoff"]);
     }
 
     #[tokio::test]
@@ -938,16 +901,13 @@ mod run_handover_wiring_tests {
             &parsed(&["ensure"]),
             "/s.sock",
             std::path::Path::new("/agent"),
-            recorded,
+            recorded.clone(),
         )
         .await
         .expect("run keeps the ensure outcome");
         assert_eq!(outcome.exit_code, HOST_EXIT_OK);
         assert_eq!(outcome.payload, ensure.payload);
-        assert_eq!(
-            *recorded.calls.lock().expect("calls"),
-            ["ensure", "handoff"]
-        );
+        assert_eq!(recorded.calls(), ["ensure", "handoff"]);
     }
 
     #[tokio::test]
@@ -961,22 +921,21 @@ mod run_handover_wiring_tests {
                 exit_code,
                 payload: reuse_payload(),
             };
-            let RecordedTransport { transport, calls } =
-                recording_transport(vec![Ok(HostOutcome {
-                    exit_code,
-                    payload: ensure.payload.clone(),
-                })]);
+            let recorded = recording_transport(vec![Ok(HostOutcome {
+                exit_code,
+                payload: ensure.payload.clone(),
+            })]);
             let outcome = run_with(
                 &parsed(args),
                 "/s.sock",
                 std::path::Path::new("/agent"),
-                transport,
+                recorded.clone(),
             )
             .await
             .expect("run");
             assert_eq!(outcome.exit_code, exit_code, "{args:?}");
             assert_eq!(
-                *recorded.calls.lock().expect("calls"),
+                recorded.calls(),
                 [if args[0] == "status" {
                     "other"
                 } else {
