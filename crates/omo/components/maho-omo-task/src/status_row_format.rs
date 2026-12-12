@@ -44,6 +44,7 @@ fn record_status_target(record: &TaskRecord) -> String {
         category: record.category.as_deref(),
         agent_type: record.agent_type.as_deref(),
         resolved_model: record.resolved_model.as_ref(),
+        effective_model: record.effective_model.as_ref(),
         model: Some(&record.model),
         fallback_count: record
             .fallback_attempts

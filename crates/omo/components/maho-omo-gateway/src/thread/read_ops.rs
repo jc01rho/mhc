@@ -301,6 +301,7 @@ fn items_of(messages: &[Value]) -> Vec<ThreadTranscriptItem> {
 /// the endpoint's failure as `error_note`). Only a thread with no file here is `not_resumable`.
 fn read_degraded(
     call: &ThreadCall,
+    store: &dyn crate::thread::store_api::GatewayStoreApi,
     thread_id: &str,
     max_bytes: Option<u64>,
     cursor: Option<&str>,
@@ -339,22 +340,29 @@ fn read_degraded(
         Ok(slice) => slice,
         Err(failure) => return error_json(*failure),
     };
-    ok_json(&ThreadReadOk {
+    let read = ok_json(&ThreadReadOk {
         thread: thread_id.to_owned(),
         link: thread_link(thread_id, &title),
         items: items_of(&slice.items),
         truncated: slice.truncated,
         next_cursor: slice.next_cursor,
         source: slice.source,
+        permission_preset: None,
         source_incomplete: Some(slice.source_incomplete),
         error_note,
         device: None,
-    })
+        queued_turns: None,
+        queued_turns_error: None,
+    });
+    // A not-live thread's queued follow-ups live in this device's store and can still be retracted, so a file
+    // read lists them too (#15871).
+    crate::thread::queued_turns::with_queued_turns(store, read)
 }
 
 /// `thread_read`: the live transcript through the thread's control; else its session file when no engine holds it.
 pub async fn read_thread(
     call: &ThreadCall,
+    store: &dyn GatewayStoreApi,
     thread: &str,
     all_scope: bool,
     max_bytes: Option<u64>,
@@ -363,7 +371,7 @@ pub async fn read_thread(
     let control = match locate_control(call, thread, all_scope).await {
         LocatedControl::Error(failure) => return Ok(error_json(failure)),
         LocatedControl::NotLive { thread_id, .. } => {
-            return Ok(read_degraded(call, &thread_id, max_bytes, cursor));
+            return Ok(read_degraded(call, store, &thread_id, max_bytes, cursor));
         }
         LocatedControl::Control(control) => control,
     };
@@ -373,17 +381,26 @@ pub async fn read_thread(
         Err(failure) => return Ok(error_json(*failure)),
     };
     let (thread_id, device) = control_identity(control.as_ref());
-    Ok(ok_json(&ThreadReadOk {
+    // FAP (#15931): a read reports the preset a live thread on this device runs in, read from the engine's own
+    // `get_state`; a read never fails for it — a leg that cannot say, or a state read that fails, leaves it out.
+    let permission_preset = control.get_permission_preset().await.unwrap_or_default();
+    let result = ok_json(&ThreadReadOk {
         link: thread_link(&thread_id, control.title()),
         thread: thread_id,
         items: items_of(&slice.items),
         truncated: slice.truncated,
         next_cursor: slice.next_cursor,
         source: slice.source,
+        permission_preset,
         source_incomplete: None,
         error_note: None,
         device,
-    }))
+        queued_turns: None,
+        queued_turns_error: None,
+    });
+    Ok(crate::thread::queued_turns::with_queued_turns(
+        store, result,
+    ))
 }
 
 #[cfg(test)]

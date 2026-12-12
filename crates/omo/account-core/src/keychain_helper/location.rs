@@ -42,13 +42,98 @@ pub(crate) fn runtime_arch(arch: &str) -> &'static str {
     }
 }
 
+fn release_parts(version: &str) -> Option<([u64; 3], Option<&str>)> {
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let mut parts = [0u64; 3];
+    for (index, part) in core.split('.').enumerate() {
+        if index >= 3 || part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        parts[index] = part.parse().ok()?;
+    }
+    if core.split('.').count() != 3 {
+        return None;
+    }
+    if let Some(pre) = pre
+        && (pre.is_empty()
+            || !pre.split('.').all(|piece| {
+                !piece.is_empty() && piece.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            }))
+    {
+        return None;
+    }
+    Some((parts, pre))
+}
+
+fn newest_first(left: &str, right: &str) -> std::cmp::Ordering {
+    let (Some((a_core, a_pre)), Some((b_core, b_pre))) =
+        (release_parts(left), release_parts(right))
+    else {
+        return std::cmp::Ordering::Equal;
+    };
+    let core = b_core.cmp(&a_core);
+    if core != std::cmp::Ordering::Equal {
+        return core;
+    }
+    match (a_pre, b_pre) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(a_pre), Some(b_pre)) => {
+            let a_parts: Vec<&str> = a_pre.split('.').collect();
+            let b_parts: Vec<&str> = b_pre.split('.').collect();
+            for (a_part, b_part) in a_parts.iter().zip(b_parts.iter()) {
+                let a_num = a_part.parse::<u64>();
+                let b_num = b_part.parse::<u64>();
+                // Semver precedence: numeric identifiers always have LOWER precedence than
+                // non-numeric ones, so newest-first the alphanumeric side wins.
+                let order = match (a_num, b_num) {
+                    (Ok(a_num), Ok(b_num)) => b_num.cmp(&a_num),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Err(_)) => b_part.cmp(a_part),
+                };
+                if order != std::cmp::Ordering::Equal {
+                    return order;
+                }
+            }
+            b_parts.len().cmp(&a_parts.len())
+        }
+    }
+}
+
+/// The release versions a standalone omo provisioned under `~/.omo/binary-runtime/`; none when it has none.
+fn standalone_runtime_versions(home: &str) -> Vec<String> {
+    std::fs::read_dir(posix_join(&[home, ".omo", "binary-runtime"]))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Other signature-valid copies on this machine, tried after the bundle's own (addendum rows 9 and
-/// 10): the desktop app's copies and a bun-global omo-ai install. These are macOS paths, so they are
-/// joined with POSIX separators on every host.
+/// 10): the desktop app's copies, a bun-global omo-ai install, and each runtime a standalone omo
+/// provisioned, whose signed helper sits beside its binary (`binary-runtime/<version>/omo-keychain`,
+/// newest release first). A dev build's own helper is unsigned, so these are the copies it can use
+/// (omo#13749). These are macOS paths, so they are joined with POSIX separators on every host.
 #[must_use]
 pub fn machine_candidates(home: &str, arch: &str) -> Vec<String> {
+    machine_candidates_with_versions(home, arch, standalone_runtime_versions(home))
+}
+
+fn machine_candidates_with_versions(
+    home: &str,
+    arch: &str,
+    runtime_versions: Vec<String>,
+) -> Vec<String> {
     let arch = runtime_arch(arch);
-    vec![
+    let mut candidates = vec![
         format!("/Applications/OmO.app/Contents/Resources/omo-runtime/darwin-{arch}/omo-keychain"),
         posix_join(&[
             home,
@@ -71,7 +156,18 @@ pub fn machine_candidates(home: &str, arch: &str) -> Vec<String> {
             "darwin",
             "omo-keychain",
         ]),
-    ]
+    ];
+    let mut standalone: Vec<String> = runtime_versions
+        .into_iter()
+        .filter(|version| release_parts(version).is_some())
+        .collect();
+    standalone.sort_by(|a, b| newest_first(a, b));
+    candidates.extend(
+        standalone
+            .iter()
+            .map(|version| posix_join(&[home, ".omo", "binary-runtime", version, "omo-keychain"])),
+    );
+    candidates
 }
 
 /// posix.join: every component after the first is joined with "/" and empty components fall away,

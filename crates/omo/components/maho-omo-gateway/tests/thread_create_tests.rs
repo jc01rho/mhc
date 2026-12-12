@@ -310,7 +310,7 @@ fn fixture() -> Fixture {
         host: host.clone(),
         deliveries: Mutex::new(Vec::new()),
         delivery_answer: Mutex::new(Ok(sent_answer(
-            json!({ "kind": "started", "turn_id": "1" }),
+            json!({ "kind": "new_turn", "turn_id": "1" }),
         ))),
         start_answer: Mutex::new(Ok(PromptStart::NotStarted {
             state: "queued".to_owned(),
@@ -466,7 +466,8 @@ fn launch_options_ride_the_open_and_a_wider_approval_mode_is_refused() {
     fixture.surface.operation_id = "call:inherit".to_owned();
     let inherited = run(&fixture, json!({ "name": "inherit" }));
     assert_eq!(inherited["kind"], "ok", "{inherited}");
-    assert_eq!(opens(&fixture)[1].0["permissionPreset"], "workspace");
+    // FAP host table (#15931): naming no preset opens the first FAP preset the creator allows.
+    assert_eq!(opens(&fixture)[1].0["permissionPreset"], "accept-edits");
 }
 
 #[test]
@@ -531,7 +532,7 @@ fn a_live_thread_is_answered_deduplicated_without_an_open_and_a_prompt_goes_to_i
     let prompted = run(&fixture, json!({ "thread": LOCAL, "prompt": "carry on" }));
     assert_eq!(prompted["kind"], "ok", "{prompted}");
     assert_eq!(prompted["deduplicated"], true);
-    assert_eq!(prompted["prompt"]["delivery"]["kind"], "started");
+    assert_eq!(prompted["prompt"]["delivery"]["kind"], "new_turn");
     assert!(opens(&fixture).is_empty());
     let sent = fixture.surface.deliveries.lock().expect("deliveries");
     assert_eq!(sent.len(), 1);
@@ -838,7 +839,7 @@ fn a_first_prompt_that_started_or_steered_stands_as_the_delivery_the_send_answer
     assert_eq!(
         created["prompt"],
         json!({
-            "delivery": { "kind": "started", "turn_id": "1" },
+            "delivery": { "kind": "new_turn", "turn_id": "1" },
             "deduplicated": false,
             "delivery_id": "d-1",
             "effective_mode": "start",
@@ -857,7 +858,7 @@ fn a_first_prompt_that_started_or_steered_stands_as_the_delivery_the_send_answer
 fn a_prompt_stored_for_a_wake_is_queued_with_a_next_action_not_to_send_it_again() {
     let fixture = fixture();
     *fixture.surface.delivery_answer.lock().expect("answer") = Ok(sent_answer(
-        json!({ "kind": "queued", "queue_position": 1, "waiting_on": { "kind": "wake" } }),
+        json!({ "kind": "follow_up", "queue_position": 1, "waiting_on": { "kind": "wake" } }),
     ));
     let created = run(&fixture, json!({ "name": "wake", "prompt": "carry on" }));
     assert_eq!(created["kind"], "ok", "{created}");
@@ -874,17 +875,17 @@ fn a_prompt_stored_for_a_wake_is_queued_with_a_next_action_not_to_send_it_again(
 fn a_prompt_not_yet_admitted_waits_for_its_start_and_answers_what_it_became() {
     let mut fixture = fixture();
     *fixture.surface.delivery_answer.lock().expect("answer") = Ok(sent_answer(
-        json!({ "kind": "queued", "queue_position": 2 }),
+        json!({ "kind": "follow_up", "queue_position": 2 }),
     ));
     *fixture.surface.start_answer.lock().expect("start") = Ok(PromptStart::Started {
-        delivery: ThreadDelivery::Started {
+        delivery: ThreadDelivery::NewTurn {
             turn_id: "4".to_owned(),
         },
     });
     let started = run(&fixture, json!({ "name": "wait", "prompt": "go" }));
     assert_eq!(
         started["prompt"]["delivery"],
-        json!({ "kind": "started", "turn_id": "4" })
+        json!({ "kind": "new_turn", "turn_id": "4" })
     );
     assert_eq!(
         *fixture.surface.waited.lock().expect("waited"),
@@ -901,7 +902,7 @@ fn a_prompt_not_yet_admitted_waits_for_its_start_and_answers_what_it_became() {
     let queued = run(&fixture, json!({ "name": "wait-2", "prompt": "go" }));
     assert_eq!(
         queued["prompt"]["delivery"],
-        json!({ "kind": "queued", "queue_position": 2, "waiting_on": { "kind": "approval" } }),
+        json!({ "kind": "follow_up", "queue_position": 2, "waiting_on": { "kind": "approval" } }),
         "{queued}"
     );
 }
@@ -911,7 +912,7 @@ fn a_first_prompt_that_never_starts_fails_prompt_not_started_naming_the_thread_t
  {
     let fixture = fixture();
     *fixture.surface.delivery_answer.lock().expect("answer") = Ok(sent_answer(
-        json!({ "kind": "queued", "queue_position": 1 }),
+        json!({ "kind": "follow_up", "queue_position": 1 }),
     ));
     let failed = run(&fixture, json!({ "name": "never", "prompt": "build it" }));
     assert_eq!(failure_code(&failed), "prompt_not_started");
@@ -995,7 +996,7 @@ fn a_store_schema_this_build_does_not_read_names_the_binarys_schema_first_and_th
 fn a_store_failure_while_waiting_for_the_start_is_the_calls_failure() {
     let fixture = fixture();
     *fixture.surface.delivery_answer.lock().expect("answer") = Ok(sent_answer(
-        json!({ "kind": "queued", "queue_position": 1 }),
+        json!({ "kind": "follow_up", "queue_position": 1 }),
     ));
     *fixture.surface.start_answer.lock().expect("start") = Err("store is gone".to_owned());
     let input =
@@ -1139,6 +1140,7 @@ fn component_over(
                     turn_epoch: 1,
                 })
             }),
+            reserve_turns_through: None,
             list_admitted_deliveries: Arc::new(AdmissionLedger::default),
         },
         durable_id: CALLER.into(),
@@ -1165,6 +1167,10 @@ fn component_over(
         remote: None,
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
+
+        installed_engine_version: Some(Arc::new(|| {
+            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+        })),
     }))
 }
 

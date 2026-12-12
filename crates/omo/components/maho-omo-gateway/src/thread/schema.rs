@@ -396,6 +396,12 @@ pub static GATEWAY_MIGRATIONS: &[&[&str]] = &[
         "ALTER TABLE deliveries ADD COLUMN collapse_key TEXT",
         "CREATE INDEX deliveries_collapse ON deliveries (target_durable_id, sender, collapse_key) WHERE collapse_key IS NOT NULL",
     ],
+    // v17 (#15871): the turn id a follow-up is promised at enqueue, and the highest turn id a session reported
+    // issuing, so no reservation names an id a run already took. Both nullable/zero on older rows.
+    &[
+        "ALTER TABLE deliveries ADD COLUMN reserved_turn_epoch INTEGER",
+        "ALTER TABLE session_meta ADD COLUMN turn_epoch_issued INTEGER",
+    ],
 ];
 
 /// Migration indexes (0-based) that rebuild a table to widen a CHECK, with the table they rebuild: `migrate` runs them
@@ -415,7 +421,8 @@ pub fn gateway_table_rebuild(index: usize) -> Option<&'static str> {
 /// version; v15 widens `mode_effective` with `start`, which a v14 reader reports as the lane name it is, and v16 adds the
 /// nullable `collapse_key`, which v14 writers leave NULL. Only a binary that reads the floor relies on it: binaries
 /// released before it refuse every store newer than their own schema whatever floor it carries.
-const GATEWAY_READER_FLOORS: [i64; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14];
+const GATEWAY_READER_FLOORS: [i64; 17] =
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14, 14];
 
 /// The `gateway_meta` key the reader floor is stored under.
 pub const GATEWAY_READER_FLOOR_KEY: &str = "reader_floor";
@@ -461,13 +468,14 @@ mod tests {
 
     #[test]
     fn every_step_is_non_empty_and_the_count_is_the_supported_version() {
-        assert_eq!(GATEWAY_MIGRATIONS.len(), 16);
+        assert_eq!(GATEWAY_MIGRATIONS.len(), 17);
         for (index, step) in GATEWAY_MIGRATIONS.iter().enumerate() {
             assert!(!step.is_empty(), "step {index} is empty");
         }
         assert_eq!(gateway_table_rebuild(6), Some("bindings"));
         assert_eq!(gateway_table_rebuild(14), Some("deliveries"));
         assert_eq!(gateway_table_rebuild(15), None);
+        assert_eq!(gateway_table_rebuild(16), None);
     }
 
     #[test]
@@ -478,17 +486,17 @@ mod tests {
             .collect();
         assert_eq!(
             floors,
-            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14]
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14, 14]
         );
     }
 
     #[test]
     fn a_newer_store_is_refused_with_its_code() {
-        let error = GatewaySchemaVersionError::new(17, 16, "Gateway");
+        let error = GatewaySchemaVersionError::new(18, 17, "Gateway");
         assert_eq!(error.code(), "gateway_schema_too_new");
         assert_eq!(
             error.to_string(),
-            "Gateway schema 17 is newer than this binary's supported version 16."
+            "Gateway schema 18 is newer than this binary's supported version 17."
         );
     }
 }

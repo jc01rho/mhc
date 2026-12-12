@@ -426,22 +426,36 @@ pub fn dedicated_helper_missing() -> KeychainError {
 }
 
 /// Without a verified helper, the read is today's, except for an item the helper owns (row 9b): today's
-/// read could only reach it through a dialog, so by default this answers with the reinstall notice
-/// instead.
+/// read could only reach it through a dialog, so by default this answers with a notice instead.
+/// `found_invalid` is why no helper was verified: a copy that failed the signature check (a dev build
+/// carries an unsigned one, omo#13749) is not fixed by a reinstall of a healthy omo, so it gets its
+/// own notice.
 pub fn guard_helperless_read(
     service: &str,
     account: &str,
     choice: Row9bChoice,
     probe: &MarkerProbe,
 ) -> Result<(), HelperMissingForOwnedItem> {
+    guard_helperless_read_with_found(service, account, choice, probe, false)
+}
+
+pub fn guard_helperless_read_with_found(
+    service: &str,
+    account: &str,
+    choice: Row9bChoice,
+    probe: &MarkerProbe,
+    found_invalid: bool,
+) -> Result<(), HelperMissingForOwnedItem> {
     if choice == Row9bChoice::Dialog {
         return Ok(());
     }
     if probe(service, account) == MarkerVerdict::HelperOwned {
-        return Err(HelperMissingForOwnedItem(
+        let notice = if found_invalid {
+            "This omo's keychain helper is not signed by OmO (a dev build carries an unsigned one), and no signed copy was found on this Mac. Install omo or the OmO app on this Mac, then try again."
+        } else {
             "OmO's keychain helper is missing or damaged on this Mac. Reinstall omo, then try again."
-                .to_string(),
-        ));
+        };
+        return Err(HelperMissingForOwnedItem(notice.to_string()));
     }
     Ok(())
 }

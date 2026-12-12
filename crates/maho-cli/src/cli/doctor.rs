@@ -352,6 +352,12 @@ pub fn doctor_lines(cwd: &Path, env: &BTreeMap<String, String>, agent_dir: &str)
     let loaded = loaded_config(cwd, env);
     let mut lines = config_lines(&loaded, env);
     lines.extend(trust_lines(cwd, env, agent_dir));
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    lines.extend(super::doctor_anthropic::anthropic_subscription_lines(
+        Path::new(agent_dir),
+        env,
+        now_ms,
+    ));
     lines.extend(category_lines(&loaded.config, agent_dir));
     lines.extend(doctor_memory_runtime_lines(cwd, env, &loaded.config));
     lines.extend(ast_grep_lines());
