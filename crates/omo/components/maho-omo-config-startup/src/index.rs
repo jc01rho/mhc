@@ -22,7 +22,7 @@ use crate::opencode_routing_notice::{
 
 const NOT_IMPORTED_PREFIX: &str = "not imported: ";
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct SenpiStartupMigrationResult {
     pub error: Option<String>,
     pub journal_resumed: bool,
