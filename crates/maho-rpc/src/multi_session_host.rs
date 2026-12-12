@@ -3656,6 +3656,14 @@ impl HostCore {
         {
             return Err(invalid(reason.to_owned()));
         }
+        // senpi#7580: a `"none"` claim missed above; any other value but `"file"` is refused, never claimed.
+        if let Some(reason) = crate::session_persistence::ephemeral_open_error(
+            persistence.as_ref(),
+            session_path.is_some(),
+            *retain_on_disconnect,
+        ) {
+            return Err(invalid(reason));
+        }
         let (open_cwd, parsed_kind, parsed_context) = self
             .validate_speculative_base(cwd.as_deref(), kind.as_ref(), context.as_ref())
             .await?;
