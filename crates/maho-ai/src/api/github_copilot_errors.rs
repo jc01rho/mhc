@@ -97,6 +97,7 @@ pub fn diagnostic_from_openai_error(
             code: Some(code.into()),
             evidence: ProviderDiagnosticEvidence::StructuredCode,
             resets_at: None,
+            account_pool: None,
         });
     }
     crate::utils::event_stream::StreamError::diagnostic_from_status(status)

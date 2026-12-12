@@ -15,6 +15,8 @@ pub struct StartedHost {
     pub child: tokio::process::Child,
     pub protocol: crate::host_protocol_info::HostProtocolInfo,
     pub instance_id: String,
+    /// The start's completed phases, in ms after the spawn (senpi#7818).
+    pub startup: Vec<crate::host_startup_timeline::StartupMark>,
 }
 pub struct HostStartOptions {
     pub env: HashMap<String, String>,
@@ -25,12 +27,22 @@ pub struct HostStartOptions {
     pub owner: bool,
 }
 pub enum EnsuredHost {
-    Reused { pid: u32 },
+    Reused {
+        pid: u32,
+    },
     Started(StartedHost),
     HandedOff(crate::host_successor::RunningSuccessor),
     Refused(&'static str),
     ForeignWriter(HostHolder),
+    /// `host_stopping` for a generation still draining after its stop (senpi#7811): `retry_after_ms` is at most what
+    /// is left of its stop budget, so the caller asks again then or sooner.
+    Stopping {
+        detail: String,
+        retry_after_ms: u64,
+    },
 }
+/// How long an ensure waits for a stopping generation to exit before it refuses with `host_stopping` (senpi#7811).
+pub const STOPPING_GRACE_MS: u64 = 2_000;
 pub async fn ensure_prepared_host(
     mut prepared: LockedHostEnsure,
     socket: &str,
@@ -49,8 +61,11 @@ pub async fn ensure_prepared_host(
                 .stopping_timeout_ms
                 .map_or(budget_ms, |timeout| timeout.min(budget_ms)),
         );
-    // senpi `ensureHostLocked`: a matching stopping generation is waited out and discovery runs again under
-    // the same lock; anything else stopping is refused.
+    // senpi `ensureHostLocked`: a matching stopping generation that is about to exit is waited for briefly and
+    // discovery runs again under the same lock, so a stop followed by a start still starts. One still draining (a
+    // stop during a running turn) is refused at once, never waited out under this lock: the caller hears
+    // `host_stopping` with what is left of the stop's budget and asks again (senpi#7811). Anything else stopping is
+    // refused.
     while matches!(
         prepared.decision,
         HostDecision::Refuse {
@@ -59,8 +74,24 @@ pub async fn ensure_prepared_host(
         }
     ) && prepared.protocol.is_some()
     {
-        if !wait_out_stopping_generation(&prepared, socket, stop_deadline).await {
+        let Some((_, generation)) = stopping_generation_target(&prepared, socket) else {
             return Ok(EnsuredHost::Refused("host_stopping"));
+        };
+        let grace_deadline = stop_deadline
+            .min(tokio::time::Instant::now() + std::time::Duration::from_millis(STOPPING_GRACE_MS));
+        if !wait_out_stopping_generation(&prepared, socket, grace_deadline).await {
+            let left = stopping_budget_left(
+                &generation,
+                budget_ms,
+                chrono::Utc::now().timestamp_millis(),
+            );
+            return Ok(EnsuredHost::Stopping {
+                detail: format!(
+                    "still stopping; up to {}s of its stop budget left, ask again when it has exited",
+                    left.div_ceil(1000)
+                ),
+                retry_after_ms: left,
+            });
         }
         let (registration, protocol, decision) = discover_host(
             &prepared.paths,
@@ -382,6 +413,7 @@ pub fn start_host(
             configure(&mut command);
             (command.spawn()?, None::<tokio::task::JoinHandle<()>>)
         };
+        let spawned_at = tokio::time::Instant::now();
         let pid = child
             .id()
             .ok_or_else(|| std::io::Error::other("RPC socket host has no process identity"))?;
@@ -439,6 +471,10 @@ pub fn start_host(
                     child,
                     protocol,
                     instance_id: settings.instance_id,
+                    startup: vec![crate::host_startup_timeline::StartupMark {
+                        phase: crate::host_startup_timeline::PUBLIC_VERIFIED,
+                        at_ms: spawned_at.elapsed().as_secs_f64() * 1000.0,
+                    }],
                 })
             }
             Err(error) => {
@@ -682,6 +718,20 @@ fn wait_out_stopping_generation(
         .await
     }
 }
+/// How long is left of a stopping generation's budget, from its recorded stop intent; the whole budget without one.
+fn stopping_budget_left(
+    generation: &crate::host_daemon_paths::HostGenerationPaths,
+    budget_ms: u64,
+    now_ms: i64,
+) -> u64 {
+    let started = crate::host_stop_intent::read_stop_intent(generation, now_ms, None)
+        .and_then(|intent| chrono::DateTime::parse_from_rfc3339(&intent.at).ok())
+        .map(|at| at.timestamp_millis());
+    match started {
+        Some(started) => u64::try_from(started + budget_ms as i64 - now_ms).unwrap_or(0),
+        None => budget_ms,
+    }
+}
 fn stopping_generation_target(
     prepared: &LockedHostEnsure,
     socket: &str,
@@ -745,8 +795,29 @@ pub use crate::host_ensure_types::{EnsureHostOptions, EnsuredHostInfo, HostUpgra
 pub enum EnsureHostError {
     #[error("host ensure refused: {0}")]
     Refused(&'static str),
+    /// A generation is still draining after its stop (senpi#7811): `retry_after_ms` is at most what is left of its
+    /// stop budget, so the caller asks again then or sooner instead of being told only the bare code.
+    #[error("host ensure refused: host_stopping: {detail} (retry after {retry_after_ms} ms)")]
+    Stopping { detail: String, retry_after_ms: u64 },
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+impl EnsureHostError {
+    /// The refusal code a caller branches on (`host_stopping` for a stopping generation).
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Refused(reason) => reason,
+            Self::Stopping { .. } => "host_stopping",
+            Self::Io(_) => "host_error",
+        }
+    }
+    /// How long to wait before asking again, when the refusal carried that hint (`host_stopping` only).
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        match self {
+            Self::Stopping { retry_after_ms, .. } => Some(*retry_after_ms),
+            _ => None,
+        }
+    }
 }
 /** The supervisor argv an ensure hands its spawned host, matching `parse_supervisor_args`. */
 pub fn ensure_supervisor_args(socket: &str, agent_dir: &str, host_args: &[String]) -> Vec<String> {
@@ -898,6 +969,13 @@ async fn ensure_host_in_key_root(
     match outcome {
         EnsuredHost::Refused(reason) => Err(EnsureHostError::Refused(reason)),
         EnsuredHost::ForeignWriter(_) => Err(EnsureHostError::Refused("foreign_writer")),
+        EnsuredHost::Stopping {
+            detail,
+            retry_after_ms,
+        } => Err(EnsureHostError::Stopping {
+            detail,
+            retry_after_ms,
+        }),
         EnsuredHost::Reused { pid } => Ok(EnsuredHostInfo {
             pid,
             socket,
@@ -1039,6 +1117,111 @@ mod tests {
             registered.socket = Some("/other.sock".into());
         }
         assert!(!wait_out_stopping_generation(&elsewhere, socket, deadline).await);
+    }
+    /// senpi#7811: a generation still draining after its stop is refused `host_stopping` once a short grace ends,
+    /// never waited out to its stop budget under the ensure lock, and the refusal says how much budget is left.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_draining_generation_is_refused_after_the_grace_with_the_budget_left() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("h.sock");
+        let socket = socket.to_str().unwrap();
+        let mut prepared = stopping_ensure(temp.path(), socket, "gen-a", "gen-a").await;
+        prepared.stopping_timeout_ms = None;
+        // A supervisor that stays alive: this very process, with its own recorded start time.
+        let own = std::process::id();
+        if let Some(registered) = prepared.registration.as_mut() {
+            registered.pid = own;
+            registered.process_start_time = crate::host_reservations::read_process_start_time(own);
+        }
+        let generation = crate::host_daemon_paths::generation_paths(&prepared.paths, "gen-a");
+        crate::host_daemon_paths::create_generation_directory(&generation).unwrap();
+        let stopped_at = chrono::Utc::now() - chrono::Duration::seconds(10);
+        crate::host_stop_intent::write_stop_intent(
+            &generation,
+            &crate::host_stop_intent::HostStopIntent {
+                sender: crate::host_stop_intent::HostStopSender {
+                    pid: own,
+                    kind: "stop".into(),
+                    generation: None,
+                },
+                chain: None,
+                target_pid: own,
+                reason: "owner_stop".into(),
+                signal: "SIGTERM".into(),
+                at: stopped_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                immediate: false,
+            },
+            |_| {},
+        );
+        let budget = crate::host_ensure_stop::stop_wait_budget_ms(&std::env::vars().collect());
+        let started = tokio::time::Instant::now();
+
+        let outcome = ensure_prepared_host(
+            prepared,
+            socket,
+            temp.path(),
+            &crate::host_launch::HostLaunch {
+                command: "/usr/bin/false".into(),
+                args: vec![],
+            },
+            HostStartOptions {
+                env: HashMap::new(),
+                settings: crate::host_daemon_state::HostDaemonSettings {
+                    socket: socket.into(),
+                    capabilities: vec![],
+                    cold_start: "transient".into(),
+                    idle_exit_ms: 1000.,
+                    generation: 0.,
+                    instance_id: "never-started".into(),
+                },
+                launch_profile_id: String::new(),
+                timeout: std::time::Duration::from_secs(1),
+                owner: false,
+            },
+            crate::host_handoff::HandoffOptions {
+                host_args: vec![],
+                policy: None,
+                env: HashMap::new(),
+                expected_runtime_build_id: None,
+                launch_profile_id: String::new(),
+                readiness_ms: 1000,
+                launch: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let EnsuredHost::Stopping { retry_after_ms, .. } = outcome else {
+            panic!("a draining generation was not refused host_stopping");
+        };
+        assert!(retry_after_ms > 0 && retry_after_ms <= budget - 9_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(STOPPING_GRACE_MS + 1_000),
+            "the ensure waited past its grace"
+        );
+        // Without a recorded stop intent the whole budget may be left.
+        std::fs::remove_file(&generation.stop_intent_file).unwrap();
+        assert_eq!(
+            stopping_budget_left(&generation, budget, chrono::Utc::now().timestamp_millis()),
+            budget
+        );
+    }
+    // senpi#7811 review: the library ensure surfaces the stopping hint instead of collapsing it to the bare code,
+    // so a caller can ask again when the budget ends rather than polling blind.
+    #[test]
+    fn a_stopping_ensure_error_carries_its_retry_hint() {
+        let error = EnsureHostError::Stopping {
+            detail:
+                "still stopping; up to 42s of its stop budget left, ask again when it has exited"
+                    .into(),
+            retry_after_ms: 42_000,
+        };
+        assert_eq!(error.reason(), "host_stopping");
+        assert_eq!(error.retry_after_ms(), Some(42_000));
+        assert!(error.to_string().contains("42"));
+        assert_eq!(EnsureHostError::Refused("host_busy").reason(), "host_busy");
+        assert_eq!(EnsureHostError::Refused("host_busy").retry_after_ms(), None);
     }
     #[tokio::test]
     async fn ensure_refuses_a_foreign_writer_without_starting() {

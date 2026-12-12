@@ -66,7 +66,80 @@ pub struct RunBackgroundStopOutcome {
 #[derive(Default)]
 struct Registered {
     next_id: u64,
-    by_turn: BTreeMap<String, Vec<(u64, RunBackgroundJob)>>,
+    by_turn: BTreeMap<String, Vec<(u64, RunBackgroundJob, bool)>>,
+    in_flight: BTreeMap<String, StopSlot>,
+}
+
+impl Registered {
+    fn receiver_for(
+        &self,
+        turn_id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<Option<RunBackgroundStopOutcome>>> {
+        self.in_flight
+            .get(turn_id)
+            .map(|slot| slot.sender.subscribe())
+    }
+}
+
+#[derive(Clone)]
+struct StopSlot {
+    sender: tokio::sync::watch::Sender<Option<RunBackgroundStopOutcome>>,
+}
+
+impl StopSlot {
+    fn new() -> (
+        Self,
+        tokio::sync::watch::Receiver<Option<RunBackgroundStopOutcome>>,
+    ) {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        (Self { sender }, receiver)
+    }
+
+    fn publish(&self, outcome: RunBackgroundStopOutcome) {
+        // send_replace stores the value even with no subscriber, so a follower that subscribes after
+        // publication still receives it; plain send would drop it.
+        self.sender.send_replace(Some(outcome));
+    }
+}
+
+async fn wait_for_outcome(
+    mut receiver: tokio::sync::watch::Receiver<Option<RunBackgroundStopOutcome>>,
+) -> RunBackgroundStopOutcome {
+    loop {
+        if let Some(outcome) = receiver.borrow().clone() {
+            return outcome;
+        }
+        if receiver.changed().await.is_err() {
+            return RunBackgroundStopOutcome::default();
+        }
+    }
+}
+
+/// Leaders remove their in-flight slot on drop, including a cancelled stop future, so a later stop can lead again.
+/// Dropping also publishes the empty outcome, waking followers that hold only the receiver. A leader that
+/// finished normally has already published its real outcome, which drop must not overwrite.
+struct InFlightGuard {
+    registered: Arc<Mutex<Registered>>,
+    turn_id: String,
+    slot: StopSlot,
+    published: std::sync::atomic::AtomicBool,
+}
+
+impl InFlightGuard {
+    fn mark_published(&self) {
+        self.published
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.published.load(std::sync::atomic::Ordering::SeqCst) {
+            self.slot.publish(RunBackgroundStopOutcome::default());
+        }
+        let mut registered = lock(&self.registered);
+        registered.in_flight.remove(&self.turn_id);
+    }
 }
 
 fn lock(registered: &Mutex<Registered>) -> MutexGuard<'_, Registered> {
@@ -78,9 +151,47 @@ fn drop_job(registered: &Mutex<Registered>, turn_id: &str, id: u64) {
     let Some(jobs) = registered.by_turn.get_mut(turn_id) else {
         return;
     };
-    jobs.retain(|(job_id, _)| *job_id != id);
+    jobs.retain(|(job_id, _, _)| *job_id != id);
     if jobs.is_empty() {
         registered.by_turn.remove(turn_id);
+    }
+}
+
+/// Clears a job's `stopping` mark when a stop attempt ends without success, including a dropped or
+/// panicking stop future, so a later stop retries it instead of skipping it forever.
+struct StoppingGuard {
+    registered: Arc<Mutex<Registered>>,
+    turn_id: String,
+    entry_id: u64,
+}
+
+impl StoppingGuard {
+    fn settled(registered: Arc<Mutex<Registered>>) -> Self {
+        Self {
+            registered,
+            turn_id: String::new(),
+            entry_id: 0,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.entry_id = 0;
+    }
+}
+
+impl Drop for StoppingGuard {
+    fn drop(&mut self) {
+        if self.entry_id == 0 {
+            return;
+        }
+        let mut registered = lock(&self.registered);
+        if let Some(entries) = registered.by_turn.get_mut(&self.turn_id) {
+            for (id, _, stopping) in entries.iter_mut() {
+                if *id == self.entry_id {
+                    *stopping = false;
+                }
+            }
+        }
     }
 }
 
@@ -101,7 +212,7 @@ impl RunBackgroundJobs {
                 .by_turn
                 .entry(turn_id.to_owned())
                 .or_default()
-                .push((id, job));
+                .push((id, job, false));
             id
         };
         let registered = Arc::clone(&self.registered);
@@ -109,28 +220,93 @@ impl RunBackgroundJobs {
         Box::new(move || drop_job(&registered, &turn_id, id))
     }
 
-    /// Stops the jobs `turn_id` started, in start order, and forgets them. A job whose stop fails is named with the
-    /// reason and does not keep the others from stopping.
+    /// Stops the jobs `turn_id` started, in start order, and forgets the ones that stopped. A job whose stop
+    /// fails stays registered (not stopping) so a later stop retries only it. A concurrent stop for the same
+    /// turn waits for the in-flight one and returns its outcome instead of an empty one, so the caller can
+    /// tell "nothing was running" from "still settling".
     pub async fn stop(&self, turn_id: &str) -> RunBackgroundStopOutcome {
-        let jobs = lock(&self.registered)
-            .by_turn
-            .remove(turn_id)
-            .unwrap_or_default();
+        enum Decision {
+            Wait(tokio::sync::watch::Receiver<Option<RunBackgroundStopOutcome>>),
+            Lead(Vec<(u64, RunBackgroundJob)>, StopSlot),
+            Empty,
+        }
+        let decision = {
+            let mut registered = lock(&self.registered);
+            if let Some(receiver) = registered.receiver_for(turn_id) {
+                Decision::Wait(receiver)
+            } else {
+                let (slot, _) = StopSlot::new();
+                registered
+                    .in_flight
+                    .insert(turn_id.to_owned(), slot.clone());
+                match registered.by_turn.get_mut(turn_id) {
+                    None => {
+                        registered.in_flight.remove(turn_id);
+                        Decision::Empty
+                    }
+                    Some(entries) => {
+                        let mut picked = Vec::new();
+                        for (id, job, stopping) in entries.iter_mut() {
+                            if !*stopping {
+                                *stopping = true;
+                                picked.push((*id, job.clone()));
+                            }
+                        }
+                        Decision::Lead(picked, slot)
+                    }
+                }
+            }
+        };
+        let (jobs, slot) = match decision {
+            Decision::Wait(receiver) => {
+                return wait_for_outcome(receiver).await;
+            }
+            Decision::Empty => return RunBackgroundStopOutcome::default(),
+            Decision::Lead(jobs, slot) => (jobs, slot),
+        };
+        let in_flight = InFlightGuard {
+            registered: Arc::clone(&self.registered),
+            turn_id: turn_id.to_owned(),
+            slot: slot.clone(),
+            published: std::sync::atomic::AtomicBool::new(false),
+        };
         let mut outcome = RunBackgroundStopOutcome::default();
-        for (_, job) in jobs {
+        let mut pending: Vec<StoppingGuard> = jobs
+            .iter()
+            .map(|(entry_id, _)| StoppingGuard {
+                registered: Arc::clone(&self.registered),
+                turn_id: turn_id.to_owned(),
+                entry_id: *entry_id,
+            })
+            .collect();
+        for (index, (entry_id, job)) in jobs.into_iter().enumerate() {
             let named = StoppedRunBackgroundJob {
                 kind: job.kind,
                 id: job.id.clone(),
                 description: job.description.clone(),
             };
-            match (job.stop)(turn_id.to_owned()).await {
-                Ok(()) => outcome.stopped.push(named),
-                Err(failure) => outcome.failed.push(FailedRunBackgroundJob {
-                    job: named,
-                    reason: failure.message,
-                }),
+            let result = (job.stop)(turn_id.to_owned()).await;
+            let guard = std::mem::replace(
+                &mut pending[index],
+                StoppingGuard::settled(Arc::clone(&self.registered)),
+            );
+            match result {
+                Ok(()) => {
+                    guard.disarm();
+                    drop_job(&self.registered, turn_id, entry_id);
+                    outcome.stopped.push(named);
+                }
+                Err(failure) => {
+                    drop(guard);
+                    outcome.failed.push(FailedRunBackgroundJob {
+                        job: named,
+                        reason: failure.message,
+                    });
+                }
             }
         }
+        slot.publish(outcome.clone());
+        in_flight.mark_published();
         outcome
     }
 }
@@ -246,6 +422,201 @@ mod tests {
                 }]
             })
         );
+    }
+
+    #[test]
+    fn a_failed_stop_is_retained_and_retried_without_double_stopping() {
+        let jobs = RunBackgroundJobs::default();
+        let gate = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let attempts = Arc::new(Mutex::new(0u32));
+        let make = |id: &str, fail_first: bool| {
+            let gate = Arc::clone(&gate);
+            let entered = Arc::clone(&entered);
+            let attempts = Arc::clone(&attempts);
+            let job_id = id.to_owned();
+            RunBackgroundJob {
+                kind: RunBackgroundJobKind::Bash,
+                id: id.to_owned(),
+                description: Some(format!("{id} description")),
+                stop: Arc::new(move |turn_id: String| {
+                    let gate = Arc::clone(&gate);
+                    let entered = Arc::clone(&entered);
+                    let attempts = Arc::clone(&attempts);
+                    let job_id = job_id.clone();
+                    boxed(async move {
+                        let first_try = {
+                            let mut n = attempts.lock().unwrap();
+                            *n += 1;
+                            *n == 1
+                        };
+                        if fail_first && first_try {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            gate.lock().unwrap().push(tx);
+                            entered.notify_one();
+                            let _ = turn_id;
+                            let _ = job_id;
+                            rx.await
+                                .unwrap_or_else(|_| Err(ExtensionFailure::new("dropped")))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }),
+            }
+        };
+        let _retry = jobs.register("7", make("retry", true));
+        let _done = jobs.register("7", make("done", false));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let leader = jobs.clone();
+        let entered_signal = Arc::clone(&entered);
+        runtime.block_on(async move {
+            let pending = tokio::spawn(async move { leader.stop("7").await });
+            entered_signal.notified().await;
+            let follower = jobs.clone();
+            let mut concurrent = Box::pin(async move { follower.stop("7").await });
+            assert!(futures_poll_once(concurrent.as_mut()).is_none());
+            let concurrent = tokio::spawn(concurrent);
+            let sender = gate.lock().unwrap().pop().expect("pending stop");
+            sender
+                .send(Err(ExtensionFailure::new("still running")))
+                .expect("release");
+            let first = pending.await.expect("leader");
+            let shared = concurrent.await.expect("concurrent");
+            assert_eq!(shared, first);
+            assert_eq!(
+                first
+                    .stopped
+                    .iter()
+                    .map(|job| job.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["done"]
+            );
+            assert_eq!(first.failed.len(), 1);
+            assert_eq!(first.failed[0].reason, "still running");
+            let retry = jobs.stop("7").await;
+            assert_eq!(
+                retry
+                    .stopped
+                    .iter()
+                    .map(|job| job.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["retry"]
+            );
+            assert!(retry.failed.is_empty());
+            assert_eq!(jobs.stop("7").await, RunBackgroundStopOutcome::default());
+        });
+    }
+
+    #[test]
+    fn a_follower_wakes_when_the_leader_stop_future_is_dropped() {
+        let jobs = RunBackgroundJobs::default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let seen = Arc::clone(&entered);
+        let _stuck = jobs.register(
+            "8",
+            RunBackgroundJob {
+                kind: RunBackgroundJobKind::Bash,
+                id: "slow".into(),
+                description: None,
+                stop: Arc::new(move |_turn: String| {
+                    let seen = Arc::clone(&seen);
+                    boxed(async move {
+                        seen.notify_one();
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    })
+                }),
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let leader_jobs = jobs.clone();
+            let mut leader = Box::pin(async move { leader_jobs.stop("8").await });
+            assert!(futures_poll_once(leader.as_mut()).is_none());
+            entered.notified().await;
+            let follower_jobs = jobs.clone();
+            let follower = tokio::spawn(async move { follower_jobs.stop("8").await });
+            tokio::task::yield_now().await;
+            drop(leader);
+            let shared = follower.await.expect("follower");
+            assert_eq!(shared, RunBackgroundStopOutcome::default());
+        });
+    }
+
+    #[test]
+    fn a_slot_published_without_a_subscriber_still_delivers_to_a_late_waiter() {
+        let (slot, receiver) = StopSlot::new();
+        drop(receiver);
+        let outcome = RunBackgroundStopOutcome {
+            stopped: vec![StoppedRunBackgroundJob {
+                kind: RunBackgroundJobKind::Bash,
+                id: "late".into(),
+                description: None,
+            }],
+            failed: Vec::new(),
+        };
+        slot.publish(outcome.clone());
+        let late = block_on(wait_for_outcome(slot.sender.subscribe()));
+        assert_eq!(late, outcome);
+    }
+
+    #[test]
+    fn a_stop_dropped_midway_leaves_the_job_retryable() {
+        let jobs = RunBackgroundJobs::default();
+        let entered = Arc::new(Mutex::new(0u32));
+        let seen = Arc::clone(&entered);
+        let _stuck = jobs.register(
+            "9",
+            RunBackgroundJob {
+                kind: RunBackgroundJobKind::Bash,
+                id: "slow".into(),
+                description: None,
+                stop: Arc::new(move |_turn: String| {
+                    let seen = Arc::clone(&seen);
+                    boxed(async move {
+                        let first = {
+                            let mut n = seen.lock().unwrap();
+                            *n += 1;
+                            *n == 1
+                        };
+                        if first {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut first = Box::pin(jobs.stop("9"));
+            assert!(futures_poll_once(first.as_mut()).is_none());
+            drop(first);
+            let retried = jobs.stop("9").await;
+            assert_eq!(retried.stopped.len(), 1);
+            assert_eq!(retried.stopped[0].id, "slow");
+        });
+        assert_eq!(*entered.lock().unwrap(), 2);
+    }
+
+    fn futures_poll_once<F: std::future::Future>(
+        mut future: std::pin::Pin<&mut F>,
+    ) -> Option<F::Output> {
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(value) => Some(value),
+            std::task::Poll::Pending => None,
+        }
     }
 
     #[test]

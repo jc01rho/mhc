@@ -27,6 +27,7 @@ use crate::terminal_colors::{
 use crate::utils::{
     extract_segments, normalize_terminal_output, slice_by_column, slice_with_width, visible_width,
 };
+use crate::viewport_shift::{inserted_above_viewport, moved_above_viewport};
 
 const MAX_RENDER_WRITE_CHARS: usize = 1024 * 1024;
 const VIEWPORT_RENDER_OVERSCAN: usize = 16;
@@ -985,6 +986,46 @@ pub struct TuiBaseState {
     mouse_anchor_pending: bool,
     pub mouse_external_write_pending: bool,
     pending_cursor_query: Option<(crate::terminal::CursorQueryTicket, MouseAnchorQueryContext)>,
+    /// senpi `#holdScrollbackReplay` (#2836): while set, an above-viewport change repaints only the viewport.
+    hold_scrollback_replay: bool,
+    /// senpi `#releaseHoldOnInput`: drop the hold at the next key press.
+    release_hold_on_input: bool,
+    /// senpi `#scrollbackStale`: a held frame left rows above the viewport stale.
+    scrollback_stale: bool,
+    /// senpi `#scrollbackCatchUpPending`: the next render performs one catch-up replay.
+    scrollback_catchup_pending: bool,
+}
+
+/// senpi `setScrollbackReplayHold(true | false | "until-input")` (#2836).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbackReplayHold {
+    Off,
+    On,
+    UntilInput,
+}
+
+/// Input that the terminal sends on its own rather than the user typing: mouse reports,
+/// OSC/DCS/APC replies, DEC private reports (`ESC[?...`) and window/cell-size reports
+/// (`ESC[...t`). OSC/DCS/APC need a body after the introducer, so a legacy Alt+] /
+/// Alt+Shift+P / Alt+_ key press is still a key. senpi `isTerminalReport` (#2836 review).
+fn is_terminal_report(data: &str) -> bool {
+    if data.starts_with("\x1b[<") || data.starts_with("\x1b[M") || data.starts_with("\x1b[?") {
+        return true;
+    }
+    if data.chars().count() > 2
+        && (data.starts_with("\x1b]") || data.starts_with("\x1bP") || data.starts_with("\x1b_"))
+    {
+        return true;
+    }
+    let Some(rest) = data.strip_prefix("\x1b[") else {
+        return false;
+    };
+    // Window/cell-size reports (`ESC[<n>;<n>t`) and cursor position reports
+    // (`ESC[<row>;<col>R`, optionally paged `ESC[<row>;<col>;<page>R`).
+    (rest.ends_with('t') || rest.ends_with('R'))
+        && rest[..rest.len() - 1]
+            .split(';')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// Result a [`TuiInputListener`] returns to consume input or rewrite it before it reaches the
@@ -1106,6 +1147,10 @@ impl Default for TuiBaseState {
             mouse_anchor_pending: false,
             mouse_external_write_pending: false,
             pending_cursor_query: None,
+            hold_scrollback_replay: false,
+            release_hold_on_input: false,
+            scrollback_stale: false,
+            scrollback_catchup_pending: false,
         }
     }
 }
@@ -2609,6 +2654,10 @@ impl TuiBase {
     /// diff cache so a stopped-then-restarted (or handed-off) renderer starts clean.
     pub fn reset_for_stop(&mut self) {
         let mut state = self.state.borrow_mut();
+        // The hold itself belongs to the turn; a stop()/start() handover for an external editor
+        // or a suspend mid-turn must not drop it (#2836 review).
+        state.scrollback_stale = false;
+        state.scrollback_catchup_pending = false;
         state.previous_lines.clear();
         state.previous_raw_lines.clear();
         state.previous_kitty_image_ids.clear();
@@ -2623,12 +2672,67 @@ impl TuiBase {
         state.input_render_pending = false;
     }
 
+    /// While a reply streams, a frame that changes rows above the viewport would replay the whole
+    /// scrollback (`ESC[3J` and a full rewrite), which throws a user who scrolled up back to the top
+    /// (#2836). With the hold on, such a frame repaints only the viewport and leaves the off-screen
+    /// rows stale. The terminal cannot report its scroll position in main-screen mode, so the
+    /// catch-up replay waits for a moment the user is surely at the bottom: their next keypress, or
+    /// an explicit [`TuiBase::catch_up_scrollback`] call (interactive mode deliberately does not
+    /// catch up at `AgentStart`).
+    ///
+    /// senpi `setScrollbackReplayHold(hold: boolean | "until-input")`.
+    pub fn set_scrollback_replay_hold(&mut self, hold: ScrollbackReplayHold) {
+        let mut state = self.state.borrow_mut();
+        state.hold_scrollback_replay = hold != ScrollbackReplayHold::Off;
+        state.release_hold_on_input = hold == ScrollbackReplayHold::UntilInput;
+    }
+
+    /// Replays the scrollback once if a held frame left rows above the viewport stale.
+    /// senpi `catchUpScrollback()`.
+    pub fn catch_up_scrollback(&mut self) {
+        let pending = {
+            let mut state = self.state.borrow_mut();
+            if !state.scrollback_stale {
+                false
+            } else {
+                state.scrollback_stale = false;
+                state.scrollback_catchup_pending = true;
+                true
+            }
+        };
+        if pending {
+            self.request_render(false, 0);
+        }
+    }
+
+    /// senpi `handleTerminalInput`'s catch-up trigger: a key press means the user is at the bottom
+    /// again. Terminal reports (mouse/wheel, OSC/DCS replies, DEC private reports, window and
+    /// cell-size reports) are not the user and must not trigger it.
+    fn note_input_for_scrollback_hold(&mut self, data: &str) {
+        if is_terminal_report(data) {
+            return;
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            if state.release_hold_on_input {
+                state.release_hold_on_input = false;
+                state.hold_scrollback_replay = false;
+            }
+        }
+        self.catch_up_scrollback();
+    }
+
     /// Force the next render to repaint from a clean slate (senpi's `resetForcedRenderState`).
     /// senpi's first step, the renderer's `resetRenderState()` override, is deferred through
     /// `reset_render_state_pending`: there is no virtual dispatch from `TuiBase` back onto
     /// [`crate::tui_alt_screen::TuiAltScreen`], which consumes the flag before its next frame.
     pub fn reset_forced_render_state(&mut self) {
         let mut state = self.state.borrow_mut();
+        if state.scrollback_catchup_pending {
+            // The pending catch-up is dropped, but its rows are still stale (#2836).
+            state.scrollback_stale = true;
+        }
+        state.scrollback_catchup_pending = false;
         state.reset_render_state_pending = true;
         state.previous_lines.clear();
         state.previous_raw_lines.clear();
@@ -2658,9 +2762,14 @@ impl TuiBase {
                 data = focus.data;
             }
         }
-        if self.consume_terminal_color_response(&data)
-            || self.consume_terminal_color_scheme_report(&data)
-            || self.consume_kitty_graphics_probe_response(&data)
+        if self.consume_terminal_color_response(&data) {
+            return None;
+        }
+        if self.consume_terminal_color_scheme_report(&data) {
+            return None;
+        }
+        self.note_input_for_scrollback_hold(&data);
+        if self.consume_kitty_graphics_probe_response(&data)
             || self.consume_cell_size_response(&data)
         {
             return None;
@@ -3192,10 +3301,12 @@ impl TuiBase {
         if !crate::mux::viewport_render_enabled()
             || !stable_dimensions
             || state.previous_lines.is_empty()
-            || state.previous_lines.len() != raw_lines.len()
-            || state.previous_raw_lines.len() != raw_lines.len()
+            || state.previous_raw_lines.len() != state.previous_lines.len()
         {
             return Self::apply_line_reset_result(state, raw_lines);
+        }
+        if state.previous_raw_lines.len() != raw_lines.len() {
+            return Self::apply_resized_line_resets(state, raw_lines);
         }
 
         let window_start = viewport_top.saturating_sub(VIEWPORT_RENDER_OVERSCAN);
@@ -3239,6 +3350,51 @@ impl TuiBase {
             lines,
             first_raw_changed,
             compare_end_exclusive: window_end,
+            bounded: true,
+        }
+    }
+
+    /// Port of senpi `applyResizedLineResets` (#2836/#3669): a frame whose line count changed
+    /// keeps every leading line that is unchanged since the last frame. Normalization is a pure
+    /// function of the raw line, so the previous normalized prefix is reused and only the changed
+    /// tail is normalized; the diff then starts where the raw lines first differ, which is what
+    /// lets `firstChanged < prevViewportTop` fire for growing content above the viewport.
+    fn apply_resized_line_resets(
+        state: &mut TuiBaseState,
+        raw_lines: &[String],
+    ) -> NormalizedLinesResult {
+        let shared_length = raw_lines.len().min(state.previous_raw_lines.len());
+        let mut first_raw_changed = 0usize;
+        while first_raw_changed < shared_length
+            && Self::raw_line_matches(state, first_raw_changed, &raw_lines[first_raw_changed])
+        {
+            first_raw_changed += 1;
+        }
+        let mut lines: Vec<String> = state.previous_lines[..first_raw_changed].to_vec();
+        for raw in &raw_lines[first_raw_changed..] {
+            if is_image_line(raw) {
+                lines.push(raw.clone());
+                continue;
+            }
+            let normalized = if !Self::needs_terminal_normalization(raw) {
+                format!("{raw}{SEGMENT_RESET}")
+            } else {
+                match state.normalize_memo.get(raw.as_str()) {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let normalized =
+                            format!("{}{}", normalize_terminal_output(raw), SEGMENT_RESET);
+                        state.normalize_memo.insert(raw.clone(), normalized.clone());
+                        normalized
+                    }
+                }
+            };
+            lines.push(normalized);
+        }
+        NormalizedLinesResult {
+            compare_end_exclusive: raw_lines.len().max(state.previous_lines.len()),
+            lines,
+            first_raw_changed: Some(first_raw_changed),
             bounded: true,
         }
     }
@@ -3341,6 +3497,37 @@ impl TuiBase {
                 !width_changed && !height_changed,
             )
         };
+        // A pending catch-up replay precedes every other path (senpi #2836): a key press with
+        // no content change must still replay the stale rows exactly once.
+        {
+            let catchup_pending =
+                std::mem::take(&mut self.state.borrow_mut().scrollback_catchup_pending);
+            if catchup_pending {
+                if !preserve_mux_scrollback && !width_changed && !height_changed {
+                    let replay_lines = if normalized.lines.is_empty() {
+                        self.state.borrow().previous_lines.clone()
+                    } else {
+                        std::mem::take(&mut normalized.lines)
+                    };
+                    self.render_scrollback_replay(
+                        terminal,
+                        replay_lines,
+                        raw_lines,
+                        cursor_pos,
+                        width,
+                        height,
+                        prev_viewport_top,
+                        hardware_cursor_row,
+                    );
+                    return;
+                }
+                // A resize frame takes its own path below; if that path does not rewrite the
+                // scrollback, the rows are still stale and the next key press catches up.
+                if !preserve_mux_scrollback {
+                    self.state.borrow_mut().scrollback_stale = true;
+                }
+            }
+        }
         if normalized.bounded && normalized.first_raw_changed.is_none() {
             // Bounded and unchanged: the normalized frame equals `previous_lines`. Only the
             // clear-on-shrink redraw needs the lines; otherwise this is the no-change path below.
@@ -3513,6 +3700,7 @@ impl TuiBase {
             prev_viewport_top,
             height,
             line_count_delta,
+            first_changed,
         );
         if let Some(plan) = insert_scroll_plan {
             self.render_viewport_insert_scroll(
@@ -3591,6 +3779,34 @@ impl TuiBase {
                                 false,
                             );
                         }
+                    } else if self.state.borrow().hold_scrollback_replay {
+                        match self.render_held_repaint(
+                            terminal,
+                            &new_lines,
+                            raw_lines,
+                            cursor_pos,
+                            width,
+                            height,
+                            prev_viewport_top,
+                            hardware_cursor_row,
+                            first_changed,
+                        ) {
+                            Ok(()) => {
+                                // Held: rows above the old viewport stay stale until the catch-up replay.
+                            }
+                            Err((new_lines, raw_lines)) => {
+                                self.render_scrollback_replay(
+                                    terminal,
+                                    new_lines,
+                                    raw_lines,
+                                    cursor_pos,
+                                    width,
+                                    height,
+                                    prev_viewport_top,
+                                    hardware_cursor_row,
+                                );
+                            }
+                        }
                     } else {
                         self.render_scrollback_replay(
                             terminal,
@@ -3633,6 +3849,34 @@ impl TuiBase {
                                 false,
                             );
                         }
+                    } else if self.state.borrow().hold_scrollback_replay {
+                        match self.render_held_repaint(
+                            terminal,
+                            &new_lines,
+                            raw_lines,
+                            cursor_pos,
+                            width,
+                            height,
+                            prev_viewport_top,
+                            hardware_cursor_row,
+                            first_changed,
+                        ) {
+                            Ok(()) => {
+                                // Held: rows above the old viewport stay stale until the catch-up replay.
+                            }
+                            Err((new_lines, raw_lines)) => {
+                                self.render_scrollback_replay(
+                                    terminal,
+                                    new_lines,
+                                    raw_lines,
+                                    cursor_pos,
+                                    width,
+                                    height,
+                                    prev_viewport_top,
+                                    hardware_cursor_row,
+                                );
+                            }
+                        }
                     } else {
                         self.render_scrollback_replay(
                             terminal,
@@ -3664,6 +3908,57 @@ impl TuiBase {
             first_changed = viewport_top + first_visible_changed;
             last_changed =
                 (viewport_top + last_visible_changed).min(new_lines.len().saturating_sub(1));
+
+            // Held: a visible-row diff would overwrite rows that moved up across the viewport
+            // top (senpi#3669). Compute the decision and end the state borrow before the call.
+            let held_moved_above = {
+                let state = self.state.borrow();
+                state.hold_scrollback_replay
+                    && !preserve_mux_scrollback
+                    && moved_above_viewport(
+                        &state.previous_lines,
+                        &new_lines,
+                        prev_viewport_top,
+                        height,
+                    ) > 0
+            };
+            if held_moved_above {
+                match self.render_held_repaint(
+                    terminal,
+                    &new_lines,
+                    raw_lines,
+                    cursor_pos,
+                    width,
+                    height,
+                    prev_viewport_top,
+                    hardware_cursor_row,
+                    first_changed,
+                ) {
+                    Ok(()) => return,
+                    Err((returned_new, returned_raw)) => {
+                        // Image row involved: continue to the visible-row diff below with the
+                        // restored frame under fresh shadow bindings.
+                        let new_lines = returned_new;
+                        let raw_lines = returned_raw;
+                        self.render_changed_range(
+                            terminal,
+                            new_lines,
+                            raw_lines,
+                            cursor_pos,
+                            width,
+                            height,
+                            first_changed,
+                            last_changed,
+                            append_start,
+                            &mut prev_viewport_top,
+                            &mut viewport_top,
+                            &mut hardware_cursor_row,
+                            needs_kitty_expansion,
+                        );
+                        return;
+                    }
+                }
+            }
         }
 
         self.render_changed_range(
@@ -3743,6 +4038,7 @@ impl TuiBase {
         prev_viewport_top: usize,
         height: usize,
         line_count_delta: i64,
+        first_changed: usize,
     ) -> Option<ViewportInsertScrollPlan> {
         if line_count_delta <= 0
             || line_count_delta >= height as i64
@@ -3766,6 +4062,26 @@ impl TuiBase {
             || next_visible.iter().any(|l| is_image_line(l))
         {
             return None;
+        }
+
+        let scrolled_out = viewport_top - prev_viewport_top;
+        for (row, previous) in previous_visible.iter().take(scrolled_out).enumerate() {
+            if Some(previous) != new_lines.get(prev_viewport_top + row) {
+                return None;
+            }
+        }
+        {
+            let state = self.state.borrow();
+            if crate::viewport_shift::shifted_block_check(
+                &state.previous_lines,
+                new_lines,
+                prev_viewport_top,
+                first_changed,
+                scrolled_out,
+            )(scrolled_out)
+            {
+                return None;
+            }
         }
 
         let mut stable_suffix_rows = 0usize;
@@ -3861,10 +4177,13 @@ impl TuiBase {
         prev_viewport_top: usize,
         hardware_cursor_row: usize,
     ) {
+        self.state.borrow_mut().scrollback_stale = false;
         let mut buffer = FRAME_BEGIN.to_string();
         let previous_kitty_ids = self.state.borrow().previous_kitty_image_ids.clone();
         buffer += &Self::delete_kitty_images(previous_kitty_ids);
-        if !self.should_preserve_mux_scrollback() {
+        if !self.should_preserve_mux_scrollback()
+            && crate::native_platform::node_platform() != "win32"
+        {
             buffer += "\x1b[3J";
         }
 
@@ -3903,6 +4222,96 @@ impl TuiBase {
         state.previous_width = width as i64;
         state.previous_height = height as i64;
         state.placement_epoch += 1;
+    }
+
+    /// senpi `renderHeldRepaint` (#2836): rows above the old viewport stay as the terminal shows
+    /// them (possibly stale), and the frame is rewritten from the old viewport top down, or from
+    /// where the old viewport's rows moved to when rows were inserted above it (senpi#3649), so
+    /// rows already in the scrollback are not written into it again. When the old viewport's rows
+    /// may have moved up across its top (senpi#3669), the rewrite starts that many rows higher,
+    /// so no row that was on screen is overwritten without reaching the scrollback. Rows the
+    /// document grew by scroll naturally into scrollback in their current form, so nothing is
+    /// lost there and nothing is cleared, and a reader who scrolled up keeps their place.
+    /// Returns `Err((new_lines, raw_lines))` without writing when an image row is involved,
+    /// so the caller replays as before.
+    #[allow(clippy::too_many_arguments)]
+    fn render_held_repaint(
+        &mut self,
+        terminal: &mut dyn Terminal,
+        new_lines: &[String],
+        raw_lines: Vec<String>,
+        cursor_pos: Option<(usize, usize)>,
+        width: usize,
+        height: usize,
+        prev_viewport_top: usize,
+        hardware_cursor_row: usize,
+        first_changed: usize,
+    ) -> Result<(), (Vec<String>, Vec<String>)> {
+        let (shift, moved_up) = {
+            let state = self.state.borrow();
+            let shift = inserted_above_viewport(
+                &state.previous_lines,
+                new_lines,
+                prev_viewport_top,
+                height,
+                new_lines.len() as isize - state.previous_lines.len() as isize,
+                first_changed,
+            );
+            let moved_up = if shift > 0 {
+                0
+            } else {
+                moved_above_viewport(&state.previous_lines, new_lines, prev_viewport_top, height)
+            };
+            (shift, moved_up)
+        };
+        let start = (prev_viewport_top + shift)
+            .saturating_sub(moved_up)
+            .min(new_lines.len().saturating_sub(height));
+        let row_count = height.max(new_lines.len().saturating_sub(start));
+        let rows: Vec<String> = (0..row_count)
+            .map(|index| new_lines.get(start + index).cloned().unwrap_or_default())
+            .collect();
+        let previous_visible = {
+            let state = self.state.borrow();
+            Self::get_viewport_rows(&state.previous_lines, prev_viewport_top, height)
+        };
+        if rows.iter().any(|line| is_image_line(line))
+            || previous_visible.iter().any(|line| is_image_line(line))
+        {
+            return Err((new_lines.to_vec(), raw_lines));
+        }
+
+        let mut buffer = FRAME_BEGIN.to_string();
+        let current_screen_row = hardware_cursor_row
+            .saturating_sub(prev_viewport_top)
+            .min(height.saturating_sub(1));
+        if current_screen_row > 0 {
+            buffer += &format!("\x1b[{current_screen_row}A");
+        }
+        for (index, row) in rows.iter().enumerate() {
+            if index > 0 {
+                buffer += "\r\n";
+            }
+            buffer += &format!("\r\x1b[2K{SEGMENT_RESET}");
+            buffer += row;
+        }
+        let last_row = start + rows.len().saturating_sub(1);
+        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), last_row);
+        write_bounded(terminal, &buffer);
+
+        let kitty_image_ids = Self::collect_kitty_image_ids(new_lines);
+        let mut state = self.state.borrow_mut();
+        state.scrollback_stale = true;
+        state.cursor_row = new_lines.len().saturating_sub(1);
+        state.max_lines_rendered = new_lines.len();
+        state.previous_viewport_top = (last_row + 1).saturating_sub(height);
+        state.previous_lines = new_lines.to_vec();
+        Self::store_previous_raw_lines(&mut state, raw_lines);
+        state.previous_kitty_image_ids = kitty_image_ids;
+        state.previous_width = width as i64;
+        state.previous_height = height as i64;
+        state.placement_epoch += 1;
+        Ok(())
     }
 
     /// senpi's `renderMuxViewportRepaint`: repaint only the visible rows (no `2J`/`3J`) so a
@@ -4328,6 +4737,10 @@ impl TuiBase {
         self.state.borrow_mut().full_redraw_count += 1;
         let mut buffer = FRAME_BEGIN.to_string();
         if clear {
+            if clear_scrollback {
+                // A full clear rewrites the scrollback, so no held rows are left stale (#2836).
+                self.state.borrow_mut().scrollback_stale = false;
+            }
             let previous_kitty_ids = self.state.borrow().previous_kitty_image_ids.clone();
             buffer += &Self::delete_kitty_images(previous_kitty_ids);
             buffer += "\x1b[2J\x1b[H";

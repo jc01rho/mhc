@@ -12,6 +12,20 @@ pub const PERMISSION_PRESETS: &[&str] = &[
     "ask",
 ];
 
+/// The presets FAP names, in the order its host table picks a default from (`full-access` first).
+pub const FAP_PRESETS: &[&str] = &["full-access", "auto", "accept-edits", "read-only"];
+
+/// The mode a create that names none runs in (FAP host table, #15931): `full-access` when the creator's mode allows
+/// it, else the first FAP preset the creator's mode allows. The creator's own mode stays the ceiling, so a creator
+/// that allows no FAP preset (`ask`, or an unknown mode) keeps its own mode, as before.
+pub fn default_preset(creator: Option<&str>) -> Option<String> {
+    FAP_PRESETS
+        .iter()
+        .find(|preset| preset_within(preset, creator))
+        .map(|preset| (*preset).to_owned())
+        .or_else(|| creator.map(str::to_owned))
+}
+
 pub fn is_permission_preset(value: &str) -> bool {
     PERMISSION_PRESETS.contains(&value)
 }
@@ -74,6 +88,28 @@ mod tests {
     fn a_creator_in_a_mode_senpi_does_not_name_may_only_ask() {
         assert!(preset_within("ask", Some("yolo")));
         assert!(!preset_within("workspace", Some("yolo")));
+    }
+
+    #[test]
+    fn the_fap_default_picks_the_first_preset_the_creator_allows() {
+        // FAP host table (#15931): with no preset named, full-access when the creator's mode allows it, else the
+        // first of auto, accept-edits, read-only it allows; a creator allowing none of them keeps its own mode.
+        let cases: [(Option<&str>, Option<&str>); 7] = [
+            (Some("full-access"), Some("full-access")),
+            (Some("workspace"), Some("accept-edits")),
+            (Some("accept-edits"), Some("accept-edits")),
+            (Some("auto"), Some("auto")),
+            (Some("read-only"), Some("read-only")),
+            (Some("ask"), Some("ask")),
+            (None, None),
+        ];
+        for (creator, expected) in cases {
+            assert_eq!(
+                default_preset(creator).as_deref(),
+                expected,
+                "creator {creator:?}"
+            );
+        }
     }
 
     #[test]

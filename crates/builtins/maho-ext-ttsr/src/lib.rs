@@ -21,6 +21,7 @@ pub mod detectors {
     pub mod collapse;
     pub mod collapse_lines;
     pub mod collapse_near_duplicates;
+    pub mod collapse_novelty;
     pub mod collapse_paragraphs;
     pub mod collapse_periods;
     pub mod collapse_scalars;

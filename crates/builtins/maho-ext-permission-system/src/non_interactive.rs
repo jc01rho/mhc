@@ -29,13 +29,14 @@ pub fn handle_no_ui_with(
     let permission = &request.permission;
     // mhc divergence (docs/divergences.md SD-1): a headless external path names the guarded-preset
     // escape hatches instead of the generic flag hint. Still a refusal.
-    let message = if no_answerer {
+    // A system refusal, not the user's feedback: no user was asked (senpi#4401).
+    let refusal = if no_answerer {
         format!(
             "Permission required for {permission} ({patterns}), and this run's designated answerer is not connected, so nobody can answer the prompt and the call did not run. {DENIAL_IS_FINAL} The client that opened the run can attach again with its answer key, or close and reopen the run to answer from there."
         )
     } else if permission == "external_directory" && !preset_bound {
         format!(
-            "Permission required to access {patterns} outside the working directory. Allow it with --permission external_directory=allow, set permissionPreset to \"full-access\", or add a permission rule."
+            "Permission required to access {patterns} outside the working directory. Allow it with --permission external_directory=allow, set permissionPreset to \"full-access\", or add a permission rule. {DENIAL_IS_FINAL}"
         )
     } else if preset_bound {
         format!(
@@ -50,6 +51,7 @@ pub fn handle_no_ui_with(
         request_id: request.id.clone(),
         reply: Reply::Reject,
         always: None,
-        message: Some(message),
+        message: None,
+        refusal: Some(refusal),
     })
 }

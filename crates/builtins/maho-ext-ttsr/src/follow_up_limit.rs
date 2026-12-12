@@ -33,6 +33,11 @@ pub fn rule_already_corrected(entries: &[Value], rule: &str) -> bool {
         {
             return false;
         }
+        if entry.get("type").and_then(Value::as_str) == Some("message")
+            && entry.pointer("/message/role").and_then(Value::as_str) == Some("toolResult")
+        {
+            return false;
+        }
         if nudged_rules(entry)
             .iter()
             .any(|nudged| nudged.as_str() == Some(rule))
@@ -81,6 +86,25 @@ mod tests {
             json!({"type": "custom_message", "customType": TTSR_INJECTION_CUSTOM_TYPE, "details": {"rules": "r"}}),
             json!({"type": "custom_message", "customType": "other", "details": {"rules": ["r"]}}),
         ];
+        assert!(!rule_already_corrected(&entries, "r"));
+    }
+
+    fn tool_result() -> Value {
+        json!({"type": "message", "message": {"role": "toolResult", "content": []}})
+    }
+    fn assistant_tool_call() -> Value {
+        json!({"type": "message", "message": {"role": "assistant", "stopReason": "aborted", "content": [{"type": "toolCall", "name": "x"}]}})
+    }
+
+    #[test]
+    fn an_incomplete_tool_call_does_not_reset_the_correction() {
+        let entries = [user(), nudge(json!(["r"])), assistant_tool_call()];
+        assert!(rule_already_corrected(&entries, "r"));
+    }
+
+    #[test]
+    fn a_tool_result_after_the_nudge_rearms_the_rule() {
+        let entries = [user(), nudge(json!(["r"])), tool_result()];
         assert!(!rule_already_corrected(&entries, "r"));
     }
 

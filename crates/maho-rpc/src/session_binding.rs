@@ -188,6 +188,14 @@ pub fn session_event_record(
         E::ContinuationError { error_message } => {
             json!({"type":"continuation_error","errorMessage":error_message})
         }
+        E::ProviderWait { silent_since } => {
+            let mut record = json!({"type":"provider_wait"});
+            match silent_since {
+                Some(at) => record["silentSince"] = json!(at),
+                None => record["silentSince"] = serde_json::Value::Null,
+            }
+            record
+        }
         E::RetryFallbackApplied {
             from,
             to,

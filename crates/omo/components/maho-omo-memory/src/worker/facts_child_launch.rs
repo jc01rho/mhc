@@ -1,6 +1,10 @@
 use super::{
-    memory_launch_preflight::{MemoryLaunchPreflightInput, resolve_and_preflight_memory_launch},
-    memory_model_attempts::{MemoryModelAttempt, ReflectionModelCandidate},
+    memory_launch_preflight::{
+        MemoryLaunchPreflightInput, resolve_and_preflight_memory_launch_typed,
+    },
+    memory_model_attempts::{
+        MemoryModelAttempt, MemoryModelAttemptError, ReflectionModelCandidate,
+    },
     model_preflight::{ConfigSource, Launcher, ModelPreflight},
     resolve_model::ReflectionModelResolution,
     spawn_payload::{
@@ -38,7 +42,7 @@ pub async fn launch_facts_model_chain(
     cache: &mut ModelPreflight,
     input: FactsChildLaunchInput<'_>,
     warn: impl FnOnce(&str),
-) -> Result<MemoryModelAttempt, String> {
+) -> Result<MemoryModelAttempt, MemoryModelAttemptError> {
     let ReflectionModelResolution::Resolved {
         model,
         thinking,
@@ -46,14 +50,18 @@ pub async fn launch_facts_model_chain(
         ..
     } = input.resolution
     else {
-        return Err("facts child launch requires a resolved model".into());
+        return Err(MemoryModelAttemptError::Launch(
+            "facts child launch requires a resolved model".into(),
+        ));
     };
     let options = &input.options;
     // Text input is already the extractor's input and has no per-entry budget to shrink to, so an oversized one cannot be admitted.
     if input.oversized && matches!(input.payload, FactsLaunchPayload::Text(_)) {
-        return Err("oversized facts input does not fit the pinned model budget".into());
+        return Err(MemoryModelAttemptError::Launch(
+            "oversized facts input does not fit the pinned model budget".into(),
+        ));
     }
-    resolve_and_preflight_memory_launch(
+    resolve_and_preflight_memory_launch_typed(
         cache,
         MemoryLaunchPreflightInput {
             first: ReflectionModelCandidate {

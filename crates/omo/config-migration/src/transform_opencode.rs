@@ -18,7 +18,68 @@ use crate::types::{DiscoveredLegacyConfigSource, LegacyConfigSourceKind};
 struct LoadedConfig<'a> {
     metadata: &'a DiscoveredLegacyConfigSource,
     value: Map<String, Value>,
+    /// Keys this source dropped as not imported, reported only if it feeds the document.
+    not_imported: Vec<String>,
 }
+
+/// Legacy top-level keys upstream leaves unimported (`agents` and `categories` overrides moved to the
+/// shared base and `[native]` blocks with different shapes, #10139). The fork keeps its own rewrite of
+/// these two keys (agent renames and model-version migrations) and imports the rewritten values into
+/// the `[opencode]` view instead of reporting them; this list is what the filter imports on top of
+/// [`IMPORTABLE_OPENCODE_KEYS`].
+pub const OMITTED_LEGACY_OPENCODE_KEYS: [&str; 2] = ["agents", "categories"];
+
+/// Legacy top-level keys the current `[opencode]` view still accepts under the same name
+/// (upstream `omo.schema.json` `#/definitions/opencode`), plus `models`, which predates the view
+/// schema and has always been carried by this transform. Every other legacy key has no current
+/// equivalent and is reported as `not imported: <key>` so no value is dropped silently (#10957).
+/// The fork's `[opencode]` block is `record(any())`, so the upstream key list is carried verbatim
+/// as the import contract.
+pub const IMPORTABLE_OPENCODE_KEYS: [&str; 43] = [
+    "agent_definitions",
+    "agent_order",
+    "auto_update",
+    "babysitting",
+    "background_task",
+    "browser_automation_engine",
+    "claude_code",
+    "comment_checker",
+    "default_mode",
+    "default_run_agent",
+    "disabled_agents",
+    "disabled_commands",
+    "disabled_hooks",
+    "disabled_mcps",
+    "disabled_providers",
+    "disabled_skills",
+    "disabled_tools",
+    "experimental",
+    "git_master",
+    "goal",
+    "hashline_edit",
+    "i18n",
+    "keyword_detector",
+    "mcp_env_allowlist",
+    "model_capabilities",
+    "model_fallback",
+    "models",
+    "monitor",
+    "new_task_system_enabled",
+    "notification",
+    "openclaw",
+    "ralph_loop",
+    "runtime_fallback",
+    "sisyphus",
+    "sisyphus_agent",
+    "skills",
+    "start_work",
+    "team_mode",
+    "telemetry",
+    "tmux",
+    "tui",
+    "ulw_execute",
+    "websearch",
+];
 
 fn replace_disabled_agents(value: &Value) -> Value {
     let Value::Array(entries) = value else {
@@ -54,9 +115,16 @@ fn replace_disabled_hooks(value: &Value) -> Value {
     )
 }
 
-fn transform_legacy_keys(value: &Map<String, Value>, history: &[String]) -> Map<String, Value> {
+fn transform_legacy_keys(
+    value: &Map<String, Value>,
+    history: &[String],
+) -> (Map<String, Value>, Vec<String>) {
     let mut config = without_legacy_metadata(value);
     let applied: HashSet<String> = history.iter().cloned().collect();
+    // Fork divergence (pre-f441): legacy agents/categories rewrites (agent renames, model-version
+    // migrations) still feed the [opencode] view; upstream f441 dropped them from the view. The
+    // rewrites are retained here and the keys stay importable only when rewritten above, so the
+    // not-imported reporting matches upstream for keys with no current equivalent.
     if let Some(Value::Object(agents)) = config.get("agents") {
         let named = migrate_agent_names(agents).migrated;
         let migrated = migrate_model_versions(&named, Some(&applied)).migrated;
@@ -70,6 +138,7 @@ fn transform_legacy_keys(value: &Map<String, Value>, history: &[String]) -> Map<
         config.insert("sisyphus_agent".into(), omo_agent);
     }
     config.shift_remove("lsp");
+    let dropped_lsp = value.contains_key("lsp");
     let hashline = match config.get_mut("experimental") {
         Some(Value::Object(experimental)) => experimental
             .shift_remove("hashline_edit")
@@ -92,7 +161,22 @@ fn transform_legacy_keys(value: &Map<String, Value>, history: &[String]) -> Map<
         let replaced = replace_disabled_hooks(disabled);
         config.insert("disabled_hooks".into(), replaced);
     }
-    config
+    let mut imported = Map::new();
+    let mut not_imported: Vec<String> = Vec::new();
+    for (key, entry) in config {
+        if IMPORTABLE_OPENCODE_KEYS.contains(&key.as_str())
+            || OMITTED_LEGACY_OPENCODE_KEYS.contains(&key.as_str())
+        {
+            imported.insert(key, entry);
+        } else if !not_imported.contains(&key) {
+            not_imported.push(key);
+        }
+    }
+    if dropped_lsp && !not_imported.iter().any(|key| key == "lsp") {
+        not_imported.push("lsp".to_string());
+    }
+    not_imported.sort();
+    (imported, not_imported)
 }
 
 fn history_strings(history: &Map<String, Value>, config_path: &str) -> Vec<String> {
@@ -130,12 +214,34 @@ fn loaded_configs<'a>(
             continue;
         }
         let history = history_strings(&history_by_config_path, &metadata.config_path);
+        let (imported, not_imported) = transform_legacy_keys(value, &history);
         configs.push(LoadedConfig {
             metadata,
-            value: transform_legacy_keys(value, &history),
+            value: imported,
+            not_imported,
         });
     }
     configs
+}
+
+/// `not imported: <key>` diagnostics for exactly the configs this scope feeds into its document:
+/// user and profile configs for the user scope, the project's configs for a project scope. A key
+/// dropped only by a project source must not leak into the user document's diagnostics.
+fn not_imported_diagnostics<'a>(
+    configs: impl Iterator<Item = &'a LoadedConfig<'a>>,
+) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for config in configs {
+        for key in &config.not_imported {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+    }
+    keys.sort();
+    keys.iter()
+        .map(|key| format!("not imported: {key}"))
+        .collect()
 }
 
 fn merged_configs(configs: &[&LoadedConfig<'_>]) -> Map<String, Value> {
@@ -151,6 +257,7 @@ fn document_with_history(
     profiles: Map<String, Value>,
     discovered: &[DiscoveredLegacyConfigSource],
     sources: &[LoadedLegacyConfigSource],
+    diagnostics: Vec<String>,
 ) -> ConfigMigrationTransformResult {
     let history = legacy_migration_history(discovered, sources);
     let mut document = Map::new();
@@ -165,7 +272,7 @@ fn document_with_history(
         document.insert("legacy_migrations".into(), Value::Object(history));
     }
     ConfigMigrationTransformResult {
-        diagnostics: Vec::new(),
+        diagnostics,
         document,
     }
 }
@@ -185,6 +292,10 @@ fn transform_user_sources(
     sources: &[LoadedLegacyConfigSource],
 ) -> ConfigMigrationTransformResult {
     let configs = loaded_configs(discovered, sources);
+    let not_imported = not_imported_diagnostics(configs.iter().filter(|config| {
+        config.metadata.kind == LegacyConfigSourceKind::UserConfig
+            || config.metadata.kind == LegacyConfigSourceKind::ProfileConfig
+    }));
     let root_configs: Vec<&LoadedConfig<'_>> = configs
         .iter()
         .filter(|config| config.metadata.kind == LegacyConfigSourceKind::UserConfig)
@@ -227,6 +338,7 @@ fn transform_user_sources(
                 LoadedConfig {
                     metadata: config.metadata,
                     value: deep_difference(base, &config.value),
+                    not_imported: config.not_imported.clone(),
                 }
             })
             .collect();
@@ -247,6 +359,7 @@ fn transform_user_sources(
         profiles,
         &user_discovered,
         sources,
+        not_imported,
     )
 }
 
@@ -261,8 +374,9 @@ fn transform_project_sources(
         .cloned()
         .collect();
     let configs = loaded_configs(&discovered, input.sources);
+    let not_imported = not_imported_diagnostics(configs.iter());
     let merged = merged_configs(&configs.iter().collect::<Vec<_>>());
-    document_with_history(merged, Map::new(), &discovered, input.sources)
+    document_with_history(merged, Map::new(), &discovered, input.sources, not_imported)
 }
 
 pub fn transform_open_code_sources(

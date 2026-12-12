@@ -1,3 +1,14 @@
+/// senpi `isWarpWslSession()` over the process environment (CustomEditor empty-paste gate).
+pub fn is_warp_wsl_paste_session() -> bool {
+    let env = maho_tui::process_env::current();
+    maho_tui::terminal::is_warp_wsl_session(&env, std::env::consts::OS, None)
+}
+
+/// senpi `isWindowsTerminalWslSession()` over the process environment (senpi#619).
+pub fn is_windows_terminal_wsl_paste_session() -> bool {
+    let env = maho_tui::process_env::current();
+    maho_tui::terminal::is_windows_terminal_wsl_session(&env, std::env::consts::OS, None)
+}
 use maho_tui::{editor_component::EditorComponent, paste_markers::expand_paste_markers};
 
 pub fn strip_image_markers(text: &str) -> String {

@@ -302,3 +302,18 @@ async fn given_one_root_when_files_resolve_to_different_typescript_commands_then
     manager.release_client("/repo", &server, Some(&for_z));
     manager.stop_all().await;
 }
+
+#[test]
+fn freshness_budget_env_parsing_accepts_only_integer_range() {
+    // given/then: invalid or out-of-range values leave the budget unchanged (#9271).
+    assert_eq!(super::env_freshness_timeout_ms_for("75"), Some(75));
+    assert_eq!(
+        super::env_freshness_timeout_ms_for("2147483647"),
+        Some(2_147_483_647)
+    );
+    assert_eq!(super::env_freshness_timeout_ms_for("0"), None);
+    assert_eq!(super::env_freshness_timeout_ms_for("-1"), None);
+    assert_eq!(super::env_freshness_timeout_ms_for("2147483648"), None);
+    assert_eq!(super::env_freshness_timeout_ms_for("abc"), None);
+    assert_eq!(super::env_freshness_timeout_ms_for(""), None);
+}

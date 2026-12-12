@@ -7,19 +7,20 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::thread::contracts_results::{
-    ThreadArchiveOk, ThreadCloseOk, ThreadCloseReason, ThreadInterruptOk, ThreadSetModelOk,
-    ThreadSetReasoningOk,
+    ThreadArchiveOk, ThreadCloseOk, ThreadCloseReason, ThreadInterruptOk, ThreadSetReasoningOk,
 };
 use crate::thread::contracts_state::ThreadModel;
 use crate::thread::errors::{ThreadToolFailure, thread_tool_failure};
-use crate::thread::model_match::{
-    MatchedModel, ModelChoice, exact_model, match_model_with_thinking, model_pattern_failure,
-};
 
 use super::port::{
     CloseOptions, CloseOutcome, ControlError, ControlResult, SessionControl, SessionModelState,
-    control_identity, refuse,
+    control_identity,
 };
+
+/// Whether two models name the same provider/id (the set-model classifier's comparisons).
+pub(crate) fn same_model(left: &ThreadModel, right: &ThreadModel) -> bool {
+    left.provider == right.provider && left.id == right.id
+}
 
 /// A result's ok branch: the value with `kind: "ok"`.
 pub fn ok_json<T: Serialize>(value: &T) -> Value {
@@ -73,7 +74,7 @@ pub fn close_not_live(thread_id: &str, device: Option<&str>) -> Value {
     ok_json(&ThreadCloseOk {
         thread: thread_id.to_owned(),
         closed: false,
-        reason: ThreadCloseReason::NotLive,
+        reason: ThreadCloseReason::AlreadyClosed,
         dropped_deliveries: Vec::new(),
         device: device.map(str::to_owned),
         graceful: None,
@@ -132,7 +133,7 @@ pub async fn close_thread_with_options(
         reason: if closed {
             ThreadCloseReason::Closed
         } else {
-            ThreadCloseReason::NotLive
+            ThreadCloseReason::AlreadyClosed
         },
         dropped_deliveries: answer.dropped_deliveries,
         device,
@@ -151,282 +152,12 @@ pub async fn close_thread(control: &dyn SessionControl, force: bool) -> ControlR
     .await
 }
 
-fn match_model_for_set(
-    catalog: &[ModelChoice],
-    model: &str,
-    provider: Option<&str>,
-) -> Result<(ModelChoice, Option<String>), Box<ThreadToolFailure>> {
-    let MatchedModel {
-        model,
-        thinking_level,
-    } = match_model_with_thinking(catalog, model, provider)?;
-    Ok((model, thinking_level))
-}
-
-/// One matching rule on the thread's own catalog. A catalog the control holds decides only an exact provider/id, at
-/// once; any other pattern is matched against a fresh catalog. A set the engine refuses is answered as a fresh catalog
-/// answers it: its own miss, the model it matches set, or the set's refusal when it matches the same model.
-pub async fn set_model_on(
-    control: &dyn SessionControl,
-    model: &str,
-    provider: Option<&str>,
-) -> ControlResult<Value> {
-    if let Some(failure) = model_pattern_failure(model) {
-        return Ok(error_json(failure));
-    }
-    let first = control.get_available_models(false).await?;
-    let matched = match (first.held, exact_model(&first.models, model, provider)) {
-        (true, Some(held)) => Ok((held, None)),
-        (true, None) => {
-            let fresh = control.get_available_models(true).await?;
-            match_model_for_set(&fresh.models, model, provider)
-        }
-        (false, _) => match_model_for_set(&first.models, model, provider),
-    };
-    let (chosen, mut thinking_level) = match matched {
-        Ok(found) => found,
-        Err(failure) => return Ok(error_json(*failure)),
-    };
-    let mut previous = model_before_switch(control, thinking_level.as_deref()).await?;
-    let selected = match control
-        .set_model(chosen.provider.clone(), chosen.id.clone())
-        .await
-    {
-        Ok(selected) => selected,
-        Err(error) => {
-            let Some(refusal) = error.refusal() else {
-                return Err(error);
-            };
-            if refusal.code.as_str() == "idempotency_uncertain" {
-                return Err(error);
-            }
-            let Ok(fresh) = control.get_available_models(true).await else {
-                return Err(error);
-            };
-            let (rematched, rematched_thinking) =
-                match match_model_for_set(&fresh.models, model, provider) {
-                    Ok(found) => found,
-                    Err(failure) => return Ok(error_json(*failure)),
-                };
-            if rematched.provider == chosen.provider && rematched.id == chosen.id {
-                return Err(error);
-            }
-            // The engine's refusal is the more specific answer when the target also cannot report its model state now;
-            // any other failure (a transport error reading that state) is its own answer (#14482 review L2).
-            match model_before_switch(control, rematched_thinking.as_deref()).await {
-                Ok(state) => previous = state,
-                Err(state_error) => {
-                    let state_unavailable = state_error
-                        .refusal()
-                        .and_then(|refusal| refusal.details.as_ref())
-                        .and_then(|details| details.get("reason"))
-                        .and_then(Value::as_str)
-                        == Some("model_state_unavailable");
-                    if state_unavailable {
-                        return Err(error);
-                    }
-                    return Err(state_error);
-                }
-            }
-            thinking_level = rematched_thinking;
-            control.set_model(rematched.provider, rematched.id).await?
-        }
-    };
-    if let Some(previous) = previous
-        && let Some(level) = thinking_level.as_deref()
-        && let Some(refusal) = apply_model_thinking(control, &selected, &previous, level).await?
-    {
-        return Ok(refusal);
-    }
-    let (thread, device) = control_identity(control);
-    Ok(ok_json(&ThreadSetModelOk {
-        thread,
-        model: selected,
-        device,
-    }))
-}
-
-async fn model_before_switch(
-    control: &dyn SessionControl,
-    level: Option<&str>,
-) -> ControlResult<Option<SessionModelState>> {
-    if level.is_none() {
-        return Ok(None);
-    }
-    match control.get_model_state().await? {
-        Some(previous) => Ok(Some(previous)),
-        None => Err(refuse(
-            "unsupported",
-            "The target did not report a current model and thinking level to restore if the suffix fails.",
-            "Retry when the target reports its active model and level, or switch the model without a thinking suffix.",
-            Some(json!({ "reason": "model_state_unavailable" })),
-        )),
-    }
-}
-
-fn same_model(left: &ThreadModel, right: &ThreadModel) -> bool {
-    left.provider == right.provider && left.id == right.id
-}
-
-enum PartialDetail<'a> {
-    Error(&'a ControlError),
-    Reason(&'static str),
-}
-
-fn partial_model_switch(
-    control: &dyn SessionControl,
-    selected: &ThreadModel,
-    previous: &SessionModelState,
-    level: &str,
-    reason: &'static str,
-    detail: Option<PartialDetail<'_>>,
-) -> Value {
-    let (thread, device) = control_identity(control);
-    let mut details = serde_json::Map::new();
-    details.insert("thread".into(), json!(thread));
-    if let Some(device) = device {
-        details.insert("device".into(), json!(device));
-    }
-    details.insert("reason".into(), json!(reason));
-    details.insert("previous_model".into(), json!(previous.model));
-    details.insert(
-        "previous_thinking_level".into(),
-        json!(previous.thinking_level),
-    );
-    details.insert("selected_model".into(), json!(selected));
-    details.insert("requested_thinking_level".into(), json!(level));
-    if let Some(detail) = detail {
-        let text = match detail {
-            PartialDetail::Reason(reason) => reason.to_owned(),
-            PartialDetail::Error(ControlError::Refused(failure)) => {
-                failure.code.as_str().to_owned()
-            }
-            PartialDetail::Error(ControlError::Transport(message)) => message.clone(),
-        };
-        details.insert("detail".into(), json!(text));
-    }
-    error_json(thread_tool_failure(
-        "partial_commit",
-        "The model and thinking change did not complete and the prior state could not be confirmed.",
-        "Read the target's current model and thinking level before retrying.",
-        Some(Value::Object(details)),
-    ))
-}
-
-async fn restore_model_state(
-    control: &dyn SessionControl,
-    selected: &ThreadModel,
-    previous: &SessionModelState,
-    level: &str,
-) -> Option<Value> {
-    let partial_reason = |reason: &'static str| {
-        partial_model_switch(
-            control,
-            selected,
-            previous,
-            level,
-            "model_restore_failed",
-            Some(PartialDetail::Reason(reason)),
-        )
-    };
-    let partial_err = |error: &ControlError| {
-        partial_model_switch(
-            control,
-            selected,
-            previous,
-            level,
-            "model_restore_failed",
-            Some(PartialDetail::Error(error)),
-        )
-    };
-    let mut current = match control.get_model_state().await {
-        Ok(Some(state)) => state,
-        Ok(None) => return Some(partial_reason("model_state_unavailable")),
-        Err(error) => return Some(partial_err(&error)),
-    };
-    if !same_model(&current.model, &previous.model) {
-        if !same_model(&current.model, selected) {
-            return Some(partial_reason("active_model_changed"));
-        }
-        if let Err(error) = control
-            .set_model(previous.model.provider.clone(), previous.model.id.clone())
-            .await
-        {
-            return Some(partial_err(&error));
-        }
-        current = match control.get_model_state().await {
-            Ok(Some(state)) if same_model(&state.model, &previous.model) => state,
-            Ok(_) => return Some(partial_reason("restore_unconfirmed")),
-            Err(error) => return Some(partial_err(&error)),
-        };
-    }
-    if current.thinking_level != previous.thinking_level {
-        if let Err(error) = control
-            .set_thinking_level(previous.thinking_level.clone())
-            .await
-        {
-            return Some(partial_err(&error));
-        }
-        match control.get_model_state().await {
-            Ok(Some(restored))
-                if same_model(&restored.model, &previous.model)
-                    && restored.thinking_level == previous.thinking_level => {}
-            Ok(_) => return Some(partial_reason("restore_unconfirmed")),
-            Err(error) => return Some(partial_err(&error)),
-        }
-    }
-    None
-}
-
-async fn apply_model_thinking(
-    control: &dyn SessionControl,
-    selected: &ThreadModel,
-    previous: &SessionModelState,
-    level: &str,
-) -> ControlResult<Option<Value>> {
-    // A set_model receipt can acknowledge a switch held for compaction; never apply the level to the old model.
-    match control.get_model_state().await {
-        Ok(Some(active)) if same_model(&active.model, selected) => {}
-        Ok(_) => {
-            return Ok(Some(partial_model_switch(
-                control,
-                selected,
-                previous,
-                level,
-                "model_switch_unconfirmed",
-                None,
-            )));
-        }
-        Err(error) => {
-            return Ok(Some(partial_model_switch(
-                control,
-                selected,
-                previous,
-                level,
-                "model_switch_unconfirmed",
-                Some(PartialDetail::Error(&error)),
-            )));
-        }
-    }
-    match apply_thinking_level(control, level).await {
-        Ok(None) => Ok(None),
-        Ok(Some(refusal)) => match restore_model_state(control, selected, previous, level).await {
-            Some(partial) => Ok(Some(partial)),
-            None => Ok(Some(refusal)),
-        },
-        Err(error) => match restore_model_state(control, selected, previous, level).await {
-            Some(partial) => Ok(Some(partial)),
-            None => Err(error),
-        },
-    }
-}
-
 pub async fn set_thinking_level_on(
     control: &dyn SessionControl,
     level: &str,
     scope: Option<&str>,
 ) -> ControlResult<Value> {
-    if let Some(refusal) = apply_thinking_level(control, level).await? {
+    if let Some(refusal) = apply_thinking_level_value(control, level).await? {
         return Ok(refusal);
     }
     let (thread, device) = control_identity(control);
@@ -438,7 +169,8 @@ pub async fn set_thinking_level_on(
     }))
 }
 
-async fn apply_thinking_level(
+/// Apply a thinking level to the session (the set-model classifier's level step lives in `set_model.rs`).
+pub(crate) async fn apply_thinking_level_value(
     control: &dyn SessionControl,
     level: &str,
 ) -> ControlResult<Option<Value>> {
@@ -459,17 +191,79 @@ async fn apply_thinking_level(
     Ok(None)
 }
 
-/// `thread_archive` for a thread no engine holds: its session file cannot be changed now.
-pub fn archive_not_live(thread_id: &str, archived: bool) -> Value {
-    error_json(thread_tool_failure(
-        "not_resumable",
-        format!(
-            "Thread {thread_id} has no engine holding it, so its session file cannot be {} now.",
-            if archived { "archived" } else { "unarchived" }
-        ),
-        "Open it with thread_create (tool.thread_create({ thread }) in an eval cell), then retry.",
-        None,
-    ))
+/// Roll a refused level back toward `previous` (the model, unless something other than this call changed it
+/// meanwhile, then the level). Returns the rollback's failure detail, or `None` when the restore completed; the
+/// classifier reads the state after it to decide the outcome.
+pub(crate) async fn restore_model_state_value(
+    control: &dyn SessionControl,
+    selected: &ThreadModel,
+    previous: &SessionModelState,
+    _level: &str,
+) -> Option<String> {
+    let mut current = match control.get_model_state().await {
+        Ok(Some(state)) => state,
+        Ok(None) => return Some("model_state_unavailable".to_owned()),
+        Err(error) => {
+            return Some(match error {
+                ControlError::Refused(failure) => failure.code.to_string(),
+                ControlError::Transport(message) => message,
+            });
+        }
+    };
+    if !same_model(&current.model, &previous.model) {
+        if !same_model(&current.model, selected) {
+            return Some("active_model_changed".to_owned());
+        }
+        if let Err(error) = control
+            .set_model(previous.model.provider.clone(), previous.model.id.clone())
+            .await
+        {
+            return Some(match error {
+                ControlError::Refused(failure) => failure.code.to_string(),
+                ControlError::Transport(message) => message,
+            });
+        }
+        match control.get_model_state().await {
+            Ok(Some(state)) if same_model(&state.model, &previous.model) => current = state,
+            Ok(_) => return Some("restore_unconfirmed".to_owned()),
+            Err(error) => {
+                return Some(match error {
+                    ControlError::Refused(failure) => failure.code.to_string(),
+                    ControlError::Transport(message) => message,
+                });
+            }
+        }
+    }
+    if current.thinking_level != previous.thinking_level {
+        if let Err(error) = control
+            .set_thinking_level(previous.thinking_level.clone())
+            .await
+        {
+            return Some(match error {
+                ControlError::Refused(failure) => failure.code.to_string(),
+                ControlError::Transport(message) => message,
+            });
+        }
+        match control.get_model_state().await {
+            Ok(Some(restored))
+                if same_model(&restored.model, &previous.model)
+                    && restored.thinking_level == previous.thinking_level => {}
+            Ok(_) => return Some("restore_unconfirmed".to_owned()),
+            Err(error) => {
+                return Some(match error {
+                    ControlError::Refused(failure) => failure.code.to_string(),
+                    ControlError::Transport(message) => message,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// `thread_archive` for a thread no engine holds: the shared refusal every other control answers with
+/// (#13438), not an archive-specific one.
+pub fn archive_not_live(_thread_id: &str, _archived: bool) -> Value {
+    error_json(not_live())
 }
 
 /// `thread_archive`: sets the archived flag in the thread's session file and nothing else; the session keeps running.
@@ -511,7 +305,10 @@ mod tests {
 
     use super::super::interrupt::InterruptOutcome;
     use super::super::port::{CloseAnswer, CloseGraceful, CloseOutcome, ModelCatalog};
+    use super::super::set_model::set_model_on;
     use super::*;
+    use crate::thread::control::port::refuse;
+    use crate::thread::model_match::ModelChoice;
 
     type StateReply = ControlResult<Option<SessionModelState>>;
     type SetModelReply = ControlResult<ThreadModel>;
@@ -552,6 +349,21 @@ mod tests {
                 id: id.into(),
             },
             thinking_level: level.into(),
+            pending_model: None,
+        }
+    }
+
+    fn held_state(provider: &str, id: &str, level: &str, pending_id: &str) -> SessionModelState {
+        SessionModelState {
+            model: ThreadModel {
+                provider: provider.into(),
+                id: id.into(),
+            },
+            thinking_level: level.into(),
+            pending_model: Some(ThreadModel {
+                provider: provider.into(),
+                id: pending_id.into(),
+            }),
         }
     }
 
@@ -752,9 +564,11 @@ mod tests {
         *control.states.lock().expect("states") = VecDeque::from([
             Ok(Some(model_state("openai", "gpt-previous", "off"))),
             Ok(Some(model_state("openai", "gpt-x", "off"))),
+            Ok(Some(model_state("openai", "gpt-x", "max"))),
         ]);
         let result = block_on(set_model_on(&control, "openai/gpt-x:max", None)).expect("ok");
         assert_eq!(result["kind"], "ok");
+        assert_eq!(result["model_switch"], "applied");
         assert_eq!(
             result["model"],
             json!({ "provider": "openai", "id": "gpt-x" })
@@ -766,8 +580,12 @@ mod tests {
             models: vec![choice("openai", "gpt-x"), choice("openai", "gpt-other:max")],
             held: false,
         }]);
+        *literal.states.lock().expect("states") =
+            VecDeque::from([Ok(Some(model_state("openai", "gpt-other:max", "off")))]);
         let result =
             block_on(set_model_on(&literal, "openai/gpt-other:max", None)).expect("literal ok");
+        assert_eq!(result["kind"], "ok");
+        assert_eq!(result["model_switch"], "applied");
         assert_eq!(
             result["model"],
             json!({ "provider": "openai", "id": "gpt-other:max" })
@@ -792,6 +610,8 @@ mod tests {
             Ok(Some(model_state("openai", "gpt-x", "low"))),
             Ok(Some(model_state("openai", "gpt-x", "low"))),
             Ok(Some(model_state("openai", "gpt-previous", "low"))),
+            // The rollback confirms the restored model with its own read before the classifier's final read.
+            Ok(Some(model_state("openai", "gpt-previous", "low"))),
         ]);
         *control.set_thinking.lock().expect("set_thinking") = VecDeque::from([Err(refuse(
             "thinking_level_unsupported",
@@ -814,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn set_model_returns_partial_commit_when_switch_held_or_restore_fails() {
+    fn set_model_reports_a_held_switch_after_compaction_and_never_sends_the_level() {
         let held = MockControl::new();
         *held.models.lock().expect("models") = VecDeque::from([ModelCatalog {
             models: vec![choice("openai", "gpt-x")],
@@ -822,14 +642,29 @@ mod tests {
         }]);
         *held.states.lock().expect("states") = VecDeque::from([
             Ok(Some(model_state("openai", "gpt-previous", "off"))),
-            Ok(Some(model_state("openai", "gpt-previous", "off"))),
+            Ok(Some(held_state("openai", "gpt-previous", "off", "gpt-x"))),
         ]);
-        let result = block_on(set_model_on(&held, "openai/gpt-x:max", None)).expect("partial");
-        assert_eq!(result["kind"], "error");
-        assert_eq!(result["error"]["code"], "partial_commit");
+        let result = block_on(set_model_on(&held, "openai/gpt-x:max", None)).expect("held");
+        assert_eq!(result["kind"], "ok");
+        assert_eq!(result["model_switch"], "after_compaction");
         assert_eq!(
-            result["error"]["details"]["reason"],
-            "model_switch_unconfirmed"
+            result["model"],
+            json!({ "provider": "openai", "id": "gpt-x" })
+        );
+        assert_eq!(
+            result["pending"],
+            json!({
+                "model": { "provider": "openai", "id": "gpt-x" },
+                "thinking_level": "max",
+                "thinking_level_sent": false,
+            })
+        );
+        assert_eq!(
+            result["in_effect"],
+            json!({
+                "model": { "provider": "openai", "id": "gpt-previous" },
+                "thinking_level": "off",
+            })
         );
         assert!(!held.calls().iter().any(|c| c.starts_with("set_thinking")));
 
@@ -840,6 +675,7 @@ mod tests {
         }]);
         *broken_restore.states.lock().expect("states") = VecDeque::from([
             Ok(Some(model_state("openai", "gpt-previous", "off"))),
+            Ok(Some(model_state("openai", "gpt-x", "off"))),
             Ok(Some(model_state("openai", "gpt-x", "off"))),
             Ok(Some(model_state("openai", "gpt-x", "off"))),
         ]);
@@ -860,7 +696,15 @@ mod tests {
             .expect("partial restore");
         assert_eq!(result["kind"], "error");
         assert_eq!(result["error"]["code"], "partial_commit");
-        assert_eq!(result["error"]["details"]["reason"], "model_restore_failed");
+        assert_eq!(result["error"]["details"]["reason"], "rollback_incomplete");
+        assert_eq!(
+            result["error"]["details"]["partial"]["applied"],
+            json!(["model"])
+        );
+        assert_eq!(
+            result["error"]["details"]["partial"]["not_applied"],
+            json!(["thinking_level"])
+        );
     }
 
     #[test]

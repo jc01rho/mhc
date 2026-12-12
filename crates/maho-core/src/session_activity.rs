@@ -12,6 +12,8 @@ use crate::lifecycle_wait_items::{WaitSourceItems, normalize_wait_items, wake_so
 #[derive(Debug, Clone)]
 struct WakeSourceRecord {
     active_count: f64,
+    /// How many of the `active_count` items a reopen of the session re-arms (persistent terminal monitors).
+    restorable_count: f64,
     children: bool,
     detail: WaitSourceItems,
 }
@@ -48,6 +50,11 @@ impl WakeSourceTracker {
                 source.to_owned(),
                 WakeSourceRecord {
                     active_count,
+                    restorable_count: object
+                        .get("restorableCount")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .map_or(0.0, |restorable| restorable.max(0.0).min(active_count)),
                     children: object.get("kind").and_then(Value::as_str) == Some("children"),
                     detail: normalize_wait_items(wake_source_items(data), None),
                 },
@@ -82,6 +89,15 @@ impl WakeSourceTracker {
         self.counts
             .iter()
             .map(|(name, record)| (name.clone(), record.active_count))
+            .collect()
+    }
+
+    /// Sources holding live work a reopen of the session would not bring back (senpi#3872).
+    pub fn unrestorable_sources(&self) -> Vec<&str> {
+        self.counts
+            .iter()
+            .filter(|(_, record)| record.active_count > record.restorable_count)
+            .map(|(name, _)| name.as_str())
             .collect()
     }
 
@@ -199,6 +215,49 @@ mod tests {
             Some(1)
         );
         assert_eq!(tracker.active_counts().background, 3.0);
+    }
+
+    #[test]
+    fn a_source_prefers_its_items_over_the_legacy_monitors_list() {
+        let mut tracker = WakeSourceTracker::default();
+        tracker.observe(&json!({"source":"terminal-monitors","activeCount":1,"items":[{"id":"mon_new"}],"monitors":[{"id":"mon_legacy"}]}));
+        tracker.observe(
+            &json!({"source":"legacy-monitors","activeCount":1,"monitors":[{"id":"mon_only"}]}),
+        );
+        let ids = |source: &str| {
+            tracker
+                .source_items(source)
+                .and_then(|detail| detail.items.as_ref())
+                .map(|items| items.iter().map(|item| item.id.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(ids("terminal-monitors"), Some(vec!["mon_new".to_owned()]));
+        assert_eq!(ids("legacy-monitors"), Some(vec!["mon_only".to_owned()]));
+    }
+
+    #[test]
+    fn restorable_work_never_counts_as_unrestorable() {
+        let mut tracker = WakeSourceTracker::default();
+        tracker.observe(&json!({"source":"terminal-monitors","activeCount":2,"restorableCount":2}));
+        tracker.observe(&json!({"source":"terminal-background-sessions","activeCount":1}));
+        assert_eq!(
+            tracker.unrestorable_sources(),
+            vec!["terminal-background-sessions"]
+        );
+        tracker.observe(&json!({"source":"terminal-monitors","activeCount":3,"restorableCount":2}));
+        assert_eq!(
+            tracker.unrestorable_sources(),
+            vec!["terminal-background-sessions", "terminal-monitors"]
+        );
+        // A restorable count is clamped to the active count and ignored when it is not a number.
+        tracker.observe(&json!({"source":"terminal-monitors","activeCount":1,"restorableCount":9}));
+        tracker.observe(
+            &json!({"source":"terminal-background-sessions","activeCount":1,"restorableCount":"1"}),
+        );
+        assert_eq!(
+            tracker.unrestorable_sources(),
+            vec!["terminal-background-sessions"]
+        );
+        assert_eq!(tracker.active_sources().len(), 2);
     }
 
     #[test]

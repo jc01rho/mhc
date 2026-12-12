@@ -41,6 +41,9 @@ pub type ContextCompletion = Arc<
         + Sync,
 >;
 
+/// File probe `resolve_kernel_bash` uses to accept a configured bash (senpi#3989).
+pub type KernelShellIsFile = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub struct CodemodeExtensionOptions {
     pub image_sdk: Arc<dyn tool::image_resize::EvalImageSdk>,
     pub complete: ContextCompletion,
@@ -49,6 +52,13 @@ pub struct CodemodeExtensionOptions {
     pub js_runtime: tool::types::EvalRuntimeInfo,
     /// `Some(passthrough)` scrubs secret-looking variables from the eval kernel environment.
     pub env_passthrough: Option<Vec<String>>,
+    /// Forces the win32 kernel shell entry (senpi#3989) regardless of host; `None` follows
+    /// the compile-time target. Tests use it to exercise the win32 path on any CI host.
+    pub kernel_shell_windows: Option<bool>,
+    /// Forces the file probe `resolve_kernel_bash` uses to accept a configured bash;
+    /// `None` probes the real filesystem. Tests pass an always-true probe so fake Windows
+    /// paths resolve on any CI host.
+    pub kernel_shell_is_file: Option<KernelShellIsFile>,
 }
 
 struct ExtensionState {
@@ -241,10 +251,14 @@ pub fn register(
                         host.runtime.clone(),
                     ))
                 };
-                let runtime_host = extension::runtime_factory::runtime_host_from_api(
+                let runtime_host = extension::runtime_factory::runtime_host_from_api_with_env(
                     runtime_api,
-                    &context,
                     bridge_complete,
+                    kernels::session_env::session_environment_from_extension_context_opts(
+                        &context,
+                        options.kernel_shell_windows,
+                        options.kernel_shell_is_file.as_deref(),
+                    ),
                 )?;
                 let runtime = extension::runtime_factory::create_runtime(prepared, runtime_host)
                     .await

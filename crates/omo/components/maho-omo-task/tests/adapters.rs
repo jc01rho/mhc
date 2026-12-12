@@ -10,7 +10,9 @@ use maho_omo_task::{
         TeamMemberLivenessDetails, render_category_unavailable, render_task_completion,
         render_team_member_liveness,
     },
-    status_row_format::{background_widget_rows, build_widget_rows, format_task_row},
+    status_row_format::{
+        LIVE_STATUS_REFRESH_MS, background_widget_rows, build_widget_rows, format_task_row,
+    },
     surface::missing_task_capabilities,
     task_rpc_codec::{parse_task_cancel, parse_task_output, parse_task_send},
 };
@@ -288,6 +290,12 @@ fn background_spinner_advances_with_clock() {
     let first = background_widget_rows(&records, &BTreeMap::new(), 0, &|_| None, Some(220));
     let second = background_widget_rows(&records, &BTreeMap::new(), 250, &|_| None, Some(220));
     assert_ne!(first, second);
+    // omo abb79507f4/53bda65e39: 90ms epoch phase — t=100 and t=150 share ⠙.
+    let at100 = background_widget_rows(&records, &BTreeMap::new(), 100, &|_| None, Some(220));
+    let at150 = background_widget_rows(&records, &BTreeMap::new(), 150, &|_| None, Some(220));
+    assert!(at100[0].starts_with('⠙'), "{at100:?}");
+    assert_eq!(at100[0].chars().next(), at150[0].chars().next());
+    assert_eq!(LIVE_STATUS_REFRESH_MS, 90);
 }
 #[test]
 fn empty_completion_uses_fallback() {

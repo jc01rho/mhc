@@ -121,6 +121,7 @@ pub async fn show_permission_prompt(ctx: &ExtensionContext, request: &Request) -
         _ => (Reply::Reject, None, None),
     };
     ReplyInput {
+        refusal: None,
         request_id: request.id.clone(),
         reply,
         message,
