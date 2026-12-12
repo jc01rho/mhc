@@ -89,13 +89,9 @@ impl std::fmt::Display for ColdSeedLimitError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let until = self
             .soonest_unblock_at
-            .and_then(|at| chrono::DateTime::from_timestamp_millis(at as i64))
-            .map(|at| {
-                format!(
-                    " (due back by {})",
-                    at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-                )
-            })
+            .map(crate::model_blocks::iso_ms)
+            .filter(|iso| !iso.is_empty())
+            .map(|iso| format!(" (due back by {iso})"))
             .unwrap_or_default();
         write!(
             formatter,

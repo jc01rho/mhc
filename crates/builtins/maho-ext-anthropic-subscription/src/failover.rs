@@ -591,9 +591,11 @@ fn due_back_at(
                 model,
                 now,
             );
-            match account_until {
-                Some(until) => Some(until.max(model_until.unwrap_or(0.0))),
-                None => model_until,
+            match (account_until, model_until) {
+                (Some(until), Some(model_until)) => Some(until.max(model_until)),
+                (Some(until), None) => Some(until),
+                (None, Some(model_until)) => Some(model_until),
+                (None, None) => None,
             }
         })
         .reduce(f64::min)
