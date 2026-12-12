@@ -576,6 +576,7 @@ fn three_failed_close_attempts_escalate_once_at_the_handle_layer() {
             *seen.lock().expect("escalations") += 1;
         }
     }));
+    let mut notices = Vec::new();
     let start = now_ms() + HOST_HEARTBEAT_INTERVAL_MS;
     miss_three(&handle, start);
     handle
