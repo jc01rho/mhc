@@ -31,9 +31,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-/// Inside the PTY: no echo while it waits for the go-line, then the real command keeps the PTY's pid and group.
-const PTY_GO_SHIM: &str = "stty -echo 2>/dev/null; IFS= read -r _go || exit 127; stty echo 2>/dev/null; exec \"$0\" \"$@\"";
-
 pub use crate::tools::child_placement::TERMINAL_CHILD_JOB_KINDS as TERMINAL_JOB_KINDS;
 
 /// What the server sends with every terminal job: the tool's params and the session facts its body reads.
@@ -93,20 +90,14 @@ pub fn parse_args(value: &Value) -> Result<TerminalJobArgs, ToolChildJobError> {
     })
 }
 
-/// The execution barrier of one job: `wrap` puts the go-line shim in front of the command, `release` records the
-/// started session with the server (ledgered as `pty.spawn`) and only then writes the go-line.
+/// The execution barrier of one job: `admit` records the started session with the server (ledgered as `pty.spawn`);
+/// the command's go-line is written only once it resolves (`tools/bash.rs`).
 struct JobLaunchBarrier {
     job: ToolChildJobContext,
 }
 
 impl TerminalLaunchBarrier for JobLaunchBarrier {
-    fn wrap(&self, command: &str, args: &[String]) -> (String, Vec<String>) {
-        let mut wrapped = vec!["-c".to_owned(), PTY_GO_SHIM.to_owned(), command.to_owned()];
-        wrapped.extend(args.iter().cloned());
-        ("/bin/sh".to_owned(), wrapped)
-    }
-
-    fn release(&self, session: TerminalLaunchSession) -> TerminalBarrierFuture<'_> {
+    fn admit(&self, session: TerminalLaunchSession) -> TerminalBarrierFuture<'_> {
         Box::pin(async move {
             let Some(pid) = session.pid else {
                 return Err("terminal_spawn_failed: the PTY reported no pid".to_owned());
@@ -147,8 +138,7 @@ impl TerminalLaunchBarrier for JobLaunchBarrier {
                     .map_err(|_| "the launch was never acknowledged".to_owned())?;
             }
             gate.invoke_now(&gated.launch_id)
-                .map_err(|error| error.to_string())?;
-            (session.write)(b"go\n")
+                .map_err(|error| error.to_string())
         })
     }
 }

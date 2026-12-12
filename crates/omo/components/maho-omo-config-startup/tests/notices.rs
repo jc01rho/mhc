@@ -228,3 +228,54 @@ fn notification_messages_use_the_real_devin_producer_for_selector_boundaries() {
     assert!(message.contains("devin/swe-2-high-lite"));
     assert!(message.contains("agents.scout.models[0]"));
 }
+
+#[test]
+fn notification_messages_name_each_dropped_key_once_with_the_backup_location() {
+    // given (#10974): two migration results both dropped `agents`; backups name where it lives.
+    let legacy_backup_path = "/home/alice/.omo/migration-backup-2026-11-22T00-00-00-000Z-opencode-config/.config/opencode/oh-my-openagent.json";
+    let migrated_result = |diagnostics: Vec<String>| omo_config_core::MigrationRunResult {
+        diagnostics,
+        journal_resumed: false,
+        target_backup_path: None,
+        preview: Some(omo_config_core::MigrationPreview {
+            backup_moves: vec![omo_config_core::MigrationBackupMove {
+                from: "/home/alice/.config/opencode/oh-my-openagent.json".into(),
+                to: legacy_backup_path.into(),
+            }],
+            target_path: "/home/alice/.omo/omo.jsonc".into(),
+            transform: json!({}),
+        }),
+        status: MigrationStatus::Migrated,
+    };
+    let migration = SenpiStartupMigrationResult {
+        legacy_backup_paths: vec![legacy_backup_path.into()],
+        migrated_from: vec!["/home/alice/.config/opencode/oh-my-openagent.json".into()],
+        results: vec![
+            migrated_result(vec!["not imported: agents".into()]),
+            migrated_result(vec![
+                "not imported: agents".into(),
+                "not imported: categories".into(),
+            ]),
+        ],
+        ..quiet_migration()
+    };
+
+    let notices =
+        notification_messages(&migration, &empty_config(), &DevinSwe2Policy::unavailable());
+
+    assert_eq!(
+        notices,
+        vec![
+            maho_omo_config_startup::StartupNotice {
+                message: "OmO Native: migrated legacy configuration from /home/alice/.config/opencode/oh-my-openagent.json".into(),
+                kind: StartupNoticeKind::Info,
+            },
+            maho_omo_config_startup::StartupNotice {
+                message: format!(
+                    "OmO Native: configuration migration: not imported: agents; not imported: categories; backup: {legacy_backup_path}"
+                ),
+                kind: StartupNoticeKind::Warning,
+            },
+        ]
+    );
+}

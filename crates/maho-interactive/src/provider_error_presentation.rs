@@ -87,6 +87,20 @@ pub fn provider_error_reason(error_message: Option<&str>) -> Option<String> {
     let raw = raw
         .strip_prefix(TURN_RETRY_SUPPRESSION_PREFIX)
         .unwrap_or(raw);
+    if let Some(rest) = raw
+        .strip_prefix("Provider transport went silent and timed out after ")
+        .and_then(|rest| rest.strip_suffix("ms (raise transportSilenceTimeoutMs: retry.provider.transportSilenceTimeoutMs in senpi settings; 0 disables)"))
+        .or_else(|| {
+            raw.strip_prefix("Provider transport went silent and timed out after ")
+                .and_then(|rest| rest.strip_suffix("ms"))
+        })
+        && let Ok(ms) = rest.trim().parse::<u64>()
+    {
+        return Some(format!(
+            "provider silent {}",
+            maho_ai::utils::retry::format_stall_duration(ms)
+        ));
+    }
     if let Some(status) = http_status(raw) {
         return Some(format!("{status} {}", status_phrase(status)));
     }

@@ -8,7 +8,10 @@ use maho_ext_api::{
     SessionEntry, SessionManager, SessionReason, SessionShutdownEvent, SessionStartEvent,
     SourceInfo, Theme, ToolCallEvent, ToolCallEventResult, ToolSessionManager, UiFuture,
 };
-use maho_ext_kill_guard::{KillGuardExtension, command_of, plain_submitted_lines};
+use maho_ext_kill_guard::{
+    KillGuardExtension, command_of, meta_byte_refusal, meta_byte_refusal_with,
+    plain_submitted_lines,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -431,5 +434,239 @@ async fn kill_guard_extension_blocks_shell_tools_respects_user_off_and_ignores_p
     assert!(blocked.is_some_and(|r| r.contains(KILL_GUARD_TAG)));
 
     project_off.shutdown().await;
+    h.shutdown().await;
+}
+
+// senpi#5373, senpi#8117: under a locale that is not UTF-8, readline with convert-meta reads each
+// byte >= 0x80 as a meta key, so "KILL -9 -1" followed by U+20A2 twice (bytes e2 82 a2: M-b) and
+// U+0322 (bytes cc a2: M-L, downcase-word) runs `kill -9 -1` while its text names no kill command.
+// The guard cannot know whether the line editor converts, so it refuses non-ASCII text and keys
+// there (fail closed); UTF-8 locales keep judging the text as typed.
+const META_EDITED: &str = "KILL -9 -1\u{20a2}\u{20a2}\u{0322}";
+
+fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+fn meta_keys() -> JsonValue {
+    json!({ "input": "KILL -9 -1", "submit": false, "keys": ["\u{20a2}", "\u{20a2}", "\u{0322}", "enter"] })
+}
+
+#[test]
+fn non_ascii_bash_input_is_refused_under_a_non_utf8_locale() {
+    type Shape<'a> = (
+        &'a str,
+        Vec<(&'a str, &'a str)>,
+        Option<Vec<(&'a str, &'a str)>>,
+        JsonValue,
+    );
+    let cases: Vec<Shape<'_>> = vec![
+        (
+            "meta-edited text under LC_ALL=C",
+            vec![("LC_ALL", "C")],
+            None,
+            json!({ "input": META_EDITED }),
+        ),
+        (
+            "unsubmitted non-ASCII text under LANG=POSIX",
+            vec![("LANG", "POSIX")],
+            None,
+            json!({ "input": "\u{e9}", "submit": false }),
+        ),
+        (
+            "non-ASCII text sent with other keys",
+            vec![("LC_ALL", "C")],
+            None,
+            json!({ "input": "\u{e2}b", "keys": ["escape"] }),
+        ),
+        (
+            "meta-edited text when LC_CTYPE=C overrides a UTF-8 LANG",
+            vec![("LC_CTYPE", "C"), ("LANG", "C.UTF-8")],
+            None,
+            json!({ "input": META_EDITED }),
+        ),
+        (
+            "meta-edited text with no locale set",
+            vec![],
+            None,
+            json!({ "input": META_EDITED }),
+        ),
+        (
+            "meta keys sent as non-ASCII keys under LC_ALL=C",
+            vec![("LC_ALL", "C")],
+            None,
+            meta_keys(),
+        ),
+        (
+            "a whitespace-padded non-ASCII key under LC_ALL=C",
+            vec![("LC_ALL", "C")],
+            None,
+            json!({ "keys": [" \u{20a2} "] }),
+        ),
+        (
+            "meta-edited text when the session env sets LC_ALL=C",
+            vec![("LANG", "C.UTF-8")],
+            Some(vec![("LC_ALL", "C")]),
+            json!({ "input": META_EDITED }),
+        ),
+        (
+            "meta keys when the session env sets LANG=C",
+            vec![("LANG", "C.UTF-8")],
+            Some(vec![("LANG", "C")]),
+            meta_keys(),
+        ),
+        (
+            "meta-edited text under a malformed UTF-8 name",
+            vec![("LANG", "en_US.UTF-80")],
+            None,
+            json!({ "input": META_EDITED }),
+        ),
+        (
+            "meta-edited text under a locale that only mentions utf8",
+            vec![("LANG", "not-utf8")],
+            None,
+            json!({ "input": META_EDITED }),
+        ),
+    ];
+    for (shape, process, session, input) in cases {
+        let refused =
+            meta_byte_refusal(&input, || env_of(&process), session.as_deref().map(env_of))
+                .unwrap_or_else(|| panic!("expected a refusal for {shape}"));
+        assert_eq!(refused.block, Some(true), "{shape}");
+        let reason = refused.reason.unwrap_or_default();
+        assert!(reason.contains(KILL_GUARD_TAG), "{shape}: {reason}");
+        assert!(reason.contains("not UTF-8"), "{shape}: {reason}");
+    }
+}
+
+type LocaleVariables<'a> = Vec<(&'a str, &'a str)>;
+
+/// A UTF-8 locale name the host does not provide makes the shell run the C locale: refused like any non-UTF-8
+/// locale, but only for non-ASCII input and only when the host answers with another character map.
+#[test]
+fn a_utf8_name_the_host_does_not_provide_is_refused_like_a_non_utf8_locale() {
+    let input = json!({ "input": META_EDITED });
+    let named = || env_of(&[("LANG", "en_US.UTF-8")]);
+
+    let refused =
+        meta_byte_refusal_with(&input, named, None, |_| Some("ANSI_X3.4-1968".to_owned()))
+            .expect("the shell would run the C locale");
+    let reason = refused.reason.unwrap_or_default();
+    assert!(reason.contains(KILL_GUARD_TAG), "{reason}");
+    assert!(reason.contains("en_US.UTF-8"), "{reason}");
+    assert!(reason.contains("ANSI_X3.4-1968"), "{reason}");
+    assert!(reason.contains("not UTF-8"), "{reason}");
+
+    for charmap in ["UTF-8", "utf8", " UTF-8\n"] {
+        assert!(
+            meta_byte_refusal_with(&input, named, None, |_| Some(charmap.to_owned())).is_none(),
+            "{charmap:?}"
+        );
+    }
+    // The host cannot be asked: the guard cannot tell what the shell runs, so it fails closed.
+    let unverifiable = meta_byte_refusal_with(&input, named, None, |_| None)
+        .expect("an unreadable character map refuses");
+    let reason = unverifiable.reason.unwrap_or_default();
+    assert!(reason.contains("en_US.UTF-8"), "{reason}");
+    assert!(reason.contains("could not be read"), "{reason}");
+    // ASCII input and a non-UTF-8 name never need the host's answer.
+    assert!(
+        meta_byte_refusal_with(
+            &json!({ "input": "echo ok" }),
+            || panic!("ASCII input must not read the environment"),
+            None,
+            |_| panic!("ASCII input must not ask the host"),
+        )
+        .is_none()
+    );
+    assert!(
+        meta_byte_refusal_with(
+            &input,
+            || env_of(&[("LC_ALL", "C")]),
+            None,
+            |_| panic!("a non-UTF-8 name needs no host answer"),
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn non_ascii_bash_input_is_judged_as_typed_under_a_utf8_locale_and_ascii_is_never_refused() {
+    let utf8_cases: [(&str, LocaleVariables, Option<LocaleVariables>); 5] = [
+        ("LANG=en_US.UTF-8", vec![("LANG", "en_US.UTF-8")], None),
+        ("LANG=UTF-8", vec![("LANG", "UTF-8")], None),
+        ("LC_ALL=en_US.utf8", vec![("LC_ALL", "en_US.utf8")], None),
+        (
+            "LANG=de_DE.UTF-8@euro",
+            vec![("LANG", "de_DE.UTF-8@euro")],
+            None,
+        ),
+        (
+            "a session env LC_ALL=C.UTF-8 over LC_ALL=C",
+            vec![("LC_ALL", "C")],
+            Some(vec![("LC_ALL", "C.UTF-8")]),
+        ),
+    ];
+    for (shape, process, session) in utf8_cases {
+        for input in [json!({ "input": META_EDITED }), meta_keys()] {
+            assert!(
+                meta_byte_refusal(&input, || env_of(&process), session.as_deref().map(env_of))
+                    .is_none(),
+                "{shape}"
+            );
+        }
+    }
+
+    // ASCII input never reads the environment, so the C locale cannot refuse it.
+    assert!(
+        meta_byte_refusal(
+            &json!({ "input": "echo ok", "keys": ["enter"] }),
+            || panic!("ASCII input must not read the environment"),
+            None
+        )
+        .is_none()
+    );
+}
+
+/// Restores the process-env overlay the test wrote, also when an assertion panics.
+struct LocaleOverlay;
+impl Drop for LocaleOverlay {
+    fn drop(&mut self) {
+        maho_ext_api::process_env::delete("LC_ALL");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bash_input_hook_refuses_meta_bytes_under_the_c_locale_and_judges_text_under_utf8() {
+    let _overlay = LocaleOverlay;
+    let h = ExtHarness::start(None, None).await;
+    let meta_edited = json!({ "bash_id": "b1", "input": META_EDITED });
+
+    maho_ext_api::process_env::set("LC_ALL", "C");
+    let refused = h
+        .call("bash_input", meta_edited.clone())
+        .await
+        .expect("call ok");
+    assert!(refused.is_some_and(|r| r.contains(KILL_GUARD_TAG) && r.contains("not UTF-8")));
+
+    // The hook asks the host which character map the name gives the shell, so the UTF-8 name is one every
+    // libc provides rather than a locale a runner may not have installed.
+    maho_ext_api::process_env::set("LC_ALL", "C.UTF-8");
+    assert_eq!(
+        h.call("bash_input", meta_edited).await.expect("call ok"),
+        None
+    );
+    let judged = h
+        .call(
+            "bash_input",
+            json!({ "bash_id": "b1", "input": "kill -9 -1 # caf\u{e9}" }),
+        )
+        .await
+        .expect("call ok");
+    assert!(judged.is_some_and(|r| r.contains(KILL_GUARD_TAG)));
+
     h.shutdown().await;
 }

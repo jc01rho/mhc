@@ -322,6 +322,7 @@ fn a_dead_owner_lock_is_reclaimed_and_the_expired_dir_pruned() {
         created_at: memory_core::support::time::now_iso(),
         purpose: "recall-sidecar".to_string(),
         run_id: None,
+        posix_pgid: None,
         git_activity_lock: None,
     };
     std::fs::write(

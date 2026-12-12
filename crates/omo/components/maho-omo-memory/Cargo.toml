@@ -43,8 +43,15 @@ tempfile.workspace = true
 filetime.workspace = true
 tokio = { version = "=1.52.3", features = ["macros", "rt", "time", "test-util"] }
 
-[lints]
-workspace = true
+# Mirrors the workspace lints with unsafe_code = "deny": the POSIX containment witness needs
+# pipe2/dup2/F_SETFD in the supervisor child (each behind a SAFETY allow), mirroring
+# telemetry-core/account-core/memory-core, which repeat the workspace tables this way
+# instead of inheriting unsafe_code = "forbid".
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
 
 [[test]]
 name = "facts_applied_reconcile_child"
@@ -52,6 +59,7 @@ harness = false
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process"] }
+libc.workspace = true
 
 [[test]]
 name = "integration"

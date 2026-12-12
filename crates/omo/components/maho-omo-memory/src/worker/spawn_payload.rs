@@ -338,6 +338,10 @@ pub fn prepare_reflection_spawn(
         "--no-skills".into(),
         "--no-prompt-templates".into(),
         "--no-context-files".into(),
+        // `--no-model-fallback` pins the attempt's model (#13243): the runner walks the
+        // category's candidates itself across attempts and records each attempt's model; a
+        // named `--model` alone may still fall back inside the engine.
+        "--no-model-fallback".into(),
         "--session-dir".into(),
         session_dir.to_string_lossy().into_owned(),
         "--model".into(),
@@ -431,6 +435,9 @@ pub fn prepare_reflection_fork_spawn(
         "-p".into(),
         "--fork".into(),
         parent.to_string_lossy().into_owned(),
+        // The fork argv is built apart from the sandboxed one and must pin the attempt's
+        // model too (#13243).
+        "--no-model-fallback".into(),
         "--session-dir".into(),
         base.paths.session_dir.to_string_lossy().into_owned(),
         "--model".into(),
@@ -644,6 +651,7 @@ mod tests {
             },
             reserved_at: None,
             launcher_pid: None,
+            launcher_machine_id: None,
             launcher_hostname: None,
             launcher_process_start: None,
         };
@@ -712,6 +720,8 @@ mod tests {
             Some(root.path().join("memory").as_path())
         );
         assert_eq!(args.max_concurrent_runs, Some(3));
+        // The reflection child is model-pinned (#13243): the runner walks candidates itself.
+        assert!(args.args.iter().any(|arg| arg == "--no-model-fallback"));
     }
     #[test]
     fn reflection_payload_metadata_and_retry() {
@@ -893,11 +903,12 @@ mod tests {
         assert_eq!(args.cwd, root.path());
         assert_eq!(args.parent_session_file.as_deref(), Some(session.as_path()));
         assert_eq!(&args.args[..3], &["prefix", "-p", "--fork"]);
+        // The fork argv is built apart from the sandboxed one and must pin the attempt's model
+        // too (#13243); every other `--no-*` flag stays out of the fork argv.
+        assert!(args.args.iter().any(|arg| arg == "--no-model-fallback"));
         assert!(
-            !args
-                .args
-                .iter()
-                .any(|arg| arg == "--tools" || arg.starts_with("--no-"))
+            !args.args.iter().any(|arg| arg == "--tools"
+                || (arg.starts_with("--no-") && arg != "--no-model-fallback"))
         );
         assert!(
             prepare_reflection_fork_spawn(reflection_input(root.path(), &run, &worktree, &policy))
@@ -919,11 +930,10 @@ mod tests {
             crate::reflection_fork_guard::fork_root(&fork.env),
             Some(worktree.dir.clone())
         );
-        assert!(
-            !fork.args.iter().any(|arg| arg == "--tools"
-                || arg == "--system-prompt"
-                || arg.starts_with("--no-"))
-        );
+        assert!(!fork.args.iter().any(|arg| arg == "--tools"
+            || arg == "--system-prompt"
+            || (arg.starts_with("--no-") && arg != "--no-model-fallback")));
+        assert!(fork.args.iter().any(|arg| arg == "--no-model-fallback"));
         assert_eq!(fork.cwd, root.path());
         let quick =
             prepare_reflection_spawn(reflection_input(root.path(), &run, &worktree, &policy))

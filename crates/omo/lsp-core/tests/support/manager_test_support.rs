@@ -165,6 +165,7 @@ pub fn gated_manager(options: GatedManagerOptions) -> GatedManager {
         })
     };
     let manager = LspManager::new(LspManagerOptions {
+        diagnostics_freshness_timeout_ms: None,
         max_resident_clients: Some(options.max_resident_clients.unwrap_or(6)),
         idle_timeout_ms: Some(IDLE_TIMEOUT_MS),
         init_timeout_ms: Some(INIT_TIMEOUT_MS),

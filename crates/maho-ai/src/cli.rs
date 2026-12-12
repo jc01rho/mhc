@@ -76,6 +76,20 @@ fn save_auth(auth: &Map<String, Value>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The installation id stored at `path` when it is a v4 UUID.
+fn read_device_id(path: &std::path::Path) -> Option<String> {
+    let id = std::fs::read_to_string(path).ok()?.trim().to_owned();
+    let uuid = uuid::Uuid::parse_str(&id).ok()?;
+    (id.len() == 36 && uuid.get_version_num() == 4 && uuid.get_variant() == uuid::Variant::RFC4122)
+        .then_some(id)
+}
+
+/// The CLI's installation id under `directory`, created on first use. Everything after the first look runs under an
+/// exclusive lock on `device-id.lock`, so concurrent first runs and concurrent repairs of a corrupt id take turns:
+/// whoever holds the lock reads again, and publishes only if there is still no valid id (where locks are not supported
+/// a missing id is still linked in atomically, but a corrupt one is left alone and the call fails). A new id is written whole to
+/// a private temp file and then published, so no reader ever sees a half-written file: linked into place when no
+/// file exists, renamed over a file that is not a v4 UUID so a corrupt id is repaired instead of kept.
 pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result<String> {
     std::fs::create_dir_all(directory)?;
     #[cfg(unix)]
@@ -84,23 +98,69 @@ pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result
         let _ = std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
     }
     let path = directory.join("device-id");
-    if !path.exists() {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&path) {
-            Ok(mut file) => {
-                file.write_all(uuid::Uuid::new_v4().to_string().as_bytes())?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
+    if let Some(existing) = read_device_id(&path) {
+        return Ok(existing);
     }
-    Ok(std::fs::read_to_string(&path)?.trim().to_owned())
+    let mut lock_options = std::fs::OpenOptions::new();
+    lock_options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options.mode(0o600);
+    }
+    let lock_file = lock_options.open(directory.join("device-id.lock"))?;
+    // A file system without locks (`Unsupported`) cannot take turns: linking a first id in is still atomic there, but
+    // replacing a corrupt one is not, so that repair is refused below rather than risk overwriting a returned id.
+    let locked = match lock_file.lock() {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => false,
+        Err(error) => return Err(error.into()),
+    };
+    // The lock is released when `lock_file` drops, after the id is published and read back.
+    if let Some(existing) = read_device_id(&path) {
+        return Ok(existing);
+    }
+    let temp = directory.join(format!(
+        "device-id.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = opts
+        .open(&temp)
+        .and_then(|mut file| file.write_all(uuid::Uuid::new_v4().to_string().as_bytes()));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error.into());
+    }
+    let published = if path.exists() {
+        if locked {
+            std::fs::rename(&temp, &path)
+        } else {
+            let _ = std::fs::remove_file(&temp);
+            return Err(anyhow::anyhow!(
+                "Cannot repair the corrupt device id at {} without file locking",
+                path.display()
+            ));
+        }
+    } else {
+        match std::fs::hard_link(&temp, &path) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+            _ => Ok(()),
+        }
+    };
+    let _ = std::fs::remove_file(&temp);
+    published?;
+    let id = read_device_id(&path)
+        .ok_or_else(|| anyhow::anyhow!("Could not create a device id at {}", path.display()));
+    drop(lock_file);
+    id
 }
 
 fn get_or_create_device_id() -> anyhow::Result<String> {
@@ -280,5 +340,59 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first.len(), 36);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// senpi#5107: a corrupt id is repaired rather than kept, and publishing leaves no temp file behind.
+    #[test]
+    fn a_corrupt_installation_device_id_is_repaired_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("maho-ai-device-id-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        for corrupt in ["", "not-a-uuid", "00000000-0000-1000-8000-000000000000"] {
+            std::fs::write(dir.join("device-id"), corrupt).expect("corrupt");
+            let repaired = get_or_create_device_id_in(&dir).expect("repair");
+            assert_eq!(repaired.len(), 36, "{corrupt:?}");
+            assert_eq!(get_or_create_device_id_in(&dir).expect("stable"), repaired);
+            let leftovers = std::fs::read_dir(&dir)
+                .expect("read dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .count();
+            assert_eq!(leftovers, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Concurrent first runs and concurrent repairs of a corrupt id all return the id that ends up on disk: the
+    /// publish is serialized by the lock, so nobody's answer is overwritten afterwards.
+    #[test]
+    fn concurrent_first_runs_and_repairs_agree_on_the_published_device_id() {
+        for corrupt in [None, Some("not-a-uuid")] {
+            let dir =
+                std::env::temp_dir().join(format!("maho-ai-device-id-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("dir");
+            if let Some(text) = corrupt {
+                std::fs::write(dir.join("device-id"), text).expect("corrupt");
+            }
+            let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let (dir, start) = (dir.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        get_or_create_device_id_in(&dir).expect("device id")
+                    })
+                })
+                .collect();
+            let ids: Vec<String> = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("join"))
+                .collect();
+            let on_disk = read_device_id(&dir.join("device-id")).expect("published id");
+            assert!(
+                ids.iter().all(|id| *id == on_disk),
+                "{corrupt:?}: {ids:?} vs {on_disk}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

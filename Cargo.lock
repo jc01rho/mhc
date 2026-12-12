@@ -4051,6 +4051,7 @@ version = "0.0.0"
 dependencies = [
  "maho-ext-anthropic-bash",
  "maho-ext-api",
+ "maho-tools",
  "serde_json",
 ]
 
@@ -5995,6 +5996,7 @@ dependencies = [
  "chrono",
  "filetime",
  "icu_collator",
+ "libc",
  "loro",
  "maho-ai",
  "maho-core",

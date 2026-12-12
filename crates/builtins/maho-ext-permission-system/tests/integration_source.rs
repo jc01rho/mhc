@@ -46,6 +46,7 @@ async fn parsed_tools_persist_always_approval_across_service_reconstruction()
                 serde_json::to_value(vec![request.clone()])?
             );
             service.reply(ReplyInput {
+                refusal: None,
                 request_id: name.into(),
                 reply: Reply::Always,
                 message: None,

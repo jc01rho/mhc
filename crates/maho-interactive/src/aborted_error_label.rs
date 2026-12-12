@@ -59,11 +59,27 @@ pub fn aborted_error_label(
 }
 /// Result text for a tool call the model emitted but that never ran because the turn ended (senpi#5064).
 pub const UNRUN_AFTER_ERROR: &str = "Not run: the request failed.";
+pub const UNRUN_AFTER_COMPACTION_PAUSE: &str = "Not run: paused to compact the conversation.";
+
+/// Compaction stopped the turn on purpose: its unrun tool calls are not failures (senpi#4172).
+pub fn is_compaction_pause(message: &serde_json::Value) -> bool {
+    message
+        .get("stopReason")
+        .and_then(serde_json::Value::as_str)
+        == Some("aborted")
+        && message
+            .get("abortSource")
+            .and_then(serde_json::Value::as_str)
+            == Some("compaction")
+}
 
 /// `rendered` has been through [`aborted_message_for_rendering`]. An abort keeps its label: when the
 /// turn ends in a tool call, the card is the abort's only notice. An error stop shows its classified
 /// notice once elsewhere, so the card never repeats the raw provider error.
 pub fn unrun_tool_call_text(rendered: &serde_json::Value) -> String {
+    if is_compaction_pause(rendered) {
+        return UNRUN_AFTER_COMPACTION_PAUSE.to_owned();
+    }
     let aborted = rendered
         .get("stopReason")
         .and_then(serde_json::Value::as_str)
@@ -85,6 +101,9 @@ pub fn aborted_message_for_rendering(
     source: Option<AgentAbortSource>,
 ) -> serde_json::Value {
     let mut rendered = message.clone();
+    if is_compaction_pause(message) {
+        return rendered;
+    }
     if message
         .get("stopReason")
         .and_then(serde_json::Value::as_str)
@@ -99,4 +118,25 @@ pub fn aborted_message_for_rendering(
         ));
     }
     rendered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compaction_pause_keeps_its_text_and_is_not_a_failure() {
+        let message = serde_json::json!({
+            "stopReason": "aborted",
+            "abortSource": "compaction",
+            "errorMessage": "Paused to compact the conversation"
+        });
+        let rendered = aborted_message_for_rendering(&message, 0, None);
+        assert_eq!(rendered, message);
+        assert!(is_compaction_pause(&rendered));
+        assert_eq!(
+            unrun_tool_call_text(&rendered),
+            UNRUN_AFTER_COMPACTION_PAUSE
+        );
+    }
 }

@@ -400,6 +400,121 @@ async fn payloads_are_verified_staged_and_redelivered_on_fresh_attempt_copies() 
             .is_none()
     );
 }
+/// senpi#3987: a delivery copy a late import handler recreated after the state was restored is removed on the
+/// session's next open (that session's copies only).
+#[tokio::test]
+async fn a_late_recreated_delivery_copy_is_removed_on_the_sessions_next_open() {
+    let f = Fixture::new().await;
+    let state = f._root.path().join("state");
+    std::fs::create_dir_all(state.join("probe")).expect("state");
+    std::fs::write(state.join("probe/state.json"), "original").expect("write");
+    f.export(Some(&state)).await.expect("export state");
+    let imported = f.import().await.expect("import");
+    extension_state::restore_moved_state(&imported, |_| async move { Ok(true) })
+        .await
+        .expect("restore");
+    let deliveries = imported
+        .parent()
+        .expect("session dir")
+        .join(".move-state/delivery");
+    let own = deliveries.join(format!(
+        "{}.m1",
+        imported.file_stem().expect("stem").to_string_lossy()
+    ));
+    let other = deliveries.join("another-session.m1");
+    std::fs::create_dir_all(own.join("attempt-late")).expect("own late copy");
+    std::fs::create_dir_all(other.join("attempt-late")).expect("other late copy");
+
+    extension_state::restore_moved_state(&imported, |_| async move {
+        Err("nothing is pending, so no handler runs".to_owned())
+    })
+    .await
+    .expect("nothing pending");
+
+    assert!(!own.exists());
+    assert!(other.join("attempt-late").exists());
+}
+/// A session whose stem extends this one's (`<stem>.sib`) mints `<stem>.sib.<moveId>` folders that also read as
+/// `<stem>.` + a dotted move id. Opening the shorter session must leave the longer session's delivery alone.
+#[tokio::test]
+async fn a_sibling_session_whose_stem_extends_this_one_keeps_its_delivery_folder() {
+    let f = Fixture::new().await;
+    let state = f._root.path().join("state");
+    std::fs::create_dir_all(state.join("probe")).expect("state");
+    std::fs::write(state.join("probe/state.json"), "original").expect("write");
+    f.export(Some(&state)).await.expect("export state");
+    let imported = f.import().await.expect("import");
+    extension_state::restore_moved_state(&imported, |_| async move { Ok(true) })
+        .await
+        .expect("restore");
+    let session_dir = imported.parent().expect("session dir");
+    let stem = imported
+        .file_stem()
+        .expect("stem")
+        .to_string_lossy()
+        .into_owned();
+    std::fs::write(session_dir.join(format!("{stem}.sib.jsonl")), "{}\n").expect("sibling session");
+    let deliveries = session_dir.join(".move-state/delivery");
+    let own = deliveries.join(format!("{stem}.m1"));
+    let sibling = deliveries.join(format!("{stem}.sib.m1"));
+    std::fs::create_dir_all(own.join("attempt-late")).expect("own late copy");
+    std::fs::create_dir_all(sibling.join("attempt-pending")).expect("sibling pending copy");
+
+    extension_state::restore_moved_state(&imported, |_| async move {
+        Err("nothing is pending, so no handler runs".to_owned())
+    })
+    .await
+    .expect("nothing pending");
+
+    assert!(!own.exists());
+    assert!(sibling.join("attempt-pending").exists());
+}
+
+/// senpi#3987: a copy that failed leaves no `delivered` marker, so the next delivery is not reported as a
+/// redelivery of state no handler saw.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_copy_leaves_no_delivered_marker() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new().await;
+    let state = f._root.path().join("state");
+    std::fs::create_dir_all(state.join("probe")).expect("state");
+    std::fs::write(state.join("probe/state.json"), "original").expect("write");
+    f.export(Some(&state)).await.expect("export state");
+    let imported = f.import().await.expect("import");
+    let pending = extension_state::pending_moved_state(&imported)
+        .await
+        .expect("pending")
+        .expect("a pending state");
+    let probe = pending.dir.join("probe/state.json");
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    if std::fs::read(&probe).is_ok() {
+        // Permissions do not bind this process (root): the copy cannot be made to fail. Skip
+        // explicitly instead of passing vacuously.
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o644)).expect("restore");
+        eprintln!("SKIP: session-move copy-failure path needs a non-root process");
+        return;
+    }
+    let failed = extension_state::restore_moved_state(&imported, |_| async move { Ok(true) }).await;
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o644)).expect("restore");
+    assert!(failed.is_err());
+    let bookkeeping = imported
+        .parent()
+        .expect("session dir")
+        .join(".move-state/delivery")
+        .join(pending.dir.file_name().expect("name"));
+    assert!(!bookkeeping.join("delivered").exists());
+
+    let mut seen = Vec::new();
+    extension_state::restore_moved_state(&imported, |event| {
+        seen.push(event.redelivered);
+        async move { Ok(true) }
+    })
+    .await
+    .expect("restore");
+    assert_eq!(seen, [false]);
+}
+
 #[tokio::test]
 async fn revoked_answer_cannot_reopen_an_already_moved_sender_and_wrong_status_path_is_refused() {
     let f = Fixture::new().await;

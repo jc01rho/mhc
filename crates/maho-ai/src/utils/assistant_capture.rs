@@ -143,6 +143,9 @@ impl From<FrozenProgress> for ProgressPush {
 pub struct Captured<T> {
     pub value: T,
     pub capture: Option<Arc<AssistantCapture>>,
+    /// The partial's usage as it stood when this event was pushed (senpi#8230); `None` on bare
+    /// carriers and non-assistant streams.
+    pub usage_at_push: Option<crate::types::Usage>,
 }
 
 impl<T> Captured<T> {
@@ -150,7 +153,13 @@ impl<T> Captured<T> {
         Self {
             value,
             capture: None,
+            usage_at_push: None,
         }
+    }
+
+    pub fn with_usage_at_push(mut self, usage: Option<crate::types::Usage>) -> Self {
+        self.usage_at_push = usage;
+        self
     }
 }
 
@@ -694,6 +703,7 @@ pub fn carry_assistant_capture<S, T>(
     Captured {
         value: target,
         capture,
+        usage_at_push: source.usage_at_push,
     }
 }
 
