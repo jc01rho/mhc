@@ -255,7 +255,7 @@ impl WorkerSessionRegistry {
         else {
             return;
         };
-        if !crate::session_persona::same_folder(&recorded_cwd, &profile.runtime.cwd) {
+        if !crate::session_persona::same_folder(&profile.runtime.cwd, &recorded_cwd) {
             return;
         }
         if let Some(entry) = lock(&self.state).entries.get_mut(handle)
