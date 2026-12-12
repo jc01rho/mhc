@@ -9,7 +9,7 @@ use super::shim_script::{
     KILL_GUARD_BASH_ENV, KILL_GUARD_PROMPT_HOOK_PREFIX, KILL_GUARD_SHIM_MARKER, KillGuardShimFiles,
     kill_guard_prompt_command, render_kill_guard_shims,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -59,6 +59,10 @@ fn sanitize_version(version: &str) -> String {
             }
         })
         .collect()
+}
+
+fn shim_directory(root: &Path, version: &str) -> PathBuf {
+    root.join(sanitize_version(version))
 }
 
 fn matches_shims(dir: &Path, files: &KillGuardShimFiles) -> bool {
@@ -119,7 +123,7 @@ pub fn install_kill_guard_shims(
     version: &str,
     deadline_seconds: Option<u64>,
 ) -> std::io::Result<PathBuf> {
-    let dir = root.join(sanitize_version(version));
+    let dir = shim_directory(root, version);
     let dir_str = dir.to_string_lossy().into_owned();
     let files = render_kill_guard_shims(&dir_str, deadline_seconds);
     if matches_shims(&dir, &files) {
@@ -149,12 +153,26 @@ pub fn install_kill_guard_shims(
     result.map(|()| dir)
 }
 
-fn is_kill_guard_bash_env(base: &BTreeMap<String, String>) -> bool {
-    base.get("BASH_ENV")
-        .and_then(|value| Path::new(value).file_name())
-        .and_then(|name| name.to_str())
-        == Some(KILL_GUARD_BASH_ENV)
-        && base.contains_key("SENPI_KILL_GUARD_USER_BASH_ENV")
+/// Whether `base` carries an outer agent's kill-guard BASH_ENV. Matches the wrapper's full path
+/// without reading files; older environments have no `SENPI_KILL_GUARD_BASH_ENV` path marker, so
+/// their interactive hook identifies the outer shim directory instead.
+fn is_kill_guard_bash_env(base: &BTreeMap<String, String>, wrapper: &Path) -> bool {
+    let Some(path) = base.get("BASH_ENV") else {
+        return false;
+    };
+    if !base.contains_key("SENPI_KILL_GUARD_USER_BASH_ENV") {
+        return false;
+    }
+    if let Some(marker) = base.get("SENPI_KILL_GUARD_BASH_ENV") {
+        return path == marker;
+    }
+    let path = Path::new(path);
+    path == wrapper
+        || (path.file_name().and_then(|name| name.to_str()) == Some(KILL_GUARD_BASH_ENV)
+            && path.parent().is_some_and(|dir| {
+                base.get("PROMPT_COMMAND").map(String::as_str)
+                    == Some(kill_guard_prompt_command(&dir.to_string_lossy()).as_str())
+            }))
 }
 
 fn nested_shell_level(level: Option<&str>) -> bool {
@@ -191,7 +209,7 @@ pub fn kill_guard_environment(
             }
         }
     }
-    let user_bash_env = if is_kill_guard_bash_env(base) {
+    let user_bash_env = if is_kill_guard_bash_env(base, &runtime.bash_env) {
         base.get("SENPI_KILL_GUARD_USER_BASH_ENV")
             .cloned()
             .unwrap_or_default()
@@ -217,6 +235,10 @@ pub fn kill_guard_environment(
     out.insert(path_key, path_parts.join(&delimiter.to_string()));
     out.insert(
         "BASH_ENV".to_owned(),
+        runtime.bash_env.to_string_lossy().into_owned(),
+    );
+    out.insert(
+        "SENPI_KILL_GUARD_BASH_ENV".to_owned(),
         runtime.bash_env.to_string_lossy().into_owned(),
     );
     out.insert("SENPI_KILL_GUARD_USER_BASH_ENV".to_owned(), user_bash_env);
@@ -271,10 +293,14 @@ fn current_exec_path() -> String {
         .unwrap_or_default()
 }
 
-fn build_runtime(agent_dir: &Path, protected_pids: Vec<i64>) -> std::io::Result<KillGuardRuntime> {
-    let version = crate::config::display_version(
+fn runtime_version() -> String {
+    crate::config::display_version(
         option_env!("MHC_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-    );
+    )
+}
+
+fn build_runtime(agent_dir: &Path, protected_pids: Vec<i64>) -> std::io::Result<KillGuardRuntime> {
+    let version = runtime_version();
     let dir = install_kill_guard_shims(&agent_dir.join("kill-guard"), &version, None)?;
     Ok(KillGuardRuntime {
         bash_env: dir.join(KILL_GUARD_BASH_ENV),
@@ -339,11 +365,77 @@ pub fn release_kill_guard_runtime(holder: KillGuardHolder) {
     registry.holders.retain(|(h, _)| *h != holder);
 }
 
+/// Shim directories this process already reported it could not restore, so the warning is said once
+/// per directory.
+static UNRESTORED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn report_unrestored(dir: &Path, why: &str) {
+    let first_report = UNRESTORED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(dir.to_path_buf());
+    if first_report {
+        eprintln!(
+            "[senpi:kill-guard] shim directory {} is missing and was not restored ({why}); the runtime kill check is off for new commands",
+            dir.display()
+        );
+    }
+}
+
+/// The active record with its shim directory present (senpi#5364): a directory deleted while the
+/// agent runs (a cache clean, a manual `rm`) is reinstalled, staged and renamed into place, before
+/// its environment reaches a new command. One that cannot be restored here (another engine
+/// version's record, a failed write) is reported once on stderr, because the runtime check is off
+/// for commands started until it is back.
+fn with_shims_present(runtime: KillGuardRuntime) -> KillGuardRuntime {
+    if runtime.dir.join(KILL_GUARD_SHIM_MARKER).exists() && runtime.bash_env.exists() {
+        return runtime;
+    }
+    let Some(root) = runtime.dir.parent() else {
+        return runtime;
+    };
+    let version = runtime_version();
+    if shim_directory(root, &version) != runtime.dir {
+        report_unrestored(
+            &runtime.dir,
+            &format!("it belongs to another version than {version}"),
+        );
+        return runtime;
+    }
+    match install_kill_guard_shims(root, &version, None) {
+        Ok(_) => {
+            UNRESTORED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&runtime.dir);
+        }
+        Err(error) => report_unrestored(&runtime.dir, &error.to_string()),
+    }
+    runtime
+}
+
 pub fn active_kill_guard_runtime() -> Option<KillGuardRuntime> {
+    let active = {
+        let registry = REGISTRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.holders.last().map(|(_, runtime)| runtime.clone())
+    }?;
+    Some(with_shims_present(active))
+}
+
+/// The newest held record installed under `agent_dir` (senpi#5369).
+fn held_kill_guard_runtime(agent_dir: &Path) -> Option<KillGuardRuntime> {
+    let root = agent_dir.join("kill-guard");
     let registry = REGISTRY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registry.holders.last().map(|(_, runtime)| runtime.clone())
+    registry
+        .holders
+        .iter()
+        .rev()
+        .find(|(_, runtime)| runtime.dir.starts_with(&root))
+        .map(|(_, runtime)| runtime.clone())
 }
 
 pub fn with_kill_guard_runtime(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -357,7 +449,19 @@ pub fn with_kill_guard_runtime(mut env: BTreeMap<String, String>) -> BTreeMap<St
 
 /// The runtime layer's variables for a kernel session environment built on `base`; empty when none is active.
 pub fn active_kill_guard_environment(base: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let Some(active) = active_kill_guard_runtime() else {
+    active_kill_guard_environment_in(base, None)
+}
+
+/// Like [`active_kill_guard_environment`]; with `agent_dir`, the session's own layer when a holder
+/// holds one for that dir, else the active one (senpi#5369).
+pub fn active_kill_guard_environment_in(
+    base: &BTreeMap<String, String>,
+    agent_dir: Option<&Path>,
+) -> BTreeMap<String, String> {
+    let Some(active) = agent_dir
+        .and_then(held_kill_guard_runtime)
+        .or_else(active_kill_guard_runtime)
+    else {
         return BTreeMap::new();
     };
     kill_guard_environment(base, &active)
