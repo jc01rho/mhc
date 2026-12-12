@@ -782,13 +782,24 @@ fn run() -> Result<(), String> {
         if let Some(flags) = help_fast_path::cached_help_flags(&argv, grok, &cwd, &agent, version) {
             return output(&help_text(grok, &extension_flags_text(&flags)));
         }
+        // senpi #6560: 캐시 없는 help는 확장을 로딩하므로, 리소스 로딩이 agent dir 아래에 쓰기 전에
+        // 0700으로 만든다. 만들 수 없으면 경고만 남기고 help는 계속 답한다(진단은 디렉터리 없이도 읽을 수 있다).
+        if let Err(error) = maho_core::config::ensure_agent_dir(&maho_core::config::get_agent_dir())
+        {
+            eprintln!(
+                "Warning: could not create agent dir {}: {error}",
+                maho_core::config::get_agent_dir()
+            );
+        }
         // senpi main.ts:1030: migrations run before the help answer that main.ts produces.
-        maho_cli::migrations::run_migrations(
+        // 마이그레이션은 agent dir를 만들려 하므로 실패해도 help를 막지 않는다(LOW 1).
+        if let Err(error) = maho_cli::migrations::run_migrations(
             &cwd,
             std::path::Path::new(&maho_core::config::home_dir()),
             &agent,
-        )
-        .map_err(|error| error.to_string())?;
+        ) {
+            eprintln!("Warning: migrations failed: {error}");
+        }
         report_startup_settings_diagnostics(&cwd)?;
         let trusted = help_fast_path::resolve_help_project_trust(
             &parsed,
