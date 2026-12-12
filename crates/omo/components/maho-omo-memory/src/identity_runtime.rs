@@ -1246,6 +1246,7 @@ mod tests {
         let runtime = std::sync::Arc::new(runtime);
         let port = std::sync::Arc::new(port);
         let set = tokio::task::LocalSet::new();
+        let owner_signal = owner.clone();
         let first = {
             let runtime = runtime.clone();
             let port = port.clone();
@@ -1253,10 +1254,11 @@ mod tests {
                 let now = || 200_i64;
                 let launch = |_: &memory_core::reflection::ReservedRun| {};
                 runtime
-                    .reconcile_with_signal(&now, port.as_ref(), &launch, Some(&owner))
+                    .reconcile_with_signal(&now, port.as_ref(), &launch, Some(&owner_signal))
                     .await
             })
         };
+        let claimer_signal = claimer.clone();
         let second = {
             let runtime = runtime.clone();
             let port = port.clone();
@@ -1264,7 +1266,7 @@ mod tests {
                 let now = || 200_i64;
                 let launch = |_: &memory_core::reflection::ReservedRun| {};
                 runtime
-                    .reconcile_with_signal(&now, port.as_ref(), &launch, Some(&claimer))
+                    .reconcile_with_signal(&now, port.as_ref(), &launch, Some(&claimer_signal))
                     .await
             })
         };
