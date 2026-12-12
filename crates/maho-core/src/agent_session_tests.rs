@@ -18478,6 +18478,43 @@ async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty
     assert!(*lock(&served), "the owner must be asked");
     assert_eq!(result.expect("served").summary, "owner summary");
 }
+/// senpi#3890: a local failure's OS text can read like a provider's resource-exhausted wording, but the typed
+/// mark gates every model-side classifier: no retry prediction, no overflow compaction.
+#[tokio::test]
+async fn a_local_failure_is_never_a_retry_or_an_overflow() {
+    let session = test_session();
+    let mut local: maho_ai::types::AssistantMessage = serde_json::from_value(serde_json::json!({
+        "role": "assistant",
+        "content": [],
+        "api": "openai-completions",
+        "provider": "cursor",
+        "model": "cursor-auto",
+        "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+        "stopReason": "error",
+        "errorMessage": "resource_exhausted: 0 tokens available in this conversation",
+        "failureSource": "local",
+        "timestamp": 0
+    }))
+    .expect("local failure fixture");
+    assert!(
+        !session.will_retry(Some(&local)).await,
+        "a local failure never retries"
+    );
+    assert!(
+        !session.retry_can_admit_provider(&local).await,
+        "the retry handler is not admitted"
+    );
+    assert!(
+        !session.is_overflow_for_compaction(&local, true, true),
+        "a local failure is never an overflow"
+    );
+    local.failure_source = None;
+    assert!(
+        session.is_overflow_for_compaction(&local, true, true)
+            || session.retry_can_admit_provider(&local).await,
+        "without the mark the same wording is a provider failure"
+    );
+}
 #[tokio::test]
 async fn a_queued_prompt_keeps_its_client_message_id() {
     // The hub attributes a lane's events from the clientMessageId echoed on the user message_start, so the id has to

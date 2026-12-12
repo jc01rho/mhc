@@ -10153,6 +10153,10 @@ impl AgentSession {
         let Some(message) = message else {
             return false;
         };
+        // A local failure never retries (senpi#3890), so it never takes the queued-input drain from the agent.
+        if Self::is_local_failure(message) {
+            return false;
+        }
         if self
             .required_compaction_still_needed(message)
             .unwrap_or(false)
@@ -10176,6 +10180,10 @@ impl AgentSession {
         }
         let turn_max_retries = profile.turn.max_retries;
         let retryable_error = self.is_retryable_error(message);
+        // The predictor agrees with the agent_end handler: a local failure never retries (senpi#3890).
+        if Self::is_local_failure(message) {
+            return false;
+        }
         let probe = maho_ai::utils::overflow::CursorExhaustionProbe::from_message(message);
         if maho_ai::utils::overflow::is_cursor_zero_token_resource_exhausted(&probe) {
             return true;
@@ -10236,6 +10244,10 @@ impl AgentSession {
                     .unwrap_or(true)
             })
         {
+            return false;
+        }
+        // A local failure never retries (senpi#3890), so no classifier here admits it.
+        if Self::is_local_failure(message) {
             return false;
         }
         let probe = maho_ai::utils::overflow::CursorExhaustionProbe::from_message(message);
@@ -10580,6 +10592,10 @@ impl AgentSession {
         current_context_needs_compaction: bool,
     ) -> bool {
         let model = self.model();
+        // A local failure (senpi#3866) is never a provider overflow, whatever its OS text reads like (senpi#3890).
+        if Self::is_local_failure(message) {
+            return false;
+        }
         let recoverable_length = same_model
             && maho_ai::utils::overflow::is_recoverable_length(message, model.max_tokens);
         (maho_ai::utils::overflow::is_context_overflow(message, Some(model.context_window))
@@ -11330,8 +11346,13 @@ impl AgentSession {
                 return Ok(());
             }
             // senpi `_handleRequestShapeRejection`: a request-shape 400 is ours to fix, not the model's. It is
-            // recovered once on the same model and never walks the fallback chain (senpi#3727).
-            let request_shape = self.request_shape_decision(&message);
+            // recovered once on the same model and never walks the fallback chain (senpi#3727). A local failure is
+            // never a request-shape recovery (senpi#3890).
+            let request_shape = if Self::is_local_failure(&message) {
+                crate::retry_fallback::request_shape::RequestShapeDecision::NotRequestShape
+            } else {
+                self.request_shape_decision(&message)
+            };
             if request_shape
                 == crate::retry_fallback::request_shape::RequestShapeDecision::NotRequestShape
             {
