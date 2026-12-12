@@ -19606,8 +19606,7 @@ async fn no_handle_ctx_abort_retains_single_pending_and_delivers_once() {
 }
 
 // senpi#6524 / omo#13243: every fallback switch and its revert is written where the model reads it.
-// Port of packages/coding-agent/test/suite/model-fallback-switch-marker.test.ts. Cases the fork's
-// harness cannot express carry an `#[ignore = "..."]` reason, never a silent drop.
+// Port of packages/coding-agent/test/suite/model-fallback-switch-marker.test.ts.
 mod model_switch_marker {
     use super::*;
     use maho_ai::providers::faux::{FauxCore, FauxModelDefinition, FauxResponseStep};
@@ -19651,6 +19650,7 @@ mod model_switch_marker {
     fn fallback_session(
         retry: serde_json::Value,
         now: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
+        flag_values: BTreeMap<String, FlagValue>,
     ) -> (AgentSession, RecordedCalls, Arc<FauxCore>) {
         use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
         let provider = faux_provider(RegisterFauxProviderOptions {
@@ -19691,7 +19691,7 @@ mod model_switch_marker {
             retry_random: None,
             scoped_models: Vec::new(),
             favorite_models: Vec::new(),
-            flag_values: BTreeMap::new(),
+            flag_values,
             custom_tools: Vec::new(),
             model_runtime: Some(runtime),
             model_registry: None,
@@ -19793,7 +19793,8 @@ mod model_switch_marker {
 
     #[tokio::test]
     async fn a_fallback_switch_writes_one_marker_before_the_fallback_model_answers() {
-        let (session, calls, core) = fallback_session(retry_settings(json!({})), None);
+        let (session, calls, core) =
+            fallback_session(retry_settings(json!({})), None, BTreeMap::new());
         core.set_responses(vec![
             FauxResponseStep::from(overloaded()),
             FauxResponseStep::from(answered("recovered")),
@@ -19838,6 +19839,7 @@ mod model_switch_marker {
         let (session, calls, core) = fallback_session(
             retry_settings(json!({"fallbackRevertPolicy": "cooldown-expiry"})),
             Some(Arc::new(move || *lock(&clock))),
+            BTreeMap::new(),
         );
         core.set_responses(vec![
             FauxResponseStep::from(overloaded()),
@@ -19870,17 +19872,26 @@ mod model_switch_marker {
         assert!(carried(&calls, &format!("back on {PRIMARY}")));
     }
 
+    // senpi also covers `SENPI_NO_FALLBACK`; the fork reads `NO_FALLBACK` from the process
+    // environment, which a test cannot set without `unsafe` (`std::env::set_var`, edition 2024).
     #[tokio::test]
-    async fn without_a_fallback_chain_no_marker_is_written() {
+    async fn the_no_model_fallback_flag_neither_falls_back_nor_writes_a_marker() {
         let (session, calls, core) = fallback_session(
-            json!({"enabled": true, "baseDelayMs": 1, "maxRetries": 0}),
+            retry_settings(json!({})),
             None,
+            BTreeMap::from([("no-model-fallback".to_owned(), FlagValue::Boolean(true))]),
         );
         core.set_responses(vec![
             FauxResponseStep::from(overloaded()),
             FauxResponseStep::from(answered("never reached")),
         ]);
-        prompt(&session, "stay on the pinned model").await;
+        // The turn ends on the overloaded error; whether `prompt` reports it is not under test.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("stay on the pinned model", Default::default()),
+        )
+        .await
+        .expect("bounded prompt");
 
         assert_eq!(session.model().id, "faux-1");
         assert_eq!(request_models(&lock(&calls)), vec!["faux-1"]);
@@ -19895,6 +19906,7 @@ mod model_switch_marker {
         let (session, calls, core) = fallback_session(
             json!({"enabled": true, "baseDelayMs": 1, "maxRetries": 0}),
             None,
+            BTreeMap::new(),
         );
         core.set_responses(vec![
             FauxResponseStep::from(answered("first")),
@@ -19923,13 +19935,56 @@ mod model_switch_marker {
         );
     }
 
-    #[ignore = "port: the retry controller's own switch callback is only reachable through a live controller behind an async lock in this fork; the same record seam is covered by a_note_queued_while_idle_is_written_before_the_next_turns_request"]
+    /// senpi drives the retry controller's own switch callback here; the fork's controller sits behind
+    /// an async lock, so the note is queued through the same record seam that callback uses.
     #[tokio::test]
-    async fn the_retry_controllers_own_callback_records_a_note() {}
+    async fn a_note_queued_while_idle_is_written_before_a_turn_an_extension_message_starts() {
+        let (session, calls, core) = fallback_session(
+            json!({"enabled": true, "baseDelayMs": 1, "maxRetries": 0}),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(answered("first")),
+            FauxResponseStep::from(answered("woken")),
+        ]);
+        prompt(&session, "first turn").await;
+        session.record_model_switch_marker(crate::model_switch_marker::ModelSwitchMarkerDetails {
+            from: Some(PRIMARY.to_owned()),
+            to: FALLBACK.to_owned(),
+            reason: crate::model_switch_marker::ModelSwitchReason::Fallback,
+        });
+        assert!(transcript_markers(&session).is_empty());
 
-    #[ignore = "port: senpi's no-fallback flag and SENPI_NO_FALLBACK env gate the retry engine before switch_model; the fork's equivalent gate is retry settings, covered by without_a_fallback_chain_no_marker_is_written"]
-    #[tokio::test]
-    async fn no_marker_under_the_no_fallback_flag_or_environment() {}
+        maho_ext_api::ExtensionActions::send_message(
+            &SessionExtensionActions(Arc::downgrade(&session.inner)),
+            maho_ext_api::CustomMessage {
+                custom_type: "extension_wake".to_owned(),
+                content: vec![maho_tools::definition::ToolContent::text("wake up")],
+                display: false,
+                details: None,
+            },
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: None,
+            },
+        )
+        .expect("custom trigger");
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+            .await
+            .expect("settled extension turn");
+
+        let calls = lock(&calls);
+        assert_eq!(calls.len(), 2);
+        assert!(carried(
+            &calls[1..],
+            &format!("moved this session to {FALLBACK}")
+        ));
+        assert_eq!(
+            transcript_markers(&session),
+            vec![json!({"from": PRIMARY, "to": FALLBACK, "reason": "fallback"})]
+        );
+    }
 }
 
 // senpi#3159: without trusted provider usage, admission projected only the transcript. The request
@@ -20000,8 +20055,8 @@ mod request_prefix_admission {
             auto_title_sessions: None,
         })
         .expect("session");
-        let mut runtime = session.model_runtime().clone();
-        runtime
+        session
+            .model_runtime()
             .credentials
             .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
             .expect("stored auth");
@@ -20153,7 +20208,7 @@ mod request_prefix_admission {
         );
     }
 
-    #[ignore = "port: the fork's compaction runs through this session's own pre-prompt check, so the upstream pre-prompt compaction_start assertion has no distinct seam; an_invalidated_usage_is_reprojected_with_the_prefix covers the admission decision"]
-    #[tokio::test]
-    async fn a_context_edit_before_the_prompt_compacts_first() {}
+    // senpi's "compacts before the prompt when a context edit invalidated usage" case asserts a
+    // `pre_prompt` compaction_start through its harness's compaction extension; the admission figure it
+    // depends on is an_invalidated_usage_is_reprojected_with_the_prefix.
 }

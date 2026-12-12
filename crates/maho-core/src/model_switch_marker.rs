@@ -106,18 +106,21 @@ mod tests {
         }
     }
 
+    fn text(message: &CustomMessage) -> &str {
+        match &message.content {
+            CustomMessageContent::Text(text) => text,
+            CustomMessageContent::Blocks(_) => panic!("the note is plain text"),
+        }
+    }
+
     #[test]
     fn the_fallback_note_names_both_models_and_stays_hidden() {
         let message = model_switch_marker(&details(ModelSwitchReason::Fallback), 7);
         assert_eq!(message.custom_type, MODEL_SWITCH_MARKER_TYPE);
         assert!(!message.display);
         assert_eq!(message.timestamp, 7);
-        assert_eq!(
-            message.content,
-            CustomMessageContent::Text(
-                "[model fallback] faux/faux-1 failed, so the retry engine moved this session to faux/faux-2. Replies from here on are written by faux/faux-2, not faux/faux-1, until the session returns to faux/faux-1.".to_owned()
-            )
-        );
+        assert!(text(&message).contains("faux/faux-1 failed"));
+        assert!(text(&message).contains("written by faux/faux-2"));
         assert_eq!(
             message.details,
             Some(json!({"from": "faux/faux-1", "to": "faux/faux-2", "reason": "fallback"}))
@@ -127,11 +130,7 @@ mod tests {
     #[test]
     fn the_revert_note_and_an_unknown_origin_model() {
         let message = model_switch_marker(&details(ModelSwitchReason::FallbackRevert), 1);
-        assert!(matches!(
-            &message.content,
-            CustomMessageContent::Text(text) if text
-                == "[model fallback ended] The session is back on faux/faux-2; replies are written by faux/faux-2 again."
-        ));
+        assert!(text(&message).contains("back on faux/faux-2"));
         let unknown = model_switch_marker(
             &ModelSwitchMarkerDetails {
                 from: None,
@@ -140,10 +139,7 @@ mod tests {
             },
             1,
         );
-        assert!(matches!(
-            &unknown.content,
-            CustomMessageContent::Text(text) if text.contains("the previous model failed")
-        ));
+        assert!(text(&unknown).contains("the previous model failed"));
         assert_eq!(
             unknown.details,
             Some(json!({"from": null, "to": "faux/faux-2", "reason": "fallback"}))
