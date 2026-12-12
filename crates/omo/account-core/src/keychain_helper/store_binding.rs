@@ -11,8 +11,8 @@ use super::creator_handoff::{
 };
 use super::darwin_backend::{
     DarwinBackend, DarwinBackendOptions, KeychainError, KeychainHelperOptions, ROW_9B_DEFAULT,
-    Row9bChoice, Secrets, create_darwin_backend, dedicated_helper_missing, guard_unsigned_notice,
-    helper_access, helperless_read_outcome, owner_marker_probe,
+    Row9bChoice, Secrets, create_darwin_backend, dedicated_helper_missing, helper_access,
+    helperless_read_outcome, owner_marker_probe,
 };
 use super::darwin_read::Row8bChoice;
 use super::darwin_store::{DarwinSection, WriteError, WriteIntent};

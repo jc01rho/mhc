@@ -357,7 +357,7 @@ mod tests {
             .collect()
     }
 
-    const NOW: i64 = 1_788_345_600_000;
+    pub(super) const NOW: i64 = 1_788_345_600_000;
 
     #[test]
     fn silent_when_the_provider_was_never_used() {
@@ -608,6 +608,7 @@ mod tests {
 
 #[cfg(test)]
 mod lane_settings_tests {
+    use super::tests::NOW;
     use super::*;
 
     fn settings_dir(settings: &str) -> (tempfile::TempDir, std::path::PathBuf) {

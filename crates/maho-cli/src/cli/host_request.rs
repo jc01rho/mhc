@@ -335,22 +335,59 @@ pub fn request_options(parsed: &ParsedHostArgs) -> RunHostRequestOptions {
     }
 }
 
-/// The production transport: a named `Clone + FnMut` type satisfying the `run_with` seam, so
-/// `run()` and the wiring tests exercise the exact same code path. A closure wrapping
-/// `run_host_request_with` cannot satisfy that bound (its internally captured future is tied to
-/// one concrete lifetime), hence the named struct.
+/// The future a host transport returns.
+pub type TransportFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
+>;
+
+/// A host RPC transport for `run_with`. Manual `FnMut` impls are unstable, so the seam is an
+/// owned callable trait: `run()` supplies [`ProductionTransport`], tests supply a recording
+/// adapter over their closure. Called up to twice (ensure, then handover), hence `Clone`.
+pub trait HostTransport: Clone {
+    fn call_transport(
+        &mut self,
+        request: HostRequest,
+        options: RunHostRequestOptions,
+    ) -> TransportFuture;
+}
+
+/// Adapts any `Clone + FnMut` closure to [`HostTransport`] (how tests inject their transport).
+#[derive(Clone)]
+pub struct FnTransport<F> {
+    inner: F,
+}
+
+impl<F> FnTransport<F> {
+    pub fn new(inner: F) -> Self {
+        Self { inner }
+    }
+}
+
+impl<F> HostTransport for FnTransport<F>
+where
+    F: Clone + FnMut(HostRequest, RunHostRequestOptions) -> TransportFuture,
+{
+    fn call_transport(
+        &mut self,
+        request: HostRequest,
+        options: RunHostRequestOptions,
+    ) -> TransportFuture {
+        (self.inner)(request, options)
+    }
+}
+
+/// The production transport: a named `HostTransport`, so `run()` and the wiring tests exercise
+/// the exact same code path. A closure wrapping `run_host_request_with` cannot satisfy the seam
+/// (its internally captured future is tied to one concrete lifetime), hence the named struct.
 #[derive(Clone, Default)]
 pub struct ProductionTransport;
 
-impl FnMut<(HostRequest, RunHostRequestOptions)> for ProductionTransport {
-    type Output = std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
-    >;
-
-    fn call_mut(
+impl HostTransport for ProductionTransport {
+    fn call_transport(
         &mut self,
-        (request, options): (HostRequest, RunHostRequestOptions),
-    ) -> Self::Output {
+        request: HostRequest,
+        options: RunHostRequestOptions,
+    ) -> TransportFuture {
         Box::pin(run_host_request_with(request, options))
     }
 }
@@ -374,24 +411,23 @@ pub async fn run_with<F>(
     transport: F,
 ) -> Result<HostOutcome, HostCommandError>
 where
-    F: Clone
-        + FnMut(
-            HostRequest,
-            RunHostRequestOptions,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
-        >,
+    F: HostTransport,
 {
     let mut transport = transport;
     let request = build_host_request(parsed, socket, agent_dir)?;
-    let outcome = transport(request, request_options(parsed))
+    let outcome = transport
+        .call_transport(request, request_options(parsed))
         .await
         .map_err(|error| HostCommandError::Host(error.to_string()))?;
     // omo b9a4f146d5 (#14375): a reused stale host is asked to hand over when idle. The host
     // keeps serving either way, so a refused or failed handover is reported on stderr and the
     // ensure's outcome and exit code are preserved unchanged.
     if let Some(handover_request) = stale_handover_request(parsed, socket, agent_dir, &outcome) {
-        match transport.clone()(handover_request, request_options(parsed)).await {
+        match transport
+            .clone()
+            .call_transport(handover_request, request_options(parsed))
+            .await
+        {
             Ok(handover) if handover.exit_code == maho_rpc::host_runner::HOST_EXIT_OK => {}
             Ok(handover) => {
                 eprintln!(
@@ -740,10 +776,6 @@ mod run_handover_wiring_tests {
         })
     }
 
-    type TransportFuture = std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
-    >;
-
     type RecordedCalls = Arc<Mutex<Vec<&'static str>>>;
 
     struct RecordedTransport<F> {
@@ -751,10 +783,31 @@ mod run_handover_wiring_tests {
         calls: RecordedCalls,
     }
 
+    impl<F> HostTransport for RecordedTransport<F>
+    where
+        F: Clone + FnMut(HostRequest, RunHostRequestOptions) -> TransportFuture,
+    {
+        fn call_transport(
+            &mut self,
+            request: HostRequest,
+            options: RunHostRequestOptions,
+        ) -> TransportFuture {
+            (self.transport)(request, options)
+        }
+    }
+
+    impl<F: Clone> Clone for RecordedTransport<F> {
+        fn clone(&self) -> Self {
+            Self {
+                transport: self.transport.clone(),
+                calls: Arc::clone(&self.calls),
+            }
+        }
+    }
+
     fn recording_transport(
         outcomes: Vec<std::io::Result<HostOutcome>>,
-    ) -> RecordedTransport<impl Clone + FnMut(HostRequest, RunHostRequestOptions) -> TransportFuture>
-    {
+    ) -> RecordedTransport<impl FnMut(HostRequest, RunHostRequestOptions) -> TransportFuture> {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::new((Arc::clone(&calls), Mutex::new(outcomes)));
         let transport = {
@@ -810,7 +863,7 @@ mod run_handover_wiring_tests {
             exit_code: HOST_EXIT_OK,
             payload: reuse_payload(),
         };
-        let RecordedTransport { transport, calls } = recording_transport(vec![
+        let recorded = recording_transport(vec![
             Ok(HostOutcome {
                 exit_code: HOST_EXIT_OK,
                 payload: ensure.payload.clone(),
@@ -824,13 +877,16 @@ mod run_handover_wiring_tests {
             &parsed(&["ensure"]),
             "/s.sock",
             std::path::Path::new("/agent"),
-            transport,
+            recorded,
         )
         .await
         .expect("run");
         assert_eq!(outcome.exit_code, HOST_EXIT_OK);
         assert_eq!(outcome.payload, ensure.payload);
-        assert_eq!(*calls.lock().expect("calls"), ["ensure", "handoff"]);
+        assert_eq!(
+            *recorded.calls.lock().expect("calls"),
+            ["ensure", "handoff"]
+        );
     }
 
     #[tokio::test]
@@ -839,7 +895,7 @@ mod run_handover_wiring_tests {
             exit_code: HOST_EXIT_OK,
             payload: reuse_payload(),
         };
-        let RecordedTransport { transport, calls } = recording_transport(vec![
+        let recorded = recording_transport(vec![
             Ok(HostOutcome {
                 exit_code: HOST_EXIT_OK,
                 payload: ensure.payload.clone(),
@@ -850,13 +906,16 @@ mod run_handover_wiring_tests {
             &parsed(&["ensure"]),
             "/s.sock",
             std::path::Path::new("/agent"),
-            transport,
+            recorded,
         )
         .await
         .expect("run keeps the ensure outcome");
         assert_eq!(outcome.exit_code, HOST_EXIT_OK);
         assert_eq!(outcome.payload, ensure.payload);
-        assert_eq!(*calls.lock().expect("calls"), ["ensure", "handoff"]);
+        assert_eq!(
+            *recorded.calls.lock().expect("calls"),
+            ["ensure", "handoff"]
+        );
     }
 
     #[tokio::test]
@@ -865,7 +924,7 @@ mod run_handover_wiring_tests {
             exit_code: HOST_EXIT_OK,
             payload: reuse_payload(),
         };
-        let (transport, calls) = recording_transport(vec![
+        let recorded = recording_transport(vec![
             Ok(HostOutcome {
                 exit_code: HOST_EXIT_OK,
                 payload: ensure.payload.clone(),
@@ -879,13 +938,16 @@ mod run_handover_wiring_tests {
             &parsed(&["ensure"]),
             "/s.sock",
             std::path::Path::new("/agent"),
-            transport,
+            recorded,
         )
         .await
         .expect("run keeps the ensure outcome");
         assert_eq!(outcome.exit_code, HOST_EXIT_OK);
         assert_eq!(outcome.payload, ensure.payload);
-        assert_eq!(*calls.lock().expect("calls"), ["ensure", "handoff"]);
+        assert_eq!(
+            *recorded.calls.lock().expect("calls"),
+            ["ensure", "handoff"]
+        );
     }
 
     #[tokio::test]
@@ -914,7 +976,7 @@ mod run_handover_wiring_tests {
             .expect("run");
             assert_eq!(outcome.exit_code, exit_code, "{args:?}");
             assert_eq!(
-                *calls.lock().expect("calls"),
+                *recorded.calls.lock().expect("calls"),
                 [if args[0] == "status" {
                     "other"
                 } else {
