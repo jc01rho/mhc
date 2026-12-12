@@ -142,3 +142,82 @@ async fn discovery_falls_back_to_origin_without_resource_metadata() {
         .unwrap()
         .unwrap();
 }
+
+// oauth-client-secret.test.ts (audit D-08): a configured client authenticates with its secret instead of a stored
+// registration, and a server that accepts no secret form refuses it.
+#[test]
+fn a_configured_client_secret_wins_over_the_stored_registration() {
+    let root = tempfile::tempdir().unwrap();
+    let mut provider = maho_ext_mcp::auth::oauth_provider::McpOAuthProvider::new(
+        maho_ext_mcp::auth::token_store::McpTokenStore::new(root.path(), "fix", "https://mcp.test"),
+    );
+    provider.server_name = "fix".into();
+    provider.client_id = Some("cc-client".into());
+    provider.client_secret = Some("s3cret".into());
+    let info = provider
+        .client_information_for_metadata(Some(&json!(
+            {"token_endpoint_auth_methods_supported": ["client_secret_basic"]}
+        )))
+        .unwrap()
+        .expect("the configured client");
+    assert_eq!(info["client_id"], "cc-client");
+    assert_eq!(info["client_secret"], "s3cret");
+    let error = provider
+        .client_information_for_metadata(Some(&json!(
+            {"token_endpoint_auth_methods_supported": ["private_key_jwt"]}
+        )))
+        .expect_err("no secret form is supported");
+    assert!(error.terminal);
+}
+
+// oauth-client-registration.test.ts (audit D-07): the metadata document is used only where the server advertises
+// support, `cimd` refuses a server without it, and a configured clientId wins over a supported document.
+#[test]
+fn client_selection_follows_the_advertised_support() {
+    use maho_ext_mcp::config_schema::ClientRegistration;
+    let root = tempfile::tempdir().unwrap();
+    let mut provider = maho_ext_mcp::auth::oauth_provider::McpOAuthProvider::new(
+        maho_ext_mcp::auth::token_store::McpTokenStore::new(root.path(), "fix", "https://mcp.test"),
+    );
+    provider.server_name = "fix".into();
+    provider.client_metadata_url = Some("https://client.example/doc.json".into());
+    let supporting = json!({"client_id_metadata_document_supported": true});
+    assert_eq!(
+        provider
+            .configured_client_information(Some(&supporting))
+            .unwrap()
+            .expect("the document")["client_id"],
+        "https://client.example/doc.json"
+    );
+    assert_eq!(
+        provider
+            .configured_client_information(Some(&json!({})))
+            .unwrap(),
+        None
+    );
+    provider.client_registration = Some(ClientRegistration::Cimd);
+    let error = provider
+        .configured_client_information(Some(&json!({})))
+        .expect_err("cimd refuses a server without document support");
+    assert!(error.terminal);
+    provider.client_id = Some("configured".into());
+    provider.client_registration = None;
+    assert_eq!(
+        provider
+            .configured_client_information(Some(&supporting))
+            .unwrap()
+            .expect("the configured client")["client_id"],
+        "configured"
+    );
+}
+
+// oauth-client-registration.test.ts (D-07): a dynamic registration sends `oauth.clientName` as `client_name`.
+#[test]
+fn a_dynamic_registration_sends_the_configured_client_name() {
+    let root = tempfile::tempdir().unwrap();
+    let mut provider = maho_ext_mcp::auth::oauth_provider::McpOAuthProvider::new(
+        maho_ext_mcp::auth::token_store::McpTokenStore::new(root.path(), "fix", "https://mcp.test"),
+    );
+    provider.client_name = Some("my client".into());
+    assert_eq!(provider.client_metadata()["client_name"], "my client");
+}
