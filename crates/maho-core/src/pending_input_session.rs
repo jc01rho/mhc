@@ -360,6 +360,11 @@ impl SessionPendingInputs {
                     }),
                 );
             }
+            if let PendingInputError::ClientMessageIdConflict { client_message_id } = &error {
+                return SessionPendingInputError::ClientMessageIdConflict {
+                    client_message_id: client_message_id.clone(),
+                };
+            }
             SessionPendingInputError::Store(error)
         })
     }
@@ -452,7 +457,7 @@ impl SessionPendingInputs {
             })
             .await;
         match result {
-            Ok(outcome) => Ok(outcome),
+            Ok(outcome) => outcome,
             Err(error) => {
                 if matches!(error, PendingInputError::AppendUncertain { .. }) {
                     // The append may have landed: recovery checks the recorded outcome against the native queue.
@@ -631,7 +636,7 @@ impl SessionPendingInputs {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn store(&self) -> StoreOpening {
+    fn store(self: &Arc<Self>) -> StoreOpening {
         let mut slot = self.opening_slot();
         if let Some(opening) = slot.as_ref() {
             return opening.clone();

@@ -2567,7 +2567,9 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 .as_ref()
                 .and_then(|value| value.get("safetyBufferSeconds"))
                 .and_then(Value::as_f64),
-            &maho_ext_api::process_env::vars(),
+            &maho_ext_api::process_env::vars()
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
         )
         .map(|value| value as f64)
     }
@@ -22379,7 +22381,7 @@ impl AgentSession {
                 return Ok(outcome);
             }
             return Ok(self.change_queued_input_now(
-                queued_id,
+                &queued_id,
                 native_text.as_deref(),
                 expected_revision,
                 false,
