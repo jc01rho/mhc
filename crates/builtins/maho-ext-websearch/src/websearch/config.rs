@@ -260,17 +260,24 @@ pub fn validate_websearch_config(
     }
     Ok(())
 }
-pub async fn load_websearch_config(
-    cwd: &Path,
-    home: &Path,
-) -> Result<ConfigLoadResult, std::io::Error> {
-    let paths = [
+/// Every location the loader reads, in order (senpi#4178: the exhaustion guidance names exactly these).
+pub fn websearch_config_paths(cwd: &Path, home: &Path) -> Vec<std::path::PathBuf> {
+    [
         cwd.join(".senpi/websearch.json"),
         cwd.join(".pi/websearch.json"),
         home.join("websearch.json"),
         home.join(".senpi/websearch.json"),
         home.join(".pi/websearch.json"),
-    ];
+    ]
+    .into_iter()
+    .collect()
+}
+
+pub async fn load_websearch_config(
+    cwd: &Path,
+    home: &Path,
+) -> Result<ConfigLoadResult, std::io::Error> {
+    let paths = websearch_config_paths(cwd, home);
     let mut seen = Vec::new();
     for path in paths {
         if seen.contains(&path) {
