@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 pub struct AskUserState {
     pub timed_out: bool,
     pub unavailable: bool,
+    /// Retires this session's blocking-question reader; kept here and called on session shutdown.
+    pub retire_reader: Option<Box<dyn FnOnce() + Send>>,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct QuestionExecution {

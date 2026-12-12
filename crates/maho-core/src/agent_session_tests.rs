@@ -1052,6 +1052,135 @@ async fn prompt_admission_receipt_precedes_provider_completion() {
 }
 
 #[tokio::test]
+async fn a_handled_session_control_delivery_is_settled_out_of_the_queue() {
+    let session = retry_session(Vec::new(), 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:session-control-handled>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::Input,
+        vec![Arc::new(move |event, _| {
+            let recorded = recorded.clone();
+            Box::pin(async move {
+                if let maho_ext_api::ExtensionEvent::Input(input) = event {
+                    lock(&recorded).push((
+                        input.source.clone(),
+                        input.streaming_behavior.clone(),
+                        input.text.clone(),
+                    ));
+                }
+                Ok(maho_ext_api::EventResult::Input(
+                    maho_ext_api::InputEventResult::Handled,
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session.external_admission.begin_turn();
+    let mut input = json!({"delivery_id":"ctl-1","text":"answer it","deliverAs":"steer"});
+    input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
+    let admitted = session
+        .external_admission
+        .admit(&input, &json!({}), true, |_, _| Ok(()))
+        .expect("admit");
+    let lane = crate::external_admission::ledger_lane_for_kind(
+        admitted["kind"].as_str().unwrap_or_default(),
+    );
+    let message: maho_agent::types::AgentMessage =
+        serde_json::from_value(crate::external_admission::delivery_message(&input))
+            .expect("message");
+    session.agent.steer(message.clone());
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.offer_delivery_as_input(message, lane).await;
+    session.agent_run_active.store(false, Ordering::SeqCst);
+    assert_eq!(
+        *lock(&seen),
+        vec![(
+            maho_ext_api::InputSource::SessionControl,
+            Some(maho_ext_api::StreamingBehavior::Steer),
+            "answer it".to_owned()
+        )]
+    );
+    assert!(!session.external_admission.holds_queued("ctl-1"));
+    assert_eq!(
+        session.external_admission.list()["emitted"],
+        json!(["ctl-1"])
+    );
+    assert!(!session.agent.has_queued_messages());
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn an_unhandled_session_control_delivery_is_restored_to_its_lane() {
+    let session = retry_session(Vec::new(), 0);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:session-control-unhandled>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::Input,
+        vec![Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(maho_ext_api::EventResult::Input(
+                    maho_ext_api::InputEventResult::Continue,
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session.external_admission.begin_turn();
+    let mut input = json!({"delivery_id":"ctl-2","text":"wait your turn","deliverAs":"steer"});
+    input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
+    let admitted = session
+        .external_admission
+        .admit(&input, &json!({}), true, |_, _| Ok(()))
+        .expect("admit");
+    let lane = crate::external_admission::ledger_lane_for_kind(
+        admitted["kind"].as_str().unwrap_or_default(),
+    );
+    assert_eq!(lane, "steer");
+    let message: maho_agent::types::AgentMessage =
+        serde_json::from_value(crate::external_admission::delivery_message(&input))
+            .expect("message");
+    session.agent.steer(message.clone());
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.offer_delivery_as_input(message.clone(), lane).await;
+    session.agent_run_active.store(false, Ordering::SeqCst);
+    assert!(session.external_admission.holds_queued("ctl-2"));
+    assert!(
+        session
+            .agent
+            .queued_messages(maho_agent::types::PendingQueue::Steering)
+            .contains(&message),
+        "the delivery is back in the steer lane while the run is active"
+    );
+    assert_ne!(
+        session.external_admission.list()["emitted"],
+        json!(["ctl-2"])
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn queued_prompt_admission_receipt_settles_once_without_provider_completion() {
     let session = retry_session(Vec::new(), 0);
     session.state().prompt_start_pending = true;

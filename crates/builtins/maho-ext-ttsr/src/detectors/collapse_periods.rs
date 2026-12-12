@@ -15,7 +15,17 @@ fn decode_json_escaped_unit(unit: &[u16]) -> Option<Vec<u16>> {
         return None;
     }
     let chars: Vec<char> = text.chars().collect();
-    for shift in 0..chars.len() {
+    let mut shifts: Vec<usize> = (0..chars.len())
+        .filter(|shift| {
+            // A rotation can only be a valid JSON string when what it ends with cannot dangle an escape or a split
+            // surrogate: the char before the cut is not a backslash and not a high surrogate.
+            let before = chars[(shift + chars.len() - 1) % chars.len()];
+            !matches!(before, '\\') && !(0xd800..=0xdbff).contains(&before as u32)
+        })
+        .collect();
+    // The unrotated form is the overwhelmingly common one.
+    shifts.sort_by_key(|shift| *shift != 0);
+    for shift in shifts {
         let rotated: String = chars[shift..].iter().chain(&chars[..shift]).collect();
         if let Ok(serde_json::Value::String(decoded)) =
             serde_json::from_str::<serde_json::Value>(&format!("\"{rotated}\""))
@@ -157,6 +167,24 @@ mod tests {
             }
         }
         None
+    }
+    #[test]
+    fn read_unit_orders_oldest_to_newest_first() {
+        // back=0 is the newest entry, so the unit reads oldest-to-newest.
+        let mut ring = FixedRing::new(4);
+        for (value, start) in [("a", 0), ("b", 1), ("c", 2), ("d", 3)] {
+            ring.push(ScalarEntry {
+                value: value.encode_utf16().collect(),
+                start_offset: start,
+                width: 1,
+            });
+        }
+        let (unit, width) = read_unit(&ring, 3);
+        let text: String = char::decode_utf16(unit.iter().copied())
+            .map(|result| result.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+        assert_eq!(text, "bcd");
+        assert_eq!(width, 3);
     }
     #[test]
     fn repeated_words_fire_period_four() {

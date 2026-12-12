@@ -2996,6 +2996,13 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.session().ok()?.session_env()
     }
+    fn get_kill_guard_session_env(
+        &self,
+        base: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let session = self.session().map_err(|error| error.message)?;
+        crate::kill_guard::active_kill_guard_environment_for(base, Path::new(session.agent_dir()))
+    }
     fn get_system_prompt_options(&self) -> maho_ext_api::BuildSystemPromptOptions {
         let Ok(session) = self.session() else {
             return Default::default();

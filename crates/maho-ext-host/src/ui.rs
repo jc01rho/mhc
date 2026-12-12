@@ -185,7 +185,10 @@ impl ExtensionUi for LifecycleUi {
     ) -> ExtensionFuture<'a, Option<String>> {
         Box::pin(async move {
             let _guard = self.begin(UiPromptKind::Editor, Some(title))?;
-            let result = self.inner.editor(title, prefill).await?;
+            let result = self
+                .inner
+                .editor_with_opts(title, prefill, ExtensionUiDialogOptions::default())
+                .await?;
             self.runtime.assert_active()?;
             Ok(result)
         })

@@ -40,13 +40,16 @@ impl Extension for AskUser {
                     if kind == EventKind::SessionStart {
                         let session_id = ctx.session_manager.session_id().to_owned();
                         let reader_session_id = session_id.clone();
-                        let _ = register_blocking_question_reader(
+                        let retire = register_blocking_question_reader(
                             &session_id,
                             Arc::new(move || {
                                 crate::registry::has_blocking_question(&reader_session_id)
                             }),
                         );
-                        *state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = AskUserState::default();
+                        *state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = AskUserState {
+                            retire_reader: Some(Box::new(retire)),
+                            ..Default::default()
+                        };
                         let owner = QuestionOwner { sender: sender.clone(), context: ctx.clone(), state: state.clone() };
                         for entry in get_pending_questions(ctx.session_manager.session_id()) {
                             let _publication = entry.publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -118,7 +121,12 @@ impl Extension for AskUser {
                 })
             }),
         );
-        api.on(EventKind::SessionShutdown, Arc::new(|event, ctx| Box::pin(async move {
+        let shutdown_state = state.clone();
+        api.on(
+            EventKind::SessionShutdown,
+            Arc::new(move |event, ctx| {
+                let state = shutdown_state.clone();
+                Box::pin(async move {
             if matches!(event, ExtensionEvent::SessionShutdown(event) if event.reason == SessionReason::Reload) {
                 for entry in get_pending_questions(ctx.session_manager.session_id()) {
                     let mut publishing = {
@@ -135,8 +143,19 @@ impl Extension for AskUser {
                 return Ok(EventResult::None);
             }
             cancel_pending(ctx.session_manager.session_id(), QuestionCancelOrigin::SessionClosed, "The pending question was cancelled because the session closed.", false).await?;
+            // Without this the session's reader stays in the global registry after the session is gone.
+            if let Some(retire) = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retire_reader
+                .take()
+            {
+                retire();
+            }
             Ok(EventResult::None)
-        })));
+                })
+            }),
+        );
     }
 }
 
