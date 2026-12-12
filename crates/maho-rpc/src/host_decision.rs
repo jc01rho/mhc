@@ -386,6 +386,7 @@ mod tests {
             handover: None,
             install_path: None,
             install_present: None,
+            runtime_build_id: None,
         }
     }
     #[test]

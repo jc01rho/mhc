@@ -149,3 +149,58 @@ fn rejects_mistyped_intervention_watch_or_display_asleep() {
         [false, false]
     );
 }
+
+// omo e31061d420 / e4eeae0d81 (#11731): an interventionWatch state this host does not know
+// reads as "unknown" at every hand-out site, never as a known state.
+#[test]
+fn an_unknown_intervention_watch_reads_as_unknown() {
+    use senpi_desktop_core::types::InterventionWatch;
+    use senpi_desktop_service::{parse_capabilities, parse_session_opened};
+
+    let cases: Vec<(Option<&str>, Option<InterventionWatch>)> = vec![
+        (None, None),
+        (Some("on"), Some(InterventionWatch::On)),
+        (Some("off"), Some(InterventionWatch::Off)),
+        (Some("not_started"), Some(InterventionWatch::NotStarted)),
+        (Some("paused"), Some(InterventionWatch::Unknown)),
+    ];
+    for (wire, expected) in cases {
+        let mut value = capabilities();
+        match wire {
+            Some(wire) => {
+                value["interventionWatch"] = json!(wire);
+            }
+            None => {
+                value
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("interventionWatch");
+            }
+        }
+        assert!(
+            is_desktop_capabilities(&value),
+            "{wire:?} passes the shape check"
+        );
+        let read = parse_capabilities(&value).expect("capabilities");
+        assert_eq!(read.intervention_watch, expected, "{wire:?}");
+        assert!(!read.cursor_overlay);
+    }
+    let null_case = with(capabilities(), json!({ "interventionWatch": null }));
+    assert_eq!(
+        parse_capabilities(&null_case)
+            .expect("capabilities")
+            .intervention_watch,
+        None
+    );
+
+    let opened = parse_session_opened(&json!({
+        "resumeToken": "r",
+        "capabilities": with(capabilities(), json!({ "interventionWatch": "paused" })),
+    }))
+    .expect("opened session");
+    assert_eq!(
+        opened.capabilities.intervention_watch,
+        Some(InterventionWatch::Unknown)
+    );
+    assert!(!opened.capabilities.cursor_overlay);
+}

@@ -42,6 +42,8 @@ pub struct HostProtocolInfo {
     pub install_path: Option<String>,
     /// Whether that runtime root is still on disk when the host answered; absent on older hosts.
     pub install_present: Option<bool>,
+    /// The runtime build id this host loaded (`runtimeBuildId` on the wire), when it reports one.
+    pub runtime_build_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +133,10 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
             .get("handover")
             .filter(|value| value.is_object())
             .cloned(),
+        runtime_build_id: crate::runtime_build_id::parse_runtime_build_id(
+            object.get("runtimeBuildId").unwrap_or(&Value::Null),
+        )
+        .map(str::to_owned),
     })
 }
 

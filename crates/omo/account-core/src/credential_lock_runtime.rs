@@ -12,9 +12,37 @@ use super::holder::busy_holder;
 use super::lease::CredentialLockLease;
 use super::record;
 use super::{
-    CredentialLockError, IN_PROCESS_POLL_MS, IN_PROCESS_WAIT_MS, LockError,
-    credential_lock_paths_in, same_process_holder,
+    CredentialLockError, CredentialLockWaitOptions, IN_PROCESS_POLL_MS, IN_PROCESS_WAIT_MS,
+    LockClock, LockError, credential_lock_paths_in, same_process_holder,
 };
+
+/// The real clock: monotonic, so a wall rollback or forward jump cannot stretch or shrink the
+/// wait bound (the old `Instant` deadline behaved this way).
+struct RealLockClock {
+    started: Instant,
+}
+
+impl RealLockClock {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+        }
+    }
+}
+
+impl LockClock for RealLockClock {
+    fn now_ms(&self) -> i64 {
+        i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX)
+    }
+
+    fn sleep(&self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+fn real_clock() -> std::sync::Arc<dyn LockClock> {
+    std::sync::Arc::new(RealLockClock::new())
+}
 use crate::account_home::account_home;
 use crate::protocol::SignInError;
 
@@ -110,11 +138,46 @@ where
     with_credential_lock_in(api, &account_home(), "cli-session", action).await
 }
 
+pub async fn with_credential_lock_in_with_clock<T, E, F, Fut>(
+    api: &str,
+    home: &str,
+    owner_tag: &str,
+    action: F,
+    options: &CredentialLockWaitOptions,
+) -> Result<T, CredentialLockError<E>>
+where
+    F: FnOnce(CredentialLockLease) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    with_credential_lock_in_clocked(api, home, owner_tag, action, options).await
+}
+
 pub async fn with_credential_lock_in<T, E, F, Fut>(
     api: &str,
     home: &str,
     owner_tag: &str,
     action: F,
+) -> Result<T, CredentialLockError<E>>
+where
+    F: FnOnce(CredentialLockLease) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    with_credential_lock_in_clocked(
+        api,
+        home,
+        owner_tag,
+        action,
+        &CredentialLockWaitOptions::default(),
+    )
+    .await
+}
+
+async fn with_credential_lock_in_clocked<T, E, F, Fut>(
+    api: &str,
+    home: &str,
+    owner_tag: &str,
+    action: F,
+    options: &CredentialLockWaitOptions,
 ) -> Result<T, CredentialLockError<E>>
 where
     F: FnOnce(CredentialLockLease) -> Fut,
@@ -129,9 +192,16 @@ where
         }
         held.remove(&paths.lock);
     }
-    let active = acquire(&paths.directory, &paths.lock, owner_tag)
-        .await
-        .map_err(CredentialLockError::Lock)?;
+    let clock = options.clock.clone().unwrap_or_else(real_clock);
+    let active = acquire(
+        &paths.directory,
+        &paths.lock,
+        owner_tag,
+        clock.as_ref(),
+        options.clock.is_none(),
+    )
+    .await
+    .map_err(CredentialLockError::Lock)?;
     let lease = active
         .lease
         .as_ref()
@@ -200,7 +270,13 @@ async fn take_turn(queue: &Arc<Queue>, path: &Path) -> Result<OwnedMutexGuard<()
     }
 }
 
-async fn acquire(directory: &Path, path: &Path, owner_tag: &str) -> Result<ActiveLock, LockError> {
+async fn acquire(
+    directory: &Path,
+    path: &Path,
+    owner_tag: &str,
+    clock: &dyn LockClock,
+    is_real_time: bool,
+) -> Result<ActiveLock, LockError> {
     let queue = queue_for(path)?;
     let turn = take_turn(&queue, path).await?;
     let mut builder = std::fs::DirBuilder::new();
@@ -211,11 +287,9 @@ async fn acquire(directory: &Path, path: &Path, owner_tag: &str) -> Result<Activ
         builder.mode(0o700);
     }
     builder.create(directory)?;
-    let started = Instant::now();
-    let wait =
-        Duration::from_millis(u64::try_from(IN_PROCESS_WAIT_MS).map_err(std::io::Error::other)?);
+    let started = clock.now_ms();
     loop {
-        if started.elapsed() > wait {
+        if clock.now_ms().saturating_sub(started) > IN_PROCESS_WAIT_MS {
             return Err(LockError::Busy(busy_holder(path)?));
         }
         let owner_record = record::make_record(owner_tag, std::process::id())?;
@@ -232,10 +306,16 @@ async fn acquire(directory: &Path, path: &Path, owner_tag: &str) -> Result<Activ
         match guard::reap(path)? {
             Reclaim::Removed | Reclaim::Absent => continue,
             Reclaim::Changed | Reclaim::Busy => {
-                tokio::time::sleep(Duration::from_millis(
-                    u64::try_from(IN_PROCESS_POLL_MS).map_err(std::io::Error::other)?,
-                ))
-                .await;
+                let poll_ms = u64::try_from(IN_PROCESS_POLL_MS).map_err(std::io::Error::other)?;
+                if is_real_time {
+                    // The real clock: sleep asynchronously so a current-thread runtime keeps
+                    // polling other tasks; a blocking sleep here starved contenders.
+                    tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                } else {
+                    // An injected clock: advance its counter by the retry sleep so the deadline
+                    // is carried entirely by the waiter's own retries.
+                    clock.sleep(poll_ms);
+                }
             }
         }
     }

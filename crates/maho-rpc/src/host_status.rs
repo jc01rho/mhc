@@ -183,6 +183,13 @@ async fn read_host_status_in_key_root(
         .as_ref()
         .and_then(|host| host.handover.clone())
         .unwrap_or(Value::Null);
+    // omo b9a4f146d5 (#14375): a busy host holding an idle handover to the installed build still
+    // serves the stale install; name it on the row.
+    report["staleInstall"] = host
+        .as_ref()
+        .and_then(|host| host.handover.as_ref())
+        .and_then(crate::host_runner::stale_install_detail)
+        .map_or(Value::Null, Value::from);
     report["memory_pressure"] = host.as_ref().and_then(|host| host.memory_pressure).into();
     // senpi: supervised host children that DIED (not stopped), the owner-keyed shard the socket names, and the
     // session-path claims; the per-row listings only when workers were asked for.

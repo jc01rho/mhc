@@ -593,7 +593,7 @@ fn convert_tool_config(
         let mut wire_tool = tool.clone();
         if let Some(schema) = tool.parameters.as_object() {
             wire_tool.parameters = Value::Object(
-                crate::utils::tool_schema_compat::normalize_tool_parameters_for_bedrock(schema),
+                crate::utils::tool_schema_compat::normalize_tool_parameters_for_object_root(schema),
             );
         }
         let strict = resolve_json_schema_strict_sampling(&wire_tool, supports_strict_mode)?;
