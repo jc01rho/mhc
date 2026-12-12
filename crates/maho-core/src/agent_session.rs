@@ -1647,7 +1647,6 @@ impl maho_ext_api::ModelRegistry for ExtensionModelRegistryView {
                     upstream_model_id: compatibility.upstream_model_id,
                     service_tier: compatibility.service_tier,
                     env,
-                    request_time_auth: false,
                 }),
                 crate::model_registry::ResolvedRequestAuth::Failed { error, class, code } => Err(
                     maho_ext_api::ExtensionFailure::classified(error, class, code),

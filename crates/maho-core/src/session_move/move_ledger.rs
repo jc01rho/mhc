@@ -571,7 +571,7 @@ impl MoveLedger {
             }) || landing
                 .target
                 .as_deref()
-                .is_some_and(|stored| !self.same_target(stored, target))
+                .is_some_and(|stored| !(self.same_target)(stored, target))
             {
                 return Err(self.fenced(move_id, record));
             }
