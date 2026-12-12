@@ -357,7 +357,11 @@ pub async fn ensure_outcome(
     } else {
         None
     };
-    payload["clientRuntimeBuildId"] = client_runtime_build_id.into();
+    // The launch profile's own build id is the more precise answer; without one, keep the running
+    // client's build that identity_payload already reported (omo b9a4f146d5).
+    if let Some(id) = client_runtime_build_id {
+        payload["clientRuntimeBuildId"] = id.into();
+    }
     payload["action"] = ensure_action(reused, before.as_ref(), host.as_ref()).into();
     payload["reused"] = reused.into();
     payload["startup"] = startup_answer(&timer, &startup);
