@@ -6,8 +6,8 @@
 
 use maho_agent::types::AgentMessage;
 use maho_ai::types::{
-    Message, ProviderDiagnostic, ProviderDiagnosticCategory as Category, StopReason,
-    sanitize_provider_diagnostic,
+    AssistantFailureSource, Message, ProviderDiagnostic, ProviderDiagnosticCategory as Category,
+    StopReason, sanitize_provider_diagnostic,
 };
 
 /// senpi `ProviderFailureCategory`: a diagnostic category, or `request_refused` — an `auth` failure on a
@@ -197,6 +197,9 @@ pub fn provider_failure_of(
     if last.stop_reason != StopReason::Error {
         return None;
     }
+    if last.failure_source == Some(AssistantFailureSource::Local) {
+        return None;
+    }
     let sanitized = last
         .provider_diagnostic
         .as_ref()
@@ -245,6 +248,7 @@ mod tests {
             code: None,
             evidence: ProviderDiagnosticEvidence::StructuredStatus,
             resets_at,
+            account_pool: None,
         }
     }
 

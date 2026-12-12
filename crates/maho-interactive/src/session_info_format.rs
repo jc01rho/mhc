@@ -83,14 +83,14 @@ pub fn format_session_info(stats: &Value, name: Option<&str>, theme: &Theme) -> 
         }
     }
     let cost = number("cost");
-    if cost > 0. {
+    let cost_unknown = stats
+        .get("costUnknown")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if cost > 0. || cost_unknown {
         let amount = format!("{cost:.2}");
         let mut parts = amount.split('.');
         let whole = parts.next().unwrap_or("0").parse::<f64>().unwrap_or(0.);
-        let cost_unknown = stats
-            .get("costUnknown")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let unpriced = if cost_unknown {
             format!(" {}", label("+ unpriced turns"))
         } else {
@@ -130,6 +130,20 @@ mod tests {
         let output = format_session_info(&stats, Some("Test"), &theme);
         assert!(output.contains("+ unpriced turns"));
         assert!(output.contains("$0.50"));
+    }
+
+    #[test]
+    fn format_session_info_shows_the_lower_bound_when_all_turns_are_unpriced() {
+        // senpi#4075.
+        let theme = Theme::builtin("dark", crate::theme::ColorMode::Truecolor).unwrap();
+        let stats = json!({
+            "sessionId": "test-id",
+            "cost": 0.0,
+            "costUnknown": true
+        });
+        let output = format_session_info(&stats, None, &theme);
+        let plain = maho_tui::utils::strip_terminal_sequences(&output);
+        assert!(plain.contains("Total: $0.00 + unpriced turns"), "{plain}");
     }
 
     #[test]

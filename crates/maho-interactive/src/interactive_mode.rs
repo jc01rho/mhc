@@ -194,12 +194,20 @@ const SHARE_REVIEW: &str = "Review the exact file first";
 const SHARE_EXCLUDE: &str = "Leave tool outputs out";
 const SHARE_CANCEL: &str = "Cancel";
 
+/// Whether this terminal has a presenter surface (senpi#5782): MCP presenter enforcement
+/// is on and a local presenter factory was injected. Single source for both the control
+/// endpoint's advertised presenter frames and the private-forms presenter gate.
+pub fn has_presenter_surface(enforcement: bool, factory_injected: bool) -> bool {
+    enforcement && factory_injected
+}
+
 /// senpi `InteractiveModeOptions.authNotices`: credential notices shown once at startup.
 #[derive(Default)]
 pub struct AuthNotices {
     pub messages: Vec<String>,
-    /// Runs after the messages were shown.
-    pub mark_seen: Option<Box<dyn FnOnce()>>,
+    /// Runs after the first frame showing the messages was written; returns any failure to
+    /// record them as seen, which startup shows too (senpi#3499).
+    pub mark_seen: Option<Box<dyn FnOnce() -> Vec<String> + Send>>,
 }
 
 type AuthUiEvents = tokio::sync::mpsc::UnboundedReceiver<AuthUiEvent>;
@@ -1039,6 +1047,11 @@ pub struct InteractiveMode {
     startup_migrated_providers: Vec<String>,
     startup_model_fallback_message: Option<String>,
     startup_auth_notices: Option<AuthNotices>,
+    /// The after-first-render queue plus the outcome cell for recording credential notices
+    /// as seen (senpi#3499): the loop runs the pended effect after a frame was written,
+    /// then drains the failures. `done` marks completion so a success clears the pending
+    /// state instead of locking the cell on every frame.
+    pending_notice_failures: Option<crate::components::after_first_render::PendingNoticeFailures>,
     share_requests: Option<tokio::sync::mpsc::UnboundedReceiver<ShareUiRequest>>,
     /// senpi `this.autoTrustOnReloadCwd`.
     auto_trust_on_reload_cwd: Option<String>,
@@ -1126,6 +1139,9 @@ pub struct InteractiveMode {
     )>,
     working_started_ms: Option<f64>,
     working_message: Option<String>,
+    provider_wait: crate::provider_wait_status::ProviderWaitStatus,
+    /// The working line the provider-wait line replaced, restored when the wait clears (senpi#4608).
+    provider_wait_saved: Option<Option<String>>,
     working_visible: bool,
     /// senpi `turnWorkingTip`: one working tip per turn, resolved once and reset at turn start.
     turn_working_tip: crate::tips::working_tip::WorkingTipCache,
@@ -1545,6 +1561,30 @@ impl InteractiveMode {
             u16::try_from(rows).unwrap_or(u16::MAX),
         ));
     }
+    /// An aborted run may never emit `AgentEnd`; move the scrollback hold to `until-input`
+    /// there too so it cannot stay armed past the turn (#2836).
+    fn release_scrollback_hold_after_abort(&mut self) {
+        self.with_mounted_renderer(|renderer| {
+            renderer
+                .base_mut()
+                .set_scrollback_replay_hold(maho_tui::tui::ScrollbackReplayHold::UntilInput);
+        });
+    }
+
+    fn with_mounted_renderer(
+        &mut self,
+        apply: impl FnOnce(&mut crate::tui_renderer::InteractiveTui),
+    ) {
+        if let Some(renderer) = self
+            .mounted_renderer
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+            && let Ok(mut renderer) = renderer.try_borrow_mut()
+        {
+            apply(&mut renderer);
+        }
+    }
+
     pub(crate) fn set_mounted_renderer(
         &mut self,
         renderer: Rc<RefCell<crate::tui_renderer::InteractiveTui>>,
@@ -2926,6 +2966,10 @@ impl InteractiveMode {
         > = Arc::default();
         let control_session = session.clone();
         let control_surface = control_surface_slot.clone();
+        // senpi#5782: the endpoint advertises the presenter frames only when enforcement is on
+        // and a local presenter factory was injected (the same gate as the private forms).
+        let presenter_factory = options.local_mcp_presenter.clone();
+        let presenter_enforcement = options.mcp_presenter_enforcement;
         let session_control_host =
             crate::session_control_host::TuiSessionControlHost::new(Arc::new(move || {
                 // Set right after the host is built, before any extension can register.
@@ -2938,6 +2982,10 @@ impl InteractiveMode {
                     control_session.clone(),
                     control_session.agent_dir(),
                     surface,
+                    Arc::new({
+                        let factory = presenter_factory.clone();
+                        move || has_presenter_surface(presenter_enforcement, factory.is_some())
+                    }) as Arc<dyn Fn() -> bool + Send + Sync>,
                 )
             }));
         let in_flight_host = session_control_host.clone();
@@ -3232,6 +3280,8 @@ impl InteractiveMode {
             pending_auth_select: None,
             working_started_ms: None,
             working_message: None,
+            provider_wait: crate::provider_wait_status::ProviderWaitStatus::new(),
+            provider_wait_saved: None,
             working_visible: true,
             turn_working_tip: crate::tips::working_tip::WorkingTipCache::new(),
             session_shown_tip_ids: std::collections::HashSet::new(),
@@ -3286,6 +3336,7 @@ impl InteractiveMode {
             share: None,
             share_requests: None,
             startup_auth_notices: options.auth_notices,
+            pending_notice_failures: None,
             startup_migrated_providers: options.migrated_providers,
             startup_model_fallback_message: options.model_fallback_message,
             auto_trust_on_reload_cwd: options.auto_trust_on_reload_cwd,
@@ -3702,10 +3753,13 @@ impl InteractiveMode {
             async move {
                 let controller = maho_ai::utils::abort::AbortController::new();
                 let signal = controller.signal();
+                let env = maho_core::config::current_env();
+                let allow_network = crate::model_catalog_refresh::allow_network_for_request(&env);
                 let start = move |signal: maho_ai::utils::abort::AbortSignal| async move {
                     let mut runtime = runtime;
                     runtime
                         .refresh(maho_ai::models::ModelsRefreshOptions {
+                            allow_network: Some(allow_network),
                             signal: Some(signal),
                             ..Default::default()
                         })
@@ -3715,9 +3769,10 @@ impl InteractiveMode {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     controller.abort(None);
                 });
-                let outcome = crate::model_catalog_refresh::refresh_model_catalogs(
+                let outcome = crate::model_catalog_refresh::refresh_model_catalogs_on_request(
                     runtime_key,
                     &signal,
+                    &env,
                     start,
                 )
                 .await;
@@ -3743,10 +3798,15 @@ impl InteractiveMode {
             Ok(result) if result.aborted && timed_out => {
                 self.show_warning("Model refresh timed out; searching cached models.")
             }
-            Ok(result) if !result.errors.is_empty() => self.show_warning(&format!(
-                "Could not refresh {}; searching cached models.",
-                result.errors.keys().cloned().collect::<Vec<_>>().join(", ")
-            )),
+            Ok(result) if !result.errors.is_empty() => {
+                let described =
+                    crate::model_catalog_refresh::describe_refresh_result_errors(result, "/model")
+                        .unwrap_or_else(|| "Could not refresh model catalogs.".to_owned());
+                self.show_warning(&described.replace(
+                    "Showing cached models; reopen /model to retry.",
+                    "searching cached models.",
+                ))
+            }
             Ok(_) => {}
             Err(_) if timed_out => {
                 self.show_warning("Model refresh timed out; searching cached models.")
@@ -4810,14 +4870,13 @@ impl InteractiveMode {
     /// in their transcript position among the context messages; messages without a matching entry
     /// follow in order. `skip_compaction` drops compaction entries (senpi's compaction_end path
     /// appends the latest summary below instead). Cache-miss notices are re-derived from the full
-    /// entry list and compaction/branch-summary cost notices follow their summary.
+    /// entry list without materializing spilled payloads, and compaction/branch-summary cost
+    /// notices follow their summary.
     fn render_session_entries(&mut self, skip_compaction: bool) {
-        // A fork to a pre-compaction leaf can discard the compaction without clearing the
-        // trimmed flag. Keep entries() (the full disk history when trimmed) authoritative.
-        let (all_entries, entries) = self
+        let entries = self
             .session
-            .with_session_manager(Self::local_replay_entries);
-        self.history_cache_misses = self.collect_history_cache_misses(&all_entries);
+            .with_session_manager(Self::local_replay_context_entries);
+        self.history_cache_misses = self.collect_history_cache_misses_from_session();
         let mut messages = self.session.messages().into_iter();
         for entry in &entries {
             if entry["type"] == "custom" {
@@ -4846,12 +4905,18 @@ impl InteractiveMode {
         self.history_cache_misses.clear();
     }
 
-    fn local_replay_entries(
+    fn local_replay_context_entries(
         manager: &maho_core::session_manager::SessionManager,
-    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
-        let all = manager.entries();
-        let context = maho_core::session_manager::build_context_entries(&all, manager.leaf_id());
-        (all, context)
+    ) -> Vec<serde_json::Value> {
+        // A fork to a pre-compaction leaf can discard the compaction without clearing the
+        // trimmed flag; only when the in-memory mirror is trimmed do we need the full disk
+        // history. Freshly opened/resumed sessions are untrimmed and materialize only the active
+        // context entries.
+        if manager.entries_after(0).is_none() {
+            let all = manager.entries();
+            return maho_core::session_manager::build_context_entries(&all, manager.leaf_id());
+        }
+        manager.current_context_entries()
     }
 
     /// Cardinality of `session_entry_to_context_messages` without constructing its sole message.
@@ -4865,10 +4930,10 @@ impl InteractiveMode {
     }
 
     /// senpi `collectCacheMisses` (only when `showCacheMissNotices` is on), keyed by the assistant
-    /// message's timestamp and model.
-    fn collect_history_cache_misses(
+    /// message's timestamp and model. Streams unmaterialized history entries so spilled blobs are
+    /// never rehydrated during startup or resume.
+    fn collect_history_cache_misses_from_session(
         &self,
-        entries: &[serde_json::Value],
     ) -> Vec<(
         serde_json::Value,
         serde_json::Value,
@@ -4881,14 +4946,12 @@ impl InteractiveMode {
             self.host_find_model(provider, model)
                 .map(|model| model.cost.cache_read)
         };
-        maho_core::cache_stats::collect_cache_misses(entries, &prices)
-            .map(|misses| {
-                misses
-                    .into_iter()
-                    .map(|(message, miss)| {
-                        (message["timestamp"].clone(), message["model"].clone(), miss)
-                    })
-                    .collect()
+        self.session
+            .with_session_manager(|manager| {
+                maho_core::cache_stats::collect_cache_misses_visiting(
+                    |visit| manager.visit_history_unmaterialized(visit),
+                    &prices,
+                )
             })
             .unwrap_or_default()
     }
@@ -4908,23 +4971,28 @@ impl InteractiveMode {
         let Ok(value) = serde_json::to_value(message) else {
             return;
         };
-        let entries: Vec<serde_json::Value> = self
-            .session
-            .with_session_manager(|manager| manager.entries())
-            .into_iter()
-            .filter(|entry| {
-                !(entry["type"] == "message"
-                    && entry["message"]["role"] == "assistant"
-                    && entry["message"]["timestamp"] == value["timestamp"]
-                    && entry["message"]["model"] == value["model"])
-            })
-            .collect();
         let prices = |provider: &str, model: &str| {
             self.host_find_model(provider, model)
                 .map(|model| model.cost.cache_read)
         };
-        if let Ok(Some(miss)) = maho_core::cache_stats::detect_cache_miss(&entries, &value, &prices)
-        {
+        let miss = self.session.with_session_manager(|manager| {
+            maho_core::cache_stats::detect_cache_miss_visiting(
+                |visit| {
+                    manager.visit_history_unmaterialized(&mut |entry| {
+                        if !(entry["type"] == "message"
+                            && entry["message"]["role"] == "assistant"
+                            && entry["message"]["timestamp"] == value["timestamp"]
+                            && entry["message"]["model"] == value["model"])
+                        {
+                            visit(entry);
+                        }
+                    });
+                },
+                &value,
+                &prices,
+            )
+        });
+        if let Ok(Some(miss)) = miss {
             self.add_cache_miss_notice(&miss);
         }
     }
@@ -5475,7 +5543,7 @@ impl InteractiveMode {
         let presenter = self
             .local_mcp_presenter
             .as_ref()
-            .filter(|_| self.mcp_presenter_enforcement);
+            .filter(|_| has_presenter_surface(self.mcp_presenter_enforcement, true));
         let private_forms = presenter.map(|register_local_mcp_presenter| {
             let session = self.session.clone();
             register_local_mcp_presenter(
@@ -6001,7 +6069,22 @@ impl InteractiveMode {
                 self.show_warning(message);
             }
             if let Some(mark_seen) = notices.mark_seen {
-                mark_seen();
+                // Seen only once a frame holding the notices was written (senpi#3499): the
+                // effect is pended by the first render and run by `render_split`'s owner
+                // after the frame lines come back, never during render itself. The outcome
+                // cell records completion plus any failures to show.
+                let outcome = std::sync::Arc::new(std::sync::Mutex::new((false, Vec::new())));
+                let cell = std::sync::Arc::clone(&outcome);
+                let (component, queue) = crate::components::after_first_render::after_first_render(
+                    Box::new(move || {
+                        let failures = mark_seen();
+                        *cell
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = (true, failures);
+                    }),
+                );
+                self.chat.add_component(Rc::new(RefCell::new(component)));
+                self.pending_notice_failures = Some((queue, outcome));
             }
         }
         if let Some(message) = self.startup_model_fallback_message.take() {
@@ -6645,6 +6728,9 @@ impl InteractiveMode {
     /// Poll work parked so this frame could paint first, including the first poll of a turn started
     /// in this iteration. The production loop calls this after `do_render`.
     pub fn poll_after_paint(&mut self, waker: &std::task::Waker) {
+        // The frame was painted: pended after-first-render effects (credential notices
+        // seen-recording, senpi#3499) run now, never during render (LOW 3).
+        self.run_after_first_render();
         self.defer_turn_poll = false;
         self.drain_queued_settings_writes();
         for action in &mut self.parked_actions {
@@ -7143,8 +7229,27 @@ impl InteractiveMode {
             };
             self.park_action(
                 async move {
-                    let target =
-                        crate::resume_rebind::choose_resume_path(&path, &source, &ui).await;
+                    let native = maho_core::schedule::native_probes::NativeProbes::new(
+                        std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+                    );
+                    let target = match native {
+                        Ok(native) => {
+                            let probes =
+                                maho_rpc::session_held::HostGenerationProbes::from_process_env(
+                                    &native,
+                                );
+                            crate::resume_rebind::choose_resume_path(&path, &source, &ui, &probes)
+                                .await
+                        }
+                        // Without process probes the holder check cannot run; refuse visibly
+                        // rather than resuming a session another process may hold.
+                        Err(error) => {
+                            *ui.error.borrow_mut() = Some(format!(
+                                "Cannot check whether another process holds this session: {error}"
+                            ));
+                            None
+                        }
+                    };
                     (target, ui.error.into_inner())
                 },
                 |mode, (target, error)| {
@@ -9039,6 +9144,7 @@ impl InteractiveMode {
             .is_some_and(|abort| abort.as_mut().poll(&mut context).is_ready());
         if abort_done {
             self.pending_abort = None;
+            self.release_scrollback_hold_after_abort();
         }
         let turn_result = if self.defer_turn_poll {
             None
@@ -9169,6 +9275,7 @@ impl InteractiveMode {
             });
             if abort_done {
                 self.pending_abort = None;
+                self.release_scrollback_hold_after_abort();
             }
             tokio::select! {
                 result = &mut turn => break result,
@@ -10698,21 +10805,27 @@ impl InteractiveMode {
                                 task_controller.abort(None);
                             })
                         };
+                        let env = maho_core::config::current_env();
+                        let allow_network =
+                            crate::model_catalog_refresh::allow_network_for_request(&env);
                         let start = move |signal: maho_ai::utils::abort::AbortSignal| async move {
                             let mut runtime = runtime;
                             runtime
                                 .refresh(maho_ai::models::ModelsRefreshOptions {
+                                    allow_network: Some(allow_network),
                                     signal: Some(signal),
                                     ..Default::default()
                                 })
                                 .await
                         };
-                        let outcome = crate::model_catalog_refresh::refresh_model_catalogs(
-                            runtime_key,
-                            &signal,
-                            start,
-                        )
-                        .await;
+                        let outcome =
+                            crate::model_catalog_refresh::refresh_model_catalogs_on_request(
+                                runtime_key,
+                                &signal,
+                                &env,
+                                start,
+                            )
+                            .await;
                         timer.abort();
                         let _ = sender.send((
                             outcome,
@@ -10735,7 +10848,7 @@ impl InteractiveMode {
                     }
                     let (message, color) = match outcome {
                         Ok(result) if result.aborted && timed_out => ("Model refresh timed out; showing cached models.".to_owned(), ThemeColor::Warning),
-                        Ok(result) if !result.errors.is_empty() => (format!("Could not refresh {}; showing cached models.", result.errors.keys().cloned().collect::<Vec<_>>().join(", ")), ThemeColor::Warning),
+                        Ok(result) if !result.errors.is_empty() => (crate::model_catalog_refresh::describe_refresh_result_errors(&result, "/scoped-models").unwrap_or_else(|| "Could not refresh model catalogs.".to_owned()), ThemeColor::Warning),
                         Ok(_) => ("Model catalogs refreshed.".to_owned(), ThemeColor::Success),
                         Err(_) if timed_out => ("Model refresh timed out; showing cached models.".to_owned(), ThemeColor::Warning),
                         Err(error) => (format!("Could not refresh model catalogs: {error}"), ThemeColor::Warning),
@@ -11061,7 +11174,7 @@ impl InteractiveMode {
                 label("Total:"),
                 count(tokens.total)
             );
-            if stats.cost > 0.0 || waste.missed_tokens > 0.0 {
+            if stats.cost > 0.0 || stats.cost_unknown || waste.missed_tokens > 0.0 {
                 let unpriced = if stats.cost_unknown {
                     format!(" {}", label("+ unpriced turns"))
                 } else {
@@ -13018,10 +13131,42 @@ impl InteractiveMode {
                 }
             }
             AgentSessionEvent::BashExecutionUpdate { delta, .. } => { if let Some((component, _)) = &self.pending_bash { component.borrow_mut().append_output(delta); } }
+            AgentSessionEvent::ProviderWait { silent_since } => {
+                self.provider_wait.update(*silent_since);
+                let step = self.provider_wait.tick_line_now();
+                self.apply_provider_wait_line(step);
+            }
             AgentSessionEvent::AgentIdle | AgentSessionEvent::AgentSettled => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; }
             AgentSessionEvent::SessionAbort => { self.agent_idle = true; self.working_started_ms = None; self.keyword_turn_glow = false; self.frame_dirty = true; self.clear_status_indicator(Some(StatusIndicatorKind::Retry)); }
             AgentSessionEvent::EntryAppended { entry } if entry.kind == "custom" => self.add_custom_entry_to_chat(&entry.data),
             _ => {}
+        }
+    }
+
+    /// senpi `ProviderWaitStatus` render callback (senpi#4608): the wait line takes the working line
+    /// while the working indicator is the active one, and hands the caller's own line back when the
+    /// wait clears. The event handler and the tick go through this one place.
+    fn apply_provider_wait_line(&mut self, step: Option<Option<String>>) {
+        use crate::components::status_indicator::StatusIndicatorKind;
+        let working_indicator_active = self
+            .active_status_indicator
+            .as_ref()
+            .is_none_or(|indicator| indicator.borrow().kind == StatusIndicatorKind::Working);
+        match step {
+            Some(Some(line)) if working_indicator_active => {
+                if self.provider_wait_saved.is_none() {
+                    self.provider_wait_saved = Some(self.working_message.take());
+                }
+                self.working_message = Some(line);
+                self.frame_dirty = true;
+            }
+            Some(None) => {
+                if let Some(saved) = self.provider_wait_saved.take() {
+                    self.working_message = saved;
+                    self.frame_dirty = true;
+                }
+            }
+            Some(Some(_)) | None => {}
         }
     }
 
@@ -13290,6 +13435,7 @@ impl InteractiveMode {
         self.active_tool_execution_terminal_title = None;
         self.terminal_title = None;
         self.working_message = None;
+        self.provider_wait_saved = None;
         self.working_visible = true;
         self.working_indicator = None;
         self.handle_ui_request(UiRequest::HiddenThinkingLabel(None));
@@ -13788,7 +13934,13 @@ impl InteractiveMode {
                     }),
                 ));
             }
-            UiRequest::WorkingMessage(message) => self.working_message = message,
+            UiRequest::WorkingMessage(message) => {
+                if self.provider_wait_saved.is_some() {
+                    self.provider_wait_saved = Some(message);
+                } else {
+                    self.working_message = message;
+                }
+            }
             UiRequest::WorkingVisible(visible) => self.working_visible = visible,
             UiRequest::Notify(text, kind) => match notify_style(kind) {
                 NotificationStyle::Error => self.show_error(&text),
@@ -14694,6 +14846,13 @@ impl InteractiveMode {
             AgentEvent::AgentStart => {
                 self.provisional_working = false;
                 self.agent_idle = false;
+                // Keep a scrolled-up reader in place for this turn (#2836 review): no catch-up at
+                // agent_start — a turn nobody typed can start while the reader is still scrolled up.
+                self.with_mounted_renderer(|renderer| {
+                    renderer
+                        .base_mut()
+                        .set_scrollback_replay_hold(maho_tui::tui::ScrollbackReplayHold::On);
+                });
                 self.active_tool_executions.clear();
                 self.refresh_active_tool_execution_terminal_title();
                 self.pending_tools.clear();
@@ -14705,6 +14864,12 @@ impl InteractiveMode {
                 if self.theme_rebuild_pending {
                     self.rebuild_history_keeping_status();
                 }
+                // Keep holding until the next key press (#2836).
+                self.with_mounted_renderer(|renderer| {
+                    renderer.base_mut().set_scrollback_replay_hold(
+                        maho_tui::tui::ScrollbackReplayHold::UntilInput,
+                    );
+                });
                 self.agent_idle = true;
                 self.keyword_turn_glow = false;
                 // Clearing the glow changes the prompt's rendered border, so ask for the repaint
@@ -15130,6 +15295,9 @@ impl InteractiveMode {
     }
 
     pub fn tick(&mut self, now_ms: f64) {
+        // `now_ms` is this mode's monotonic clock; the wait counts against the epoch `silentSince`.
+        let step = self.provider_wait.tick_line_now();
+        self.apply_provider_wait_line(step);
         self.poll_footer_sources(now_ms);
         for (id, value) in self.tool_args_reveal.tick(now_ms) {
             if let Some(component) = self.pending_tools.get(&id) {
@@ -15823,6 +15991,8 @@ fn get_built_in_command_conflict_diagnostics(
     commands.iter().filter(|command| builtin_names.contains(command.command.name.as_str())).map(|command| maho_core::diagnostics::ResourceDiagnostic {
         category: None,
         diagnostic_type: maho_core::diagnostics::ResourceDiagnosticType::Warning,
+            kind: None,
+            hint: None,
         message: if command.invocation_name == command.command.name {
             format!("Extension command '/{}' conflicts with built-in interactive command. Skipping in autocomplete.", command.command.name)
         } else {
@@ -16055,6 +16225,38 @@ impl InteractiveMode {
         lines.extend(self.loaded_resources_container.render(width));
         lines.extend(self.chat.render(width));
         lines
+    }
+
+    /// Run after the TUI loop has successfully written the frame lines composed by the
+    /// last `render` (LOW 3): only then were the credential notices actually painted, so
+    /// only then may they be recorded as seen (senpi#3499). The loop calls this after
+    /// `do_render`/`pump` succeeds; a failed or discarded write leaves the effects pended
+    /// for the next successful frame.
+    pub fn after_frame_written(&mut self) {
+        self.run_after_first_render();
+    }
+
+    pub(crate) fn run_after_first_render(&mut self) {
+        let Some((queue, outcome)) = &self.pending_notice_failures else {
+            return;
+        };
+        crate::components::after_first_render::run_after_first_render_effects(queue);
+        let (done, failures) = {
+            let mut guard = outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.0, std::mem::take(&mut guard.1))
+        };
+        if done {
+            self.pending_notice_failures = None;
+            if !failures.is_empty() {
+                for failure in &failures {
+                    self.show_warning(failure);
+                }
+                self.frame_dirty = true;
+                self.editor_host.request_render();
+            }
+        }
     }
     pub(crate) fn render_dock(&mut self, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
@@ -16577,10 +16779,13 @@ pub fn missing_session_cwd_issue(
     if !std::path::Path::new(path).exists() {
         return None;
     }
-    let entries = maho_core::session_manager::load_entries_from_file(path);
-    let session_cwd = entries
-        .first()
-        .and_then(|header| header.get("cwd"))
+    let header = maho_core::session_manager::read_session_header(path).or_else(|| {
+        maho_core::session_manager::load_entries_from_file(path)
+            .into_iter()
+            .next()
+    })?;
+    let session_cwd = header
+        .get("cwd")
         .and_then(serde_json::Value::as_str)?
         .to_owned();
     if session_cwd.is_empty() || std::path::Path::new(&session_cwd).exists() {
@@ -16745,7 +16950,7 @@ mod tests {
         assert!(manager.create_branched_session(id).expect("fork").is_some());
         let expected = build_context_entries(&manager.entries(), manager.leaf_id());
 
-        let (_, replay) = InteractiveMode::local_replay_entries(&manager);
+        let replay = InteractiveMode::local_replay_context_entries(&manager);
 
         assert_eq!(replay, expected);
     }

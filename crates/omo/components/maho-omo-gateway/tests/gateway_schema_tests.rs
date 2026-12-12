@@ -23,13 +23,22 @@ use rusqlite::types::Value as SqlValue;
 type Rows = Vec<Vec<SqlValue>>;
 
 /// Every `deliveries` column the steps after v10 add, in the order the migrated table carries them.
-const SINCE_V10: [&str; 5] = [
+const SINCE_V10: [&str; 6] = [
     "wait_kind",
     "ledger_id",
     "verbatim_text",
     "verbatim_display_text",
     "collapse_key",
+    "reserved_turn_epoch",
 ];
+
+/// The `deliveries` columns the steps after v14 add (v16 `collapse_key`, v17 `reserved_turn_epoch`): a v14 row
+/// gains one NULL for each.
+const DELIVERIES_SINCE_V14: usize = 2;
+
+/// The `session_meta` columns the steps after v10 add (v17 `turn_epoch_issued`, #15871): a v10 row gains one NULL
+/// for each.
+const SESSION_META_SINCE_V10: usize = 1;
 
 const V13_V14_TABLES: [&str; 5] = [
     "intake_commands",
@@ -275,7 +284,12 @@ fn a_v10_store_migrates_to_the_current_schema_and_keeps_every_row() {
     ]);
     expected_objects.sort();
     assert_eq!(delivery_objects(&db), expected_objects);
-    assert_eq!(thread_state_tables(&db), others_before);
+    // `session_meta` is the third table `thread_state_tables` reads; its rows gain the columns added since v10.
+    let mut expected_others = others_before;
+    for row in &mut expected_others[2] {
+        row.resize(row.len() + SESSION_META_SINCE_V10, SqlValue::Null);
+    }
+    assert_eq!(thread_state_tables(&db), expected_others);
     let mut expected_registry = registry_before;
     expected_registry.extend(
         [
@@ -399,7 +413,7 @@ fn a_v14_store_another_binary_left_keeps_every_column_through_the_v15_rebuild() 
         .iter()
         .map(|row| {
             let mut row = row.clone();
-            row.push(SqlValue::Null);
+            row.resize(row.len() + DELIVERIES_SINCE_V14, SqlValue::Null);
             row
         })
         .collect();

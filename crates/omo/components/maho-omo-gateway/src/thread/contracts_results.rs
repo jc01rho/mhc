@@ -101,6 +101,9 @@ pub struct ThreadResultSummary {
     /// The version of the engine that endpoint runs, as its `get_protocol_info` names it (#14278).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_version: Option<String>,
+    /// Set when this device's thread runs an older engine than the one installed here (#15901).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_outdated: Option<crate::thread::engine_outdated::EngineOutdated>,
     /// This device's undelivered messages for the thread (#14428): how many, where, since when.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlog: Option<ThreadBacklog>,
@@ -134,24 +137,37 @@ pub struct ThreadResultSummary {
     pub warnings: Option<Vec<ThreadToolFailure>>,
 }
 
+/// A send's delivery kind, in FAP's names (#16509): `steer` joined the running turn, `new_turn` started one,
+/// `follow_up` waits behind it, `queued_offline` waits for a wake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind")]
 pub enum ThreadDelivery {
-    Steered {
-        turn_id: String,
-    },
-    Started {
-        turn_id: String,
-    },
-    Queued {
+    #[serde(rename = "steer", alias = "steered")]
+    Steer { turn_id: String },
+    #[serde(rename = "new_turn", alias = "started")]
+    NewTurn { turn_id: String },
+    #[serde(rename = "follow_up", alias = "queued")]
+    FollowUp {
         queue_position: i64,
         /// What the receiver waits on while the delivery is queued (#13014).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         waiting_on: Option<DeliveryWait>,
+        /// A follow-up's own turn id, promised at enqueue (#15871).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
     },
-    QueuedOffline {
-        queue_position: i64,
-    },
+    #[serde(rename = "queued_offline")]
+    QueuedOffline { queue_position: i64 },
+}
+
+/// The receipt's delivery kind (FAP's names, #16509) for a turn the engine's admission answer proves: the engine
+/// and the store say `started` or `steered`, a receipt says `new_turn` or `steer`.
+pub fn turn_delivery_kind(admission: &str) -> Option<&'static str> {
+    match admission {
+        "started" => Some("new_turn"),
+        "steered" => Some("steer"),
+        _ => None,
+    }
 }
 
 /// What a send through the session gateway adds to a delivery result: the durable `delivery_id` and the lane the
@@ -259,6 +275,10 @@ pub struct ThreadReadOk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub source: ThreadReadSource,
+    /// The approval mode the live session runs in (FAP's preset in use, #15931), for a thread on this device; absent
+    /// on a file read, a read of another device's thread, or when the engine says none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_preset: Option<String>,
     /// Set on the JSONL fallback for a thread whose endpoint is dead: the file may lag the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_incomplete: Option<bool>,
@@ -266,6 +286,26 @@ pub struct ThreadReadOk {
     pub error_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// The follow-ups waiting for their own turn on this device (FAP, #15871): each waiting row's promised id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_turns: Option<Vec<QueuedTurn>>,
+    /// Why this device's waiting follow-ups could not be listed; the read itself stays whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_turns_error: Option<String>,
+}
+
+/// One follow-up waiting for its own turn (FAP, #15871): its promised id and the delivery that carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedTurn {
+    pub turn_id: String,
+    pub status: QueuedTurnStatus,
+    pub delivery_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedTurnStatus {
+    Queued,
 }
 
 /// A query-only read of the caller's original delivery; the transcript read result stays unchanged (omo#14623).
@@ -281,6 +321,10 @@ pub struct ThreadSendOk {
     pub thread: String,
     pub link: String,
     pub delivery: ThreadDelivery,
+    /// Set when the target (a thread on this device) runs an older engine than the one installed here; it still
+    /// got the message (#15901).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_outdated: Option<crate::thread::engine_outdated::EngineOutdated>,
     /// The gateway row's sequence; absent for a session on another device, which has no row here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_seq: Option<i64>,
@@ -333,11 +377,13 @@ pub struct ThreadInterruptOk {
 #[serde(rename_all = "snake_case")]
 pub enum ThreadCloseReason {
     Closed,
-    NotLive,
+    // FAP name (#16509) serializes; the pre-rename `not_live` still reads for a mixed-version peer's answer.
+    #[serde(alias = "not_live")]
+    AlreadyClosed,
 }
 
-/// `closed` is whether this call shut the session down; `reason` is always set: `closed` when it did, `not_live` when
-/// nothing live held it. `dropped_deliveries` is always set: the deliveries the close handed back unread (their
+/// `closed` is whether this call shut the session down; `reason` is always set: `closed` when it did,
+/// `already_closed` when nothing live held it (FAP name, #16509). `dropped_deliveries` is always set: the deliveries the close handed back unread (their
 /// senders redeliver them), empty when none (omo #14234).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadCloseOk {
@@ -352,6 +398,17 @@ pub struct ThreadCloseOk {
 }
 
 /// `thread_handoff` answers the thread it reached flat, like `thread_create`.
+/// `thread_retract`'s answer (FAP, #15871): whether the queued follow-up was withdrawn, and the turn's status
+/// when it was not (`too_late`: the drain took it first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRetractOk {
+    pub thread: String,
+    pub turn_id: String,
+    pub retracted: bool,
+    pub reason: String,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadHandoffOk {
     #[serde(flatten)]
@@ -381,12 +438,47 @@ pub struct ThreadRenameOk {
     pub alias_unavailable: Option<String>,
 }
 
+/// A thread's model and thinking level as its holder's state reports them (#14939).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThreadSetModelOk {
-    pub thread: String,
+pub struct ThreadModelInEffect {
+    pub model: ThreadModel,
+    pub thinking_level: String,
+}
+
+/// A model switch the holder keeps until its next compaction (#14939). The holder keeps only the model: a requested
+/// thinking level is not sent while the old model runs, so `thinking_level` is what the call asked for and the
+/// caller sends once the switch lands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadPendingModelSwitch {
     pub model: ThreadModel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device: Option<String>,
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level_sent: Option<bool>,
+}
+
+/// `model` is the model the call asked for. `model_switch` says whether it is in effect (`applied`) or held until
+/// the holder's next compaction (`after_compaction`); `in_effect` is the holder's state read after the switch settled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "model_switch")]
+pub enum ThreadSetModelOk {
+    #[serde(rename = "applied")]
+    Applied {
+        thread: String,
+        model: ThreadModel,
+        in_effect: ThreadModelInEffect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+    },
+    #[serde(rename = "after_compaction")]
+    AfterCompaction {
+        thread: String,
+        model: ThreadModel,
+        in_effect: ThreadModelInEffect,
+        pending: ThreadPendingModelSwitch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,6 +520,8 @@ pub fn thread_link(thread_id: &str, title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     #[test]
@@ -458,15 +552,59 @@ mod tests {
         let closed = ThreadCloseOk {
             thread: "t-1".into(),
             closed: false,
-            reason: ThreadCloseReason::NotLive,
+            reason: ThreadCloseReason::AlreadyClosed,
             dropped_deliveries: Vec::new(),
             device: None,
             graceful: None,
         };
         assert_eq!(
             serde_json::to_value(&closed).unwrap_or_default(),
-            serde_json::json!({ "thread": "t-1", "closed": false, "reason": "not_live", "dropped_deliveries": [] })
+            serde_json::json!({ "thread": "t-1", "closed": false, "reason": "already_closed", "dropped_deliveries": [] })
         );
+        // A peer still answering the pre-rename reason reads as already_closed.
+        let peer: ThreadCloseReason =
+            serde_json::from_str("\"not_live\"").expect("pre-rename reason reads");
+        assert_eq!(peer, ThreadCloseReason::AlreadyClosed);
+        assert_eq!(
+            serde_json::to_value(peer).unwrap_or_default(),
+            serde_json::json!("already_closed")
+        );
+    }
+
+    #[test]
+    fn a_delivery_answered_before_the_fap_rename_still_reads_and_serializes_in_fap_names() {
+        let cases: Vec<(Value, ThreadDelivery, &str)> = vec![
+            (
+                serde_json::json!({ "kind": "started", "turn_id": "7" }),
+                ThreadDelivery::NewTurn {
+                    turn_id: "7".into(),
+                },
+                "new_turn",
+            ),
+            (
+                serde_json::json!({ "kind": "steered", "turn_id": "7" }),
+                ThreadDelivery::Steer {
+                    turn_id: "7".into(),
+                },
+                "steer",
+            ),
+            (
+                serde_json::json!({ "kind": "queued", "queue_position": 2 }),
+                ThreadDelivery::FollowUp {
+                    queue_position: 2,
+                    waiting_on: None,
+                    turn_id: None,
+                },
+                "follow_up",
+            ),
+        ];
+        for (stored, expected, fap_name) in cases {
+            let read: ThreadDelivery =
+                serde_json::from_value(stored).expect("pre-rename delivery reads");
+            assert_eq!(read, expected);
+            let written = serde_json::to_value(&read).expect("serialize");
+            assert_eq!(written["kind"], serde_json::json!(fap_name));
+        }
     }
 
     #[test]

@@ -1668,6 +1668,7 @@ fn stream_guidance_prioritizes_blocked_auth_and_appends_entitlement_guidance() {
             unavailable_account: None,
             limited_model: None,
             rate_limited_until: None,
+            accounts: Box::default(),
         },
     );
     let text = with_auth_guidance(&blocked);

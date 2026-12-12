@@ -309,6 +309,7 @@ pub fn claim_task(
         Some(&LockOptions {
             owner_tag: Some(member_name.to_owned()),
             stale_after_ms: Some(CLAIM_STALE_AFTER_MS),
+            clock: None,
         }),
     )
 }

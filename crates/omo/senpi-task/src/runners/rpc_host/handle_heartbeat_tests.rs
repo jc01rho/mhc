@@ -140,3 +140,85 @@ fn subscribers_see_changes_and_a_late_subscriber_gets_the_current_state() {
     }));
     assert_eq!(late.lock().expect("late").len(), 1);
 }
+
+#[test]
+fn three_failed_close_confirms_escalate_once_and_retries_continue() {
+    // omo #11347 (0dfd5cd532): after 3 consecutive failed confirms, exactly one escalated
+    // terminal-pending status is published; further failures publish nothing.
+    let mut machine = HostHeartbeatMachine::new(INTERVAL, 0);
+    advance_silent(&mut machine, 0, 400_000);
+    assert!(matches!(
+        machine.status(),
+        HostLivenessStatus::TerminalPending {
+            escalated: false,
+            ..
+        }
+    ));
+    let mut changes = Vec::new();
+    machine.close_failed(&mut changes);
+    machine.close_failed(&mut changes);
+    assert!(changes.is_empty(), "{changes:?}");
+    machine.close_failed(&mut changes);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert!(changes[0].is_escalated());
+    let mut more = Vec::new();
+    machine.close_failed(&mut more);
+    machine.close_failed(&mut more);
+    assert!(more.is_empty(), "escalation is one-time: {more:?}");
+    assert!(machine.status().is_escalated());
+    // Activity and a good answer are ignored while terminal-pending (the stop intent stands):
+    // nothing is published, the status stays escalated, and the ladder is not re-armed.
+    let mut ignored = Vec::new();
+    machine.activity(500_000, &mut ignored);
+    machine.answered(500_000, &mut ignored);
+    assert!(ignored.is_empty(), "{ignored:?}");
+    assert!(machine.status().is_escalated());
+    machine.close_failed(&mut ignored);
+    assert!(ignored.is_empty(), "no second escalation: {ignored:?}");
+    // The retries continue after the escalation: the next due tick still asks for a close.
+    let mut later = Vec::new();
+    assert_eq!(machine.tick(1_000_000, &mut later), HeartbeatStep::Close);
+}
+
+#[test]
+fn close_failure_count_resets_on_recovery() {
+    // omo #11347 (0dfd5cd532): failed confirms reported outside terminal-pending are not
+    // counted, and entering terminal-pending starts the ladder from zero, so a fresh
+    // terminal-pending needs three failed confirms of its own before it escalates.
+    let mut machine = HostHeartbeatMachine::new(INTERVAL, 0);
+    advance_silent(&mut machine, 0, 45_000);
+    assert!(matches!(
+        machine.status(),
+        HostLivenessStatus::Unresponsive { .. }
+    ));
+    let mut primed = Vec::new();
+    machine.close_failed(&mut primed);
+    machine.close_failed(&mut primed);
+    machine.close_failed(&mut primed);
+    assert!(primed.is_empty(), "{primed:?}");
+    machine.answered(46_000, &mut primed);
+    assert!(
+        matches!(machine.status(), HostLivenessStatus::Running),
+        "{primed:?}"
+    );
+    let (_, later) = advance_silent(&mut machine, 46_000, 400_000);
+    assert!(later.iter().all(|s| !s.is_escalated()), "{later:?}");
+    assert!(matches!(
+        machine.status(),
+        HostLivenessStatus::TerminalPending {
+            escalated: false,
+            ..
+        }
+    ));
+    let mut first_two = Vec::new();
+    machine.close_failed(&mut first_two);
+    machine.close_failed(&mut first_two);
+    assert!(
+        first_two.is_empty(),
+        "two failures do not escalate: {first_two:?}"
+    );
+    let mut third = Vec::new();
+    machine.close_failed(&mut third);
+    assert_eq!(third.len(), 1, "{third:?}");
+    assert!(third[0].is_escalated());
+}

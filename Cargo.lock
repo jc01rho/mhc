@@ -5995,6 +5995,7 @@ dependencies = [
  "chrono",
  "filetime",
  "icu_collator",
+ "libc",
  "loro",
  "maho-ai",
  "maho-core",
@@ -6011,6 +6012,7 @@ dependencies = [
  "maho-test-support",
  "maho-tools",
  "maho-tui",
+ "maho-utils",
  "nix 0.28.0",
  "notify",
  "regex",
@@ -6245,6 +6247,7 @@ dependencies = [
  "maho-omo-idle-injection",
  "maho-omo-start-work-continuation",
  "maho-test-support",
+ "maho-utils",
  "serde_json",
  "tempfile",
  "tokio",
@@ -6340,6 +6343,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

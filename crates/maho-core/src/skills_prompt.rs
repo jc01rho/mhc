@@ -63,6 +63,8 @@ pub fn warn_if_large_skill_catalog(skills: &[Skill]) -> Vec<ResourceDiagnostic> 
     };
     vec![ResourceDiagnostic {
         diagnostic_type: ResourceDiagnosticType::Warning,
+        kind: None,
+        hint: None,
         category: Some("size-limit".to_owned()),
         message,
         path: None,

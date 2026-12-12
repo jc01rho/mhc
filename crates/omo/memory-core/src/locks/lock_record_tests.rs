@@ -49,6 +49,7 @@ fn given_valid_serialized_record_when_parsed_then_matches() {
         created_at: "2026-09-28T12:00:00.000Z".to_string(),
         purpose: "reflection-scheduler".to_string(),
         run_id: Some("run-abc".to_string()),
+        posix_pgid: None,
         git_activity_lock: Some(true),
     };
     let json = serde_json::to_string(&original).unwrap();
@@ -125,4 +126,49 @@ fn activity_marker_is_emitted_only_when_supported_and_only_true_is_parsed() {
             .git_activity_lock,
         Some(true)
     );
+}
+
+#[test]
+fn posix_pgid_absent_is_legacy_invalid_is_present_but_unreadable_valid_round_trips() {
+    let mut value = serde_json::json!({
+        "pid": 4242,
+        "process_start": "ps-lstart:Sun Sep 27 00:00:00 2026",
+        "hostname": "test-host",
+        "nonce": "n",
+        "created_at": "2026-09-28T12:00:00.000Z",
+        "purpose": "reflection-run"
+    });
+    // Key absent (legacy record): outer None, PID-only proof may reclaim.
+    assert_eq!(
+        parse_lock_record(&value.to_string())
+            .expect("record")
+            .posix_pgid,
+        None
+    );
+    // Valid pgid round-trips.
+    value["posix_pgid"] = serde_json::json!(4321);
+    assert_eq!(
+        parse_lock_record(&value.to_string())
+            .expect("record")
+            .posix_pgid,
+        Some(Some(4321))
+    );
+    // Present but invalid numbers/values: Some(None) keeps the slot held.
+    for invalid in [
+        serde_json::json!(-5),
+        serde_json::json!(1.5),
+        serde_json::json!(4_294_967_296u64),
+        serde_json::json!("4321"),
+        serde_json::Value::Null,
+    ] {
+        let label = invalid.to_string();
+        value["posix_pgid"] = invalid;
+        assert_eq!(
+            parse_lock_record(&value.to_string())
+                .expect("record")
+                .posix_pgid,
+            Some(None),
+            "posix_pgid {label} must read as present-but-unreadable"
+        );
+    }
 }

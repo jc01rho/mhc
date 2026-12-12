@@ -1208,6 +1208,7 @@ pub struct AgentSessionInner {
     retry_random: Arc<dyn Fn() -> f64 + Send + Sync>,
     fallback_validation_warnings: Vec<String>,
     agent_subscription: Mutex<Option<maho_agent::agent::AgentSubscription>>,
+    transport_silence_subscription: Mutex<Option<maho_agent::TransportSilenceSubscription>>,
     prompt_admission: tokio::sync::Mutex<()>,
     nested_tool_queue: tokio::sync::Mutex<()>,
     reload_admission: tokio::sync::Mutex<()>,
@@ -1311,6 +1312,8 @@ pub struct AgentSessionInner {
         Mutex<BTreeMap<String, crate::tool_dispatch::tool_dispatcher::ToolPlacementInfo>>,
     /// Per parent tool call: the recorder and the counter that give each nested host call its `<parent>/<n>` id.
     nested_host_calls: Mutex<BTreeMap<String, NestedHostCallSlot>>,
+    /// Last `<parent>/<n>` id handed out per caller, kept after the caller's slot is gone so a late nested call never reuses an id (senpi#4278). Bounded by the number of distinct top-level tool-call ids in the session; cleared on dispose.
+    nested_last_ids: Mutex<BTreeMap<String, u64>>,
     html_theme_resolver: Mutex<Option<HtmlThemeResolver>>,
     /// senpi `getToolDefinition` over `_baseToolDefinitions`: the built-in tool definitions carry
     /// renderers (`grep`, `find`) that `/export` uses when no extension registered the tool.
@@ -1839,6 +1842,17 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
                 })
             },
         )
+    }
+    fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
+        if let Some(inner) = self.session.upgrade() {
+            AgentSession { inner }
+                .with_session_manager(|manager| manager.visit_branch_unmaterialized(visit));
+        }
+    }
+    fn get_context_agent_messages(&self) -> Option<Vec<maho_agent::types::AgentMessage>> {
+        self.session
+            .upgrade()
+            .map(|inner| AgentSession { inner }.messages())
     }
     fn get_leaf_id(&self) -> Option<String> {
         self.session.upgrade().and_then(|inner| {
@@ -4899,6 +4913,7 @@ impl AgentSession {
                 retry_random: config.retry_random.unwrap_or_else(|| Arc::new(rand_unit)),
                 fallback_validation_warnings,
                 agent_subscription: Mutex::new(None),
+                transport_silence_subscription: Mutex::new(None),
                 prompt_admission: tokio::sync::Mutex::new(()),
                 nested_tool_queue: tokio::sync::Mutex::new(()),
                 reload_admission: tokio::sync::Mutex::new(()),
@@ -4979,6 +4994,7 @@ impl AgentSession {
                 tool_child_closed: Mutex::new(None),
                 tool_placements: Mutex::new(BTreeMap::new()),
                 nested_host_calls: Mutex::new(BTreeMap::new()),
+                nested_last_ids: Mutex::new(BTreeMap::new()),
                 html_theme_resolver: Mutex::new(None),
                 html_built_in_tool_renderers: Mutex::new(None),
                 runtime_handle: tokio::runtime::Handle::try_current().ok(),
@@ -5046,6 +5062,20 @@ impl AgentSession {
             })
         }));
         *lock(&session.agent_subscription) = Some(subscription);
+
+        {
+            let weak = Arc::downgrade(&session.inner);
+            let silence_subscription =
+                session.agent.on_transport_silence(Arc::new(move |status| {
+                    if let Some(inner) = weak.upgrade() {
+                        let session = AgentSession { inner };
+                        session.emit(AgentSessionEvent::ProviderWait {
+                            silent_since: status.silent_since,
+                        });
+                    }
+                }));
+            *lock(&session.transport_silence_subscription) = Some(silence_subscription);
+        }
 
         let weak = Arc::downgrade(&session.inner);
         session
@@ -6019,7 +6049,63 @@ impl AgentSession {
         }
     }
 
+    /// `admit_external_message` with an atomic admission-time ownership gate (senpi#6074):
+    /// (error code `session_moved_away` when the gate refuses; see CODE_OWNERSHIP_REFUSED)
+    /// `accept` runs under the admission ledger lock together with the reservation, so a
+    /// seal landing between the caller's ownership read and delivery cannot admit input
+    /// into an already-moved session. `accept` returning `false` refuses with `Err(code)`.
+    /// Error code `admit_external_message_guarded` returns only when the ownership gate
+    /// refuses (the session file no longer belongs to this process). Duplicate and closed
+    /// deliveries keep their existing `admit_with_holds` outcomes instead.
+    pub const CODE_OWNERSHIP_REFUSED: &str = "session_moved_away";
+
+    /// `admit_external_message` with an atomic admission-time ownership gate (senpi#6074):
+    /// `accept` is evaluated under the admission ledger lock when the placeholder is
+    /// reserved AND re-evaluated under the same lock immediately before the real lane
+    /// replaces it, so a seal landing anywhere before delivery refuses the input.
+    /// Returns `Err(CODE_OWNERSHIP_REFUSED)` only for an ownership refusal; duplicates
+    /// and closed ledgers fall through to `admit_external_message` unchanged.
+    pub fn admit_external_message_guarded(
+        &self,
+        input: &Value,
+        editor: &Value,
+        accept: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Value, String> {
+        use crate::external_admission::ReserveOutcome;
+        let delivery_id = input["delivery_id"]
+            .as_str()
+            .ok_or_else(|| "missing delivery id".to_owned())?
+            .to_owned();
+        match self
+            .external_admission
+            .reserve_admission(&delivery_id, accept)
+        {
+            ReserveOutcome::OwnershipRefused => Err(Self::CODE_OWNERSHIP_REFUSED.to_owned()),
+            ReserveOutcome::DuplicateOrClosed => {
+                self.admit_external_message_inner(input, editor, None)
+            }
+            ReserveOutcome::Reserved => {
+                match self.admit_external_message_inner(input, editor, Some(accept)) {
+                    Ok(result) => Ok(result),
+                    Err(error) => {
+                        self.external_admission.release_reservation(&delivery_id);
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
     pub fn admit_external_message(&self, input: &Value, editor: &Value) -> Result<Value, String> {
+        self.admit_external_message_inner(input, editor, None)
+    }
+
+    fn admit_external_message_inner(
+        &self,
+        input: &Value,
+        editor: &Value,
+        accept: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<Value, String> {
         let held_by = crate::peer_delivery_hold::holds_keeping_peer_delivery(
             &self.holds(),
             self.requires_human_continuation(),
@@ -6029,6 +6115,7 @@ impl AgentSession {
             editor,
             self.is_streaming(),
             &held_by,
+            accept,
             |message, lane| {
                 let custom = serde_json::from_value(message)
                     .map_err(|e| format!("invalid external message: {e}"))?;
@@ -8841,19 +8928,23 @@ impl AgentSession {
     /// many waits were released.
     pub async fn release_held_extension_handlers(&self) -> usize {
         let scope = self.handler_turn_scope.load(Ordering::SeqCst);
-        self.extension_runner
+        let handlers = self
+            .extension_runner
             .lock()
             .await
             .as_ref()
-            .map_or(0, |runner| runner.release_held_handlers(scope))
+            .map_or(0, |runner| runner.release_held_handlers(scope));
+        handlers + self.agent.release_held_listeners()
     }
 
     /// senpi `releaseHeldExtensionHandlers` for a caller that cannot await: the bound runner snapshot
     /// shares its held-wait registry with the installed runner.
     fn release_held_extension_handlers_now(&self) -> usize {
         let scope = self.handler_turn_scope.load(Ordering::SeqCst);
-        self.extension_runner_snapshot()
-            .map_or(0, |runner| runner.release_held_handlers(scope))
+        let handlers = self
+            .extension_runner_snapshot()
+            .map_or(0, |runner| runner.release_held_handlers(scope));
+        handlers + self.agent.release_held_listeners()
     }
 
     /// senpi `_waitForIdleAfterAbort`: an abort (Esc, or the turn deadline) the run does not honour within
@@ -8866,6 +8957,7 @@ impl AgentSession {
     ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
         let agent = self.agent.clone();
         let session = Arc::downgrade(&self.inner);
+        let subscription = lock(&self.agent_subscription).clone();
         let prep_done = self
             .state()
             .prompt_prep_done
@@ -8875,15 +8967,24 @@ impl AgentSession {
             if let Some(mut prep_done) = prep_done {
                 let _ = prep_done.wait_for(|done| *done).await;
             }
-            let idle = agent.wait_for_idle();
-            tokio::pin!(idle);
+            // The agent stops waiting on its subscribers at the abort (senpi#4054); the session's own
+            // handling of the run may still be running detached behind a held handler.
+            let settled = async {
+                agent.wait_for_idle().await;
+                if let Some(subscription) = &subscription {
+                    agent.wait_for_detached_listener_work(subscription).await;
+                }
+            };
+            tokio::pin!(settled);
             let grace =
                 std::time::Duration::from_millis(crate::turn_deadline::TURN_DEADLINE_GRACE_MS);
-            if tokio::time::timeout(grace, &mut idle).await.is_err() {
+            if tokio::time::timeout(grace, &mut settled).await.is_err() {
                 if let Some(inner) = session.upgrade() {
                     AgentSession { inner }.release_held_extension_handlers_now();
                 }
-                idle.await;
+                if tokio::time::timeout(grace, &mut settled).await.is_err() {
+                    agent.wait_for_idle().await;
+                }
             }
         }
     }
@@ -9136,6 +9237,11 @@ impl AgentSession {
                 .join_open_boundary(maho_ext_api::AbortSource::User)
                 .is_some()
         {
+            // senpi#4054 (ce3cc093a4): signal the raw subscriber holding the core's finalization at
+            // the agent_end boundary, without awaiting this boundary from itself.
+            if !self.agent.signal().is_some_and(|signal| signal.aborted()) {
+                self.agent.abort(None);
+            }
             return None;
         }
         if in_flight.is_some() {
@@ -9335,8 +9441,9 @@ impl AgentSession {
             session: self,
             controller: pending.clone(),
         };
-        // senpi `_abortActiveAgentAndRetry("system")`: the cut-off turn is owned by the system, so it
-        // renders as "System operation aborted" instead of a provider failure.
+        // senpi `_abortActiveAgentAndRetry("system", new CompactionAbortError())`: the cut-off
+        // turn is owned by the system, and the compaction reason makes it read as a pause
+        // (senpi#4172) instead of a provider failure.
         let streaming = self.is_streaming();
         if lock(&self.user_abort_wait).is_some() {
             self.state()
@@ -9347,7 +9454,9 @@ impl AgentSession {
                 .abort_provenance
                 .begin(maho_ext_api::AbortSource::System);
         }
-        self.agent.abort(None);
+        self.agent.abort(Some(
+            maho_agent::CompactionAbortError::new().into_abort_reason(),
+        ));
         self.abort_retry();
         let signal = pending.signal();
         let admission = tokio::select! {
@@ -10273,6 +10382,7 @@ impl AgentSession {
             && !maho_ai::utils::overflow::is_cursor_payload_resource_exhausted(&probe, 0)
             && !maho_ai::utils::overflow::is_cursor_zero_token_resource_exhausted(&probe)
             && !maho_ai::utils::stop_details::is_classifier_refusal(message)
+            && !maho_ai::is_tool_call_recovery_stream_failure(message)
             && !message
                 .content
                 .iter()
@@ -13101,9 +13211,13 @@ impl AgentSession {
         path: &str,
         cwd_override: Option<&str>,
     ) -> Result<bool, SessionSwitchFailure> {
-        let entries = crate::session_manager::load_entries_from_file(path);
-        if entries
-            .first()
+        let header = crate::session_manager::read_session_header(path).or_else(|| {
+            crate::session_manager::load_entries_from_file(path)
+                .into_iter()
+                .next()
+        });
+        if header
+            .as_ref()
             .and_then(|entry| entry.get("type"))
             .and_then(Value::as_str)
             != Some("session")
@@ -16582,6 +16696,16 @@ impl AgentSession {
         }
     }
 
+    /// Awaits any background tool-child and in-process dispatcher close started by dispose,
+    /// so bounded quit teardown can finish child shutdown within its budget instead of leaving it to
+    /// the post-session blocking grace.
+    pub async fn wait_for_tool_child_closed(&self) {
+        let closed = lock(&self.tool_child_closed).clone();
+        if let Some(closed) = closed {
+            closed.await;
+        }
+    }
+
     /// senpi `toolChildRow`: the `list_sessions` row for this session's tool child.
     pub fn tool_child_row(&self) -> ToolChildRow {
         use maho_tool_child::session_child::SessionToolChildRowState;
@@ -16727,12 +16851,18 @@ impl AgentSession {
         signal: maho_ext_api::AbortSignal,
     ) -> Result<maho_agent::types::AgentToolCallOutcome, crate::tool_dispatch::offload::BoxError>
     {
-        let (recorder, sequence) = {
+        let sequence = {
+            let mut lasts = lock(&self.nested_last_ids);
+            let last = lasts.entry(parent_tool_call_id.to_owned()).or_insert(0);
+            *last += 1;
+            *last
+        };
+        let (recorder, _counter) = {
             let mut calls = lock(&self.nested_host_calls);
             let (recorder, counter) = calls
                 .entry(parent_tool_call_id.to_owned())
                 .or_insert_with(|| (Arc::default(), Arc::new(AtomicU64::new(1))));
-            (Arc::clone(recorder), counter.fetch_add(1, Ordering::SeqCst))
+            (Arc::clone(recorder), Arc::clone(counter))
         };
         let id = format!("{parent_tool_call_id}/{sequence}");
         let controller = maho_ai::utils::abort::AbortController::new();
@@ -17809,6 +17939,7 @@ impl AgentSession {
                                     as maho_ai::types::BoxFuture<'static, ProviderHeaders>
                             },
                         )),
+                        slot_name: None,
                     };
                     let previous_payload = options.simple.stream.request.async_on_payload.take();
                     let payload_session = Arc::downgrade(&session.inner);
@@ -19103,6 +19234,7 @@ impl AgentSession {
         if self.is_streaming() {
             self.agent.wait_for_idle().await;
         }
+        self.settle_own_listener_work().await;
         if !self.agent_run_active.load(Ordering::SeqCst) {
             self.state().abort_provenance.close_agent_end_boundary();
             return;
@@ -19166,6 +19298,50 @@ impl AgentSession {
             // Run settlement is a settle point even when a deferred turn takes over above.
             session.settle_input_release().await;
         });
+    }
+
+    /// senpi#4054: the session's own event handler is one of the agent's raw subscribers. When a run
+    /// stops waiting on it (abort, release, its budget), its call keeps running detached and it gets
+    /// the rest of the run's events from a background queue, so the run is settled for the session
+    /// only once that work drains. Bounded by the listener-settlement budget; past it the held
+    /// handlers are released and the drain gets one more budget.
+    async fn settle_own_listener_work(&self) {
+        let subscription = lock(&self.agent_subscription).clone();
+        let Some(subscription) = subscription else {
+            return;
+        };
+        if !self.agent.has_detached_listener_work(&subscription) {
+            return;
+        }
+        let budget = std::time::Duration::from_millis(
+            self.agent
+                .listener_settlement_timeout_ms()
+                .saturating_add(1_000),
+        );
+        if tokio::time::timeout(
+            budget,
+            self.agent.wait_for_detached_listener_work(&subscription),
+        )
+        .await
+        .is_ok()
+        {
+            return;
+        }
+        crate::output_guard::maho_write_stderr(
+            "Agent settlement deadline reached; releasing run-owned waits\n",
+        );
+        self.release_held_extension_handlers_now();
+        if tokio::time::timeout(
+            budget,
+            self.agent.wait_for_detached_listener_work(&subscription),
+        )
+        .await
+        .is_err()
+        {
+            crate::output_guard::maho_write_stderr(
+                "Agent settlement: the session's event handling still runs after the release\n",
+            );
+        }
     }
 
     async fn emit_late_user_abort(&self) {
@@ -19914,6 +20090,8 @@ impl AgentSession {
             crate::diagnostics::ResourceDiagnostic {
                 category: None,
                 diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Collision,
+                kind: Some(crate::diagnostics::ResourceDiagnosticKind::Collision),
+                hint: None,
                 message,
                 path: Some(loser.to_owned()),
                 collision: Some(crate::diagnostics::ResourceCollision {
@@ -21579,6 +21757,7 @@ impl AgentSession {
             unregister();
         }
         lock(&self.inner.nested_host_calls).clear();
+        lock(&self.inner.nested_last_ids).clear();
         let disposers = std::mem::take(&mut *lock(&self.inner.tool_context_disposers));
         for dispose in disposers {
             dispose();
@@ -21611,6 +21790,9 @@ impl AgentSession {
         lock(&self.extension_rpc_event_forward).take();
         lock(&self.settings_source_subscription).take();
         lock(&self.agent_subscription).take();
+        if let Some(sub) = lock(&self.transport_silence_subscription).take() {
+            self.agent.remove_transport_silence_listener(&sub);
+        }
         self.state().extension_event_sender.take();
         self.state().extension_events = None;
         self.state().mcp_wire_status = None;

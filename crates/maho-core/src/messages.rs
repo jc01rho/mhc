@@ -173,8 +173,9 @@ pub fn sanitize_legacy_wire_turn_id(record: &mut Value) {
 }
 
 pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
-    let mut converted: Vec<Value> = Vec::with_capacity(messages.len());
-    for message in messages {
+    let noted = crate::user_language::insert_reply_language_notes(messages.to_vec());
+    let mut converted: Vec<Value> = Vec::with_capacity(noted.len());
+    for message in &noted {
         let role = message
             .get("role")
             .and_then(Value::as_str)
@@ -228,14 +229,17 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                     .get("summary")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                let mut text =
+                    format!("{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}");
+                if let Some(language) = message.get("userLanguage").and_then(Value::as_str) {
+                    text.push_str(&format!(
+                        "\n\n{}",
+                        crate::user_language::reply_language_note(language)
+                    ));
+                }
                 converted.push(with_context_provenance(
                     message,
-                    user_message(
-                        vec![text_block(format!(
-                            "{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}"
-                        ))],
-                        timestamp,
-                    ),
+                    user_message(vec![text_block(text)], timestamp),
                 ));
             }
             _ => converted.push(message.clone()),
@@ -777,5 +781,37 @@ mod tests {
             converted[0]["content"][0]["text"],
             BLOCKED_IMAGE_PLACEHOLDER
         );
+    }
+    #[test]
+    fn compaction_summary_carries_the_reply_language_note() {
+        let messages = vec![
+            json!({"role": "compactionSummary", "summary": "s", "tokensBefore": 5, "timestamp": 6, "userLanguage": "Korean"}),
+        ];
+        let converted = convert_to_llm(&messages);
+        let text = converted[0]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&crate::user_language::reply_language_note("Korean")));
+    }
+
+    #[test]
+    fn long_korean_tool_output_earns_one_note() {
+        let long = "The build finished and every check reported green on this head. ".repeat(80);
+        let messages = vec![
+            json!({"role": "user", "content": "아직이야? 얼마나 진행됐어", "timestamp": 1}),
+            json!({"role": "assistant", "content": [{"type": "toolCall", "id": "call-1", "name": "read", "arguments": {}}], "stopReason": "toolUse", "timestamp": 2}),
+            json!({"role": "toolResult", "toolCallId": "call-1", "toolName": "read", "content": [{"type": "text", "text": long}], "isError": false, "timestamp": 3}),
+        ];
+        let converted = convert_to_llm(&messages);
+        let notes: Vec<&str> = converted
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .filter(|text| text.contains("Reply language:"))
+            .collect();
+        assert_eq!(
+            notes,
+            vec![crate::user_language::reply_language_note("Korean")]
+        );
+        assert_eq!(converted.last().unwrap()["role"], "user");
     }
 }

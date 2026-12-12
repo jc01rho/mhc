@@ -46,14 +46,12 @@ struct CallbackServer {
 #[derive(Clone)]
 enum KnownClient {
     Reauthorize(String),
-    Consent(String),
 }
 
 impl KnownClient {
     fn id(&self) -> &str {
-        match self {
-            Self::Reauthorize(id) | Self::Consent(id) => id,
-        }
+        let Self::Reauthorize(id) = self;
+        id
     }
 }
 
@@ -69,7 +67,7 @@ pub enum OpenAIReauthorizationError {
 
 #[derive(Debug, thiserror::Error)]
 #[error("ChatGPT consent declined")]
-pub struct OpenAIConsentDeclinedError;
+pub(crate) struct OpenAIConsentDeclinedError;
 
 #[derive(Debug, thiserror::Error)]
 #[error("ChatGPT plan usage is not enabled. Enable ChatGPT plan usage or use an API key.")]
@@ -123,11 +121,6 @@ fn authorization_result_from_callback(
         return Err(OpenAIReauthorizationError::ClientMismatch.into());
     }
     let callback_client = supplied.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(KnownClient::Consent(client)) = known_client
-        && callback_client.is_some_and(|supplied| supplied != client)
-    {
-        anyhow::bail!("ChatGPT consent callback client ID mismatch");
-    }
     let client_id = known_client
         .map(KnownClient::id)
         .or(callback_client)
@@ -180,8 +173,8 @@ fn callback_response(
                 .query_pairs()
                 .find(|(key, _)| key == "state")
                 .is_some_and(|(_, value)| value == state);
-            let terminal = error.is::<OpenAIReauthorizationError>()
-                || (matching_state && url.query_pairs().any(|(key, _)| key == "error"));
+            // senpi#5107: a callback carrying this attempt's state settles it like a pasted one.
+            let terminal = matching_state;
             (
                 400,
                 oauth_error_html(&error.to_string(), None),
@@ -485,7 +478,7 @@ fn authorization_url(
             &crate::wire_identity::get_wire_identity(),
         );
     }
-    if options.is_some_and(|options| options.plan_usage_consent.is_some()) {
+    if options.is_some_and(|options| options.plan_usage_consent) {
         query.append_pair("prompt", "consent");
     }
     drop(query);
@@ -596,24 +589,16 @@ impl OAuthAuth for OpenAIChatGPTOAuth {
             })
             .transpose()?;
         let host_id = agent_host_id(interaction.device_id())?;
-        let consent_client = options
+        // senpi#5107: a consent re-run is a reauthorization of the saved account.
+        if options
             .as_ref()
-            .and_then(|options| options.plan_usage_consent.as_ref());
-        if consent_client.is_some_and(|consent| {
-            consent.client_id.trim().is_empty() || consent.client_id == DYNAMIC_CLIENT_ID
-        }) {
-            anyhow::bail!("Enabling ChatGPT plan usage requires the saved issued client ID");
-        }
-        if let (Some((client, _)), Some(consent)) = (existing_identity, consent_client)
-            && client != consent.client_id
+            .is_some_and(|options| options.plan_usage_consent)
+            && existing.is_none()
         {
-            return Err(OpenAIReauthorizationError::ClientMismatch.into());
+            return Err(OpenAIReauthorizationError::InvalidAccount.into());
         }
-        let known_client = existing_identity
-            .map(|(client, _)| KnownClient::Reauthorize(client.into()))
-            .or_else(|| {
-                consent_client.map(|consent| KnownClient::Consent(consent.client_id.clone()))
-            });
+        let known_client =
+            existing_identity.map(|(client, _)| KnownClient::Reauthorize(client.into()));
         let pkce = generate_pkce();
         let state = generate_pkce().verifier;
         let nonce = generate_pkce().verifier;
@@ -701,6 +686,14 @@ impl OAuthAuth for OpenAIChatGPTOAuth {
         credential: &OAuthCredential,
         signal: &AbortSignal,
     ) -> anyhow::Result<OAuthCredential> {
+        // senpi#5033: a refused grant's refresh token was cleared from storage; only a new sign-in renews it.
+        if credential.refresh.is_empty() {
+            return Err(OAuthReauthorizationRequiredError {
+                code: "invalid_grant".into(),
+                status: 400,
+            }
+            .into());
+        }
         let client_id = credential.get_extra_str("clientId").filter(|s| !s.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("Stored OpenAI OAuth credential does not contain an issued client ID; reconnect ChatGPT"))?;
         let token = request_token(

@@ -799,6 +799,11 @@ pub trait Terminal {
     ) -> Option<Box<dyn FnOnce()>> {
         None
     }
+    /// Controlling-tty handle for OSC 52 delivery (senpi's per-call `/dev/tty` open);
+    /// `None` keeps the caller's own output route. Virtual terminals keep `None`.
+    fn open_osc52_tty(&mut self) -> Option<Box<dyn crate::clipboard::ClipboardTty>> {
+        None
+    }
     fn write(&mut self, data: &str);
     fn columns(&self) -> u16;
     fn rows(&self) -> u16;
@@ -1662,6 +1667,10 @@ impl Terminal for ProcessTerminal {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(existing, _)| *existing != id);
         }))
+    }
+
+    fn open_osc52_tty(&mut self) -> Option<Box<dyn crate::clipboard::ClipboardTty>> {
+        crate::clipboard::open_controlling_tty().ok()
     }
 
     fn write(&mut self, data: &str) {

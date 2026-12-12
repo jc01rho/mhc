@@ -402,8 +402,12 @@ pub struct AccountLoginReceipt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountLoginOrigin {
+    /// A new account named by the store.
     Generated,
+    /// A new account the provider named.
     Provider,
+    /// The login signed a saved account in again, keeping its name and display name (senpi#5107).
+    Replaced,
 }
 
 /// Login interaction callbacks serving both api-key and OAuth flows.
@@ -515,12 +519,10 @@ pub struct LoginOptions {
     pub app_name: Option<String>,
     pub reauthorize: Option<OAuthCredential>,
     pub reauthorize_slot: Option<String>,
-    pub plan_usage_consent: Option<PlanUsageConsent>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PlanUsageConsent {
-    pub client_id: String,
+    /// Ask the saved SIWC account in `reauthorize` to consent to ChatGPT plan usage. It is a
+    /// reauthorization, so it keeps that account's issued client, hints, and client and subject
+    /// checks; without `reauthorize` it is refused (senpi#5107).
+    pub plan_usage_consent: bool,
 }
 
 #[async_trait]

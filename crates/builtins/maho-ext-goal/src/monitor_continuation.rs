@@ -1118,6 +1118,7 @@ mod tests {
             code: Some("credential_pool_blocked".into()),
             evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredCode,
             resets_at: Some(reset),
+            account_pool: None,
         });
         let event = maho_core::agent_abort_provenance::AgentEndEvent {
             messages: vec![maho_agent::types::AgentMessage::Llm(

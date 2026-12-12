@@ -155,6 +155,9 @@ impl PanelReaders for NativeReaders {
                     if let Some(category) = &child.category {
                         card.push(PanelRow::new(format!("category {category}")));
                     }
+                    if let Some(model) = &child.model {
+                        card.push(PanelRow::new(format!("model {model}")));
+                    }
                     if let Some(turns) = child.turns {
                         card.push(PanelRow::new(format!("turns {turns}")));
                     }

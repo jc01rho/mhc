@@ -610,6 +610,31 @@ async fn nested_execute_tool_records_real_calls_and_persists_parent_result() {
 }
 
 #[tokio::test]
+async fn nested_ids_stay_unique_after_the_caller_record_is_taken() {
+    let assistant = maho_ai::providers::faux::faux_assistant_message("idle", Default::default());
+    let session = retry_session(vec![assistant], 0);
+    session.register_tool_definition(
+        test_definition("echo"),
+        empty_source_info(),
+        test_tool("echo"),
+    );
+    session.set_active_tools_by_name(vec!["echo".to_owned()]);
+    let signal = maho_ext_api::AbortSignal::default();
+    let first = session
+        .execute_nested_tool_call("call", "echo", serde_json::json!({}), signal.clone())
+        .await
+        .expect("first nested");
+    assert_eq!(first.tool_call.id, "call/1");
+    lock(&session.inner.nested_host_calls).remove("call");
+    let late = session
+        .execute_nested_tool_call("call", "echo", serde_json::json!({}), signal)
+        .await
+        .expect("late nested");
+    assert_eq!(late.tool_call.id, "call/2");
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn native_provider_tool_calls_dispatch_call_and_result_hooks() {
     let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
     assistant.stop_reason = StopReason::ToolUse;
@@ -7159,6 +7184,58 @@ async fn esc_releases_a_held_turn_start_handler_after_the_abort_grace() {
         stalled_log_stages(agent_dir.path(), "turn_start"),
         ["released"]
     );
+    session.dispose().await;
+}
+
+// senpi#4054 (ce3cc093a4, issue-4054-settlement "settles via escape"): an Esc that joins the open agent_end
+// boundary signals the raw subscriber holding the core's finalization, so the run settles without waiting
+// out that subscriber's 60-second budget.
+#[tokio::test]
+async fn esc_at_the_agent_end_boundary_releases_a_raw_subscriber_holding_the_run() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("Clean stop", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    let (entered, mut ends) = tokio::sync::mpsc::unbounded_channel();
+    session.agent.subscribe(Arc::new(move |event, _signal| {
+        let entered = entered.clone();
+        Box::pin(async move {
+            if matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. }) {
+                let _ = entered.send(());
+                std::future::pending::<()>().await;
+            }
+        })
+    }));
+
+    let esc = async {
+        ends.recv()
+            .await
+            .expect("the raw subscriber holds agent_end");
+        session.abort().await;
+    };
+    // Without the boundary signal the raw subscriber holds the run for its whole budget.
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), esc)
+    })
+    .await
+    .expect("Esc at the boundary releases the raw subscriber's wait");
+
+    assert!(!session.is_streaming());
     session.dispose().await;
 }
 
@@ -16986,6 +17063,8 @@ async fn loaded_skills_returns_the_session_snapshot_with_diagnostics() {
         vec![crate::diagnostics::ResourceDiagnostic {
             category: None,
             diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Warning,
+            kind: None,
+            hint: None,
             message: "warn".to_owned(),
             path: Some("/tmp/demo/SKILL.md".to_owned()),
             collision: None,
@@ -17005,6 +17084,8 @@ async fn security_notices_follow_resource_replacement_runtime_removal_and_dispos
     let diagnostic = crate::diagnostics::ResourceDiagnostic {
         category: Some("skill-link-blocked".into()),
         diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Warning,
+        kind: None,
+        hint: None,
         message: "blocked".into(),
         path: Some("/project/skill".into()),
         collision: None,

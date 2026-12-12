@@ -138,6 +138,8 @@ impl BlockedSkillLinkError {
         let diag = ResourceDiagnostic {
             category: Some("skill-link-blocked".into()),
             diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Warning,
+            kind: None,
+            hint: None,
             message: msg.clone(),
             path: Some(path.to_string_lossy().into_owned()),
             collision: None,

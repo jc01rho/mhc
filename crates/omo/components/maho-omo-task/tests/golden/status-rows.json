@@ -25,19 +25,19 @@
         {
           "width": 40,
           "rows": [
-            "⠏ st_00000001 · model:faux/faux-1 · r..."
+            "⠴ st_00000001 · model:faux/faux-1 · r..."
           ]
         },
         {
           "width": 80,
           "rows": [
-            "⠏ st_00000001 · model:faux/faux-1 · running · 1s"
+            "⠴ st_00000001 · model:faux/faux-1 · running · 1s"
           ]
         },
         {
           "width": 120,
           "rows": [
-            "⠏ st_00000001 · model:faux/faux-1 · running · 1s"
+            "⠴ st_00000001 · model:faux/faux-1 · running · 1s"
           ]
         }
       ],
@@ -82,19 +82,19 @@
         {
           "width": 40,
           "rows": [
-            "⠏ Inspect t... · category:quick(fa......"
+            "⠴ Inspect t... · category:quick(fa......"
           ]
         },
         {
           "width": 80,
           "rows": [
-            "⠏ Inspect t... · category:quick(fau... · turn 2 (3 tools) · read src/lib.rs · 1s"
+            "⠴ Inspect t... · category:quick(fau... · turn 2 (3 tools) · read src/lib.rs · 1s"
           ]
         },
         {
           "width": 120,
           "rows": [
-            "⠏ Inspect task continua... · category:quick(faux/faux-1) · turn 2 (3 tools) · $0.1200 · 125 tok/s · read src/lib.rs · 1s"
+            "⠴ Inspect task continua... · category:quick(faux/faux-1) · turn 2 (3 tools) · $0.1200 · 125 tok/s · read src/lib.rs · 1s"
           ]
         }
       ],
@@ -128,19 +128,19 @@
         {
           "width": 40,
           "rows": [
-            "⠏ waiting c... · model:faux/faux-1 · ..."
+            "⠴ waiting c... · model:faux/faux-1 · ..."
           ]
         },
         {
           "width": 80,
           "rows": [
-            "⠏ waiting child · model:faux/faux-1 · suspended · 1s"
+            "⠴ waiting child · model:faux/faux-1 · suspended · 1s"
           ]
         },
         {
           "width": 120,
           "rows": [
-            "⠏ waiting child · model:faux/faux-1 · suspended · 1s"
+            "⠴ waiting child · model:faux/faux-1 · suspended · 1s"
           ]
         }
       ],
@@ -176,19 +176,19 @@
         {
           "width": 40,
           "rows": [
-            "⠏ 한글 넓은... · agent:explore(fau......"
+            "⠴ 한글 넓은... · agent:explore(fau......"
           ]
         },
         {
           "width": 80,
           "rows": [
-            "⠏ 한글 넓은 이름 end · agent:explore(faux/faux-1) · read next · 1s"
+            "⠴ 한글 넓은 이름 end · agent:explore(faux/faux-1) · read next · 1s"
           ]
         },
         {
           "width": 120,
           "rows": [
-            "⠏ 한글 넓은 이름 end · agent:explore(faux/faux-1) · read next · 1s"
+            "⠴ 한글 넓은 이름 end · agent:explore(faux/faux-1) · read next · 1s"
           ]
         }
       ],
@@ -241,19 +241,19 @@
         {
           "width": 40,
           "rows": [
-            "⠏ planner · category:ultrabra... · re..."
+            "⠴ planner · category:ultrabra... · re..."
           ]
         },
         {
           "width": 80,
           "rows": [
-            "⠏ planner · category:ultrabrain... · turn 2 (3 tools) · $0.1200 · reviewing · 1s"
+            "⠴ planner · category:ultrabrain... · turn 2 (3 tools) · $0.1200 · reviewing · 1s"
           ]
         },
         {
           "width": 120,
           "rows": [
-            "⠏ planner · category:ultrabrain(openai/gpt-5.6-sol:xhigh) · turn 2 (3 tools) · $0.1200 · 125 tok/s · reviewing · 1s"
+            "⠴ planner · category:ultrabrain(openai/gpt-5.6-sol:xhigh) · turn 2 (3 tools) · $0.1200 · 125 tok/s · reviewing · 1s"
           ]
         }
       ],
@@ -295,19 +295,19 @@
         {
           "width": 40,
           "rows": [
-            "⠏ st_00000001 · category:ultrabra... ..."
+            "⠴ st_00000001 · category:ultrabra... ..."
           ]
         },
         {
           "width": 80,
           "rows": [
-            "⠏ st_00000001 · category:ultrabrain(google/gemini-3.1-pro) · running · 1s"
+            "⠴ st_00000001 · category:ultrabrain(google/gemini-3.1-pro) · running · 1s"
           ]
         },
         {
           "width": 120,
           "rows": [
-            "⠏ st_00000001 · category:ultrabrain(google/gemini-3.1-pro) · running · 1s"
+            "⠴ st_00000001 · category:ultrabrain(google/gemini-3.1-pro) · running · 1s"
           ]
         }
       ],
@@ -341,19 +341,19 @@
         {
           "width": 40,
           "rows": [
-            "⠏ detached ... · model:faux/faux-1 · ..."
+            "⠴ detached ... · model:faux/faux-1 · ..."
           ]
         },
         {
           "width": 80,
           "rows": [
-            "⠏ detached child · model:faux/faux-1 · suspended · 1s"
+            "⠴ detached child · model:faux/faux-1 · suspended · 1s"
           ]
         },
         {
           "width": 120,
           "rows": [
-            "⠏ detached child · model:faux/faux-1 · suspended · 1s"
+            "⠴ detached child · model:faux/faux-1 · suspended · 1s"
           ]
         }
       ],
@@ -389,19 +389,19 @@
         {
           "width": 40,
           "rows": [
-            "⠏ Audit the... · category:quick(fa......"
+            "⠴ Audit the... · category:quick(fa......"
           ]
         },
         {
           "width": 80,
           "rows": [
-            "⠏ Audit the waiting line · category:quick(faux/faux-1) · inspect · 1s"
+            "⠴ Audit the waiting line · category:quick(faux/faux-1) · inspect · 1s"
           ]
         },
         {
           "width": 120,
           "rows": [
-            "⠏ Audit the waiting line · category:quick(faux/faux-1) · inspect · 1s"
+            "⠴ Audit the waiting line · category:quick(faux/faux-1) · inspect · 1s"
           ]
         }
       ],
@@ -436,19 +436,19 @@
         {
           "width": 40,
           "rows": [
-            "⠏ st_00000001 · agent:explore(fau... ..."
+            "⠴ st_00000001 · agent:explore(fau... ..."
           ]
         },
         {
           "width": 80,
           "rows": [
-            "⠏ st_00000001 · agent:explore(faux/faux-1) · read · 1s"
+            "⠴ st_00000001 · agent:explore(faux/faux-1) · read · 1s"
           ]
         },
         {
           "width": 120,
           "rows": [
-            "⠏ st_00000001 · agent:explore(faux/faux-1) · read · 1s"
+            "⠴ st_00000001 · agent:explore(faux/faux-1) · read · 1s"
           ]
         }
       ],
@@ -482,19 +482,19 @@
         {
           "width": 40,
           "rows": [
-            "⠏ st_00000001 · agent:explore(ant... ..."
+            "⠴ st_00000001 · agent:explore(ant... ..."
           ]
         },
         {
           "width": 80,
           "rows": [
-            "⠏ st_00000001 · agent:explore(anthropic/claude-sonnet-4-6) · running · 1s"
+            "⠴ st_00000001 · agent:explore(anthropic/claude-sonnet-4-6) · running · 1s"
           ]
         },
         {
           "width": 120,
           "rows": [
-            "⠏ st_00000001 · agent:explore(anthropic/claude-sonnet-4-6) · running · 1s"
+            "⠴ st_00000001 · agent:explore(anthropic/claude-sonnet-4-6) · running · 1s"
           ]
         }
       ],

@@ -33,6 +33,8 @@ mod components32_support;
 mod components32_tools;
 #[path = "components32_transcript.rs"]
 mod components32_transcript;
+#[path = "credential_notice_seen_after_paint.rs"]
+mod credential_notice_seen_after_paint;
 #[path = "extension_ui_repaint.rs"]
 mod extension_ui_repaint;
 #[path = "footer_corpus.rs"]
