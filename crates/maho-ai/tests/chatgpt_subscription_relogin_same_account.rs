@@ -520,14 +520,12 @@ async fn sign_back_in_after_logout(pooled_storage: bool) {
         .expect("stored registration")
         .expect("entry");
     let slots = list_slots(Some(&PooledCredential::from(stored)));
-    assert_eq!(slots.len(), if pooled_storage { 2 } else { 1 });
-    assert_eq!(
-        slots
-            .iter()
-            .filter(|slot| slot.refresh.as_deref() == Some(fresh.refresh.as_str()))
-            .count(),
-        1
-    );
+    // senpi#5107: signing the same SIWC account (issuer, subject, client) back in restores its saved slot in
+    // place, so no signed-out copy is left beside it in either storage shape.
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].name, "default");
+    assert_eq!(slots[0].refresh.as_deref(), Some(fresh.refresh.as_str()));
+    assert_ne!(slots[0].extra.get("signedOut"), Some(&json!(true)));
 }
 
 #[tokio::test]

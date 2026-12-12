@@ -56,6 +56,7 @@ impl Harness {
     }
     fn reply(&mut self, id: &str, reply: Reply, message: Option<&str>) {
         self.service.reply(ReplyInput {
+            refusal: None,
             request_id: id.into(),
             reply,
             message: message.map(str::to_owned),
@@ -840,7 +841,7 @@ fn no_ui_handler_refuses_unmatched_requests() {
     .expect("emit");
     assert_eq!(
         serde_json::to_value(outcome).expect("json"),
-        json!({"requestID":"req-noui-3","reply":"reject","message":format!("Permission required for bash (ls, pwd), and there is no UI to ask, so the call did not run. {DENIAL_IS_FINAL} The user can allow it with --permission bash=allow.")})
+        json!({"requestID":"req-noui-3","reply":"reject","refusal":format!("Permission required for bash (ls, pwd), and there is no UI to ask, so the call did not run. {DENIAL_IS_FINAL} The user can allow it with --permission bash=allow.")})
     );
 }
 

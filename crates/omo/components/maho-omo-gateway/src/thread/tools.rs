@@ -62,6 +62,18 @@ pub struct ThreadToolsOptions {
     /// The senders of those deliveries, as each delivery stated them (decision 0027 section 6): the reply is approved
     /// from that evidence alone and must resolve to that sender on `device` (amendment A4.3.1 of #13037).
     pub caller_reply_senders: Arc<dyn Fn() -> Vec<ReplySender> + Send + Sync>,
+    /// The newest engine version installed on this device (#15901); absent, or answering `None`, no version is
+    /// known and no `engine_outdated` is claimed.
+    pub installed_engine_version: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+}
+
+impl ThreadToolsOptions {
+    /// The installed engine version this surface claims against, when it knows one.
+    pub fn installed_engine(&self) -> Option<String> {
+        self.installed_engine_version
+            .as_ref()
+            .and_then(|read| read())
+    }
 }
 
 fn error_result(error: impl serde::Serialize) -> Value {
@@ -203,8 +215,35 @@ pub(crate) async fn deliver_thread_send(
         .get("collapse_key")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    // #15901: the target engine version is read from the view this send resolves in, before the delivery, so a
+    // session restarted during the send cannot move the claim to the new holder or lose it. Upstream's
+    // `withTargetEngineOutdated(answer, target, current, installed)` reads that same pre-send view and claims
+    // nothing for a target that is not local; a fresh post-delivery scan here named a holder the delivery may
+    // not have reached. The reply-target resolution above already scanned when it applied; without it this is
+    // the one scan the send itself needs, and only when an installed version could make a claim.
+    let installed = options.installed_engine();
+    let local_engine = if installed.is_some() {
+        match super::control_tools::thread_call(options).await {
+            Ok(call) => call
+                .view
+                .sessions
+                .iter()
+                .find(|session| session.thread_id() == target)
+                .and_then(|session| session.engine_version.clone()),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     let result = engine.deliver(request).await;
-    delivery_result(result, thread_link(&target, thread))
+    let answered = delivery_result(result, thread_link(&target, thread));
+    let answer_is_ok = answered.get("kind").and_then(Value::as_str) == Some("ok");
+    crate::thread::engine_outdated::with_target_engine_outdated(
+        answered,
+        (answer_is_ok).then_some(local_engine.as_deref()).flatten(),
+        &target,
+        installed.as_deref(),
+    )
 }
 
 /// Decision 0027 section 6, enforcement half (amendment A4.3.1 of #13037): `Some(thread id, all_scope)` when the send

@@ -471,7 +471,7 @@ impl AliasedTurn {
         for record in records {
             match record {
                 AssistantRecord::Progress(progress) => stream.push_frozen_progress(progress),
-                AssistantRecord::Event(Captured { value, capture }) => {
+                AssistantRecord::Event(Captured { value, capture, .. }) => {
                     let value = match kinds.next() {
                         Some(Pushed::Aliased) => alias(value, output),
                         _ => value,
@@ -482,6 +482,7 @@ impl AliasedTurn {
                             Captured {
                                 value,
                                 capture: Some(capture),
+                                usage_at_push: None,
                             },
                             CaptureHint::default(),
                         ),

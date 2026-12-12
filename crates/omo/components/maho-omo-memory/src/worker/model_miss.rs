@@ -122,6 +122,21 @@ pub fn is_retryable_model_miss(result: &ModelMissResult<'_>) -> bool {
     classify_retryable_model_miss(result).is_some()
 }
 
+/// Whether a failed model turn's message is its provider refusing for now (rate limit, overload, no
+/// account available): the miss that waiting, not a configuration change, can fix.
+#[must_use]
+pub fn is_provider_unavailable(message: &str) -> bool {
+    matches!(
+        classify_retryable_model_miss(&ModelMissResult {
+            code: Some(1),
+            stdout: "",
+            stderr: message,
+            timed_out: false,
+        }),
+        Some(RetryableModelMiss::ProviderUnavailable { .. })
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +345,13 @@ mod tests {
                 detail: POOL_EXHAUSTED_LINE.into()
             })
         );
+    }
+
+    #[test]
+    fn only_a_provider_refusal_reads_as_unavailable() {
+        assert!(is_provider_unavailable("Error: 429: too many requests"));
+        assert!(!is_provider_unavailable("No API key found for anthropic"));
+        assert!(!is_provider_unavailable("provider request failed"));
     }
 
     /// A bare `Error:` line is the provider's answer, so it stays the detail even though the same level

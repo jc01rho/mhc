@@ -5,6 +5,7 @@
 
 pub mod alt_screen_search; // todo 7
 pub mod autocomplete; // todo 8
+pub mod clipboard; // senpi clipboard.ts OSC 52 transport
 pub mod colors; // ledger sync-5152
 pub mod components; // todo 7-9
 pub mod dollar_invocation_autocomplete; // todo 8
@@ -44,6 +45,7 @@ pub mod terminal; // todo 6
 pub mod terminal_capabilities; // todo 6
 pub mod terminal_colors; // todo 6
 pub mod terminal_image; // todo 9
+pub mod terminal_string_tail; // senpi terminal-string-tail.ts
 pub mod terminal_text; // todo 6
 pub mod tmux_cursor_query; // todo 6
 pub mod tmux_focus; // todo 6

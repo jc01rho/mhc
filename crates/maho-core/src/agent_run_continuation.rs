@@ -13,7 +13,66 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use maho_agent::AgentEvent;
+use maho_ai::utils::abort::AbortSignal;
 use tokio::sync::watch;
+
+/// Why a settlement wait was interrupted (senpi#4054).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlementInterrupt {
+    Abort,
+    Timeout,
+}
+
+/// The bounds of one settlement wait (senpi#4054): an abort signal and a deadline in milliseconds.
+#[derive(Clone)]
+pub struct SettlementWaitOptions {
+    pub signal: Option<AbortSignal>,
+    pub timeout_ms: u64,
+}
+
+impl SettlementWaitOptions {
+    pub fn new(timeout_ms: u64) -> Self {
+        Self {
+            signal: None,
+            timeout_ms,
+        }
+    }
+
+    pub fn with_signal(mut self, signal: AbortSignal) -> Self {
+        self.signal = Some(signal);
+        self
+    }
+
+    pub fn with_signal_opt(mut self, signal: Option<AbortSignal>) -> Self {
+        self.signal = signal;
+        self
+    }
+}
+
+/// Error returned when a settlement wait is interrupted before the run settles.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AgentSettlementInterruptedError {
+    #[error("Agent settlement wait interrupted: abort")]
+    Abort,
+    #[error("Agent settlement wait interrupted: timeout")]
+    Timeout,
+}
+
+impl AgentSettlementInterruptedError {
+    pub fn reason(&self) -> SettlementInterrupt {
+        match self {
+            Self::Abort => SettlementInterrupt::Abort,
+            Self::Timeout => SettlementInterrupt::Timeout,
+        }
+    }
+
+    pub fn abort_reason(&self) -> Option<maho_ai::utils::abort::AbortReason> {
+        Some(maho_ai::utils::abort::AbortReason::new(
+            "AgentSettlementInterruptedError",
+            self.to_string(),
+        ))
+    }
+}
 
 /// Identifies one observed `agent_end`: the number of `agent_start`s seen before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,14 +134,74 @@ impl AgentRunContinuations {
             wait_for_idle.await;
             return false;
         };
-        let mut started = self.started.subscribe();
         if self.starts() > base {
             return true;
         }
+        let mut started = self.started.subscribe();
         let continued = started.wait_for(|starts| *starts > base);
         tokio::select! {
             result = continued => result.is_ok(),
             () = wait_for_idle => self.starts() > base,
+        }
+    }
+
+    /// Bounded form (senpi#4054): resolves true once the core continues, false once idle, or
+    /// `Err` when the abort signal or the deadline interrupts the wait first. A continuation
+    /// observed before recovery owns settlement, even if interruption won the race.
+    pub async fn idle_or_continued_bounded<F>(
+        &self,
+        agent_end: Option<AgentEndToken>,
+        wait_for_idle: F,
+        options: &SettlementWaitOptions,
+    ) -> Result<bool, AgentSettlementInterruptedError>
+    where
+        F: Future<Output = ()>,
+    {
+        let base = agent_end.map(|AgentEndToken(base)| base);
+        if base.is_some_and(|base| self.starts() > base) {
+            return Ok(true);
+        }
+        let mut started = self.started.subscribe();
+        let continued = async {
+            match base {
+                Some(base) => started.wait_for(|starts| *starts > base).await.is_ok(),
+                None => std::future::pending::<bool>().await,
+            }
+        };
+        let idle = async {
+            wait_for_idle.await;
+            base.is_some_and(|base| self.starts() > base)
+        };
+        let interrupt = async {
+            let deadline = tokio::time::sleep(std::time::Duration::from_millis(options.timeout_ms));
+            match &options.signal {
+                Some(signal) => {
+                    tokio::select! {
+                        biased;
+                        _ = signal.cancelled() => SettlementInterrupt::Abort,
+                        () = deadline => SettlementInterrupt::Timeout,
+                    }
+                }
+                None => {
+                    deadline.await;
+                    SettlementInterrupt::Timeout
+                }
+            }
+        };
+        tokio::pin!(continued);
+        tokio::pin!(idle);
+        tokio::pin!(interrupt);
+        let result = tokio::select! {
+            value = &mut continued => Ok(value),
+            value = &mut idle => Ok(value),
+            reason = &mut interrupt => Err(match reason {
+                SettlementInterrupt::Abort => AgentSettlementInterruptedError::Abort,
+                SettlementInterrupt::Timeout => AgentSettlementInterruptedError::Timeout,
+            }),
+        };
+        match result {
+            Err(_) if base.is_some_and(|base| self.starts() > base) => Ok(true),
+            other => other,
         }
     }
 }
@@ -129,5 +248,34 @@ mod tests {
         runs.observe(&AgentEvent::AgentStart);
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
         assert!(matches!(result, Ok(Ok(true))));
+    }
+    #[tokio::test]
+    async fn a_bounded_wait_times_out_without_a_start() {
+        let runs = AgentRunContinuations::new();
+        let token = runs.observe(&end());
+        let options = SettlementWaitOptions::new(5);
+        let result = runs
+            .idle_or_continued_bounded(token, std::future::pending(), &options)
+            .await;
+        assert_eq!(result, Err(AgentSettlementInterruptedError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn a_bounded_wait_reports_abort_and_keeps_a_later_start() {
+        let runs = AgentRunContinuations::new();
+        let token = runs.observe(&end());
+        let controller = maho_ai::utils::abort::AbortController::new();
+        let signal = controller.signal();
+        controller.abort(None);
+        let options = SettlementWaitOptions::new(60_000).with_signal(signal);
+        let result = runs
+            .idle_or_continued_bounded(token, std::future::pending(), &options)
+            .await;
+        assert_eq!(result, Err(AgentSettlementInterruptedError::Abort));
+        runs.observe(&AgentEvent::AgentStart);
+        let result = runs
+            .idle_or_continued_bounded(token, std::future::pending(), &options)
+            .await;
+        assert_eq!(result, Ok(true));
     }
 }

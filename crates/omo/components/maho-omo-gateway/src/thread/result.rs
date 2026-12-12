@@ -52,6 +52,7 @@ fn error(
             message,
             next_action: next_action.to_owned(),
             details: Some(serde_json::json!({ "delivery_id": delivery_id })),
+            uncertain: None,
         },
     }
 }
@@ -111,23 +112,27 @@ pub fn result_from_row_with_wait(
         collapsed: false,
         outcome: None,
     };
+    // A follow-up's promised turn id (#15871): carried on its receipt while it waits.
+    let promised = row.reserved_turn_epoch.map(|epoch| epoch.to_string());
     if matches!(row.state, DeliveryState::Admitted | DeliveryState::Applied) {
         if let Some(wait) = session_wait.or_else(|| admitted_wait(row)) {
-            return ok(GatewayDeliveryDelivery::Queued {
+            return ok(GatewayDeliveryDelivery::FollowUp {
                 queue_position: queue_position.max(1),
                 waiting_on: Some(wait),
+                turn_id: promised,
             });
         }
         return match row.admission_kind.as_deref() {
-            Some("started") => ok(GatewayDeliveryDelivery::Started {
+            Some("started") => ok(GatewayDeliveryDelivery::NewTurn {
                 turn_id: (row.turn_epoch.unwrap_or(0)).to_string(),
             }),
-            Some("steered") => ok(GatewayDeliveryDelivery::Steered {
+            Some("steered") => ok(GatewayDeliveryDelivery::Steer {
                 turn_id: (row.turn_epoch.unwrap_or(0)).to_string(),
             }),
-            _ => ok(GatewayDeliveryDelivery::Queued {
+            _ => ok(GatewayDeliveryDelivery::FollowUp {
                 queue_position: queue_position.max(1),
                 waiting_on: None,
+                turn_id: promised,
             }),
         };
     }
@@ -159,11 +164,13 @@ pub fn result_from_row_with_wait(
         return ok(GatewayDeliveryDelivery::QueuedOffline {
             queue_position: queue_position.max(1),
             reason: None,
+            turn_id: promised,
         });
     }
-    ok(GatewayDeliveryDelivery::Queued {
+    ok(GatewayDeliveryDelivery::FollowUp {
         queue_position: queue_position.max(1),
         waiting_on: session_wait,
+        turn_id: promised,
     })
 }
 
@@ -267,6 +274,7 @@ mod tests {
             verbatim_text: None,
             verbatim_display_text: None,
             collapse_key: None,
+            reserved_turn_epoch: None,
         }
     }
 
@@ -283,7 +291,7 @@ mod tests {
             } => {
                 assert_eq!(
                     delivery,
-                    GatewayDeliveryDelivery::Started {
+                    GatewayDeliveryDelivery::NewTurn {
                         turn_id: "2".into()
                     }
                 );
@@ -324,7 +332,7 @@ mod tests {
             } => {
                 assert_eq!(
                     delivery,
-                    GatewayDeliveryDelivery::Steered {
+                    GatewayDeliveryDelivery::Steer {
                         turn_id: "7".into()
                     }
                 );
@@ -349,6 +357,7 @@ mod tests {
                 GatewayDeliveryDelivery::QueuedOffline {
                     queue_position: 1,
                     reason: None,
+                    turn_id: None,
                 }
             ),
             other => panic!("expected ok, got {other:?}"),
@@ -361,12 +370,13 @@ mod tests {
         match result_from_row(&held, 1, None, false, false) {
             GatewayDeliveryResult::Ok { delivery, .. } => assert_eq!(
                 delivery,
-                GatewayDeliveryDelivery::Queued {
+                GatewayDeliveryDelivery::FollowUp {
                     queue_position: 1,
                     waiting_on: Some(DeliveryWait {
                         kind: "hold".to_owned(),
                         device: None,
                     }),
+                    turn_id: None,
                 }
             ),
             other => panic!("expected queued hold, got {other:?}"),
@@ -380,9 +390,10 @@ mod tests {
         match result_from_row_with_wait(&started, 1, None, false, false, Some(wait.clone())) {
             GatewayDeliveryResult::Ok { delivery, .. } => assert_eq!(
                 delivery,
-                GatewayDeliveryDelivery::Queued {
+                GatewayDeliveryDelivery::FollowUp {
                     queue_position: 1,
                     waiting_on: Some(wait),
+                    turn_id: None,
                 }
             ),
             other => panic!("expected queued hold ahead of started, got {other:?}"),
@@ -390,7 +401,7 @@ mod tests {
         assert!(matches!(
             result_from_row(&started, 1, None, false, false),
             GatewayDeliveryResult::Ok {
-                delivery: GatewayDeliveryDelivery::Started { .. },
+                delivery: GatewayDeliveryDelivery::NewTurn { .. },
                 ..
             }
         ));

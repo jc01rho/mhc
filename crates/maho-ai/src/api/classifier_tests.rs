@@ -195,6 +195,7 @@ async fn collection_classification_uses_auth_transforms_and_classifier_hooks() {
                 headers
             })
         })),
+        slot_name: None,
     };
 
     let result = tokio::time::timeout(

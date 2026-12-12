@@ -9,6 +9,7 @@ pub mod entry;
 pub mod logger;
 pub mod onboarding_memory_applier;
 pub mod provisioning;
+pub mod python_bytecode_cache;
 pub mod runtime;
 pub mod scheduler;
 pub mod settle_observers;

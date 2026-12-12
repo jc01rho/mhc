@@ -379,6 +379,31 @@ async fn the_first_persistent_monitor_creates_the_lease_and_the_manifest_togethe
     shutdown(&api, &ctx, SessionReason::Quit).await;
 }
 
+/// senpi#4104: a sizes-only startup (`--print-prompt-sizes`) inspects; it never takes the session's terminal lease
+/// or restores the processes its manifest names, while an ordinary start of the same session still does.
+#[tokio::test]
+async fn a_sizes_only_start_takes_no_lease_and_leaves_the_manifest_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let lease = state_dir(dir.path()).join(format!("{}.lease", encoded()));
+    let manifest = state_dir(dir.path()).join(format!("{}.json", encoded()));
+    seed_manifest(dir.path(), "terminal-lifecycle");
+    let before = std::fs::read(&manifest).unwrap();
+    let api = api(dir.path());
+    let mut event = session_start(SessionReason::Resume);
+    if let ExtensionEvent::SessionStart(start) = &mut event {
+        start.sizes_only = true;
+    }
+    for handler in &api.registered.handlers[&EventKind::SessionStart] {
+        handler(&mut event, &ctx)
+            .await
+            .expect("session start handler");
+    }
+    assert!(!lease.exists(), "a sizes-only start takes no lease");
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    shutdown(&api, &ctx, SessionReason::Quit).await;
+}
+
 #[tokio::test]
 async fn session_start_acquires_the_lease_and_shutdown_records_then_releases_it() {
     let dir = tempfile::tempdir().unwrap();

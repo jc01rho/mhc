@@ -485,6 +485,7 @@ mod tests {
             fence_run: Arc::new(|_| Ok(())),
             release_fences: Arc::new(|_| Ok(())),
             cancel_task: Arc::new(|_| Ok(())),
+            is_terminal_task: Arc::new(|_, _| false),
             end_lost_task: Arc::new(move |task, _, reason| {
                 recorded
                     .lock()

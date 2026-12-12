@@ -18,6 +18,7 @@ pub enum DescriptorKind {
     ProviderNativeSummary,
     ProviderNativeBody,
     ErrorText,
+    NoticeText,
     HandoffLine,
     HandoffBody,
 }
@@ -302,7 +303,40 @@ pub fn create_assistant_render_descriptors(
         }
         index += 1;
     }
+    // senpi#8286: a refused account pool is a wait, not a fault, so it reads as a muted notice.
+    if let Some(pool) = maho_ai::provider_diagnostic_account_pool::parse_account_pool_diagnostic(
+        &message["providerDiagnostic"]["accountPool"],
+    )
+    .as_ref()
+    .and_then(|pool| super::account_pool_notice::account_pool_notice_text(Some(pool)))
+    {
+        descriptors.push(spacer());
+        descriptors.push(descriptor(
+            DescriptorKind::NoticeText,
+            theme.fg(ThemeColor::Muted, &pool),
+            None,
+        ));
+        return descriptors;
+    }
     let error_message = message["errorMessage"].as_str();
+    if message["stopReason"].as_str() == Some("aborted")
+        && message["abortSource"].as_str() == Some("compaction")
+        && (!options.has_tool_calls || options.owns_turn_notice)
+        && !options.provider_error_owned
+    {
+        descriptors.push(spacer());
+        descriptors.push(descriptor(
+            DescriptorKind::NoticeText,
+            theme.fg(
+                ThemeColor::Muted,
+                error_message
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("Paused to compact the conversation"),
+            ),
+            None,
+        ));
+        return descriptors;
+    }
     let error = match message["stopReason"].as_str() {
         Some("length") if !options.provider_error_owned => Some("Error: Model stopped because it reached the maximum output token limit. The response may be incomplete.".into()),
         Some("aborted") if (!options.has_tool_calls || options.owns_turn_notice) && !options.provider_error_owned => Some(error_message.filter(|message| !message.is_empty() && *message != "Request was aborted").map_or_else(|| "Operation aborted".into(), strip_turn_retry_suppression_prefix)),

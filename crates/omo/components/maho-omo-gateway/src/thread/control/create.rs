@@ -677,10 +677,11 @@ async fn prompt_that_ran(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    if kind == "started" || kind == "steered" {
+    // Send receipts name FAP delivery kinds (#16509): a turn the delivery began or joined stands as sent.
+    if kind == "new_turn" || kind == "steer" {
         return Ok(PromptOutcome::Prompt(Value::Object(prompt)));
     }
-    let waiting_on = if kind == "queued" {
+    let waiting_on = if kind == "follow_up" {
         delivery.get("waiting_on").cloned()
     } else {
         None
@@ -705,7 +706,7 @@ async fn prompt_that_ran(
         );
         return Ok(PromptOutcome::Prompt(Value::Object(prompt)));
     }
-    if !local && kind == "queued" {
+    if !local && kind == "follow_up" {
         return Ok(PromptOutcome::Prompt(Value::Object(prompt)));
     }
     let delivery_id = prompt
@@ -737,7 +738,7 @@ async fn prompt_that_ran(
                 .and_then(Value::as_i64)
                 .unwrap_or(1);
             let mut queued = Map::new();
-            queued.insert("kind".to_owned(), json!("queued"));
+            queued.insert("kind".to_owned(), json!("follow_up"));
             queued.insert("queue_position".to_owned(), json!(position));
             if let Some(wait) = waited_wait {
                 queued.insert(

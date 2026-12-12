@@ -146,8 +146,20 @@ impl crate::wiring_reflection_live::ReflectionBindLive for NativeBindLive<'_> {
         self
     }
 }
-/// 320ms footer animation driver (pin `status-live.ts` timers.set(tick, FRAME_INTERVAL_MS)).
+/// Footer animation driver repainting on the shared 90ms boundaries (omo
+/// 53bda65e39): each sleep lasts until the next epoch frame boundary and
+/// each tick paints the wall-clock phase via `tick_session_at`.
 /// Runs on its own thread and exits once the footer stops animating; call outside async context.
+fn wall_now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(0)
+}
+
 pub fn spawn_footer_ticker(
     wiring: std::sync::Arc<tokio::sync::Mutex<MemoryWiring>>,
 ) -> std::io::Result<()> {
@@ -157,7 +169,7 @@ pub fn spawn_footer_ticker(
         .spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(
-                    crate::status_live::FRAME_INTERVAL_MS,
+                    crate::status_live::next_repaint_delay_ms(wall_now_ms()),
                 ));
                 let mut guard = ticker.blocking_lock();
                 let sessions = guard.reflection_live.footer.animating_sessions();
@@ -170,10 +182,11 @@ pub fn spawn_footer_ticker(
                         guard.reflection_live.footer.stop_session(&session);
                         continue;
                     };
-                    guard
-                        .reflection_live
-                        .footer
-                        .tick_session(&session, &mut NativeFooter::new(ui));
+                    guard.reflection_live.footer.tick_session_at(
+                        &session,
+                        &mut NativeFooter::new(ui),
+                        wall_now_ms(),
+                    );
                 }
             }
         });
@@ -501,6 +514,7 @@ impl MemoryWiring {
                                         error.unwrap_or("deadline reached")
                                     ))
                                 },
+                                Some(context),
                             )
                             .await;
                         Ok(())
@@ -993,36 +1007,50 @@ impl MemoryWiring {
         };
         // A holder that died after this session reconciled would keep the reflection lock for good, so each
         // later settled turn settles a provably dead one before anything else queues behind it.
-        self.recover_stale_holder_after_turn_observed(session, &identity, signal)?;
-        if !entries.is_empty() && !identity.memory_write_denied {
-            self.runtime
-                .journal_wiring_for(&identity)
-                .reconcile_session_with_signal(Some(session), entries, signal, warn)
-                .map_err(|error| error.to_string())?;
+        // The settle tail (status sync below) runs whatever this block does: a reconcile that fails
+        // or is aborted must not skip it (#15915, upstream `finally` checkAfterSettle parity).
+        let settle_result = (|| -> Result<(), String> {
+            self.recover_stale_holder_after_turn_observed(session, &identity, signal)?;
+            if !entries.is_empty() && !identity.memory_write_denied {
+                self.runtime
+                    .journal_wiring_for(&identity)
+                    .reconcile_session_with_signal(Some(session), entries, signal, warn)
+                    .map_err(|error| error.to_string())?;
+                throw_if_aborted(signal)?;
+                if !still_bound(self) {
+                    return Ok(());
+                }
+                if let Some(facts) = self.runtime.existing_facts_wiring(&identity.identity) {
+                    if let Some(prov) = self.provenance_by_session.get(session) {
+                        facts.set_provenance(session, Some(prov.clone()));
+                    }
+                    let facts_signal =
+                        signal.map(|_| memory_core::facts::queue::FactsAbortSignal::new());
+                    if let (Some(source), Some(target)) = (signal, &facts_signal)
+                        && source.is_aborted()
+                    {
+                        target.abort();
+                    }
+                    facts.on_settled_with_signal(session, facts_signal.as_ref());
+                }
+            }
             throw_if_aborted(signal)?;
-            if !still_bound(self) {
-                return Ok(());
-            }
-            if let Some(facts) = self.runtime.existing_facts_wiring(&identity.identity) {
-                if let Some(prov) = self.provenance_by_session.get(session) {
-                    facts.set_provenance(session, Some(prov.clone()));
-                }
-                let facts_signal =
-                    signal.map(|_| memory_core::facts::queue::FactsAbortSignal::new());
-                if let (Some(source), Some(target)) = (signal, &facts_signal)
-                    && source.is_aborted()
-                {
-                    target.abort();
-                }
-                facts.on_settled_with_signal(session, facts_signal.as_ref());
-            }
-        }
-        throw_if_aborted(signal)?;
+            Ok(())
+        })();
         if !still_bound(self) {
-            return Ok(());
+            return settle_result;
         }
-        self.reflection_live
-            .on_settled_observed(session, api, now, ui, signal)
+        // The status sync runs in a finally-like position: it is reached even when the reconcile
+        // above was aborted or failed, and its own result is the settle's result when the earlier
+        // block already succeeded.
+        let live_result = self
+            .reflection_live
+            .on_settled_observed(session, api, now, ui, signal);
+        match (settle_result, live_result) {
+            (Ok(()), live) => live,
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(live_error)) => Err(format!("{error}; {live_error}")),
+        }
     }
     pub fn shutdown(&mut self, session: &str) {
         let identity = self
@@ -1033,10 +1061,13 @@ impl MemoryWiring {
     }
     /// Drops the session's bound context so later settles resolve nothing (pin `wiring-runtime.ts:51-52`).
     pub fn unbind(&mut self, session: &str) {
-        let identity = self
-            .runtime
-            .resolve_context(session)
-            .map(|context| context.identity.clone());
+        let bound = self.runtime.resolve_context(session).cloned();
+        if let Some(context) = &bound
+            && let Some(journal_wiring) = self.runtime.existing_journal_wiring(&context.identity)
+        {
+            journal_wiring.release(session);
+        }
+        let identity = bound.map(|context| context.identity);
         if let Some(identity) = identity
             && let Some(facts) = self.runtime.existing_facts_wiring(&identity)
         {
@@ -1056,7 +1087,16 @@ impl MemoryWiring {
         deadline: f64,
         now: &(dyn Fn() -> f64 + Sync),
         warn: &mut (dyn FnMut(&str, Option<&str>) + Send),
+        event_ctx: Option<&maho_ext_api::ExtensionContext>,
     ) {
+        // Launch the shutdown reflection with the CURRENT session context (#7114): when this
+        // session is the last outstanding bind, the shutdown event's ctx becomes the live one,
+        // so evaluators read its model registry/session instead of a stale predecessor's.
+        if self.reflection_live.retire(session)
+            && let Some(context) = event_ctx
+        {
+            self.runtime.set_last_event_context(Some(context));
+        }
         // A memory-write-denied session runs no shutdown evaluator (the shutdown dream): closing it
         // never reserves nor launches memory work (`crate::write_policy`).
         let denied = self
@@ -1259,6 +1299,7 @@ mod tests {
                 1500.0,
                 &|| 0.0,
                 &mut |step, error| panic!("{step}: {error:?}"),
+                None,
             )
             .await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -1270,6 +1311,7 @@ mod tests {
                     1500.0,
                     &|| 0.0,
                     &mut |step, error| panic!("{step}: {error:?}"),
+                    None,
                 )
                 .await;
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), count);
@@ -1299,6 +1341,7 @@ mod tests {
                 1500.0,
                 &|| 0.0,
                 &mut |step, error| panic!("{step}: {error:?}"),
+                None,
             )
             .await;
         assert_eq!(
@@ -1315,6 +1358,7 @@ mod tests {
                 1500.0,
                 &|| 0.0,
                 &mut |step, error| panic!("{step}: {error:?}"),
+                None,
             )
             .await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1365,6 +1409,7 @@ mod tests {
                 1500.0,
                 &|| 0.0,
                 &mut |step, error| panic!("{step}: {error:?}"),
+                None,
             )
             .await;
         assert!(calls.lock().unwrap().is_empty());
@@ -1375,6 +1420,7 @@ mod tests {
                 1500.0,
                 &|| 0.0,
                 &mut |step, error| panic!("{step}: {error:?}"),
+                None,
             )
             .await;
         let calls = calls.lock().unwrap();
@@ -1508,6 +1554,195 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    struct SettleFixture {
+        wiring: MemoryWiring,
+        identity: crate::context::MemoryIdentityContext,
+        api: maho_ext_api::ExtensionApi,
+        /// Every `senpi:extension-rpc-event` the settle tail publishes (one per reached RPC sync).
+        published: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        _subscription: maho_ext_api::BusSubscription,
+    }
+
+    fn settle_fixture(root: &std::path::Path) -> SettleFixture {
+        let paths = memory_core::identity::layout::build_identity_paths(root, "agent");
+        crate::engine_session::prepare_memory_engine_session("agent", &paths, Default::default())
+            .unwrap();
+        let identity = crate::context::MemoryIdentityContext::new(
+            "agent".into(),
+            paths,
+            crate::binding::create_memory_binding("agent", "repo", 0.0),
+        );
+        let mut wiring = create_memory_wiring(MemoryWiringOptions {
+            runtime: Default::default(),
+            skills_usage: Default::default(),
+        });
+        wiring
+            .runtime
+            .contexts
+            .insert("session".into(), identity.clone());
+        let api = maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("memory", root.into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        wiring
+            .reflection_live
+            .bind("session", identity.clone(), &api, 0, None, None)
+            .unwrap();
+        wiring.reflection_live.rpc.lock().unwrap().attach("session");
+        let published = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = published.clone();
+        let subscription = api.events.on(
+            "senpi:extension-rpc-event",
+            std::sync::Arc::new(move |event: &serde_json::Value| {
+                capture.lock().unwrap().push(event.clone())
+            }),
+        );
+        SettleFixture {
+            wiring,
+            identity,
+            api,
+            published,
+            _subscription: subscription,
+        }
+    }
+
+    fn settle_entries() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"type":"message","id":"user","message":{"role":"user","content":"question"}}),
+            serde_json::json!({"type":"message","id":"assistant","message":{"role":"assistant","content":"answer"}}),
+        ]
+    }
+
+    #[test]
+    fn a_failed_reconcile_still_runs_the_settle_tail_and_returns_the_reconcile_error() {
+        // Given: a bound session whose transcripts root is a file, so the journal reconcile fails.
+        let root = tempfile::tempdir().unwrap();
+        let SettleFixture {
+            mut wiring,
+            identity,
+            api,
+            published,
+            _subscription,
+        } = settle_fixture(root.path());
+        let transcripts = identity.identity_paths.transcripts.clone();
+        if transcripts.exists() {
+            std::fs::remove_dir_all(&transcripts).unwrap();
+        }
+        std::fs::write(&transcripts, "not a directory").unwrap();
+        let expected = format!(
+            "I/O error: {}",
+            std::fs::create_dir_all(transcripts.join("session")).unwrap_err()
+        );
+        // When
+        let result = wiring.on_settled_observed(
+            "session",
+            &settle_entries(),
+            &api,
+            0,
+            None,
+            None,
+            |_, error| panic!("{error}"),
+        );
+        // Then: the reconcile error is returned unchanged, and the settle tail still published.
+        assert_eq!(result, Err(expected));
+        let published = published.lock().unwrap();
+        assert_eq!(published.len(), 1, "{published:?}");
+        assert_eq!(
+            published[0]["name"],
+            crate::memory_rpc_bridge::MEMORY_UPDATED_RPC_EVENT
+        );
+    }
+
+    #[test]
+    fn an_aborted_settle_still_runs_the_tail_and_combines_both_errors() {
+        // Given: a bound session settled under an already-aborted observer signal.
+        let root = tempfile::tempdir().unwrap();
+        let SettleFixture {
+            mut wiring,
+            api,
+            published,
+            _subscription,
+            ..
+        } = settle_fixture(root.path());
+        let signal = maho_ext_api::AbortSignal::default();
+        signal.abort();
+        // When
+        let result = wiring.on_settled_observed(
+            "session",
+            &settle_entries(),
+            &api,
+            0,
+            None,
+            Some(&signal),
+            |_, error| panic!("{error}"),
+        );
+        // Then: the reconcile abort and the tail's own abort are both reported, and the aborted
+        // tail publishes nothing.
+        let aborted = crate::worker::run_liveness::OBSERVATION_ABORTED;
+        assert_eq!(result, Err(format!("{aborted}; {aborted}")));
+        assert!(published.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unbind_releases_the_resident_journal_and_a_rebind_reloads_it_from_disk() {
+        // Given: a bound session whose settle reconciled two rows into a resident journal.
+        let root = tempfile::tempdir().unwrap();
+        let SettleFixture {
+            mut wiring,
+            identity,
+            api,
+            _subscription,
+            ..
+        } = settle_fixture(root.path());
+        wiring
+            .on_settled("session", &settle_entries(), &api, 0, None, |_, error| {
+                panic!("{error}")
+            })
+            .unwrap();
+        assert!(
+            wiring
+                .runtime
+                .existing_journal_wiring("agent")
+                .unwrap()
+                .is_resident("session")
+        );
+        // When
+        wiring.unbind("session");
+        // Then: the cached journal is gone, and a rebind reads the rows back from disk.
+        assert!(
+            !wiring
+                .runtime
+                .existing_journal_wiring("agent")
+                .unwrap()
+                .is_resident("session")
+        );
+        wiring
+            .runtime
+            .contexts
+            .insert("session".into(), identity.clone());
+        let rows = wiring
+            .runtime
+            .journal_wiring_for(&identity)
+            .journal_for("session")
+            .read_entries()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn unbinding_a_session_that_never_journaled_creates_no_journal_wiring() {
+        let root = tempfile::tempdir().unwrap();
+        let SettleFixture {
+            mut wiring,
+            _subscription,
+            ..
+        } = settle_fixture(root.path());
+        wiring.unbind("session");
+        assert!(wiring.runtime.existing_journal_wiring("agent").is_none());
     }
 
     struct BranchSession(Vec<maho_ext_api::SessionEntry>);

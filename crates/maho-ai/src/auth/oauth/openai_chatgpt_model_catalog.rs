@@ -220,6 +220,8 @@ fn parse_catalog(
 struct CatalogState {
     catalogs: HashMap<String, Vec<OpenAIChatGptCatalogModel>>,
     generations: HashMap<String, u64>,
+    /// The generation whose list `catalogs` holds; an older refresh finishing later must not replace it.
+    published: HashMap<String, u64>,
     active_key: Option<String>,
     active_needs_refresh: bool,
 }
@@ -287,6 +289,10 @@ impl OpenAIChatGptModelCatalog {
             if !state.active_needs_refresh {
                 return Ok(state.catalogs.get(&key).cloned().unwrap_or_default());
             }
+            // Switching the active account invalidates any fetch still in flight for it: bump the
+            // generation so a late-finishing prior refresh cannot re-publish its stale list.
+            let generation = state.generations.get(&key).copied().unwrap_or(0) + 1;
+            state.generations.insert(key.clone(), generation);
         }
         let models = self.refresh(account, signal).await?;
         let mut state = self.state();
@@ -327,7 +333,15 @@ impl OpenAIChatGptModelCatalog {
                 .await
                 .map_err(|error| match signal.reason() {
                     Some(reason) => OpenAIChatGptModelCatalogError::from_abort(&reason),
-                    None => OpenAIChatGptModelCatalogError::new(error.to_string()),
+                    // senpi#5107: a fetch that never answered is still a typed catalog failure, cause kept.
+                    None => OpenAIChatGptModelCatalogError::Catalog {
+                        error: ModelsError::with_cause(
+                            ModelsErrorCode::ModelSource,
+                            "SIWC model catalog request failed",
+                            &error.to_string(),
+                        ),
+                        status: None,
+                    },
                 })?;
         if !response.ok() {
             return Err(OpenAIChatGptModelCatalogError::http_status(response.status));
@@ -341,9 +355,19 @@ impl OpenAIChatGptModelCatalog {
             .map_err(|reason| OpenAIChatGptModelCatalogError::from_abort(&reason))?;
         {
             let mut state = self.state();
-            if state.generations.get(&key).copied() == Some(generation) {
-                state.catalogs.insert(key, models.clone());
+            // senpi#5107: an older refresh finishing after a newer one published returns the newer list,
+            // and a fetch from a generation an activation has since invalidated publishes nothing (the
+            // caller still gets the list it fetched; the stored catalog only moves forward).
+            if let Some(published) = state.published.get(&key).copied()
+                && published > generation
+            {
+                return Ok(state.catalogs.get(&key).cloned().unwrap_or_default());
             }
+            if state.generations.get(&key).copied() != Some(generation) {
+                return Ok(models);
+            }
+            state.published.insert(key.clone(), generation);
+            state.catalogs.insert(key, models.clone());
         }
         Ok(models)
     }
@@ -786,6 +810,49 @@ mod tests {
         older.await.unwrap().unwrap();
 
         assert_eq!(ids(&catalog.get_models(None)), vec!["newer"]);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_invalidated_by_re_activation_never_publishes_even_when_nothing_newer_did() {
+        // Gate LOW (generation guard, complete-during-invalidate): re-activating the account bumps its
+        // generation; the in-flight fetch finishes after the replacement fetch FAILED, so no newer list was
+        // published and only the generation-equality check keeps the stale list out.
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let transport = TestTransport::new(vec![
+            Reply::Json(body(vec![listed("initial")])),
+            Reply::Gated {
+                started: Some(started_tx),
+                release: release_rx,
+            },
+            Reply::Json(body(vec![listed("other-account")])),
+            Reply::Status(503),
+        ]);
+        let signal = AbortController::new().signal();
+        let catalog = Arc::new(OpenAIChatGptModelCatalog::new(transport));
+        let account = account_a();
+        catalog.activate(&account, &signal).await.unwrap();
+
+        let in_flight = tokio::spawn({
+            let catalog = catalog.clone();
+            let account = account.clone();
+            let signal = signal.clone();
+            async move { catalog.refresh(&account, &signal).await }
+        });
+        started_rx
+            .await
+            .expect("in-flight refresh reached the endpoint");
+        catalog.activate(&account_b(), &signal).await.unwrap();
+        assert!(catalog.activate(&account, &signal).await.is_err());
+        release_tx
+            .send(body(vec![listed("stale")]))
+            .expect("in-flight refresh still waiting");
+        // The caller still gets the list it fetched; the stored catalog does not move to it.
+        assert_eq!(ids(&in_flight.await.unwrap().unwrap()), vec!["stale"]);
+        assert_eq!(
+            ids(&catalog.get_models(Some(&account.identity()))),
+            vec!["initial"]
+        );
     }
 
     #[tokio::test]

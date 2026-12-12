@@ -87,7 +87,7 @@ fn no_ui_requests_are_rejected_when_a_preset_still_requires_confirmation() {
     let reply = handle_no_ui(&request, false, &emitter).expect("admission");
     assert_eq!(reply.request_id, "request-1");
     assert_eq!(reply.reply, Reply::Reject);
-    assert_eq!(reply.message.as_deref(), Some(format!("Permission required for bash (git status), and there is no UI to ask, so the call did not run. {DENIAL_IS_FINAL} The user can allow it with --permission bash=allow.").as_str()));
+    assert_eq!(reply.refusal.as_deref(), Some(format!("Permission required for bash (git status), and there is no UI to ask, so the call did not run. {DENIAL_IS_FINAL} The user can allow it with --permission bash=allow.").as_str()));
     assert_eq!(*events.lock().expect("events"), vec!["asked"]);
 }
 

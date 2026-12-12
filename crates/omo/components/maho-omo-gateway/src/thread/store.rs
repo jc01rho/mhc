@@ -349,6 +349,26 @@ impl GatewayStoreApi for SqliteGatewayStore {
         self.checked(|ctx| super::store_ops::refuse_queued(ctx, now, delivery_id, reason))
     }
 
+    fn rereserve_turn(
+        &self,
+        delivery_id: &str,
+        target_durable_id: &str,
+        issued: i64,
+    ) -> Result<i64, StoreError> {
+        self.checked(|ctx| {
+            super::turn_reservation::rereserve_turn(ctx, delivery_id, target_durable_id, issued)
+        })
+    }
+
+    fn hold_queued(
+        &self,
+        now: i64,
+        delivery_id: &str,
+        wait_kind: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        self.checked(|ctx| super::turn_reservation::hold_queued(ctx, now, delivery_id, wait_kind))
+    }
+
     fn refuse_returned(
         &self,
         now: i64,

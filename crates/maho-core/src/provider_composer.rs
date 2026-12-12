@@ -93,6 +93,75 @@ fn merge_compat(
     Some(ModelCompat(merged))
 }
 
+/// The largest integer a JSON number carries exactly (`Number.MAX_SAFE_INTEGER`).
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// The context window of an exact built-in model id across every built-in provider. A proxy need not serve the
+/// largest variant of an ambiguous exact id, so the smallest window wins.
+fn exact_catalog_window(id: &str) -> Option<u64> {
+    static WINDOWS: std::sync::OnceLock<std::collections::HashMap<String, u64>> =
+        std::sync::OnceLock::new();
+    WINDOWS
+        .get_or_init(|| {
+            let mut windows: std::collections::HashMap<String, u64> =
+                std::collections::HashMap::new();
+            for provider in maho_ai::providers::all::get_builtin_providers() {
+                for model in maho_ai::providers::all::get_builtin_models(provider) {
+                    windows
+                        .entry(model.id.clone())
+                        .and_modify(|window| *window = (*window).min(model.context_window))
+                        .or_insert(model.context_window);
+                }
+            }
+            windows
+        })
+        .get(id)
+        .copied()
+}
+
+/// A models.json model's context window: what the user wrote, else what discovery advertised, else the catalog's
+/// own for that model or for the exact id; `None` when nothing names one (the caller falls back to 128000).
+fn resolve_context_window(
+    definition: &ModelsJsonModel,
+    catalog_window: Option<u64>,
+) -> Option<u64> {
+    definition
+        .context_window
+        .map(|window| window as u64)
+        .or(definition.discovered_context_window)
+        .or(catalog_window)
+        .or_else(|| exact_catalog_window(&definition.id))
+}
+
+/// Notices for models.json models whose context size no source names, which run on a 128000-token guess.
+pub fn unknown_context_window_warnings(config: &ModelConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for provider_id in config.get_provider_ids() {
+        let Some(provider) = config.get_provider(provider_id) else {
+            continue;
+        };
+        for definition in provider.models.iter().flatten() {
+            if definition
+                .model_type
+                .is_some_and(|kind| kind != maho_ai::types::ModelType::Chat)
+            {
+                continue;
+            }
+            let catalog_window = maho_ai::providers::all::get_builtin_models(provider_id)
+                .iter()
+                .find(|model| model.id == definition.id)
+                .map(|model| model.context_window);
+            if resolve_context_window(definition, catalog_window).is_none() {
+                warnings.push(format!(
+                    "Unknown context size for {provider_id}/{}; using 128000 tokens. Set contextWindow in models.json.",
+                    definition.id
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 fn model_from_json(
     id: &str,
     definition: &ModelsJsonModel,
@@ -133,6 +202,23 @@ fn model_from_json(
             definition.id
         ));
     }
+    if definition
+        .discovered_context_window
+        .is_some_and(|window| window == 0 || window > MAX_SAFE_INTEGER)
+    {
+        return Err(format!(
+            "Provider {id}, model {}: invalid discoveredContextWindow",
+            definition.id
+        ));
+    }
+    let context_window = resolve_context_window(
+        definition,
+        defaults
+            .filter(|m| m.id == definition.id)
+            .map(|m| m.context_window),
+    );
+    let inherited_compat =
+        maho_ai::providers::all::find_builtin_model_compat(id, &definition.id, api);
     Ok(Model {
         id: definition.id.clone(),
         name: definition
@@ -160,7 +246,7 @@ fn model_from_json(
                 unknown: Some(id != "ollama"),
                 ..Default::default()
             }),
-        context_window: definition.context_window.unwrap_or(128000.0) as u64,
+        context_window: context_window.unwrap_or(128_000),
         max_tokens: definition.max_tokens.unwrap_or(16384.0) as u64,
         sampling_params: definition.sampling_params.clone(),
         headers: None,
@@ -169,7 +255,17 @@ fn model_from_json(
         deprecated: None,
         service_tier: definition.service_tier,
         recover_text_tool_calls: definition.recover_text_tool_calls,
-        compat: merge_compat(config.compat.as_ref(), definition.compat.as_ref()),
+        compat: merge_compat(
+            inherited_compat
+                .as_ref()
+                .or(defaults
+                    .filter(|m| m.id == definition.id)
+                    .and_then(|m| m.compat.as_ref()))
+                .map(|compat| &compat.0),
+            merge_compat(config.compat.as_ref(), definition.compat.as_ref())
+                .as_ref()
+                .map(|compat| &compat.0),
+        ),
         default_thinking_level: definition.default_thinking_level,
         input_limits: definition
             .input_limits
@@ -1209,6 +1305,37 @@ mod tests {
         assert_eq!(models[0].supports_assistant_prefill, None);
     }
 
+    /// A models.json model's window: the user's own, else the discovered one, else the catalog's; a model nothing
+    /// names runs on 128000 and is reported.
+    #[test]
+    fn context_windows_resolve_from_user_then_discovery_then_catalog() {
+        let config = ModelConfig::parse(
+            r#"{"providers":{"proxy":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":[
+                {"id":"mine","contextWindow":50000,"discoveredContextWindow":70000},
+                {"id":"listed","discoveredContextWindow":70000},
+                {"id":"nobody-has-this-model-id"}
+            ]}}}"#,
+            "memory",
+        );
+        let models =
+            compose_models("proxy", &[], config.get_provider("proxy"), None).expect("compose");
+        let window = |id: &str| {
+            models
+                .iter()
+                .find(|model| model.id == id)
+                .map(|m| m.context_window)
+        };
+        assert_eq!(window("mine"), Some(50_000));
+        assert_eq!(window("listed"), Some(70_000));
+        assert_eq!(window("nobody-has-this-model-id"), Some(128_000));
+        assert_eq!(
+            unknown_context_window_warnings(&config),
+            [
+                "Unknown context size for proxy/nobody-has-this-model-id; using 128000 tokens. Set contextWindow in models.json."
+            ]
+        );
+    }
+
     #[test]
     fn stream_registration_without_api_is_rejected() {
         let extension = ProviderConfigInput {
@@ -1256,6 +1383,48 @@ mod tests {
                 .max_tokens,
             42
         );
+    }
+
+    #[test]
+    fn custom_gateway_inherits_only_intrinsic_compat() {
+        let route_bound = [
+            "veniceParameters",
+            "sendSessionAffinityHeaders",
+            "sessionAffinityFormat",
+            "cacheControlFormat",
+            "zaiToolStream",
+            "chatTemplateArgs",
+            "thinkingFormat",
+            "maxTokensField",
+            "supportsStore",
+        ];
+        for (model_id, expected) in [
+            (
+                "claude-opus-4-8",
+                serde_json::json!({"supportsStrictMode": true}),
+            ),
+            (
+                "~anthropic/claude-opus-latest",
+                serde_json::json!({"supportsDeveloperRole": false, "supportsStrictMode": true}),
+            ),
+        ] {
+            let config = ModelConfig::parse(
+                &serde_json::json!({"providers": {"gateway": {
+                    "api": "openai-completions",
+                    "baseUrl": "https://example.invalid",
+                    "models": [{"id": model_id}]
+                }}})
+                .to_string(),
+                "memory",
+            );
+            let models = compose_models("gateway", &[], config.get_provider("gateway"), None)
+                .expect("compose");
+            let compat = models[0].compat.as_ref().expect("compat");
+            for key in route_bound {
+                assert!(!compat.0.contains_key(key), "{key}");
+            }
+            assert_eq!(serde_json::to_value(&compat.0).expect("json"), expected);
+        }
     }
 
     #[test]
