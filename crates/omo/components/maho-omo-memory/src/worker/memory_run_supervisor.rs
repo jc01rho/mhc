@@ -1025,4 +1025,191 @@ mod tests {
             .await
             .expect("EOF after last writer closes");
     }
+
+    /// Leader pid handed to the guard child entry below.
+    const GUARD_CHILD_LEADER: &str = "MAHO_TEST_GROUP_GUARD_LEADER";
+    const GUARD_CHILD_TEST: &str = "worker::memory_run_supervisor::tests::group_guard_child_entry";
+
+    /// Child-process entry for the group guard lifecycle test: runs the real `--group-guard`
+    /// body under the same current-thread runtime `maho-cli` builds for it. Ignored, so it only
+    /// runs when that test re-executes this binary with `--ignored --exact` inside a leader group.
+    #[test]
+    #[ignore = "child-process entry, re-executed by the group guard lifecycle test"]
+    fn group_guard_child_entry() {
+        let Ok(leader) = std::env::var(GUARD_CHILD_LEADER) else {
+            return;
+        };
+        let leader_pid: u32 = leader.parse().expect("leader pid");
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("guard runtime");
+        runtime.block_on(async {
+            super::super::supervisor_group_guard::run_group_guard(leader_pid, &env);
+        });
+    }
+
+    /// A detached leader group (bootstrap stand-in) whose model already exited, leaving a
+    /// descendant that outlives it, plus a real guard process that joined the group.
+    struct GuardedGroup {
+        leader: tokio::process::Child,
+        pgid: i32,
+        descendant: i32,
+        guard: tokio::process::Child,
+        guard_stdin: Option<tokio::process::ChildStdin>,
+        witness: ContainmentWitness,
+    }
+
+    async fn start_guarded_group() -> GuardedGroup {
+        let bound = Duration::from_secs(10);
+        // The witness writer is the leader's stdout, inherited by the descendant: EOF (the
+        // supervisor's slot-release condition) arrives only once every group holder is gone.
+        let mut witness = start_containment_witness().expect("witness");
+        let writer = witness
+            .write
+            .as_ref()
+            .expect("witness writer")
+            .try_clone()
+            .expect("witness writer clone");
+        let mut leader = {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command
+                .args(["-c", "/bin/sh -c 'sleep 30 & echo $! >&2'; read line"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(writer))
+                .stderr(Stdio::piped())
+                .process_group(0);
+            command.spawn().expect("leader")
+        };
+        witness.close_write();
+        let pgid = i32::try_from(leader.id().expect("leader pid")).expect("leader pid fits");
+        let mut line = String::new();
+        let stderr = leader.stderr.take().expect("leader stderr");
+        tokio::time::timeout(
+            bound,
+            tokio::io::BufReader::new(stderr).read_line(&mut line),
+        )
+        .await
+        .expect("descendant started in time")
+        .expect("descendant pid read");
+        let descendant: i32 = line.trim().parse().expect("descendant pid");
+
+        // The guard joins the leader's group, exactly like the bootstrap's non-detached child.
+        let mut guard = {
+            let mut command =
+                tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+            command
+                .args([
+                    "--exact",
+                    GUARD_CHILD_TEST,
+                    "--ignored",
+                    "--nocapture",
+                    "--quiet",
+                    "--test-threads=1",
+                ])
+                .env(GUARD_CHILD_LEADER, pgid.to_string())
+                .env_remove("OMO_MEMORY_SUPERVISOR_ALLOW_TEST_SEAMS")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .process_group(pgid);
+            command.spawn().expect("guard")
+        };
+        let guard_stdin = guard.stdin.take();
+        let mut lines =
+            tokio::io::BufReader::new(guard.stdout.take().expect("guard stdout")).lines();
+        tokio::time::timeout(bound, async {
+            loop {
+                match lines.next_line().await.expect("guard stdout") {
+                    Some(line) if line.trim_end().ends_with("ready") => return,
+                    Some(_) => {}
+                    None => panic!("guard exited before its ready handshake"),
+                }
+            }
+        })
+        .await
+        .expect("guard ready in time");
+        // Keep draining so the harness's own trailing output never hits a closed pipe.
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        GuardedGroup {
+            leader,
+            pgid,
+            descendant,
+            guard,
+            guard_stdin,
+            witness,
+        }
+    }
+
+    /// Guard lifecycle with real processes (no group of the test process is ever signalled):
+    /// `finished` releases the guard and leaves the group alone; command-pipe EOF makes the
+    /// guard SIGKILL the group it belongs to, which also ends the descendant that outlived the
+    /// model, so the witness reaches EOF and the slot can be released. Every wait is an exit or
+    /// EOF event under a bounded timeout.
+    #[tokio::test]
+    async fn group_guard_finish_spares_the_group_and_eof_contains_an_outliving_descendant() {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+        use std::os::unix::process::ExitStatusExt;
+        let bound = Duration::from_secs(10);
+
+        // finished: clean guard exit, leader and descendant untouched.
+        let mut group = start_guarded_group().await;
+        assert_ne!(
+            nix::unistd::getpgrp().as_raw(),
+            group.pgid,
+            "the test process stays outside the guarded group"
+        );
+        let mut stdin = group.guard_stdin.take().expect("guard stdin");
+        stdin.write_all(b"finished\n").await.expect("finish write");
+        stdin.flush().await.expect("finish flush");
+        let status = tokio::time::timeout(bound, group.guard.wait())
+            .await
+            .expect("guard exit in time")
+            .expect("guard wait");
+        assert!(status.success(), "finished must not contain: {status:?}");
+        drop(stdin);
+        assert!(
+            group.leader.try_wait().expect("leader state").is_none(),
+            "finished leaves the leader alive"
+        );
+        assert!(
+            kill(Pid::from_raw(group.descendant), None).is_ok(),
+            "finished leaves the descendant alive"
+        );
+        // Cleanup names the leader's group explicitly, never kill(0, ...).
+        kill(Pid::from_raw(-group.pgid), Signal::SIGKILL).expect("cleanup kill");
+        group.witness.wait_for_eof().await.expect("cleanup EOF");
+        let status = tokio::time::timeout(bound, group.leader.wait())
+            .await
+            .expect("leader exit in time")
+            .expect("leader wait");
+        assert_eq!(status.signal(), Some(9));
+
+        // EOF: the guard contains its own group from inside it.
+        let mut group = start_guarded_group().await;
+        drop(group.guard_stdin.take());
+        let status = tokio::time::timeout(bound, group.guard.wait())
+            .await
+            .expect("guard exit in time")
+            .expect("guard wait");
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "the guard is a group member at the kill"
+        );
+        let status = tokio::time::timeout(bound, group.leader.wait())
+            .await
+            .expect("leader exit in time")
+            .expect("leader wait");
+        assert_eq!(status.signal(), Some(9), "containment SIGKILLs the leader");
+        // The descendant held the witness writer: EOF proves it died with the group, so the
+        // supervisor's slot release is no longer blocked by it.
+        group
+            .witness
+            .wait_for_eof()
+            .await
+            .expect("containment ends the outliving descendant");
+    }
 }

@@ -253,84 +253,18 @@ mod tests {
         let _occupied = group_has_foreign_members();
     }
 
-    /// Guard lifecycle protocol with a real detached leader and a pipe as the command
-    /// channel: `finished` returns cleanly and the leader survives; EOF (pipe closed) means
-    /// containment — the leader group is SIGKILLed and the leader dies. Death is awaited via
-    /// try_wait against a bounded deadline, so no fixed sleep decides the verdict.
-    #[cfg(unix)]
+    /// Protocol only: `finished` ends the loop cleanly and EOF requests containment; lines
+    /// that are not commands are ignored. No SIGTERM/SIGKILL line is fed, so nothing is
+    /// signalled from the test process: `signal_own_supervisor_group` targets the CALLER's
+    /// group (kill(0, ...)), which is only correct inside a guarded group. The real
+    /// containment kill is exercised from a guard child inside a leader group in
+    /// `memory_run_supervisor`'s tests.
     #[test]
-    fn guard_finished_exits_cleanly_and_eof_contains_the_group() {
-        use std::io::Cursor;
-        fn spawn_leader() -> std::process::Child {
-            let mut command = std::process::Command::new("/bin/sh");
-            command
-                .args(["-c", "exec sleep 30"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            {
-                use std::os::unix::process::CommandExt;
-                command.process_group(0);
-            }
-            command.spawn().expect("detached leader")
-        }
-        let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
-
-        // finished: clean exit, leader untouched.
-        let mut leader = spawn_leader();
-        let leader_pid = leader.id();
-        let script: &[u8] = b"finished\n";
-        let exit = run_guard_loop(leader_pid, &env, Cursor::new(script));
-        assert_eq!(exit, GuardExit::Finished);
-        assert!(
-            matches!(leader.try_wait(), Ok(None)),
-            "finished must not contain the group"
-        );
-        if let Err(error) = leader.kill() {
-            panic!("leader cleanup kill failed: {error}");
-        }
-        if let Err(error) = leader.wait() {
-            panic!("leader cleanup wait failed: {error}");
-        }
-
-        // EOF (empty pipe): containment SIGKILLs the leader's group.
-        let mut leader = spawn_leader();
-        let leader_pid = leader.id();
-        let exit = run_guard_loop(leader_pid, &env, Cursor::new(&b""[..]));
-        assert_eq!(exit, GuardExit::Contains);
-        match run_guard_loop_contain(leader_pid, &env, exit) {
-            Ok(()) => {}
-            Err(error) => panic!("containment signal failed: {error}"),
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match leader.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "leader must die from containment SIGKILL"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(error) => panic!("leader wait failed: {error}"),
-            }
-        }
-        let _empty_room = Vec::<u8>::new();
-    }
-
-    #[cfg(unix)]
-    fn run_guard_loop_contain(
-        leader_pid: u32,
-        env: &std::collections::BTreeMap<String, String>,
-        exit: GuardExit,
-    ) -> Result<(), String> {
-        // Mirror run_group_guard's containment step so the test observes the same kill.
-        match exit {
-            GuardExit::Finished => Ok(()),
-            GuardExit::Contains => {
-                signal_own_supervisor_group(leader_pid, "SIGKILL", env).map_err(|e| e.to_string())
-            }
-        }
+    fn guard_loop_returns_finished_or_containment() {
+        let env = BTreeMap::new();
+        let finished = run_guard_loop(1, &env, std::io::Cursor::new(&b"noise\nfinished\n"[..]));
+        assert_eq!(finished, GuardExit::Finished);
+        let eof = run_guard_loop(1, &env, std::io::Cursor::new(&b"noise\n"[..]));
+        assert_eq!(eof, GuardExit::Contains);
     }
 }
