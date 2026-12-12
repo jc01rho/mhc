@@ -310,7 +310,14 @@ mod tests {
         let mut idle = Ui::default();
         wiring.activate(Some(&context), Some("busy"), "run", now, Some(&mut busy));
         assert_eq!(wiring.animating_sessions(), ["busy"]);
-        assert_eq!(busy.0, ["mem:agent ⠋ reflecting"]);
+        // First paint uses the caller's clock phase (shared epoch spinner);
+        // `now` is the repo head-commit time, so compute the expected glyph
+        // from it instead of assuming phase 0.
+        let expected = format!(
+            "mem:agent {} reflecting",
+            crate::status_live::spinner_frame_at(now)
+        );
+        assert_eq!(busy.0, [expected]);
         assert!(idle.0.is_empty());
         wiring.settle(Some(&context), Some("idle"), "run", now, Some(&mut idle));
         assert!(!idle.0.iter().any(|line| line.ends_with("reflecting")));
