@@ -387,6 +387,24 @@ fn an_untrusted_project_keeps_only_its_deny_rules() {
     );
 }
 #[test]
+fn an_untrusted_projects_preset_does_not_undo_the_persons_own_rules() {
+    let global = json!({"permissionPreset":"guarded","permission":{"webfetch":"deny"}});
+    let project = json!({"permissionPreset":"workspace"});
+
+    let untrusted = clamped(global.clone(), project.clone(), false);
+    let trusted = clamped(global, project, true);
+
+    assert_eq!(
+        evaluate("webfetch", "target-1", &[&untrusted.rules]).action,
+        Action::Deny
+    );
+    assert_eq!(untrusted.notice, None);
+    assert_eq!(
+        evaluate("webfetch", "target-1", &[&trusted.rules]).action,
+        Action::Ask
+    );
+}
+#[test]
 fn a_trusted_project_applies_all_its_rules() {
     let loaded = clamped(
         json!({"permission":{"webfetch":"deny"}}),

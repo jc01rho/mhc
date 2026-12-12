@@ -164,15 +164,19 @@ pub fn resolve_permission_config_for(
         .collect::<Vec<_>>();
     let notice = (!notices.is_empty()).then(|| notices.join(" "));
     let mut rules = rules_for_preset(DEFAULT_PERMISSION_PRESET);
-    for (layer_preset, layer_rules) in [
-        (global_preset, global_rules),
-        (project_preset, project_rules),
-    ] {
-        if let Some(layer_preset) = layer_preset {
-            rules.extend(rules_for_preset(layer_preset));
-        }
-        rules.extend(layer_rules);
+    if let Some(global_preset) = global_preset {
+        rules.extend(rules_for_preset(global_preset));
     }
+    // An untrusted project's preset is the person's own preset narrowed, so it sits beneath the person's rules:
+    // appended after them it would override a global deny or ask rule of theirs and widen it.
+    if !project_trusted && let Some(project_preset) = project_preset {
+        rules.extend(rules_for_preset(project_preset));
+    }
+    rules.extend(global_rules);
+    if project_trusted && let Some(project_preset) = project_preset {
+        rules.extend(rules_for_preset(project_preset));
+    }
+    rules.extend(project_rules);
     if let Some(preset) = preset {
         rules.extend(rules_for_preset(preset));
     }
