@@ -1056,19 +1056,38 @@ pub fn describe_store_error(error: &StoreError) -> String {
 
 fn sanitize_record_error_paths(message: &str) -> String {
     // Basename every absolute-looking path so no host directory leaks into a spawn failure.
+    // Words are split on whitespace first so separators are preserved verbatim, then each
+    // fragment is treated on its own: a `key=/abs/path` or `(/abs/path)` token must not hide
+    // its path behind the fragment's prefix.
     message
-        .split_whitespace()
+        .split_inclusive(|c: char| c.is_whitespace())
         .map(|word| {
-            let trimmed = word.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | ',' | ';'));
-            let slashed = trimmed.replace('\\', "/");
-            if slashed.starts_with('/') || slashed.get(1..2) == Some(":") {
-                slashed.rsplit('/').next().unwrap_or(trimmed).to_string()
-            } else {
-                word.to_string()
+            let body = word.trim_end();
+            let tail = &word[body.len()..];
+            let mut out = String::new();
+            let mut fragment = body;
+            for (index, ch) in body.char_indices() {
+                if matches!(ch, '=' | '(' | '[' | ',' | ';') {
+                    out.push_str(&basename_fragment(fragment));
+                    out.push(ch);
+                    fragment = &body[index + ch.len_utf8()..];
+                }
             }
+            out.push_str(&basename_fragment(fragment));
+            out.push_str(tail);
+            out
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect()
+}
+
+fn basename_fragment(fragment: &str) -> String {
+    let trimmed = fragment.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | ',' | ';'));
+    let slashed = trimmed.replace('\\', "/");
+    if slashed.starts_with('/') || (slashed.len() > 2 && slashed.as_bytes().get(1) == Some(&b':')) {
+        slashed.rsplit('/').next().unwrap_or(trimmed).to_string()
+    } else {
+        fragment.to_string()
+    }
 }
 
 /// The spawn-failure sidecar of a record path. A tombstone (`{id}.json.expunging`) resolves the
@@ -1095,8 +1114,15 @@ fn resolved_in(file: &Path, sidecars: &HashSet<PathBuf>) -> PathBuf {
 }
 
 fn read_record(path: &Path, warnings: &mut Vec<String>) -> Result<Option<TaskRecord>, StoreError> {
+    // A sidecar resolves only while its primary exists: a crash between the two removals in
+    // `remove_record` (primary first, per upstream's record-last ordering) leaves an orphan
+    // sidecar, and reading it would resurrect a deleted task (and block the id forever).
     let sidecar = spawn_failure_path_for(path);
-    let read_path: &Path = if sidecar.exists() { &sidecar } else { path };
+    let read_path: &Path = if path.exists() && sidecar.exists() {
+        &sidecar
+    } else {
+        path
+    };
     let text = match std::fs::read_to_string(read_path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1290,5 +1316,44 @@ mod sidecar_path_tests {
         assert_eq!(resolved_in(&file, &sidecars), sidecar);
         let other = dir.join("st_00000002.json");
         assert_eq!(resolved_in(&other, &sidecars), other);
+    }
+}
+
+#[cfg(test)]
+mod orphan_sidecar_tests {
+    use super::*;
+
+    #[test]
+    fn an_orphan_sidecar_without_its_primary_is_not_a_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary = dir.path().join("st_00000021.json");
+        let sidecar = dir.path().join("st_00000021.json.spawn-failed");
+        std::fs::write(&sidecar, "{}").expect("sidecar");
+        assert_eq!(read_record(&primary, &mut Vec::new()).expect("read"), None);
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::*;
+
+    #[test]
+    fn absolute_paths_behind_separators_are_reduced_to_their_file_name() {
+        assert_eq!(
+            sanitize_record_error_paths("failed file=/home/user/state/st_1.json: denied"),
+            "failed file=st_1.json: denied"
+        );
+        assert_eq!(
+            sanitize_record_error_paths("open (/home/user/state/st_1.json) failed"),
+            "open (st_1.json) failed"
+        );
+        assert_eq!(
+            sanitize_record_error_paths("path [C:\\Users\\me\\st_1.json] missing"),
+            "path [st_1.json] missing"
+        );
+        assert_eq!(
+            sanitize_record_error_paths("plain words and 1270ms stay"),
+            "plain words and 1270ms stay"
+        );
     }
 }

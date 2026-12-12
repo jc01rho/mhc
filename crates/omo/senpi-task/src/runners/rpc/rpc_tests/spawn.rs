@@ -613,6 +613,35 @@ fn senpi_bin(root: &Path, version: Option<&str>) -> String {
 }
 
 #[test]
+fn given_a_windows_npm_shim_on_an_older_engine_when_the_ancestry_is_dropped_then_the_warning_names_the_cli()
+ {
+    // omo 07f062a8a2: the shim launches `node <cli.js>`, and its first prefix arg is the Senpi
+    // CLI, whose version this is - so the warning names the CLI, not the node binary.
+    use crate::runners::rpc::spawn::build_rpc_spawn_for_engine;
+    use std::sync::Mutex;
+    let npm_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(npm_dir.path().join("senpi.cmd"), "@echo off\n").expect("shim");
+    let cli = write_package_cli(npm_dir.path());
+    let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&warnings);
+    let mut runtime = windows_runtime(npm_dir.path());
+    runtime.on_warning = Some(Arc::new(move |message| {
+        sink.lock().expect("warnings").push(message);
+    }));
+    let descriptor = build_rpc_spawn_for_engine(&ancestry_spec(), &runtime, None);
+    assert!(!descriptor.args.iter().any(|arg| arg == "--spawned-by"));
+    let expected_cli = canonical(&cli);
+    let warnings = warnings.lock().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains(&format!("launching {expected_cli} without --spawned-by")),
+        "the warning names the shim's CLI, not node: {}",
+        warnings[0]
+    );
+    assert!(!warnings[0].contains("node.exe"), "{}", warnings[0]);
+}
+
+#[test]
 fn cli_spawn_sends_spawned_by_only_when_the_launched_engine_accepts_it() {
     use crate::runners::rpc::spawn::build_rpc_spawn_for_engine;
     // (running engine version, SENPI_BIN manifest: None = no bin, Some(None) = bare file, accepts)

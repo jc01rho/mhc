@@ -255,3 +255,39 @@ fn terminal_pending_bypasses_the_transient_status_debounce() {
     child.advance();
     assert_eq!(child.notices(), vec!["terminal-pending"]);
 }
+
+/// omo #11347: the escalated terminal-pending status keeps the `terminal-pending` state, so a
+/// state-keyed dedupe would swallow it; the rendered-text dedupe delivers it exactly once and
+/// suppresses an identical republication.
+#[test]
+fn an_escalated_terminal_pending_notice_reaches_the_parent_exactly_once() {
+    let child = Observed::new();
+    child
+        .fake
+        .publish_liveness(HostLivenessStatus::TerminalPending {
+            since: 7,
+            escalated: false,
+        });
+    assert_eq!(child.notices(), vec!["terminal-pending"]);
+    child
+        .fake
+        .publish_liveness(HostLivenessStatus::TerminalPending {
+            since: 7,
+            escalated: true,
+        });
+    assert_eq!(
+        child.notices(),
+        vec!["terminal-pending", "terminal-pending"]
+    );
+    child
+        .fake
+        .publish_liveness(HostLivenessStatus::TerminalPending {
+            since: 7,
+            escalated: true,
+        });
+    assert_eq!(
+        child.notices(),
+        vec!["terminal-pending", "terminal-pending"],
+        "an identical escalated republication is not delivered again"
+    );
+}

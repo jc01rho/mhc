@@ -3796,7 +3796,12 @@ impl Inner {
         cause: Option<&crate::store::StoreError>,
         message_override: Option<&str>,
     ) -> StartResult {
-        if Some(name) != claimed.name.as_deref() {
+        // The requested name is released at most once: the marker write below can take a
+        // Windows hold up to 1,270 ms, and releasing it again afterwards could delete another
+        // spawn that re-took the name in that window. `claimed.name` (the fallback name, still
+        // registered when the requested name won) is released only once the record is terminal.
+        let requested_released = Some(name) != claimed.name.as_deref();
+        if requested_released {
             lock(&self.names).release(&spec.parent_session_id, name);
         }
         lock(&self.state).background.remove(&claimed.task_id);
@@ -3813,11 +3818,20 @@ impl Inner {
             &message,
             cause,
         );
-        // A terminal record (sidecar or transitions) frees the claimed name for reuse.
+        // A terminal record (sidecar or transitions) frees whichever name it ended up holding
+        // exactly once: the claimed (fallback) name still registered, and the requested name
+        // only if it was not already freed above.
         if let Some(terminal) = self.try_load(&claimed.task_id)
             && is_terminal_record(&terminal)
         {
-            lock(&self.names).release(&spec.parent_session_id, name);
+            let mut names = lock(&self.names);
+            match terminal.name.as_deref() {
+                Some(held) => names.release(&spec.parent_session_id, held),
+                None => names.release(&spec.parent_session_id, &claimed.task_id),
+            }
+            if !requested_released && terminal.name.as_deref() != claimed.name.as_deref() {
+                names.release(&spec.parent_session_id, name);
+            }
         }
         StartResult::StartFailed(StartFailure {
             task_id: claimed.task_id.clone(),

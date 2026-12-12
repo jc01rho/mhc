@@ -425,3 +425,187 @@ fn a_session_closed_frame_on_a_running_session_ends_it() {
     assert_eq!(*host.listings.lock().expect("listings"), 0);
     assert_eq!(*host.detaches.lock().expect("detaches"), 1);
 }
+
+/// Counts confirmed closes, blocks the first one until released, and fails a fixed number of
+/// attempts. Two close callers racing a blocked attempt must share one attempt, not start two.
+struct CountingClosePort {
+    attempts: std::sync::atomic::AtomicUsize,
+    failures_left: std::sync::atomic::AtomicUsize,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl CountingClosePort {
+    fn new(failures: usize) -> Arc<Self> {
+        Arc::new(Self {
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+            failures_left: std::sync::atomic::AtomicUsize::new(failures),
+            release: Mutex::new(None),
+            entered: Mutex::new(None),
+        })
+    }
+
+    fn block_next(&self) -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        *self.release.lock().expect("release") = Some(release_rx);
+        *self.entered.lock().expect("entered") = Some(entered_tx);
+        (release_tx, entered_rx)
+    }
+
+    fn attempts(&self) -> usize {
+        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl HostSessionPort for CountingClosePort {
+    fn send(&self, _command: Value) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn get_state(&self) -> Result<Value, HostError> {
+        Ok(json!({ "sessionId": "counting-child" }))
+    }
+    fn on_event(&self, _listener: ManagedChildListener) -> Unsubscribe {
+        Box::new(|| {})
+    }
+    fn close(&self) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn detach(&self) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn close_confirmed(&self) -> Option<Result<(), HostError>> {
+        self.attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(entered) = self.entered.lock().expect("entered").take() {
+            entered.send(()).expect("close listener");
+        }
+        if let Some(release) = self.release.lock().expect("release").take() {
+            release
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("close release signal");
+        }
+        let remaining = self
+            .failures_left
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if remaining > 0 {
+            Some(Err(HostError {
+                message: "host unreachable".into(),
+            }))
+        } else {
+            self.failures_left
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            Some(Ok(()))
+        }
+    }
+}
+
+fn counting_handle(port: Arc<CountingClosePort>) -> Arc<HostSessionHandle> {
+    let opened = OpenedHostSession {
+        session: HostSessionIdentity {
+            routing_id: "route".into(),
+            session_path: "path".into(),
+            instance_id: "host".into(),
+        },
+        attached: true,
+        durable_session_id: None,
+        reported_model: None,
+    };
+    create_host_session_handle(
+        "st_00000001".into(),
+        port as Arc<dyn HostSessionPort>,
+        opened,
+        Arc::new(|| RunnerOutcome::Cancelled),
+    )
+}
+
+#[test]
+fn overlapping_close_callers_share_one_attempt_and_a_settled_failure_frees_the_next() {
+    let port = CountingClosePort::new(1);
+    let (release_tx, entered_rx) = port.block_next();
+    let close = super::super::unresponsive_close::create_unresponsive_close(
+        super::super::unresponsive_close::UnresponsiveCloseInput {
+            task_id: "st_00000001".into(),
+            close_grace: std::time::Duration::from_millis(10),
+            reattach: None,
+            port: Arc::new({
+                let port = Arc::clone(&port);
+                move || port.clone() as Arc<dyn HostSessionPort>
+            }),
+            session: Arc::new(|| HostSessionIdentity {
+                routing_id: "route".into(),
+                session_path: "path".into(),
+                instance_id: "host".into(),
+            }),
+            stopped: Arc::new(|| false),
+            adopt: Arc::new(|_, _| {}),
+        },
+    );
+    let close = Arc::new(close);
+    let first = {
+        let close = Arc::clone(&close);
+        std::thread::spawn(move || close.close())
+    };
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the attempt entered the port");
+    let second = {
+        let close = Arc::clone(&close);
+        std::thread::spawn(move || close.close())
+    };
+    // The second caller has joined before the first attempt is released: both observe one
+    // attempt and one shared failure.
+    assert_eq!(port.attempts(), 1);
+    release_tx.send(()).expect("release the close");
+    assert!(first.join().expect("first caller").is_err());
+    assert!(second.join().expect("joining caller").is_err());
+    assert_eq!(port.attempts(), 1);
+    // A settled failure frees the slot: the next caller starts a second attempt.
+    assert!(close.close().is_ok());
+    assert_eq!(port.attempts(), 2);
+}
+
+#[test]
+fn three_failed_close_attempts_escalate_once_at_the_handle_layer() {
+    let port = CountingClosePort::new(usize::MAX);
+    let handle = counting_handle(Arc::clone(&port));
+    let escalations = Arc::new(std::sync::Mutex::new(0_usize));
+    let seen = Arc::clone(&escalations);
+    let _unsubscribe = handle.on_liveness(Arc::new(move |status| {
+        if status.is_escalated() {
+            *seen.lock().expect("escalations") += 1;
+        }
+    }));
+    let start = now_ms() + HOST_HEARTBEAT_INTERVAL_MS;
+    miss_three(&handle, start);
+    handle
+        .liveness_step_at(start + 170_000)
+        .expect("terminal-pending step");
+    for tick in [0_i64, 30_000, 60_000] {
+        // A second driver tick while the attempt is in flight joins it instead of piling up a
+        // new close, so each tick below settles exactly one counted failure.
+        handle
+            .liveness_step_at(start + 170_000 + tick)
+            .expect("close tick");
+        handle.settle_close_for_tests();
+        notices.push(handle.liveness());
+    }
+    assert_eq!(port.attempts(), 3);
+    let finally_escalated = notices
+        .iter()
+        .filter(|status| status.is_some_and(|status| status.is_escalated()))
+        .count();
+    assert_eq!(finally_escalated, 1, "{notices:?}");
+    assert_eq!(*escalations.lock().expect("escalations"), 1);
+    // A fourth failed attempt does not escalate again.
+    handle
+        .liveness_step_at(start + 260_000)
+        .expect("close retry");
+    handle.settle_close_for_tests();
+    assert_eq!(port.attempts(), 4);
+    assert!(
+        handle
+            .liveness()
+            .is_some_and(|status| status.is_escalated())
+    );
+}

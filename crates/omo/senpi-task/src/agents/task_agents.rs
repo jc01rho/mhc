@@ -55,7 +55,14 @@ pub fn resolve_task_agents(config: &Value) -> Vec<(String, AgentDefinition)> {
             {
                 tools.insert(0, AgentToolRule::new("eval", true));
             }
-            if let Some(prompt) = definition.prompt.as_mut()
+            // The note tells the child to route bash through eval, so it is only worth adding
+            // when eval is not explicitly denied for this reviewer.
+            let eval_denied = definition
+                .tools
+                .as_deref()
+                .is_some_and(|tools| resolve_tool_rule(tools, "eval") == Some(false));
+            if !eval_denied
+                && let Some(prompt) = definition.prompt.as_mut()
                 && !prompt.contains("tool.bash")
             {
                 if !prompt.is_empty() && !prompt.ends_with('\n') {
@@ -133,6 +140,19 @@ mod tests {
                 AgentToolRule::new("eval", true),
                 AgentToolRule::new("read", true),
             ])
+        );
+    }
+
+    #[test]
+    fn a_denied_eval_is_not_told_to_use_it() {
+        let definition = reviewer(json!({
+            "tools": ["read", "!eval"],
+            "prompt": "Review the diff."
+        }));
+        assert_eq!(
+            definition.prompt.as_deref(),
+            Some("Review the diff."),
+            "the tool.bash note must not promise a tool an explicit deny removed"
         );
     }
 
