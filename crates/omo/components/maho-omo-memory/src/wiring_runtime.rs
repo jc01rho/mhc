@@ -377,6 +377,10 @@ impl MemoryRuntimeWiring {
     pub fn existing_facts_wiring(&mut self, identity: &str) -> Option<&mut MemoryFactsWiring> {
         self.facts.get_mut(identity)
     }
+    /// The identity's journal wiring only when one was already created; never constructs one.
+    pub fn existing_journal_wiring(&mut self, identity: &str) -> Option<&mut MemoryJournalWiring> {
+        self.journals.get_mut(identity)
+    }
     pub fn journal_wiring_for(
         &mut self,
         identity: &MemoryIdentityContext,
