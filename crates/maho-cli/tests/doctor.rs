@@ -232,6 +232,7 @@ fn fix_probe() -> StaleLockProbe<'static> {
         base: ReflectionLockProbe {
             read_text: None,
             hostname: Some(&FIX_HOST_FN),
+            machine_id: None,
             pid_liveness: Some(&EVERY_PID_IS_GONE),
             process_start: Some(&NO_START_IDENTITY),
         },

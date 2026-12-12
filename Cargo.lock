@@ -5996,6 +5996,7 @@ dependencies = [
  "chrono",
  "filetime",
  "icu_collator",
+ "libc",
  "loro",
  "maho-ai",
  "maho-core",

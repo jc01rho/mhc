@@ -21,7 +21,6 @@ use crate::locks::domains::{reflection_scheduler_lock_path, run_finalization_loc
 use crate::locks::lock_record::{CreateLockRecordOptions, create_lock_record};
 use crate::locks::process_identity::ProcessLiveness;
 use crate::receipts::receipts::{MemoryReceiptInput, append_memory_receipt_once};
-use crate::support::host::hostname as read_hostname;
 use crate::support::time::{format_rfc3339_millis, now_millis, parse_rfc3339};
 
 use super::abandoned::{AbandonedLauncher, AbandonedReason, AbandonedRecord, write_abandoned};
@@ -67,6 +66,8 @@ static TORN_LAUNCHER_PID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""launcherPid"\s*:\s*(\d+)"#).expect("static pattern"));
 static TORN_LAUNCHER_HOST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""launcherHostname"\s*:\s*"([^"]*)""#).expect("static pattern"));
+static TORN_LAUNCHER_MACHINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""launcherMachineId"\s*:\s*"([^"]*)""#).expect("static pattern"));
 static TORN_LAUNCHER_START: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#""launcherProcessStart"\s*:\s*"([^"]*)""#).expect("static pattern")
 });
@@ -169,10 +170,6 @@ impl<'a> StaleLockProbe<'a> {
     fn now(&self) -> f64 {
         self.now
             .map_or_else(|| now_millis() as f64, |clock| clock())
-    }
-
-    fn hostname(&self) -> String {
-        self.base.hostname.map_or_else(read_hostname, |host| host())
     }
 
     fn recorded_seams(&self) -> RecordedProcessSeams<'a> {
@@ -445,11 +442,22 @@ fn torn_lock_blocker(
         return Some("it is recent".to_string());
     }
     let host = capture(&TORN_LAUNCHER_HOST, bytes);
-    if let Some(host) = &host
-        && *host != probe.hostname()
-    {
-        // rule:torn-other-host
-        return Some(format!("its launcher is on host {host}"));
+    // The reservation writes the machine id before the hostname, so a complete hostname means
+    // any machine id is complete too (upstream `tornLockBlocker`, 37a7995517).
+    if let Some(host) = &host {
+        let recorded = capture(&TORN_LAUNCHER_MACHINE, bytes);
+        let adapter = super::stale_holder_proof::ProbeAdapter { inner: &probe.base };
+        match super::launcher_host::launcher_host_ownership(host, recorded.as_deref(), &adapter) {
+            super::launcher_host::LauncherHostOwnership::OtherHost => {
+                // rule:torn-other-host
+                return Some(format!("its launcher is on host {host}"));
+            }
+            super::launcher_host::LauncherHostOwnership::MachineUnknown => {
+                // rule:torn-machine-unknown
+                return Some("its launcher machine cannot be identified here".to_string());
+            }
+            super::launcher_host::LauncherHostOwnership::Local => {}
+        }
     }
     let pid = capture(&TORN_LAUNCHER_PID, bytes);
     if pid.is_some() && host.is_none() {
@@ -573,7 +581,11 @@ fn decide_stuck(
             "its launcher identity is missing; a session reconciles it",
         );
     };
-    if launcher_hostname != probe.hostname() {
+    let recorded_machine = parsed.get("launcherMachineId").and_then(Value::as_str);
+    let adapter = super::stale_holder_proof::ProbeAdapter { inner: &probe.base };
+    if super::launcher_host::launcher_host_ownership(launcher_hostname, recorded_machine, &adapter)
+        != super::launcher_host::LauncherHostOwnership::Local
+    {
         return pass_through();
     }
     let Some(launcher) = pid_u32(launcher_pid) else {
