@@ -276,12 +276,15 @@ impl Extension for PermissionSystem {
             let preset_retirement=Arc::clone(&start_preset_retirement);
             Box::pin(async move{
                 let home=home_dir()?;
-                let manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,ctx.is_project_trusted());
+                // senpi#8324: the rules' manager reads the project file whatever was decided, so a declined project can
+                // still narrow; the attached session's own trust decision alone decides whether its preset and rules may widen.
+                let project_trusted=ctx.is_project_trusted();
+                let manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,true);
                 let cli=match runtime.get_flag("permission"){Some(FlagValue::String(value))=>cli::parse_permission_flag(&value),_=>Vec::new()};
                 let preset=match runtime.get_flag("permission-preset"){
                     Some(FlagValue::String(value))=>Some(cli::parse_permission_preset_flag(&value).ok_or_else(||ExtensionFailure::new(format!("Invalid --permission-preset \"{value}\". Expected one of: guarded, full-access, workspace, accept-edits, auto, read-only, ask.")))?),_=>None,
                 };
-                let resolved=settings::resolve_permission_config(&manager,&cli,&home,preset).map_err(|error|ExtensionFailure::new(error.to_string()))?;
+                let resolved=settings::resolve_permission_config_for(&manager,&cli,&home,preset,project_trusted).map_err(|error|ExtensionFailure::new(error.to_string()))?;
                 let preset_bound=resolved.preset==types::PermissionPresetName::Auto;let rules=resolved.rules;
                 let preset_in_force=resolved.preset;
                 let retire_preset=preset_registry::register_permission_preset_reader(ctx.session_manager.session_id(),Arc::new(move||Some(preset_in_force)));
@@ -296,6 +299,7 @@ impl Extension for PermissionSystem {
                 *lock_state(&state)=Some(SessionPolicy{service:service::PermissionService::new(rules.clone(),approved,events::PermissionEventEmitter{bus}).with_store_paths(&ctx.agent_dir,&ctx.cwd),registry,preset_bound,initial_approved,cwd:ctx.cwd.clone()});
                 let previous=retirement.lock().expect("dispatch retirement lock").replace(dispatch::register_dispatch_authorizer(&ctx.session_manager,authorizer));
                 if let Some(previous)=previous{previous.retire();}
+                if let Some(notice)=&resolved.notice{ctx.ui.notify(notice,maho_ext_api::NotificationType::Warning);}
                 Ok(EventResult::None)
             })
         }));

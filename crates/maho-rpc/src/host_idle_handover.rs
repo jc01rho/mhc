@@ -3,9 +3,11 @@
 //! `host handoff --when idle` names the generation it means (`if_instance_id`, `if_generation`), the runtime it
 //! wants serving (`target_runtime_build_id`) and one `operation_id`. The host owns the operation from then on:
 //! it checks it IS the named generation (`stale_generation` otherwise), stops admitting new input (`admits`),
-//! waits for its next safe idle point (no deadline: a long turn delays the handover, it is never aborted for it),
-//! then starts the successor through the ordinary generation handoff. A successor that does not come up leaves
-//! this generation serving and admits input again (`handover_blocked`).
+//! waits for its next safe idle point (a long turn delays the handover, it is never aborted for it; but the wait is
+//! bounded by [`IDLE_HANDOVER_WAIT_LIMIT_MS`], senpi#7427: a host that is not idle by then abandons the operation as
+//! `handover_blocked` with reason `idle_wait_expired` and admits input again, so work that never stops cannot keep the
+//! host refusing everything), then starts the successor through the ordinary generation handoff. A successor that does
+//! not come up leaves this generation serving and admits input again (`handover_blocked`).
 //!
 //! A repeated `operation_id` with the same terms answers with the operation that already exists; the same id
 //! with other terms is refused (`operation_conflict`). Another id for the same target joins the pending
@@ -103,6 +105,8 @@ pub struct HostIdleHandoverOptions {
     pub perform: PerformIdleHandover,
     /// How often a pending operation re-checks for idle between request settlements.
     pub poll_ms: Option<u64>,
+    /// How long a pending operation waits for idle before it is abandoned; [`IDLE_HANDOVER_WAIT_LIMIT_MS`] when absent.
+    pub wait_limit_ms: Option<u64>,
     pub log: Option<HandoverLog>,
 }
 
@@ -111,6 +115,8 @@ pub type HandoverLog = Box<dyn Fn(&str) + Send + Sync>;
 pub type InstallPresence = Box<dyn Fn() -> Option<bool> + Send + Sync>;
 
 const DEFAULT_POLL_MS: u64 = 200;
+/// senpi#7427: a pending handover that has not found an idle point by then is abandoned and admits work again.
+pub const IDLE_HANDOVER_WAIT_LIMIT_MS: u64 = 10 * 60_000;
 
 struct Operation {
     request: IdleHandoverRequest,
@@ -240,10 +246,22 @@ impl HostIdleHandover {
             let this = self.clone();
             let period =
                 Duration::from_millis(self.inner.options.poll_ms.unwrap_or(DEFAULT_POLL_MS).max(1));
+            let limit_ms = self
+                .inner
+                .options
+                .wait_limit_ms
+                .unwrap_or(IDLE_HANDOVER_WAIT_LIMIT_MS);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(limit_ms);
             let task = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(period);
                 loop {
-                    ticker.tick().await;
+                    tokio::select! {
+                        _ = ticker.tick() => {}
+                        () = tokio::time::sleep_until(deadline) => {
+                            this.abandon(limit_ms);
+                            return;
+                        }
+                    }
                     if this.is_pending() && this.idle_now() {
                         this.switch_over().await;
                         return;
@@ -327,6 +345,33 @@ impl HostIdleHandover {
         };
         self.log(&line);
     }
+    /// Nothing was handed over and nothing was held by the switch, so the host only admits work again (senpi#7427).
+    /// The wait task that called this is ending: its slot is cleared so the next `begin` starts from an empty slot
+    /// rather than replacing (and aborting) a finished handle - either way no stale task outlives a new operation.
+    /// The slot is cleared while the operation lock is held: a `begin` takes the Blocked state only through that lock,
+    /// so the handle cleared here is always this task's own, never a new operation's.
+    fn abandon(&self, limit_ms: u64) {
+        let line = {
+            let mut guard = lock(&self.inner.operation);
+            let Some(operation) = guard
+                .as_mut()
+                .filter(|operation| operation.view.state == HandoverState::Pending)
+            else {
+                return;
+            };
+            operation.view.state = HandoverState::Blocked;
+            operation.view.reason = Some(format!(
+                "idle_wait_expired: the host found no idle point within {limit_ms} ms; it keeps serving and admits new work"
+            ));
+            drop(lock(&self.inner.timer).take());
+            format!(
+                "handover {} {}: idle_wait_expired",
+                operation.view.operation_id,
+                operation.view.state.as_str()
+            )
+        };
+        self.log(&line);
+    }
     fn stop_timer(&self) {
         if let Some(task) = lock(&self.inner.timer).take() {
             task.abort();
@@ -383,6 +428,7 @@ mod tests {
                 Box::pin(async move { outcome })
             }),
             poll_ms: Some(3_600_000),
+            wait_limit_ms: None,
             log: None,
         })
     }
@@ -476,6 +522,86 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Lets the spawned wait task run after the paused clock moved; it needs no time, only turns of the scheduler.
+    async fn settle() {
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    // senpi#7427: a host that never goes idle abandons the pending handover at the wait limit, as `handover_blocked`
+    // with `idle_wait_expired`, admits new work again, and never performs the switch.
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_handover_is_blocked_at_the_wait_limit_and_admits_work_again() {
+        let performed = Arc::new(AtomicBool::new(false));
+        let seen = performed.clone();
+        let host = HostIdleHandover::new(HostIdleHandoverOptions {
+            identity: Box::new(|| HostIdentityView {
+                instance_id: "i".into(),
+                generation: 1.,
+                runtime_build_id: Some("old".into()),
+            }),
+            is_idle: Box::new(|| false),
+            perform: Box::new(move |_| {
+                seen.store(true, Ordering::SeqCst);
+                Box::pin(async { Err("unexpected".to_owned()) })
+            }),
+            poll_ms: Some(3_600_000),
+            wait_limit_ms: None,
+            log: None,
+        });
+        let HandoverAnswer::Operation(view) = host.begin(request("op-7427", "new")).await else {
+            panic!("refused")
+        };
+        assert_eq!(view.state, HandoverState::Pending);
+        assert!(!host.admits("prompt"));
+
+        tokio::time::advance(Duration::from_millis(IDLE_HANDOVER_WAIT_LIMIT_MS - 1)).await;
+        settle().await;
+        assert_eq!(
+            host.view().map(|view| view.state),
+            Some(HandoverState::Pending)
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        let view = host.view().expect("operation");
+        assert_eq!(view.operation_id, "op-7427");
+        assert_eq!(view.state, HandoverState::Blocked);
+        assert!(
+            view.reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("idle_wait_expired"))
+        );
+        assert!(host.admits("prompt") && host.admits("wake"));
+        assert!(!performed.load(Ordering::SeqCst));
+
+        // An abandoned handover leaves room for another operation, taken as a new pending one - and the second
+        // operation gets its own deadline: left untimed it would stay pending past the limit forever.
+        let HandoverAnswer::Operation(again) = host.begin(request("op-7427-again", "new")).await
+        else {
+            panic!("refused")
+        };
+        assert_eq!(
+            (again.operation_id.as_str(), again.state),
+            ("op-7427-again", HandoverState::Pending)
+        );
+        assert!(!host.admits("prompt"));
+        tokio::time::advance(Duration::from_millis(IDLE_HANDOVER_WAIT_LIMIT_MS)).await;
+        settle().await;
+        let view = host.view().expect("operation");
+        assert_eq!(view.operation_id, "op-7427-again");
+        assert_eq!(view.state, HandoverState::Blocked);
+        assert!(
+            view.reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("idle_wait_expired"))
+        );
+        assert!(host.admits("prompt") && host.admits("wake"));
+        assert!(!performed.load(Ordering::SeqCst));
+        host.dispose();
     }
 
     // senpi#7086: a request for this host's own build is refused already_current while the serving install is present,

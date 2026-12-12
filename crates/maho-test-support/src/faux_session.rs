@@ -26,6 +26,7 @@ pub struct FauxSession {
     native_response_factory: Option<maho_ai::providers::faux::FauxResponseFactory>,
     session_context: std::collections::BTreeMap<String, String>,
     seed_entries: Option<Vec<Value>>,
+    project_trusted: bool,
 }
 
 impl FauxSession {
@@ -41,6 +42,7 @@ impl FauxSession {
             native_response_factory: None,
             session_context: Default::default(),
             seed_entries: None,
+            project_trusted: false,
         }
     }
 
@@ -61,6 +63,13 @@ impl FauxSession {
     /// Seed the global settings document (e.g. retry/fallback chains) for native runs.
     pub fn with_settings(mut self, settings: Value) -> Self {
         self.settings = Some(settings);
+        self
+    }
+
+    /// Seed the session's project trust (senpi `projectTrusted` at session creation); native extensions
+    /// that gate on it (websearch project config) see this answer from `is_project_trusted()`.
+    pub fn with_project_trusted(mut self, trusted: bool) -> Self {
+        self.project_trusted = trusted;
         self
     }
 
@@ -294,7 +303,7 @@ impl FauxSession {
                     }
                     None => maho_core::settings_manager::InMemorySettingsStorage::default(),
                 }),
-                false,
+                self.project_trusted,
             ),
             cwd: cwd.to_owned(),
             agent_dir: Some(cwd.to_owned()),
