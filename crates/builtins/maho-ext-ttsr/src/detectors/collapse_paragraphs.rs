@@ -292,10 +292,18 @@ mod tests {
     }
     #[test]
     fn nonconsecutive_repetitions_are_counted() {
+        // A repeated interjection between the repeats is not new content, so the loop keeps counting (omo#12213).
         let paragraph = "the same long paragraph describing our work and observations in enough detail to exceed the threshold";
-        let input = format!("{paragraph}\n\nother\n\n{paragraph}\n\ndifferent\n\n{paragraph}\n\n");
+        let input = format!("{paragraph}\n\nother\n\n{paragraph}\n\nother\n\n{paragraph}\n\n");
         let result = feed(&input);
         assert!(result.is_some());
+    }
+    #[test]
+    fn new_content_between_repeats_restarts_the_count() {
+        // A paragraph the message never wrote before is new content: the repeats around it are a template restated.
+        let paragraph = "the same long paragraph describing our work and observations in enough detail to exceed the threshold";
+        let input = format!("{paragraph}\n\nother\n\n{paragraph}\n\ndifferent\n\n{paragraph}\n\n");
+        assert!(feed(&input).is_none());
     }
     #[test]
     fn two_paragraphs_are_below_threshold() {
