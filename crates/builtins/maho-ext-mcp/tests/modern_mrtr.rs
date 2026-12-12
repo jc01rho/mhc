@@ -1404,7 +1404,7 @@ async fn prioritizes_the_round_ceiling_over_an_oversized_ninth_intermediate_resu
 
 /// Upstream case: `preserves a numeric remote error code without exposing its message` in `modern-mrtr-boundaries.test.ts`
 #[tokio::test]
-async fn preserves_a_numeric_remote_error_code_without_exposing_its_message() {
+async fn preserves_a_numeric_remote_error_code_and_surfaces_its_bounded_message() {
     let server = MrtrStub::start(
         vec![json!({
             "error": {
@@ -1473,6 +1473,7 @@ async fn keeps_server_text_out_of_an_operation_that_sent_a_private_answer() {
         .expect_err("the server error fails the call");
 
     let mrtr = as_mcp_mrtr_error(&err).expect("mcp mrtr error");
+    assert_eq!(mrtr.code, McpMrtrErrorCode::ServerError);
     assert_eq!(mrtr.remote_message, None);
     assert_eq!(mrtr.remote_code, Some(-32000));
     assert!(!format!("{err:?}").contains("CANARY"));

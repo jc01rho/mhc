@@ -500,8 +500,10 @@ async fn reports_http_and_malformed_response_failures(
 #[tokio::test]
 async fn reports_http_503_failures_through_send() {
     reports_http_and_malformed_response_failures(|| {
+        // `Retry-After: 0`: the resends of a 503 happen at once instead of after the real 250 ms and 1 s waits.
         Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header("Retry-After", "0")
             .body(Body::from("unavailable"))
             .unwrap()
     })
@@ -744,9 +746,11 @@ async fn http_403_maps_to_an_auth_error() {
 async fn names_the_http_status_of_a_failed_modern_request() {
     for private in [false, true] {
         let (router, _requests) = recording(|| {
+            // A 429 is resent (the request cannot have run); `Retry-After: 0` keeps those resends immediate.
             Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
                 .header("Content-Type", "text/plain")
+                .header("Retry-After", "0")
                 .body(Body::from("slow down"))
                 .unwrap()
         });
