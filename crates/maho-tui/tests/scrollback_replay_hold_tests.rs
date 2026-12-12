@@ -252,11 +252,14 @@ fn counts_legacy_alt_bracket_keys_as_keys() {
     }
 }
 
-/// Output-equivalence guard for the non-hold path: without any hold armed, growing and then
-/// shrinking a streamed table above the viewport must leave the screen exactly as a fresh
-/// render of the final content (the grow/shrink split of upstream's resized bounded path).
+/// Non-hold grow/shrink, upstream's observable: growing replays the scrollback
+/// (`ESC[3J`) once rows move above the viewport, so the earlier rows are gone from
+/// scrollback; shrinking then clears the stale tail differentially. The final screen
+/// is the last content rows plus blanks -- not a fresh render, which never scrolled.
+/// (tui.ts @6bb1d579da: replay dispatch `lineCountDelta !== 0`, shrink tail-clear in
+/// the differential path; no upstream test asserts fresh-render equality here.)
 #[test]
-fn non_hold_grow_then_shrink_matches_fresh_render() {
+fn non_hold_grow_then_shrink_matches_upstream_screen() {
     let mut terminal = CountingTerminal::new(60, 12);
     let mut fixture = Fixture::new(false, &mut terminal);
     for rows in 1..=30 {
@@ -266,14 +269,13 @@ fn non_hold_grow_then_shrink_matches_fresh_render() {
         fixture.stream(rows, &mut terminal);
     }
     let streamed = viewport_text(&terminal);
-
-    let mut fresh_terminal = CountingTerminal::new(60, 12);
-    let mut fresh = Fixture::new(false, &mut fresh_terminal);
-    fresh.stream(1, &mut fresh_terminal);
-    let fresh_screen = screen_rows(&fresh_terminal).join("\n");
-
+    let expected = "| name | value |\n| r | v0 |......\n> editor\n\n\n\n\n\n\n\n\n";
     assert_eq!(
-        streamed, fresh_screen,
-        "grow/shrink without hold leaves the fresh screen"
+        streamed, expected,
+        "grow replays (earlier rows cleared), shrink clears the tail differentially"
+    );
+    assert!(
+        terminal.scrollback_clears > 0,
+        "grow replayed the scrollback at least once"
     );
 }
