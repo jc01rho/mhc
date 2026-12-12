@@ -325,6 +325,43 @@ pub fn estimate_context_tokens(messages: &[Value]) -> ContextUsageEstimate {
     }
 }
 
+/// What the next provider request carries ahead of the transcript: the current system prompt and
+/// tool schemas (senpi#3159).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RequestPrefix {
+    pub system_prompt: String,
+    pub tools: Vec<maho_ai::types::Tool>,
+}
+
+impl RequestPrefix {
+    /// The prefix's own token estimate, counted exactly as the provider request carries it.
+    pub fn estimate_tokens(&self) -> u64 {
+        maho_ai::utils::estimate::estimate_context_tokens(&Context {
+            active_tool_names: None,
+            system_prompt: (!self.system_prompt.is_empty()).then(|| self.system_prompt.clone()),
+            messages: Vec::new(),
+            tools: (!self.tools.is_empty()).then(|| self.tools.clone()),
+        })
+        .tokens
+    }
+}
+
+/// The context a request carries when no trusted provider usage measured it (senpi#3159): the
+/// request prefix once, then every counted message (failed assistant turns are dropped, as the
+/// request drops them).
+pub fn estimate_unmeasured_context_tokens(
+    messages: &[Value],
+    request_prefix: &RequestPrefix,
+) -> u64 {
+    counted_message_mask(messages)
+        .into_iter()
+        .zip(messages)
+        .filter(|(counted, _)| *counted)
+        .map(|(_, message)| estimate_tokens(message))
+        .sum::<u64>()
+        .saturating_add(request_prefix.estimate_tokens())
+}
+
 /// senpi estimateProjectedContextTokens: estimate the projected context without trusting usage
 /// captured before a later compaction (maho-core has no `context_edit` entries).
 pub fn estimate_projected_context_tokens(path_entries: &[Value]) -> ContextUsageEstimate {

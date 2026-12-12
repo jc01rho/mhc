@@ -19716,3 +19716,611 @@ async fn no_handle_ctx_abort_retains_single_pending_and_delivers_once() {
         "pending consumed exactly once"
     );
 }
+
+// senpi#6524 / omo#13243: every fallback switch and its revert is written where the model reads it.
+// Port of packages/coding-agent/test/suite/model-fallback-switch-marker.test.ts.
+mod model_switch_marker {
+    use super::*;
+    use maho_ai::providers::faux::{FauxCore, FauxModelDefinition, FauxResponseStep};
+
+    const PRIMARY: &str = "faux/faux-1";
+    const FALLBACK: &str = "faux/faux-2";
+
+    type RecordedCalls = Arc<Mutex<Vec<(String, maho_ai::types::Context)>>>;
+
+    fn overloaded() -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some("overloaded_error".to_owned()),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn answered(text: &str) -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(text, Default::default())
+    }
+
+    /// A session over a faux provider carrying `faux-1` (primary) and `faux-2` (chain target), with
+    /// `retry` settings seeded and every request recorded. `now` drives the fallback clock.
+    /// The retry settings this module needs: one chain from the primary to the fallback.
+    fn retry_settings(extra: serde_json::Value) -> serde_json::Value {
+        let mut settings = json!({
+            "enabled": true, "baseDelayMs": 1, "maxRetries": 0, "modelFallback": true,
+            "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+        });
+        if let (Some(settings), Some(extra)) = (settings.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                settings.insert(key.clone(), value.clone());
+            }
+        }
+        settings
+    }
+
+    fn fallback_session(
+        retry: serde_json::Value,
+        now: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
+        flag_values: BTreeMap<String, FlagValue>,
+    ) -> (AgentSession, RecordedCalls, Arc<FauxCore>) {
+        use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            models: Some(
+                ["faux-1", "faux-2"]
+                    .map(|id| FauxModelDefinition {
+                        id: id.into(),
+                        ..Default::default()
+                    })
+                    .into(),
+            ),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        let calls: RecordedCalls = Arc::default();
+        let recorded = calls.clone();
+        let streams = faux_streams(provider.core.clone());
+        let runtime = ModelRuntime::create_sync(crate::model_runtime::CreateModelRuntimeOptions {
+            providers: Some(vec![provider.provider.clone()]),
+            ..Default::default()
+        })
+        .expect("valid model runtime");
+        runtime
+            .credentials
+            .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
+            .expect("stored auth");
+        let session = AgentSession::new(AgentSessionConfig {
+            agent: stub_agent(),
+            session_manager: SessionManager::in_memory("/tmp", None, None),
+            settings_manager: SettingsManager::from_storage(
+                Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+                false,
+            ),
+            cwd: "/tmp".to_owned(),
+            agent_dir: Some("/tmp/maho-agent".to_owned()),
+            fallback_now: now,
+            retry_random: None,
+            scoped_models: Vec::new(),
+            favorite_models: Vec::new(),
+            flag_values,
+            custom_tools: Vec::new(),
+            model_runtime: Some(runtime),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: None,
+        })
+        .expect("session");
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                lock(&recorded).push((model.id.clone(), context.clone()));
+                streams.stream_simple(model, context, options.map(|options| options.simple))
+            }));
+        session.with_settings_manager_mut(|manager| {
+            manager
+                .set(
+                    crate::settings_manager::SettingsScope::Global,
+                    &serde_json::from_value(json!({"retry": retry})).expect("settings"),
+                )
+                .expect("save settings");
+            manager.apply_overrides(&Map::from_iter([(
+                "compaction".to_owned(),
+                json!({"keepRecentTokens": 1, "reserveTokens": 0}),
+            )]))
+        });
+        let core = provider.core.clone();
+        (session, calls, core)
+    }
+
+    /// The `model_switch` markers the live transcript carries, as `(content, details)`.
+    fn context_markers(session: &AgentSession) -> Vec<(String, serde_json::Value)> {
+        session
+            .messages()
+            .into_iter()
+            .filter_map(|message| session_message_to_value(&message).ok())
+            .filter(|message| {
+                message.get("role").and_then(serde_json::Value::as_str) == Some("custom")
+                    && message
+                        .get("customType")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(crate::model_switch_marker::MODEL_SWITCH_MARKER_TYPE)
+            })
+            .map(|message| {
+                (
+                    message
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    message.get("details").cloned().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    /// The `custom_message` entries the session file holds, which is what a transcript reader counts.
+    fn transcript_markers(session: &AgentSession) -> Vec<serde_json::Value> {
+        session
+            .with_session_manager(|manager| manager.entries())
+            .into_iter()
+            .filter(|entry| {
+                entry.get("type").and_then(serde_json::Value::as_str) == Some("custom_message")
+                    && entry.get("customType").and_then(serde_json::Value::as_str)
+                        == Some(crate::model_switch_marker::MODEL_SWITCH_MARKER_TYPE)
+            })
+            .filter_map(|entry| entry.get("details").cloned())
+            .collect()
+    }
+
+    fn request_models(calls: &[(String, maho_ai::types::Context)]) -> Vec<String> {
+        calls.iter().map(|(model, _)| model.clone()).collect()
+    }
+
+    fn carried(calls: &[(String, maho_ai::types::Context)], needle: &str) -> bool {
+        calls.iter().any(|(_, context)| {
+            serde_json::to_string(&context.messages).is_ok_and(|messages| messages.contains(needle))
+        })
+    }
+
+    async fn prompt(session: &AgentSession, text: &str) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt(text, Default::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+    }
+
+    #[tokio::test]
+    async fn a_fallback_switch_writes_one_marker_before_the_fallback_model_answers() {
+        let (session, calls, core) =
+            fallback_session(retry_settings(json!({})), None, BTreeMap::new());
+        core.set_responses(vec![
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(answered("recovered")),
+        ]);
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let observed = applied.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::RetryFallbackApplied { from, to, .. } = event {
+                lock(&observed).push((from.clone(), to.clone()));
+            }
+        }));
+        prompt(&session, "fall back when the first model is overloaded").await;
+
+        assert_eq!(
+            *lock(&applied),
+            vec![(PRIMARY.to_owned(), FALLBACK.to_owned())]
+        );
+        let markers = context_markers(&session);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(
+            markers[0].1,
+            json!({"from": PRIMARY, "to": FALLBACK, "reason": "fallback"})
+        );
+        assert!(markers[0].0.contains(&format!("{PRIMARY} failed")));
+        assert!(markers[0].0.contains(&format!("written by {FALLBACK}")));
+        assert_eq!(transcript_markers(&session), vec![markers[0].1.clone()]);
+        let calls = lock(&calls);
+        assert_eq!(
+            request_models(&calls).last().map(String::as_str),
+            Some("faux-2")
+        );
+        assert!(carried(
+            &calls,
+            &format!("moved this session to {FALLBACK}")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_fallback_revert_writes_a_marker_and_leaves_the_session_on_the_primary() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let clock = now.clone();
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"fallbackRevertPolicy": "cooldown-expiry"})),
+            Some(Arc::new(move || *lock(&clock))),
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(answered("fallback answer")),
+            FauxResponseStep::from(answered("primary")),
+        ]);
+        prompt(&session, "first").await;
+        // Past the overloaded cooldown, so the next turn's admission reverts to the primary.
+        *lock(&now) = 10.0 * 60_000.0;
+        prompt(&session, "second").await;
+
+        assert_eq!(session.model().id, "faux-1");
+        let expected = vec![
+            json!({"from": PRIMARY, "to": FALLBACK, "reason": "fallback"}),
+            json!({"from": FALLBACK, "to": PRIMARY, "reason": "fallback-revert"}),
+        ];
+        assert_eq!(
+            context_markers(&session)
+                .into_iter()
+                .map(|(_, details)| details)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(transcript_markers(&session), expected);
+        let calls = lock(&calls);
+        assert_eq!(
+            request_models(&calls).last().map(String::as_str),
+            Some("faux-1")
+        );
+        assert!(carried(&calls, &format!("back on {PRIMARY}")));
+    }
+
+    // senpi also covers `SENPI_NO_FALLBACK`; the fork reads `NO_FALLBACK` from the process
+    // environment, which a test cannot set without `unsafe` (`std::env::set_var`, edition 2024).
+    #[tokio::test]
+    async fn the_no_model_fallback_flag_neither_falls_back_nor_writes_a_marker() {
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({})),
+            None,
+            BTreeMap::from([("no-model-fallback".to_owned(), FlagValue::Boolean(true))]),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(answered("never reached")),
+        ]);
+        // The turn ends on the overloaded error; whether `prompt` reports it is not under test.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("stay on the pinned model", Default::default()),
+        )
+        .await
+        .expect("bounded prompt");
+
+        assert_eq!(session.model().id, "faux-1");
+        assert_eq!(request_models(&lock(&calls)), vec!["faux-1"]);
+        assert!(context_markers(&session).is_empty());
+        assert!(transcript_markers(&session).is_empty());
+    }
+
+    /// A switch can land while the session is idle (a revert after compaction does this): the note waits
+    /// for the next request boundary instead of being written where no model reads it yet.
+    #[tokio::test]
+    async fn a_note_queued_while_idle_is_written_before_the_next_turns_request() {
+        let (session, calls, core) = fallback_session(
+            json!({"enabled": true, "baseDelayMs": 1, "maxRetries": 0}),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(answered("first")),
+            FauxResponseStep::from(answered("woken")),
+        ]);
+        prompt(&session, "first turn").await;
+        session.record_model_switch_marker(crate::model_switch_marker::ModelSwitchMarkerDetails {
+            from: Some(PRIMARY.to_owned()),
+            to: FALLBACK.to_owned(),
+            reason: crate::model_switch_marker::ModelSwitchReason::Fallback,
+        });
+        // The note is not in the transcript yet: it waits for the next request boundary.
+        assert!(transcript_markers(&session).is_empty());
+        assert!(context_markers(&session).is_empty());
+
+        prompt(&session, "second turn").await;
+
+        let calls = lock(&calls);
+        assert!(carried(
+            &calls,
+            &format!("moved this session to {FALLBACK}")
+        ));
+        assert_eq!(
+            transcript_markers(&session),
+            vec![json!({"from": PRIMARY, "to": FALLBACK, "reason": "fallback"})]
+        );
+    }
+
+    /// senpi drives the retry controller's own switch callback here; the fork's controller sits behind
+    /// an async lock, so the note is queued through the same record seam that callback uses.
+    #[tokio::test]
+    async fn a_note_queued_while_idle_is_written_before_a_turn_an_extension_message_starts() {
+        let (session, calls, core) = fallback_session(
+            json!({"enabled": true, "baseDelayMs": 1, "maxRetries": 0}),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(answered("first")),
+            FauxResponseStep::from(answered("woken")),
+        ]);
+        prompt(&session, "first turn").await;
+        session.record_model_switch_marker(crate::model_switch_marker::ModelSwitchMarkerDetails {
+            from: Some(PRIMARY.to_owned()),
+            to: FALLBACK.to_owned(),
+            reason: crate::model_switch_marker::ModelSwitchReason::Fallback,
+        });
+        assert!(transcript_markers(&session).is_empty());
+
+        maho_ext_api::ExtensionActions::send_message(
+            &SessionExtensionActions(Arc::downgrade(&session.inner)),
+            maho_ext_api::CustomMessage {
+                custom_type: "extension_wake".to_owned(),
+                content: vec![maho_tools::definition::ToolContent::text("wake up")],
+                display: false,
+                details: None,
+            },
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: None,
+            },
+        )
+        .expect("custom trigger");
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+            .await
+            .expect("settled extension turn");
+
+        let calls = lock(&calls);
+        assert_eq!(calls.len(), 2);
+        assert!(carried(
+            &calls[1..],
+            &format!("moved this session to {FALLBACK}")
+        ));
+        assert_eq!(
+            transcript_markers(&session),
+            vec![json!({"from": PRIMARY, "to": FALLBACK, "reason": "fallback"})]
+        );
+    }
+}
+
+// senpi#3159: without trusted provider usage, admission projected only the transcript. The request
+// also carries the system prompt and tool schemas, so a tiny transcript under a large prefix
+// overflowed the window at the provider instead of being held locally. Trusted usage already
+// measured that prefix. Port of test/suite/regressions/3159-projection-request-prefix.test.ts.
+mod request_prefix_admission {
+    use super::*;
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider, faux_streams,
+    };
+
+    /// A registered tool whose description alone is about 12k estimated tokens (4 chars per token).
+    fn large_schema_tool() -> AgentTool {
+        let mut tool = test_tool("large_schema_tool");
+        tool.tool.description = "d".repeat(48_000);
+        tool
+    }
+
+    /// A session over a 10k-window `faux-1` carrying one large schema tool, with compaction settings
+    /// that admit nothing extra; the returned counter counts provider requests.
+    fn prefix_session() -> (AgentSession, Arc<Mutex<u64>>) {
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            models: Some(vec![FauxModelDefinition {
+                id: "faux-1".to_owned(),
+                context_window: Some(10_000),
+                max_tokens: Some(1_000),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        let streams = faux_streams(provider.core.clone());
+        let calls = Arc::new(Mutex::new(0u64));
+        let counted = calls.clone();
+        let session = AgentSession::new(AgentSessionConfig {
+            agent: stub_agent(),
+            session_manager: SessionManager::in_memory("/tmp", None, None),
+            settings_manager: SettingsManager::from_storage(
+                Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+                false,
+            ),
+            cwd: "/tmp".to_owned(),
+            agent_dir: Some("/tmp/maho-agent".to_owned()),
+            fallback_now: None,
+            retry_random: None,
+            scoped_models: Vec::new(),
+            favorite_models: Vec::new(),
+            flag_values: BTreeMap::new(),
+            custom_tools: Vec::new(),
+            model_runtime: Some(
+                ModelRuntime::create_sync(crate::model_runtime::CreateModelRuntimeOptions {
+                    providers: Some(vec![provider.provider.clone()]),
+                    ..Default::default()
+                })
+                .expect("valid model runtime"),
+            ),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: None,
+        })
+        .expect("session");
+        session
+            .model_runtime()
+            .credentials
+            .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
+            .expect("stored auth");
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                *lock(&counted) += 1;
+                streams.stream_simple(model, context, options.map(|options| options.simple))
+            }));
+        session.with_settings_manager_mut(|manager| {
+            manager.apply_overrides(&Map::from_iter([(
+                "compaction".to_owned(),
+                json!({"enabled": true, "keepRecentTokens": 1, "reserveTokens": 1_000,
+                    "reserveScalingEnabled": false}),
+            )]))
+        });
+        session.register_tool_definition(
+            test_definition("large_schema_tool"),
+            empty_source_info(),
+            large_schema_tool(),
+        );
+        session.set_active_tools_by_name(vec!["large_schema_tool".to_owned()]);
+        (session, calls)
+    }
+
+    fn seed_answer(session: &AgentSession, usage: u64) -> String {
+        let mut response = maho_ai::providers::faux::faux_assistant_message(
+            "earlier response",
+            Default::default(),
+        );
+        response.provider = "faux".to_owned();
+        response.model = "faux-1".to_owned();
+        response.usage.input = usage;
+        response.usage.total_tokens = usage;
+        let entry = session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role":"user","content":"earlier prompt","timestamp":0}));
+            manager.append_message(serde_json::to_value(response).expect("assistant"))
+        });
+        session.rebuild_session_context().expect("context");
+        entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn the_request_prefix_measures_the_system_prompt_and_tool_schemas() {
+        let (session, _calls) = prefix_session();
+        let prefix = session.request_prefix();
+        assert!(!prefix.tools.is_empty());
+        assert!(
+            prefix.estimate_tokens() > 10_000,
+            "the schema alone (~12k tokens) must overflow a 10k window, got {}",
+            prefix.estimate_tokens()
+        );
+    }
+
+    #[test]
+    fn an_empty_transcript_without_usage_counts_the_prefix() {
+        let (session, _calls) = prefix_session();
+        let tokens = session
+            .estimate_pre_prompt_context_tokens()
+            .expect("admission estimate");
+        assert!(
+            tokens > 10_000,
+            "a new session's admission estimate ({tokens}) must count the request prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_sessions_prompt_is_held_locally_when_the_tool_schemas_alone_overflow() {
+        let (session, calls) = prefix_session();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("hi", Default::default()),
+        )
+        .await
+        .expect("bounded prompt");
+        assert!(
+            result.is_err(),
+            "a prompt whose request prefix overflows must be held locally"
+        );
+        assert_eq!(
+            *lock(&calls),
+            0,
+            "the request must never reach the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_usage_already_measures_the_prefix_and_is_not_counted_twice() {
+        let (session, _calls) = prefix_session();
+        seed_answer(&session, 2_000);
+        let messages = session
+            .messages()
+            .into_iter()
+            .filter_map(|message| session_message_to_value(&message).ok())
+            .collect::<Vec<_>>();
+        let messages = crate::messages::filter_context_excluded_messages(messages);
+        assert!(
+            session.prefix_included_in_usage(&messages),
+            "the newest assistant usage postdates every compaction and context edit"
+        );
+        let tokens = session
+            .estimate_pre_prompt_context_tokens()
+            .expect("admission estimate");
+        assert!(
+            tokens < 2_500,
+            "trusted usage must not have the ~12k prefix added again (got {tokens})"
+        );
+    }
+
+    #[test]
+    fn an_invalidated_usage_is_reprojected_with_the_prefix() {
+        let (session, _calls) = prefix_session();
+        let assistant_id = seed_answer(&session, 2_000);
+        session.with_session_manager_mut(|manager| {
+            manager.append_entry_raw(json!({
+                "type": "context_edit",
+                "id": "edit-1",
+                "parentId": assistant_id,
+                "targetId": assistant_id,
+                "timestamp": "2026-11-19T00:00:01.000Z",
+                "replacement": {"content": [{"type": "text", "text": "edited response"}]}
+            }))
+        });
+        session.rebuild_session_context().expect("context");
+        assert!(
+            !session.prefix_included_in_usage(&{
+                let messages = session
+                    .messages()
+                    .into_iter()
+                    .filter_map(|message| session_message_to_value(&message).ok())
+                    .collect::<Vec<_>>();
+                crate::messages::filter_context_excluded_messages(messages)
+            }),
+            "a context edit after the usage invalidates it"
+        );
+        let tokens = session
+            .estimate_pre_prompt_context_tokens()
+            .expect("admission estimate");
+        assert!(
+            tokens > 10_000,
+            "an invalidated usage must be reprojected with the request prefix (got {tokens})"
+        );
+    }
+
+    // senpi's "compacts before the prompt when a context edit invalidated usage" case asserts a
+    // `pre_prompt` compaction_start through its harness's compaction extension; the admission figure it
+    // depends on is an_invalidated_usage_is_reprojected_with_the_prefix.
+}
