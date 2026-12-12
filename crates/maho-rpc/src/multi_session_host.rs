@@ -677,7 +677,7 @@ impl HostCore {
     /// The successor's reopen of a handoff-parked session (senpi `reopenParked`): the same open as an
     /// `open_session`, with no requesting connection and nothing to reply to.
     pub async fn reopen_parked(
-        &self,
+        self: &std::sync::Arc<Self>,
         entry: crate::host_handover_parked::HandoverParkedEntry,
     ) -> Result<(), crate::host_handover_reopen::ReopenError> {
         let refused = |message: String, code: Option<String>| {
@@ -3075,7 +3075,7 @@ impl HostCore {
     /// One open, shared by `open_session` and the successor's parked reopen (senpi `open`): validated, admitted,
     /// attached, and answered as the data of the success response.
     async fn open_session_inner(
-        &self,
+        self: &std::sync::Arc<Self>,
         connection: Option<&str>,
         body: &crate::rpc_types::RpcCommandBody,
         overlay: Option<&serde_json::Value>,
@@ -3323,6 +3323,8 @@ impl HostCore {
                 creation_model: provider.clone().zip(model_id.clone()),
                 initial_thinking_level: thinking_level.clone(),
                 auto_title: auto_title.as_ref().and_then(serde_json::Value::as_bool),
+                telemetry_consent: opener_consent,
+                telemetry_callers: None,
                 prompt_size_inventory: None,
             },
             session_path: session_path.clone(),
@@ -4058,12 +4060,14 @@ impl HostCore {
     fn telemetry_delivery(
         self: &std::sync::Arc<Self>,
     ) -> std::sync::Arc<dyn crate::session_router_telemetry::TelemetryDelivery> {
-        self.telemetry_delivery_once.get_or_init(|| {
-            std::sync::Arc::new(crate::host_telemetry_delivery::HostTelemetryDelivery::new(
-                std::sync::Arc::downgrade(self),
-                self.telemetry_containment.clone(),
-            ))
-        })
+        self.telemetry_delivery_once
+            .get_or_init(|| {
+                std::sync::Arc::new(crate::host_telemetry_delivery::HostTelemetryDelivery::new(
+                    std::sync::Arc::downgrade(self),
+                    self.telemetry_containment.clone(),
+                ))
+            })
+            .clone()
     }
 
     async fn declare_telemetry(
@@ -4104,22 +4108,15 @@ impl HostCore {
     }
 
     /// senpi `telemetryCallerLeft` (senpi#7446): a leaving connection takes its live answer with it.
-    async fn telemetry_caller_left(
-        self: &std::sync::Arc<Self>,
-        session_id: &str,
-        connection: &str,
-    ) {
-        self.telemetry_caller_left_inner(session_id, connection)
-            .await;
-    }
-
-    async fn telemetry_caller_left_inner(&self, session_id: &str, connection: &str) {
+    async fn telemetry_caller_left(&self, session_id: &str, connection: &str) {
         use crate::session_router_telemetry::TelemetryOutcome;
         if !self.session_open(session_id).await {
             return;
         }
-        let delivery: std::sync::Arc<dyn crate::session_router_telemetry::TelemetryDelivery> =
-            self.telemetry_delivery();
+        // A caller's answer exists only once a declaration built the delivery, so no delivery means nothing to take.
+        let Some(delivery) = self.telemetry_delivery_once.get().cloned() else {
+            return;
+        };
         let Some(mut state) = self
             .telemetry_states
             .lock()
@@ -5941,7 +5938,7 @@ impl HostCore {
     }
     async fn release_owner_attachment(&self, owner: &str, session_id: &str) {
         // senpi#7446: a connection that stops being attached takes its live telemetry answer with it.
-        self.telemetry_caller_left_inner(session_id, owner).await;
+        self.telemetry_caller_left(session_id, owner).await;
         self.presenters.detach(owner, session_id);
         self.connection_left(session_id, owner).await;
         self.widths
@@ -9018,6 +9015,7 @@ async fn run_socket_host(
     } else {
         HostListener::bind(&path, secret.as_deref().map(Vec::as_slice))?
     };
+    let bound = crate::socket_ownership::stat_socket_identity(std::path::Path::new(&path))?;
     let bound_identity = std::sync::Arc::new(std::sync::Mutex::new(bound));
     // Listeners the hop guard bound after the hop entry vanished (senpi#7452); each still holds its own inode, and
     // each is closed with the others at shutdown.

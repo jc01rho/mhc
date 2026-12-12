@@ -475,6 +475,11 @@ pub fn profile_to_wire(
     if let Some(auto_title) = profile.runtime.auto_title {
         value["autoTitle"] = auto_title.into();
     }
+    if let Some(consent) = profile.telemetry_consent
+        && let Ok(consent) = serde_json::to_value(consent)
+    {
+        value["telemetryConsent"] = consent;
+    }
     if let Some(path) = &profile.session_path {
         value["sessionPath"] = path.clone().into();
     }
@@ -549,13 +554,20 @@ pub fn profile_from_wire(
         }
         None => None,
     };
+    let telemetry_consent = value.get("telemetryConsent").and_then(|consent| {
+        serde_json::from_value::<maho_core::telemetry_consent::TelemetryConsent>(consent.clone())
+            .ok()
+    });
     Ok(crate::session_registry::RpcSessionLaunchProfile {
+        telemetry_consent,
         runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
             cwd,
             permission_preset: text("permissionPreset"),
             creation_model,
             initial_thinking_level: text("initialThinkingLevel"),
             auto_title: value.get("autoTitle").and_then(serde_json::Value::as_bool),
+            telemetry_consent,
+            telemetry_callers: None,
             prompt_size_inventory: None,
         },
         session_path: text("sessionPath"),
@@ -855,6 +867,8 @@ mod tests {
                 creation_model: Some(("faux".into(), "m".into())),
                 initial_thinking_level: Some("high".into()),
                 auto_title: Some(false),
+                telemetry_consent: None,
+                telemetry_callers: None,
                 prompt_size_inventory: None,
             },
             session_path: Some("/w/s.jsonl".into()),

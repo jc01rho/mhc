@@ -145,6 +145,7 @@ pub mod host_session_find;
 pub mod host_session_ref;
 pub mod host_session_runner;
 pub mod host_session_wait;
+pub mod host_spare_hop;
 pub mod host_spawn_environment;
 pub mod host_stale_engine;
 pub mod host_stalled_evidence;

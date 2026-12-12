@@ -186,8 +186,7 @@ impl InternalHopGuard {
             // The first tick completes at once; the entry was just bound, so skip it.
             ticker.tick().await;
             loop {
-                let bound = bind();
-                let bind_once = || bound();
+                let bind_once = || bind();
                 match guard.check(bind_once).await {
                     HopCheck::Held => {}
                     HopCheck::Rebound(identity) => on_rebound(identity),
@@ -303,7 +302,7 @@ mod tests {
             .collect::<Vec<_>>();
         std::fs::remove_dir_all(&root).unwrap();
         let outcome = guard
-            .check(async {
+            .check(|| async {
                 Err::<Option<SocketFileIdentity>, std::io::Error>(std::io::Error::other(
                     "unreached",
                 ))

@@ -31,23 +31,26 @@ struct ReadySpare {
     reader: Arc<tokio::sync::Mutex<Option<tokio::io::ReadHalf<BoxedHop>>>>,
     writer: Arc<tokio::sync::Mutex<Option<tokio::io::WriteHalf<BoxedHop>>>>,
     stop: tokio::sync::watch::Sender<bool>,
-    idle: tokio::task::JoinHandle<bool>,
+    /// The idle discard's result, awaited once by the hand-over.
+    idle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<bool>>>,
+    idle_abort: tokio::task::AbortHandle,
 }
 
 impl ReadySpare {
     /// Hands the hop to its one client: `false` (nothing) when it died or holds a partial record.
     async fn hand_over(&self) -> Option<BoxedHop> {
         let _ = self.stop.send(true);
-        if !self.idle.await.ok()? {
+        let idle = self.idle.lock().await.take()?;
+        if !idle.await.ok()? {
             return None;
         }
         let reader = self.reader.lock().await.take()?;
         let writer = self.writer.lock().await.take()?;
-        Some(Box::new(reader.unsplit(writer).ok()?) as BoxedHop)
+        Some(reader.unsplit(writer))
     }
 
     fn destroy(&self) {
-        self.idle.abort();
+        self.idle_abort.abort();
     }
 }
 
@@ -214,7 +217,7 @@ impl SpareHop {
             let mut chunk = [0u8; 8192];
             let clean = loop {
                 tokio::select! {
-                    () = stop_rx.changed() => break partial.is_empty(),
+                    _ = stop_rx.changed() => break partial.is_empty(),
                     read = reader.read(&mut chunk) => match read {
                         Ok(0) | Err(_) => break false,
                         Ok(count) => {
@@ -234,11 +237,13 @@ impl SpareHop {
             }
             clean
         });
+        let idle_abort = idle.abort_handle();
         Some(Arc::new(ReadySpare {
             reader: holder_reader,
             writer: holder_writer,
             stop: stop_tx,
-            idle,
+            idle: tokio::sync::Mutex::new(Some(idle)),
+            idle_abort,
         }))
     }
 }
@@ -264,7 +269,7 @@ mod tests {
         let counted_a = accepted.clone();
         let counted_b = answered.clone();
         let serve = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
+            while let Ok((socket, _)) = listener.accept().await {
                 counted_a.fetch_add(1, Ordering::SeqCst);
                 let answered = counted_b.clone();
                 tokio::spawn(async move {

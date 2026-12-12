@@ -172,6 +172,8 @@ mod tests {
                 creation_model: Some(("anthropic".into(), "m".into())),
                 initial_thinking_level: Some("high".into()),
                 auto_title: Some(false),
+                telemetry_consent: None,
+                telemetry_callers: None,
                 prompt_size_inventory: None,
             },
             session_path: None,

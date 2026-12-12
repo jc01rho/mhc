@@ -11,14 +11,9 @@ use std::sync::Arc;
 
 /// The host's exit behaviour when a worker told to stop was not seen to stop: by default the process ends
 /// (`exitForTelemetryContainment`); a test injects an observer instead (senpi `onTelemetryContainmentLost`).
+#[derive(Default)]
 pub struct TelemetryContainment {
-    pub observer: Option<Box<dyn Fn(&str) + Send + Sync>>,
-}
-
-impl Default for TelemetryContainment {
-    fn default() -> Self {
-        Self { observer: None }
-    }
+    pub observer: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 /// How the host pushes a verdict to one session and observes the end of a worker it ends.

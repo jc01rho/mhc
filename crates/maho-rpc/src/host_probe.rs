@@ -592,6 +592,7 @@ fn no_key_record_refusal(
             "no key record {}; set SENPI_RPC_KEY_ROOT to the host's agent dir",
             root.join("rpc").join("keys").join(launch).display()
         ),
+        retry_after_ms: None,
     }
 }
 #[cfg(test)]

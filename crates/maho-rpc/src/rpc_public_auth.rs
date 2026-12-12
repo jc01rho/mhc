@@ -418,7 +418,10 @@ pub fn public_rpc_stream<S>(
     socket: S,
     endpoint: Arc<RpcPublicEndpoint>,
     require_token: bool,
-) -> tokio::io::DuplexStream {
+) -> tokio::io::DuplexStream
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     public_rpc_stream_with_budget(socket, endpoint, require_token, None)
 }
 
@@ -455,11 +458,11 @@ where
         tokio::pin!(deadline);
         let mut deadline_done = false;
         // The challenge budget: armed when a challenge is issued, cancelled when its answer lands (senpi#7055).
-        let budget = challenge_budget_ms.map(|ms| {
-            crate::socket_transport::pre_auth_deadline(std::time::Duration::from_millis(ms))
-        });
+        let budget = crate::socket_transport::pre_auth_deadline(std::time::Duration::from_millis(
+            challenge_budget_ms.unwrap_or_default(),
+        ));
         tokio::pin!(budget);
-        let mut budget_done = budget.is_none();
+        let mut budget_done = challenge_budget_ms.is_none();
         let mut input_open = true;
         let mut outgoing: Vec<u8> = Vec::new();
         let mut chunk = vec![0u8; 16 * 1024];

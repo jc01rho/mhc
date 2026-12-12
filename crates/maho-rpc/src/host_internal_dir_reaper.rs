@@ -15,7 +15,12 @@ const MIN_AGE_MS: u64 = 60_000;
 /// whose socket name was unlinked while its host still serves is kept (senpi#7452).
 pub fn reap_orphaned_internal_host_dirs(host_dirs: &[&Path]) {
     let served = listening_unix_socket_paths();
-    for root in host_dirs.iter().chain(internal_host_dir_roots().iter()) {
+    let roots = internal_host_dir_roots();
+    for root in host_dirs
+        .iter()
+        .copied()
+        .chain(roots.iter().map(std::path::PathBuf::as_path))
+    {
         reap_orphaned_internal_host_dirs_in_served(root, now_ms(), &owner_is_gone, &served);
     }
 }

@@ -314,6 +314,8 @@ impl CliRuntimeConfiguration {
             },
             initial_thinking_level: self.thinking.clone(),
             auto_title: self.auto_title_sessions,
+            telemetry_consent: None,
+            telemetry_callers: None,
             prompt_size_inventory: None,
         }
     }

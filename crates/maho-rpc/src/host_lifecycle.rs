@@ -1331,7 +1331,15 @@ pub fn create_internal_socket_path(
     };
     let dir = parent.join(&name);
     crate::host_daemon_paths::create_private_directory(&dir)?;
-    write_internal_hop_owner(&dir, std::process::id())?;
+    write_internal_hop_owner(
+        &dir,
+        InternalHopOwner {
+            pid: std::process::id(),
+            process_start_time: crate::host_reservations::read_process_start_time(
+                std::process::id(),
+            ),
+        },
+    )?;
     Ok(InternalSocketPath {
         socket: dir.join("host.sock").to_string_lossy().into_owned(),
         dir: Some(dir.clone()),

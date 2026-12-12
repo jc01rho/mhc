@@ -14,7 +14,6 @@ pub struct RpcIdentityError {
     pub location: String,
     pub detail: String,
     /// Set on `host_overloaded` (senpi#7055): when a new connection may succeed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
 }
 fn error(code: &'static str, location: &str, detail: impl Into<String>) -> RpcIdentityError {

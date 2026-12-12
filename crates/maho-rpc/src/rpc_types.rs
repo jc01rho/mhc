@@ -1355,7 +1355,7 @@ mod tests {
         let command: RpcCommand =
             serde_json::from_value(json!({"type":"close_session","sessionId":"route"})).unwrap();
         assert_eq!(command.session_id.as_deref(), Some("route"));
-        assert!(matches!(command.body, RpcCommandBody::CloseSession));
+        assert!(matches!(command.body, RpcCommandBody::CloseSession { .. }));
     }
     #[test]
     fn list_workers_remains_snake_case() {

@@ -180,8 +180,8 @@ pub async fn reopen_handover_parked_sessions(
             if let Some(agent_dir) = holder.and_then(|holder| holder.agent_dir.as_deref()) {
                 let id = maho_core::session_retirement::session_id_from_file(&entry.session_path)
                     .or_else(|| entry.durable_session_id.clone());
-                match id.and_then(|id| {
-                    maho_core::session_retirement::read_session_retirement(agent_dir, &id).ok()
+                match id.as_deref().and_then(|id| {
+                    maho_core::session_retirement::read_session_retirement(agent_dir, id).ok()
                 }) {
                     Some(Some(_)) => {
                         store.clear(&entry.session_path).await;
