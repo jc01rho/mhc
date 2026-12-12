@@ -1198,6 +1198,8 @@ impl AgentSessionRuntime {
         let options = crate::sdk::CreateAgentSessionOptions {
             system_prompt,
             append_system_prompt,
+            // A session's own persona instructions follow it through every replacement (senpi launch profile).
+            append_system_prompt_text: self.session.append_system_prompt_text(),
             cwd: Some(cwd.clone()),
             agent_dir: Some(self.services.agent_dir.clone()),
             model_runtime: Some(self.services.model_runtime().clone()),
