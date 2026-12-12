@@ -1028,6 +1028,8 @@ impl HostCore {
             RELEASE_ATTACHMENT_CAPABILITY,
             // `release_session` already counts only OTHER connections' attachments (`other_attachments`).
             RELEASE_CALLER_AWARE_CAPABILITY,
+            // ...and compares the durable id of the session the caller expects (senpi#6484).
+            crate::session_move_wire::RELEASE_SESSION_EXPECT_ID_CAPABILITY,
             RECLAIM_SESSION_CAPABILITY,
             AUTO_TITLE_SESSIONS_CAPABILITY,
             MEDIA_PLACEHOLDERS_CAPABILITY,
@@ -2606,6 +2608,7 @@ impl HostCore {
                 target,
                 interrupt,
                 force,
+                expect_session_id,
             } => {
                 let Some(session_id) = command.session_id.clone() else {
                     self.error(
@@ -2625,6 +2628,7 @@ impl HostCore {
                     target: target.clone(),
                     force: *force,
                     interrupt: *interrupt,
+                    expect_session_id: expect_session_id.clone(),
                 };
                 let port = HostReleasePort {
                     core: self,
@@ -6338,6 +6342,7 @@ mod handoff_tests {
             "supervisor_work_tools",
             "memory_receipts",
             "memory_forget",
+            crate::session_move_wire::RELEASE_SESSION_EXPECT_ID_CAPABILITY,
         ] {
             assert_eq!(
                 capabilities
