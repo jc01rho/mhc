@@ -138,7 +138,6 @@ mod tests {
             blocked_models: Vec::new(),
             unused: false,
             signed_out: false,
-            signed_out: false,
         }
     }
 

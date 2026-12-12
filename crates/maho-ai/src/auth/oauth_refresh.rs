@@ -512,14 +512,18 @@ async fn serialize_exchange(
                                 return Ok(None);
                             }
                             // senpi#3407: never adopt another sign-in on provider identity alone. Runs for
-                            // named slots too, before any exchange spends the stored token: a replacement
-                            // by a different account must fail here, not after its grant was exchanged.
-                            assert_account_continuity(
-                                &provider_id,
-                                &stale_owned,
-                                current,
-                                Some(&|access| oauth.account_identity(access)),
-                            )?;
+                            // named slots too, before any exchange spends the stored token: compare against
+                            // the credential this refresh would actually spend (the named slot's projection
+                            // for a named refresh), not the flat top level.
+                            let subject = refresh_view(latest.as_ref(), slot_name.as_deref());
+                            if let Some(subject) = &subject {
+                                assert_account_continuity(
+                                    &provider_id,
+                                    &stale_owned,
+                                    subject,
+                                    Some(&|access| oauth.account_identity(access)),
+                                )?;
+                            }
                         }
                         exchange_and_store(ExchangeArgs {
                             credentials: credentials.clone(),

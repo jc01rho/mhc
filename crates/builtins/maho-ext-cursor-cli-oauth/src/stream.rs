@@ -710,6 +710,8 @@ mod tests {
         )
         .unwrap_err();
         let diagnostic = cursor_cli_diagnostic(&refused).expect("pool diagnostic");
+        // Serialized wire form is what the TUI parser reads: `nextStep`, not `next_step` (HIGH regression).
+        let wire = serde_json::to_value(&diagnostic).expect("serialize");
         let pool = diagnostic.account_pool.expect("pool detail");
         assert_eq!(
             pool.accounts
@@ -727,8 +729,6 @@ mod tests {
                 resets_at: 1_800_000_000_000
             }
         );
-        // Serialized wire form is what the TUI parser reads: `nextStep`, not `next_step` (HIGH regression).
-        let wire = serde_json::to_value(&diagnostic).expect("serialize");
         assert!(wire["accountPool"]["nextStep"].is_object());
         assert!(
             maho_ai::provider_diagnostic_account_pool::parse_account_pool_diagnostic(

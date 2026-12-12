@@ -21,7 +21,11 @@ pub struct AccountPoolBlockedAccount {
 /// account that comes back on its own is available again; sign in again when every block is a failed
 /// login; otherwise unblock or reset the named account, which nothing brings back by itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum AccountPoolNextStep {
     Wait { resets_at: i64 },
     Relogin { accounts: Vec<String> },
