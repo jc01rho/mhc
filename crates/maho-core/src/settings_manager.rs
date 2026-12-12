@@ -3571,14 +3571,21 @@ mod tests {
         manager
             .set(SettingsScope::Global, &values)
             .expect("settings write");
-        // Exact file/key: `defaultThinkingLevel` is a state key, so it lands in state.json.
-        let state_path = agent_dir.join("state.json");
+        // Exact file/key: `defaultThinkingLevel` is not in `settings_state::STATE_KEYS`, so a
+        // Global `set` writes it through `storage.with_lock(Global)` to the global settings file
+        // (`<agent_dir>/settings.json`; no `settings.jsonc` exists here), never to `state.json`.
+        assert!(!crate::settings_state::is_state_key("defaultThinkingLevel"));
+        let settings_path = agent_dir.join("settings.json");
         let on_disk: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state.json"))
-                .expect("state.json parses");
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).expect("settings.json"))
+                .expect("settings.json parses");
         assert_eq!(
             on_disk["defaultThinkingLevel"], "medium",
-            "exact state key visible on return"
+            "exact global settings key visible on return"
+        );
+        assert!(
+            !agent_dir.join("state.json").exists(),
+            "config key must not be routed to the state store"
         );
     }
 }
