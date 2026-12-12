@@ -120,6 +120,40 @@ fn empty_filter_match_is_not_an_error() {
     assert_eq!(result.warnings.len(), 1);
 }
 #[test]
+fn empty_catalog_has_no_filter_warning_whatever_the_filters() {
+    for config in [
+        McpServerConfig::default(),
+        McpServerConfig {
+            include_tools: Some(vec!["missing_*".into()]),
+            ..Default::default()
+        },
+        McpServerConfig {
+            exclude_tools: Some(vec!["*".into()]),
+            ..Default::default()
+        },
+    ] {
+        let result: McpExposurePolicyResult<Entry> =
+            compute_mcp_exposure_policy(&[], &config, &default_settings());
+        assert!(result.warnings.is_empty());
+        assert!(result.registered_entries.is_empty());
+    }
+}
+#[test]
+fn filters_that_empty_a_non_empty_catalog_name_the_server() {
+    let config = McpServerConfig {
+        include_tools: Some(vec!["missing_*".into()]),
+        ..Default::default()
+    };
+    let result = compute_mcp_exposure_policy(&entries(2), &config, &default_settings());
+    assert_eq!(
+        result.warnings,
+        vec![
+            "MCP server fx has 0 exposed tools after includeTools/excludeTools filters."
+                .to_string()
+        ]
+    );
+}
+#[test]
 fn auto_never_selects_proxy() {
     let result = compute_mcp_exposure_policy(
         &entries(100),
