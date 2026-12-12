@@ -1147,6 +1147,9 @@ impl Extension for TerminalExtension {
                 crate::extension_state::replace_lifecycle(&mut slot,&recorded,Some(lifecycle));
                 return Ok(EventResult::None);
             }
+            // A sizes-only startup (`--print-prompt-sizes`) inspects; it never takes the session's terminal lease or
+            // restores (and possibly kills) the processes its manifest names (senpi#4104).
+            if matches!(event,maho_ext_api::types::ExtensionEvent::SessionStart(event) if event.sizes_only) {return Ok(EventResult::None);}
             let (settings,shell)=configuration.lock().map_err(|_|ExtensionFailure::new("terminal configuration state poisoned"))?.clone();
             // Upstream `startPersistence`: a new generation gets a fresh digest slot.
             let generation={let mut digests=digests.lock().unwrap_or_else(std::sync::PoisonError::into_inner);digests.generation+=1;digests.slot=crate::restore_digest::create_digest_slot();digests.notify_off=settings.notify==crate::settings::NotifyMode::Off;digests.generation};
