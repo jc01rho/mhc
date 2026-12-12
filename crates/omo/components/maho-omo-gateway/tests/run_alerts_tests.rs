@@ -336,6 +336,7 @@ impl SeatHarness {
                         turn_epoch: 0,
                     }),
                     admit_external_message: Arc::new(|_| Err("unused".into())),
+                    reserve_turns_through: None,
                     list_admitted_deliveries: Arc::new(AdmissionLedger::default),
                 },
                 durable_id: SEAT.into(),
@@ -367,6 +368,10 @@ impl SeatHarness {
                 remote: None,
                 caller_reply_targets: Arc::new(Vec::new),
                 caller_reply_senders: Arc::new(Vec::new),
+
+                installed_engine_version: Some(Arc::new(|| {
+                    Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+                })),
             }),
             Some(seams),
         );

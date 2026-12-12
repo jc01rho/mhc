@@ -5,7 +5,7 @@ use maho_ext_api::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub const ANTHROPIC_WEB_SEARCH_SECTION: &str = "\n## Web Search\n\nUse the available web_search tool when the user asks for current or online information.\nPrefer web_search over guessing when freshness matters.\n";
+pub const ANTHROPIC_WEB_SEARCH_SECTION: &str = "\n## Web Search\n\nUse native web_search for current information. Pass only the query: allowed_domains and blocked_domains are standalone web_search arguments, not native call arguments.\n";
 
 pub fn parse_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|value| {

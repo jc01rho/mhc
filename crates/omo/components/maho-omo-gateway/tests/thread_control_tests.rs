@@ -79,6 +79,15 @@ impl FakeHost {
                 { "provider": "anthropic", "id": "opus" },
                 { "provider": "openai", "id": "gpt-6" },
             ] })),
+            // The switch's outcome is read back from this state (#14939): the reviewer runs gpt-6 at a low level.
+            "get_state" => ok(json!({
+                "model": { "provider": "openai", "id": "gpt-6" },
+                "thinkingLevel": "low",
+                "permissionPreset": "accept-edits",
+            })),
+            "get_messages" => ok(json!({ "messages": [
+                { "role": "user", "content": "look at the failing test" },
+            ] })),
             "set_model" => ok(json!({ "provider": command["provider"], "id": command["modelId"] })),
             _ => {
                 json!({ "type": "response", "command": kind, "success": false, "error": "unsupported" })
@@ -136,6 +145,7 @@ fn runtime(phase: RuntimePhase, admitted: Arc<Mutex<Vec<Value>>>) -> SessionRunt
                 turn_epoch: 7,
             })
         }),
+        reserve_turns_through: None,
         list_admitted_deliveries: Arc::new(AdmissionLedger::default),
     }
 }
@@ -172,6 +182,10 @@ fn component(
         remote: None,
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
+
+        installed_engine_version: Some(Arc::new(|| {
+            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+        })),
     }))
 }
 
@@ -194,6 +208,57 @@ fn keys(value: &Value, found: &mut Vec<String>) {
         Value::Array(items) => items.iter().for_each(|item| keys(item, found)),
         _ => {}
     }
+}
+
+fn enqueue_promised_follow_up(
+    gw_store: &Arc<dyn GatewayStoreApi>,
+    delivery_id: &str,
+    target: &str,
+    sender: &str,
+) -> i64 {
+    let enqueued = gw_store
+        .enqueue(&EnqueueRequest {
+            provenance: Provenance {
+                workspace: "unclassified".into(),
+                project: "test".into(),
+                lane: None,
+                session: None,
+            },
+            now: gw_store.now(),
+            delivery_id: delivery_id.into(),
+            target_durable_id: target.into(),
+            sender_principal: format!("session:{sender}"),
+            rate_principal: None,
+            sender_node: sender.into(),
+            sender_turn: None,
+            cause_delivery_id: None,
+            claimed_root_id: None,
+            origin: EnvelopeOrigin::Session {
+                session: sender.into(),
+            },
+            actor: sender.into(),
+            body: "queued follow-up".into(),
+            mode: GatewayDeliveryMode::FollowUp,
+            expected_turn_id: None,
+            receipt: ReceiptRef {
+                idempotency_key: delivery_id.into(),
+                args_hash: delivery_id.into(),
+            },
+            endpoint_kind: None,
+            collapse_key: None,
+        })
+        .expect("enqueue");
+    assert!(
+        matches!(enqueued, EnqueueOutcome::Inserted { .. }),
+        "{enqueued:?}"
+    );
+    gw_store
+        .list(Some(target), None)
+        .expect("list")
+        .iter()
+        .find(|row| row.delivery_id == delivery_id)
+        .and_then(|row| row.reserved_turn_epoch)
+        .expect("a promised turn id")
 }
 
 fn faux_device() -> (tempfile::TempDir, Arc<FakeHost>, GatewayThreadComponent) {
@@ -313,6 +378,17 @@ fn controls_reach_the_thread_through_its_own_endpoint() {
         json!({ "provider": "openai", "id": "gpt-6" }),
         "{switched}"
     );
+    assert_eq!(switched["model_switch"], "applied", "{switched}");
+    assert_eq!(
+        switched["in_effect"],
+        json!({
+            "model": { "provider": "openai", "id": "gpt-6" },
+            "thinking_level": "low",
+        }),
+        "{switched}"
+    );
+    assert!(!_host.sent("get_state").is_empty(), "{switched}");
+    assert!(_host.sent("set_thinking_level").is_empty(), "{switched}");
     let taken = run(&component, "thread_rename", json!({ "name": "reviewer" }));
     assert_eq!(taken["error"]["code"], "name_conflict", "{taken}");
     let missing = run(&component, "thread_read", json!({ "thread": "nobody" }));
@@ -622,9 +698,8 @@ fn graceful_close_and_thinking_suffix_rollback_run_through_live_surface() {
     use maho_omo_gateway::thread::control::locate::{
         LocatedControl, ThreadCall, book_of, locate_control,
     };
-    use maho_omo_gateway::thread::control::operations::{
-        close_options, close_thread_with_options, set_model_on,
-    };
+    use maho_omo_gateway::thread::control::operations::{close_options, close_thread_with_options};
+    use maho_omo_gateway::thread::control::set_model::set_model_on;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let cwd = dir.path().to_string_lossy().into_owned();
@@ -927,6 +1002,10 @@ fn thread_list_reports_engine_version_waiting_on_unnamed_archived_incomplete_and
         remote: None,
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
+
+        installed_engine_version: Some(Arc::new(|| {
+            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+        })),
     }));
 
     let listed = run(&comp, "thread_list", json!({}));
@@ -992,4 +1071,78 @@ fn thread_list_reports_engine_version_waiting_on_unnamed_archived_incomplete_and
             .is_some_and(|message| message.contains("newer"))
     );
     assert_eq!(broken["threads"].as_array().expect("threads").len(), 3);
+}
+
+#[test]
+fn a_live_read_reports_its_permission_preset_and_queued_turns() {
+    let (dir, _host, component) = faux_device();
+    let gw_store = store(&dir);
+    let promised = enqueue_promised_follow_up(&gw_store, "d-live", REVIEWER, BUILDER);
+    let answer = run(&component, "thread_read", json!({ "thread": REVIEWER }));
+    assert_eq!(answer["kind"], "ok", "{answer}");
+    assert_eq!(answer["source"], "live_host", "{answer}");
+    assert_eq!(answer["permission_preset"], "accept-edits", "{answer}");
+    assert_eq!(
+        answer["queued_turns"],
+        json!([{
+            "turn_id": promised.to_string(),
+            "status": "queued",
+            "delivery_id": "d-live",
+        }]),
+        "{answer}"
+    );
+    assert!(answer.get("queued_turns_error").is_none(), "{answer}");
+    assert!(answer.get("device").is_none(), "{answer}");
+}
+
+#[test]
+fn thread_retract_withdraws_the_promised_follow_up_through_the_tool_surface() {
+    let (dir, _host, component) = faux_device();
+    let gw_store = store(&dir);
+    let promised = enqueue_promised_follow_up(&gw_store, "d-retract", REVIEWER, BUILDER);
+    let answer = run(
+        &component,
+        "thread_retract",
+        json!({ "thread": REVIEWER, "turn_id": promised.to_string() }),
+    );
+    assert_eq!(answer["kind"], "ok", "{answer}");
+    assert_eq!(answer["thread"], REVIEWER, "{answer}");
+    assert_eq!(answer["turn_id"], promised.to_string(), "{answer}");
+    assert_eq!(answer["retracted"], true, "{answer}");
+    assert_eq!(answer["reason"], "retracted", "{answer}");
+    assert_eq!(answer["status"], "canceled", "{answer}");
+    // A second retract of the same turn: `refuse_queued` refuses only a row still queued, so it answers from the
+    // latest row, which is refused-retracted -- `retracted: true` again (upstream `retractQueuedTurn` classifies
+    // identically), and withdraws nothing more.
+    let again = run(
+        &component,
+        "thread_retract",
+        json!({ "thread": REVIEWER, "turn_id": promised.to_string() }),
+    );
+    assert_eq!(again["kind"], "ok", "{again}");
+    assert_eq!(again["retracted"], true, "{again}");
+    assert_eq!(again["reason"], "retracted", "{again}");
+    assert_eq!(again["status"], "canceled", "{again}");
+}
+
+#[test]
+fn harnesses_and_devices_answer_through_the_tool_surface() {
+    let (_dir, _host, component) = faux_device();
+    let harnesses = run(&component, "harnesses", json!({}));
+    assert_eq!(harnesses["kind"], "ok", "{harnesses}");
+    let ids: Vec<&str> = harnesses["harnesses"]
+        .as_array()
+        .expect("harnesses")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(!ids.is_empty(), "{harnesses}");
+    assert!(ids.contains(&"omo"), "{harnesses}");
+
+    let devices = run(&component, "devices", json!({}));
+    assert_eq!(devices["kind"], "ok", "{devices}");
+    let listed = devices["devices"].as_array().expect("devices");
+    assert_eq!(listed.len(), 1, "{devices}");
+    assert_eq!(listed[0]["local"], true, "{devices}");
+    assert_eq!(devices["relay_error"], "no_remote", "{devices}");
 }

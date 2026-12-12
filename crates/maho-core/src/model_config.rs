@@ -15,8 +15,47 @@ pub struct ModelConfig {
     warnings: Vec<String>,
 }
 
+/// Whether `content` holds nothing but whitespace and comments after its BOM: an empty models.json declares no
+/// providers, like a missing one (oh-my-openagent#14414).
+pub fn is_blank_jsonc(content: &str) -> bool {
+    let mut chars = content.trim_start_matches('\u{feff}').chars().peekable();
+    while let Some(character) = chars.next() {
+        match (character, chars.peek()) {
+            (c, _) if c.is_whitespace() => {}
+            ('/', Some('/')) => {
+                for rest in chars.by_ref() {
+                    if rest == '\n' {
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = ' ';
+                let mut closed = false;
+                for rest in chars.by_ref() {
+                    if previous == '*' && rest == '/' {
+                        closed = true;
+                        break;
+                    }
+                    previous = rest;
+                }
+                // An unterminated block comment is a broken file, not a blank one.
+                if !closed {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 impl ModelConfig {
     pub fn parse(content: &str, path: &str) -> Self {
+        if is_blank_jsonc(content) {
+            return Self::default();
+        }
         let parsed = match crate::settings_manager::parse_settings_json(content) {
             Ok(value) => serde_json::Value::Object(value),
             Err(error) => {
@@ -138,5 +177,37 @@ impl ModelConfig {
     }
     pub fn get_warnings(&self) -> &[String] {
         &self.warnings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// oh-my-openagent#14414: an empty or whitespace-only models.json declares no providers, like a missing one.
+    #[test]
+    fn an_empty_models_json_declares_no_providers_and_is_not_an_error() {
+        for content in [
+            "",
+            "  \n\t ",
+            "\u{feff}",
+            "// only a comment\n",
+            "/* block */\n",
+        ] {
+            let config = ModelConfig::parse(content, "/tmp/models.json");
+            assert!(config.get_error().is_none(), "{content:?}");
+            assert!(config.get_provider_ids().is_empty(), "{content:?}");
+        }
+        assert!(
+            ModelConfig::parse("{", "/tmp/models.json")
+                .get_error()
+                .is_some_and(|error| error.contains("/tmp/models.json"))
+        );
+        // An unterminated block comment is a broken file, not a blank one.
+        assert!(
+            ModelConfig::parse("/* never closed", "/tmp/models.json")
+                .get_error()
+                .is_some_and(|error| error.contains("/tmp/models.json"))
+        );
     }
 }

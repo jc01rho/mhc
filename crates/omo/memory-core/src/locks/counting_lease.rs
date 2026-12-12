@@ -92,7 +92,13 @@ impl CountingLease {
     }
 
     /// Transfer crash-recovery ownership to the gated child while keeping the release nonce.
-    pub fn retain_for(&self, pid: u32, process_start: Option<&str>) -> Result<(), std::io::Error> {
+    /// `posix_group` is the detached reflection group: reclaim must also prove it empty.
+    pub fn retain_for(
+        &self,
+        pid: u32,
+        process_start: Option<&str>,
+        posix_group: Option<u32>,
+    ) -> Result<(), std::io::Error> {
         let raw = fs::read_to_string(&self.lock_path)?;
         let mut record = parse_lock_record(&raw).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid lease record")
@@ -105,6 +111,7 @@ impl CountingLease {
         }
         record.pid = pid;
         record.process_start = process_start.unwrap_or("unavailable").to_owned();
+        record.posix_pgid = posix_group.map(Some);
         record.git_activity_lock = None;
         let staging = PathBuf::from(format!(
             "{}.handoff-{}",
@@ -458,11 +465,12 @@ mod tests {
         };
         let lease =
             acquire_counting_lease(directory.path(), &domain, &Default::default()).expect("lease");
-        lease.retain_for(123, None).expect("retain");
+        lease.retain_for(123, None, Some(4321)).expect("retain");
         let record = parse_lock_record(&fs::read_to_string(&lease.lock_path).expect("read"))
             .expect("record");
         assert_eq!(record.pid, 123);
         assert_eq!(record.process_start, "unavailable");
+        assert_eq!(record.posix_pgid, Some(Some(4321)));
         assert_eq!(record.nonce, lease.nonce);
         assert_eq!(record.git_activity_lock, None);
         assert!(lease.release_sync().expect("release"));

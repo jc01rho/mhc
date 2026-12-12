@@ -83,6 +83,7 @@ fn fixture(temp: &TempDir) -> Fixture {
         launcher_identity: Some(Arc::new(|| ReflectionLauncherIdentity {
             pid: 4242,
             hostname: "fixture-host".into(),
+            machine_id: None,
             process_start: Some("fixture-start".into()),
         })),
     });

@@ -112,6 +112,70 @@ pub fn get_builtin_models(provider: &str) -> Vec<Model> {
         .unwrap_or_default()
 }
 
+const MODEL_INTRINSIC_COMPAT_FIELDS: &[&str] = &[
+    "supportsStrictMode",
+    "mixedStrictTools",
+    "supportsDeveloperRole",
+    "supportsReasoningEffort",
+    "requiresReasoningContentOnAssistantMessages",
+    "supportsDisabledThinking",
+    "supportsMidConvoSystemMessages",
+    "supportsMidConvoToolAdditions",
+    "supportsMidConvoEffort",
+    "supportsTemperature",
+    "forceAdaptiveThinking",
+];
+
+fn intrinsic_compat_fields(compat: &crate::model::ModelCompat) -> serde_json::Map<String, Value> {
+    compat
+        .0
+        .iter()
+        .filter(|(key, value)| {
+            MODEL_INTRINSIC_COMPAT_FIELDS.contains(&key.as_str()) && !value.is_null()
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+pub fn find_builtin_model_compat(
+    provider_id: &str,
+    model_id: &str,
+    api: &str,
+) -> Option<crate::model::ModelCompat> {
+    let mut shared: Option<serde_json::Map<String, Value>> = None;
+    for provider in get_builtin_providers() {
+        let Some(catalog) = builtin_provider_catalog(provider) else {
+            continue;
+        };
+        let Some(model) = catalog.get(model_id) else {
+            continue;
+        };
+        if model.api != api {
+            continue;
+        }
+        let Some(normalized) = normalize_builtin_model(Some(model)) else {
+            continue;
+        };
+        if provider == provider_id {
+            return normalized.compat;
+        }
+        let fields = normalized
+            .compat
+            .as_ref()
+            .map(intrinsic_compat_fields)
+            .unwrap_or_default();
+        match &mut shared {
+            None => shared = Some(fields),
+            Some(shared) => {
+                shared.retain(|key, value| fields.get(key) == Some(value));
+            }
+        }
+    }
+    shared
+        .filter(|fields| !fields.is_empty())
+        .map(crate::model::ModelCompat)
+}
+
 /// All built-in providers, freshly constructed.
 pub fn builtin_providers() -> Result<Vec<Arc<dyn Provider>>, crate::models::ModelsError> {
     use super::*;
@@ -198,3 +262,50 @@ pub fn builtin_images_models(options: Option<CreateImagesModelsOptions>) -> Imag
 }
 
 pub use super::{meta::meta_provider, ollama::ollama_provider, radius::radius_provider};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_provider_compat_inherits_only_intrinsic_fields() {
+        let route_bound = [
+            "veniceParameters",
+            "sendSessionAffinityHeaders",
+            "sessionAffinityFormat",
+            "cacheControlFormat",
+            "zaiToolStream",
+            "chatTemplateArgs",
+            "thinkingFormat",
+            "maxTokensField",
+            "supportsStore",
+        ];
+        let opus = find_builtin_model_compat("gateway", "claude-opus-4-8", "openai-completions")
+            .expect("opus compat");
+        for key in route_bound {
+            assert!(!opus.0.contains_key(key), "{key}");
+        }
+        assert_eq!(opus.0.get("supportsStrictMode"), Some(&Value::Bool(true)));
+        let latest = find_builtin_model_compat(
+            "gateway",
+            "~anthropic/claude-opus-latest",
+            "openai-completions",
+        )
+        .expect("latest compat");
+        for key in route_bound {
+            assert!(!latest.0.contains_key(key), "{key}");
+        }
+        assert_eq!(
+            latest.0.get("supportsDeveloperRole"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(latest.0.get("supportsStrictMode"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn same_provider_compat_returns_whole_entry() {
+        let venice = find_builtin_model_compat("venice", "claude-opus-4-8", "openai-completions")
+            .expect("venice compat");
+        assert!(venice.0.contains_key("veniceParameters"));
+    }
+}

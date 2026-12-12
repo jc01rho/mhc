@@ -1,7 +1,8 @@
 use crate::{
     accounts::{AccountSlot, AccountSource, env_slot_token},
     auth_environment::{
-        has_request_oauth_token, merge_request_auth_environment, strip_managed_auth_environment,
+        has_request_oauth_token, merge_request_auth_environment, strip_ambient_auth_environment,
+        strip_managed_auth_environment,
     },
     settings::ProviderSettings,
 };
@@ -325,9 +326,9 @@ pub fn ambient_environment(
     host: &BTreeMap<String, String>,
     request: Option<&BTreeMap<String, String>>,
 ) -> BTreeMap<String, String> {
-    let mut environment = merge_request_auth_environment(host, request);
-    environment.retain(|name, _| !name.starts_with("SENPI_"));
-    environment
+    crate::auth_environment::without_bare_mode(&strip_ambient_auth_environment(
+        &merge_request_auth_environment(host, request),
+    ))
 }
 /// The caller refreshes stored slots before invoking this spawn-time projection.
 pub fn prepared_environment(
@@ -654,7 +655,7 @@ mod tests {
         );
     }
     #[test]
-    fn managed_spawn_uses_only_selected_token_and_ambient_keeps_host_auth() {
+    fn managed_spawn_uses_only_selected_token_and_ambient_keeps_only_the_host_login() {
         let environment: BTreeMap<_, _> = [
             ("CLAUDE_CODE_OAUTH_TOKEN".into(), "synthetic".into()),
             ("CLAUDE_CODE_OAUTH_TOKEN_2".into(), "other".into()),
@@ -680,7 +681,8 @@ mod tests {
         assert_eq!(child.len(), 2);
         assert_eq!(child["CLAUDE_CODE_OAUTH_TOKEN"], "synthetic");
         let ambient = ambient_environment(&environment, None);
-        assert!(ambient.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!ambient.contains_key("ANTHROPIC_API_KEY"));
+        assert!(ambient.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(!ambient.contains_key("SENPI_PRIVATE"));
     }
 

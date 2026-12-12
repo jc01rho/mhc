@@ -118,6 +118,9 @@ fn an_exhausted_skewed_or_expired_attempt_is_not_eligible() {
         )
         .is_none()
     );
+    // desktop#8613 (a971189908): within one boot the continuous clock is the authority, so a wall
+    // step (NTP either way, or a clock that ran behind) never ends recovery by itself; the larger
+    // elapsed time alone decides the budget.
     let skewed = reading(1_000_500, 52_000.0);
     assert!(
         eligible_attempt(
@@ -126,6 +129,42 @@ fn an_exhausted_skewed_or_expired_attempt_is_not_eligible() {
             &owner(3),
             "refresh-token",
             Some(&skewed)
+        )
+        .is_some(),
+        "2 s of continuous-ahead skew is inside the budget; only the larger elapsed decides"
+    );
+    let skewed_expired = reading(1_000_500, 50_000.0 + REFRESH_SEND_BUDGET_MS as f64 + 500.0);
+    assert!(
+        eligible_attempt(
+            &journaled(),
+            origin,
+            &owner(3),
+            "refresh-token",
+            Some(&skewed_expired)
+        )
+        .is_none(),
+        "continuous elapsed past the budget ends recovery even when wall is inside it"
+    );
+    let stepped_back = reading(900_000, 50_500.0);
+    assert!(
+        eligible_attempt(
+            &journaled(),
+            origin,
+            &owner(3),
+            "refresh-token",
+            Some(&stepped_back)
+        )
+        .is_none(),
+        "a wall rollback within one boot fails closed (proofs rollback case)"
+    );
+    let stepped_forward = reading(1_000_000 + REFRESH_SEND_BUDGET_MS + 1, 50_500.0);
+    assert!(
+        eligible_attempt(
+            &journaled(),
+            origin,
+            &owner(3),
+            "refresh-token",
+            Some(&stepped_forward)
         )
         .is_none()
     );

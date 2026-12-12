@@ -144,7 +144,7 @@ pub fn register_with_router(
                         if windows.is_empty() {lines.push("  Block windows: none".into());}else {
                             lines.push("  Block windows:".into());
                             for window in windows {
-                                let state=match window.blocked_until {Some(at)=>format!("expires {}",chrono::DateTime::from_timestamp_millis(at as i64).ok_or_else(||anyhow::anyhow!("invalid block timestamp"))?.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)),None=>"until re-login".into()};
+                                let state=match window.blocked_until {Some(at)=>format!("retry {}",maho_core::credential_account_status::format_account_retry_time(at as i64)),None=>"until re-login".into()};
                                 lines.push(format!("    {}: {}, {state}",window.account,window.reason));
                             }
                         }

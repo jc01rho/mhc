@@ -41,6 +41,9 @@ const SMOKE_ARGS: [&str; 8] = [
     "true",
 ];
 
+/// A permissive profile around a harmless program: it only proves `sandbox-exec` can apply a profile.
+const SANDBOX_EXEC_SMOKE_ARGS: [&str; 3] = ["-p", "(version 1)(allow default)", "/usr/bin/true"];
+
 pub fn classify_bwrap_smoke(result: &BwrapSmokeResult) -> SandboxUsability {
     if result.timed_out {
         return unusable(
@@ -101,14 +104,29 @@ impl Default for BwrapProbe {
 }
 
 static PROCESS_PROBE: BwrapProbe = BwrapProbe::new();
+static SANDBOX_EXEC_PROBE: BwrapProbe = BwrapProbe::new();
 
 pub fn probe_bwrap_usability(executable: &str) -> SandboxUsability {
     PROCESS_PROBE.probe(executable, &run_bwrap_smoke)
 }
 
+/// mhc-only (upstream mhc 249a3a07e; omo probes bwrap only): `sandbox-exec` ships with macOS, so
+/// finding it does not say it can apply a profile here. It gets the same one-shot smoke as bwrap.
+pub fn probe_sandbox_exec_usability(executable: &str) -> SandboxUsability {
+    SANDBOX_EXEC_PROBE.probe(executable, &run_sandbox_exec_smoke)
+}
+
 pub(crate) fn run_bwrap_smoke(executable: &str) -> BwrapSmokeResult {
+    run_smoke(executable, &SMOKE_ARGS)
+}
+
+fn run_sandbox_exec_smoke(executable: &str) -> BwrapSmokeResult {
+    run_smoke(executable, &SANDBOX_EXEC_SMOKE_ARGS)
+}
+
+fn run_smoke(executable: &str, args: &[&str]) -> BwrapSmokeResult {
     let mut child = match Command::new(executable)
-        .args(SMOKE_ARGS)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

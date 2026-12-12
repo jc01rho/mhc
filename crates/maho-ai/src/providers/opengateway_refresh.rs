@@ -239,16 +239,36 @@ impl OpenGatewayCatalog {
     pub async fn refresh(&self, context: RefreshModelsContext) -> Result<(), ModelsError> {
         let stored = context.stored.clone();
         let stored_checked_at = stored.as_ref().and_then(|stored| stored.checked_at);
-        let usable = stored_checked_at.is_some_and(|checked_at| {
-            self.shipped_generated_at
-                .is_none_or(|generated_at| checked_at > generated_at)
-        });
-        if usable && let Some(stored) = &stored {
-            let restored: Vec<Model> = stored
-                .models
+        let restored: Vec<Model> = stored
+            .as_ref()
+            .map(|entry| {
+                entry
+                    .models
+                    .iter()
+                    .filter(|model| is_open_gateway_chat_model(model))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let usable = !restored.is_empty()
+            && stored_checked_at.is_some_and(|checked_at| {
+                self.shipped_generated_at
+                    .is_none_or(|generated_at| checked_at > generated_at)
+            });
+        if usable {
+            let shipped_by_id: std::collections::HashMap<&str, &Model> = self
+                .shipped
                 .iter()
-                .filter(|model| is_open_gateway_chat_model(model))
-                .cloned()
+                .map(|model| (model.id.as_str(), model))
+                .collect();
+            let restored: Vec<Model> = restored
+                .into_iter()
+                .map(|model| {
+                    shipped_by_id
+                        .get(model.id.as_str())
+                        .map(|shipped| (*shipped).clone())
+                        .unwrap_or(model)
+                })
                 .collect();
             let published = context
                 .publish(ModelsPublication {

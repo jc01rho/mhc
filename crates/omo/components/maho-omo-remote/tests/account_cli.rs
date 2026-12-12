@@ -386,10 +386,12 @@ async fn a_refusal_outside_the_revoking_codes_keeps_the_credential_and_expires_t
     });
 
     let (code, out, _) = h.run(&["token"], None).await;
-    assert_eq!(code, AccountExit::Ended.code());
+    // desktop#8613 (a971189908): a stored renewal journal without a recovery verdict is
+    // uncertain, not ended; the next call that evaluates the journal gives the verdict.
+    assert_eq!(code, AccountExit::Uncertain.code());
     assert_eq!(
         out,
-        vec![json!({ "ended": { "code": "refresh_recovery_expired" } })],
+        vec![json!({ "uncertain": {} })],
         "an unrecognised refusal is not a reason to discard the key"
     );
     let kept = store.current().expect("the credential was retained");
@@ -944,11 +946,11 @@ async fn devices_answers_the_refresh_outcome_when_the_stored_token_is_expired() 
         &dir.path().join("pins"),
     );
     let (code, out, _) = h.run(&["devices"], None).await;
-    assert_eq!(code, AccountExit::Ended.code());
+    assert_eq!(code, AccountExit::Uncertain.code());
     assert_eq!(
         out,
-        vec![json!({ "ended": { "code": "refresh_recovery_expired" } })],
-        "a refresh that cannot be had journals uncertain and answers ended"
+        vec![json!({ "uncertain": {} })],
+        "a refresh that cannot be had journals uncertain and answers uncertain (desktop#8613)"
     );
     assert!(h.requests().is_empty(), "no token means no request");
     assert_eq!(
@@ -1023,5 +1025,46 @@ async fn devices_answers_a_rate_limited_refresh_without_sending_a_request() {
         store.current().and_then(|c| c.refresh_state),
         None,
         "a rate-limited refresh restores the credential it journaled"
+    );
+}
+
+#[tokio::test]
+async fn session_failure_with_a_journal_deadline_reports_uncertain_with_the_deadline() {
+    // LOW 5 (PR #264 merge-gate 2차): the valid-deadline branch of pending_deadline formats the
+    // journal deadline into the uncertain payload; previously only the {} branch was covered.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let deadline_ms = NOW_MS + 42_000;
+    // An expired credential with no journal yet: `token` journals it uncertain and refreshes.
+    let store = MemoryStore::new(Some(credential("dev_a", -60_000, "rt-first")));
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    // The refresh fails after another process recorded its renewal journal (with a deadline);
+    // session_failure re-reads the store and reports that pending deadline as uncertain.
+    let journal_store = Arc::clone(&store);
+    h.deps.refresh_token = Arc::new(move |_, _| {
+        let journal_store = Arc::clone(&journal_store);
+        Box::pin(async move {
+            // Drop the guard before re-locking: an if-let scrutinee temporary lives through the
+            // then block (Rust 2024), and std Mutex is not reentrant.
+            let current = lock(&journal_store.value).clone();
+            if let Some(mut current) = current {
+                current.refresh_attempt = Some(json!({ "deadline": deadline_ms }));
+                *lock(&journal_store.value) = Some(current);
+            }
+            RefreshOutcome::Refused {
+                status: 401,
+                code: "unknown_refusal".into(),
+            }
+        })
+    });
+    let (code, out, _) = h.run(&["token"], None).await;
+    assert_eq!(code, AccountExit::Uncertain.code());
+    assert_eq!(
+        out,
+        vec![json!({ "uncertain": { "deadline": iso_at(42_000) } })],
+        "the journal deadline is formatted into the uncertain payload"
     );
 }

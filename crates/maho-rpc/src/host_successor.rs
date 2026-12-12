@@ -16,6 +16,9 @@ pub struct SuccessorLaunchOptions {
 pub struct RunningSuccessor {
     pub child: tokio::process::Child,
     pub protocol: HostProtocolInfo,
+    /// The replacement's completed phases, in ms after its spawn (senpi#7818): a handoff starts a generation too,
+    /// so its ensure answer reports them exactly as a fresh start's.
+    pub startup: Vec<crate::host_startup_timeline::StartupMark>,
 }
 /// Asked once the successor owns the socket: the drain request is sent only when it answers true (senpi `drainGate`).
 pub type DrainGate = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
@@ -113,6 +116,7 @@ pub async fn start_successor_gated(
             return Err(error);
         }
     };
+    let spawned_at = std::time::Instant::now();
     let pid = child
         .id()
         .ok_or_else(|| std::io::Error::other("successor has no process identity"))?;
@@ -189,7 +193,14 @@ pub async fn start_successor_gated(
             }
             #[cfg(not(unix))]
             let _ = drain;
-            Ok(Ok(RunningSuccessor { child, protocol }))
+            Ok(Ok(RunningSuccessor {
+                child,
+                protocol,
+                startup: vec![crate::host_startup_timeline::StartupMark {
+                    phase: crate::host_startup_timeline::PUBLIC_VERIFIED,
+                    at_ms: spawned_at.elapsed().as_secs_f64() * 1000.0,
+                }],
+            }))
         }
         result => {
             if let Some(enrollment) = presenter_enrollment {
