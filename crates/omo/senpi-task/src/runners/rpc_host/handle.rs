@@ -422,28 +422,32 @@ impl HostSessionHandle {
         let Some(done_rx) = pending.as_ref() else {
             return;
         };
-        match done_rx.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => *pending = None,
-            Ok(Err(error)) => {
-                *pending = None;
-                drop(pending);
-                // One failure per close attempt (#11347): this attempt settled failed; a retry
-                // tick that merely joined it must not inflate the escalation count.
-                self.liveness
-                    .step(|machine, changes| machine.close_failed(changes));
-                log_failure(
-                    "senpi-task unresponsive session close pending",
-                    &self.task_id,
-                    &error.message,
-                );
+        let failure = match done_rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            // The close worker ended without answering: that attempt failed too, and it must
+            // count toward the escalation like any other failed attempt.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                "the close worker ended without an answer".to_string()
             }
+            Ok(Err(error)) => error.message,
             Ok(Ok(())) => {
                 *pending = None;
                 drop(pending);
                 self.closed_unresponsive();
+                return;
             }
-        }
+        };
+        *pending = None;
+        drop(pending);
+        // One failure per close attempt (#11347): this attempt settled failed; a retry tick that
+        // merely joined it must not inflate the escalation count.
+        self.liveness
+            .step(|machine, changes| machine.close_failed(changes));
+        log_failure(
+            "senpi-task unresponsive session close pending",
+            &self.task_id,
+            &failure,
+        );
     }
     /// Blocks until the in-flight confirmed close answers, then applies it (tests only).
     #[cfg(test)]

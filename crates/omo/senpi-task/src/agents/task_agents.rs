@@ -61,11 +61,14 @@ pub fn resolve_task_agents(config: &Value) -> Vec<(String, AgentDefinition)> {
                 .tools
                 .as_deref()
                 .is_some_and(|tools| resolve_tool_rule(tools, "eval") == Some(false));
+            // An empty prompt is left empty: it may stand for "use the default prompt", which a
+            // lone note must not replace.
             if !eval_denied
                 && let Some(prompt) = definition.prompt.as_mut()
+                && !prompt.is_empty()
                 && !prompt.contains("tool.bash")
             {
-                if !prompt.is_empty() && !prompt.ends_with('\n') {
+                if !prompt.ends_with('\n') {
                     prompt.push('\n');
                 }
                 prompt.push_str(EVAL_BASH_NOTE);
@@ -154,6 +157,12 @@ mod tests {
             Some("Review the diff."),
             "the tool.bash note must not promise a tool an explicit deny removed"
         );
+    }
+
+    #[test]
+    fn an_empty_prompt_is_left_empty() {
+        let definition = reviewer(json!({ "tools": ["read"], "prompt": "" }));
+        assert_eq!(definition.prompt.as_deref(), Some(""));
     }
 
     #[test]

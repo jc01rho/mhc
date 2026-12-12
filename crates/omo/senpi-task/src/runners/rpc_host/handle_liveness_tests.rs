@@ -426,6 +426,44 @@ fn a_session_closed_frame_on_a_running_session_ends_it() {
     assert_eq!(*host.detaches.lock().expect("detaches"), 1);
 }
 
+#[test]
+fn a_close_worker_that_ends_without_answering_counts_as_a_failed_attempt() {
+    // omo #11347: every settled attempt counts once toward the escalation, including one whose
+    // worker disappeared without an answer (a disconnected result channel).
+    let (handle, port) = stalled();
+    *port.close_failures.lock().expect("close failures") = 100;
+    let start = now_ms() + HOST_HEARTBEAT_INTERVAL_MS;
+    miss_three(&handle, start);
+    handle
+        .liveness_step_at(start + 170_000)
+        .expect("terminal-pending step");
+    handle.settle_close_for_tests();
+    assert!(
+        !handle
+            .liveness()
+            .is_some_and(|status| status.is_escalated())
+    );
+    for _ in 0..2 {
+        let (sender, receiver) = std::sync::mpsc::channel::<Result<(), HostError>>();
+        drop(sender);
+        *handle.pending_close.lock().expect("pending close") = Some(receiver);
+        handle.collect_close();
+    }
+    assert!(
+        handle
+            .liveness()
+            .is_some_and(|status| status.is_escalated()),
+        "one answered failure and two silent workers are three failed attempts"
+    );
+    assert!(
+        handle
+            .pending_close
+            .lock()
+            .expect("pending close")
+            .is_none()
+    );
+}
+
 /// Counts confirmed closes, blocks the first one until released, and fails a fixed number of
 /// attempts. Two close callers racing a blocked attempt must share one attempt, not start two.
 struct CountingClosePort {
@@ -565,47 +603,24 @@ fn overlapping_close_callers_share_one_attempt_and_a_settled_failure_frees_the_n
         },
     );
     let close = Arc::new(close);
-    let arrivals = Arc::new((Mutex::new(0_usize), std::sync::Condvar::new()));
     let first = {
         let close = Arc::clone(&close);
-        let arrivals = Arc::clone(&arrivals);
-        std::thread::spawn(move || {
-            {
-                let mut arrived = arrivals.0.lock().expect("arrivals");
-                *arrived += 1;
-                arrivals.1.notify_all();
-            }
-            close.close()
-        })
+        std::thread::spawn(move || close.close())
     };
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("the attempt entered the port");
     let second = {
         let close = Arc::clone(&close);
-        let arrivals = Arc::clone(&arrivals);
-        std::thread::spawn(move || {
-            {
-                let mut arrived = arrivals.0.lock().expect("arrivals");
-                *arrived += 1;
-                arrivals.1.notify_all();
-            }
-            close.close()
-        })
+        std::thread::spawn(move || close.close())
     };
-    // Wait until the second caller has actually entered `close()` (it is now inside
-    // `close_shared`, where it either joins the in-flight attempt or, if it arrived too late,
-    // starts a fresh one). The port still holding one attempt means it joined.
-    {
-        let (lock, changed) = &*arrivals;
-        let arrived = lock.lock().expect("arrivals");
-        let (_arrived, waited) = changed
-            .wait_timeout_while(arrived, std::time::Duration::from_secs(5), |count| {
-                *count < 2
-            })
-            .expect("arrival signal");
-        assert!(!waited.timed_out(), "the second caller entered close()");
-    }
+    // Release only once the second caller has joined the in-flight attempt (observed on the
+    // attempt itself, not on a counter bumped before `close()`): from then on it receives that
+    // attempt's result whenever it settles.
+    assert!(
+        close.wait_for_joiners_for_tests(1, std::time::Duration::from_secs(5)),
+        "the second caller joined the in-flight attempt"
+    );
     assert_eq!(
         port.attempts(),
         1,

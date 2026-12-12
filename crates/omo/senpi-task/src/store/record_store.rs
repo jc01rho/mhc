@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::event_log::{append_task_event, event_log_path};
+use super::event_log::{append_task_event, event_log_path, redact_event_payload};
 use super::private_directory::ensure_private_directory;
 use super::record_lock::{
     is_windows_sharing_error, remove_if_present, retry_windows_sharing, with_task_record_lock,
@@ -27,6 +27,8 @@ use crate::state::{
 
 const TOMBSTONE_SUFFIX: &str = ".json.expunging";
 const SPAWN_FAILED_SUFFIX: &str = ".json.spawn-failed";
+/// The debug-log message a committed transition's lost audit event is recorded under.
+const LOST_AUDIT_EVENT_LOG: &str = "senpi-task transition audit event lost";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskRecordStoreResidentFigures {
@@ -402,15 +404,9 @@ impl TaskRecordStore {
             .join(format!("{task_id}.json.spawn-failed"))
     }
 
-    /// The path every reader and replacement resolves for `path`: the spawn-failure sidecar
-    /// when one exists, else the record itself (a tombstone path resolves its original's sidecar).
+    /// The path every reader and replacement resolves for `path` ([`resolve_record_path`]).
     fn record_write_path(&self, path: &Path) -> PathBuf {
-        let failed = spawn_failure_path_for(path);
-        if failed.exists() {
-            failed
-        } else {
-            path.to_path_buf()
-        }
+        resolve_record_path(path)
     }
 
     /// One directory listing: the record files (sorted) and the spawn-failure sidecars present,
@@ -438,11 +434,20 @@ impl TaskRecordStore {
     /// Creates a new record file; an existing file for the id is a [`StoreError::Collision`].
     pub fn save(&self, record: &TaskRecord) -> Result<(), StoreError> {
         let task_id = parse_task_id(&record.task_id)?;
-        if self.spawn_failure_path(task_id).exists() {
-            return Err(StoreError::Collision {
-                task_id,
-                path: self.task_path(task_id),
-            });
+        let sidecar = self.spawn_failure_path(task_id);
+        if sidecar.exists() {
+            // The sidecar belongs to a record only while that record (or its tombstone, while it
+            // is being expunged) exists - the same rule every reader uses. A tombstone means the
+            // id is mid-expunge, so it is taken. With neither, the sidecar is an orphan of an
+            // interrupted removal: it can never be read, so it is cleared instead of blocking
+            // the id (a new record beside it would otherwise be shadowed by it).
+            if self.task_path(task_id).exists() || self.tombstone_path(task_id).exists() {
+                return Err(StoreError::Collision {
+                    task_id,
+                    path: self.task_path(task_id),
+                });
+            }
+            remove_if_present(&sidecar)?;
         }
         // As in pinned record-store.ts, exclusive record creation is the claim arbiter.
         // A lock adds a delete-pending race without strengthening CREATE_NEW uniqueness.
@@ -793,13 +798,8 @@ impl TaskRecordStore {
                 // `applied = false` and drop the audit event silently, so keep the commit and
                 // record the lost event in the debug log instead.
                 utils::logger::log(
-                    "senpi-task transition audit event lost",
-                    Some(&serde_json::json!({
-                        "taskId": task_id,
-                        "type": &event.event_type,
-                        "payload": &event.payload,
-                        "error": error.to_string(),
-                    })),
+                    LOST_AUDIT_EVENT_LOG,
+                    Some(&lost_audit_event_log(task_id, &event, &error)),
                 );
             }
             Ok((Some(result), Some(record.status)))
@@ -1024,9 +1024,7 @@ fn write_atomic_at(path: &Path, payload: &str) -> Result<(), StoreError> {
 }
 
 fn describe_io_error(error: &std::io::Error, path: Option<&Path>) -> String {
-    let code = error
-        .raw_os_error()
-        .map_or_else(|| error.kind().to_string(), |errno| errno.to_string());
+    let code = describe_io_code(error);
     let path = match path {
         Some(path) => {
             let name = path.to_string_lossy().replace('\\', "/");
@@ -1038,6 +1036,63 @@ fn describe_io_error(error: &std::io::Error, path: Option<&Path>) -> String {
         "{code}{path}: {}",
         sanitize_record_error_paths(&error.to_string())
     )
+}
+
+/// The debug-log record of an audit event whose append failed after its transition committed.
+/// The payload is masked exactly as the event log masks it (`redact_event_payload`), so the
+/// fallback never writes what the log file itself would not.
+fn lost_audit_event_log(task_id: &str, event: &PersistedTaskEvent, error: &StoreError) -> Value {
+    serde_json::json!({
+        "taskId": task_id,
+        "type": &event.event_type,
+        "payload": redact_event_payload(&event.payload),
+        "error": describe_store_error(error),
+    })
+}
+
+/// The error's code as upstream prints it: the platform errno name for the record-write
+/// failures that matter here (`EPERM`, `EBUSY`, ...), else the kind with the raw OS number.
+fn describe_io_code(error: &std::io::Error) -> String {
+    match error.raw_os_error() {
+        Some(errno) => errno_name(errno).map_or_else(
+            || format!("{} (os error {errno})", error.kind()),
+            str::to_string,
+        ),
+        None => error.kind().to_string(),
+    }
+}
+
+#[cfg(unix)]
+fn errno_name(errno: i32) -> Option<&'static str> {
+    Some(match errno {
+        1 => "EPERM",
+        2 => "ENOENT",
+        13 => "EACCES",
+        16 => "EBUSY",
+        17 => "EEXIST",
+        20 => "ENOTDIR",
+        21 => "EISDIR",
+        28 => "ENOSPC",
+        30 => "EROFS",
+        _ => return None,
+    })
+}
+
+#[cfg(windows)]
+fn errno_name(errno: i32) -> Option<&'static str> {
+    // The Win32 codes the sharing retry classifies, named as Node reports them.
+    Some(match errno {
+        2 | 3 => "ENOENT",
+        5 => "EPERM",
+        32 | 33 => "EBUSY",
+        112 => "ENOSPC",
+        _ => return None,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn errno_name(_errno: i32) -> Option<&'static str> {
+    None
 }
 
 pub fn describe_store_error(error: &StoreError) -> String {
@@ -1117,17 +1172,23 @@ fn resolved_in(file: &Path, sidecars: &HashSet<PathBuf>) -> PathBuf {
     }
 }
 
-fn read_record(path: &Path, warnings: &mut Vec<String>) -> Result<Option<TaskRecord>, StoreError> {
-    // A sidecar resolves only while its primary exists: a crash between the two removals in
-    // `remove_record` (primary first, per upstream's record-last ordering) leaves an orphan
-    // sidecar, and reading it would resurrect a deleted task (and block the id forever).
+/// The one sidecar rule every reader and writer uses: a record path resolves to its
+/// spawn-failure sidecar only while the record itself exists. A crash between the two removals
+/// in `remove_record` (primary first, per upstream's record-last ordering) or a tombstoned
+/// primary leaves the sidecar behind; resolving it then would resurrect a deleted or expunging
+/// task as an error record.
+fn resolve_record_path(path: &Path) -> PathBuf {
     let sidecar = spawn_failure_path_for(path);
-    let read_path: &Path = if path.exists() && sidecar.exists() {
-        &sidecar
+    if path.exists() && sidecar.exists() {
+        sidecar
     } else {
-        path
-    };
-    let text = match std::fs::read_to_string(read_path) {
+        path.to_path_buf()
+    }
+}
+
+fn read_record(path: &Path, warnings: &mut Vec<String>) -> Result<Option<TaskRecord>, StoreError> {
+    let read_path = resolve_record_path(path);
+    let text = match std::fs::read_to_string(&read_path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -1358,6 +1419,50 @@ mod sanitize_tests {
         assert_eq!(
             sanitize_record_error_paths("plain words and 1270ms stay"),
             "plain words and 1270ms stay"
+        );
+    }
+}
+
+#[cfg(test)]
+mod error_text_tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_audit_event_is_logged_with_the_event_logs_masking() {
+        let event = PersistedTaskEvent {
+            event_type: "fail".into(),
+            payload: serde_json::json!({
+                "error_message": "boom",
+                "api_key": "sk-live-123",
+                "nested": { "authorization": "Bearer abc" },
+            }),
+        };
+        let error = StoreError::Io(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let logged = lost_audit_event_log("st_00000001", &event, &error);
+        assert_eq!(logged["taskId"], "st_00000001");
+        assert_eq!(logged["type"], "fail");
+        assert_eq!(logged["payload"]["error_message"], "boom");
+        assert_eq!(logged["payload"]["api_key"], "[REDACTED]");
+        assert_eq!(logged["payload"]["nested"]["authorization"], "[REDACTED]");
+        assert!(!logged.to_string().contains("sk-live-123"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_io_error_is_described_by_its_errno_name() {
+        let held = std::io::Error::from_raw_os_error(1);
+        assert!(
+            describe_io_error(&held, Some(Path::new("/state/tasks/st_1.json")))
+                .starts_with("EPERM file=st_1.json: "),
+        );
+        assert!(
+            describe_store_error(&StoreError::Io(std::io::Error::from_raw_os_error(28)))
+                .starts_with("ENOSPC: ")
+        );
+        // An errno without a name keeps its kind and raw number.
+        assert!(
+            describe_store_error(&StoreError::Io(std::io::Error::from_raw_os_error(99_999)))
+                .contains("(os error 99999)")
         );
     }
 }

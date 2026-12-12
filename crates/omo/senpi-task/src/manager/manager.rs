@@ -3942,7 +3942,10 @@ impl Inner {
             return Ok(());
         }
         // The runner has not been called yet: a failed start write (a Windows-held target)
-        // commits the terminal sidecar instead of stranding the record pending (#11269).
+        // commits the terminal sidecar instead of stranding the record pending (#11269). This
+        // calls the store directly instead of `Inner::transition`, which is a thin wrapper (it
+        // maps `Ok` to `applied` and only logs an `Err`): the `Err` branch here needs the error
+        // itself, and it logs through `record_spawn_failure` instead.
         let start_result = self.store.transition(
             &record.task_id,
             &TaskTransition::Start {

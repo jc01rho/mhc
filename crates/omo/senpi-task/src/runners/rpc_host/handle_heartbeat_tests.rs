@@ -166,14 +166,18 @@ fn three_failed_close_confirms_escalate_once_and_retries_continue() {
     machine.close_failed(&mut more);
     assert!(more.is_empty(), "escalation is one-time: {more:?}");
     assert!(machine.status().is_escalated());
-    // A good answer resets the ladder: a fresh terminal-pending needs 3 new failures.
-    let mut reset = Vec::new();
-    machine.activity(500_000, &mut reset);
-    // activity is ignored while terminal-pending (stop intent stands); answered likewise.
-    assert!(matches!(
-        machine.status(),
-        HostLivenessStatus::TerminalPending { .. }
-    ));
+    // Activity and a good answer are ignored while terminal-pending (the stop intent stands):
+    // nothing is published, the status stays escalated, and the ladder is not re-armed.
+    let mut ignored = Vec::new();
+    machine.activity(500_000, &mut ignored);
+    machine.answered(500_000, &mut ignored);
+    assert!(ignored.is_empty(), "{ignored:?}");
+    assert!(machine.status().is_escalated());
+    machine.close_failed(&mut ignored);
+    assert!(ignored.is_empty(), "no second escalation: {ignored:?}");
+    // The retries continue after the escalation: the next due tick still asks for a close.
+    let mut later = Vec::new();
+    assert_eq!(machine.tick(1_000_000, &mut later), HeartbeatStep::Close);
 }
 
 #[test]

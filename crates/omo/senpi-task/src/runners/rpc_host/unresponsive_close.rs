@@ -59,12 +59,29 @@ struct UnresponsiveCloseInner {
 struct CloseAttempt {
     done: Mutex<Option<Result<(), HostError>>>,
     changed: std::sync::Condvar,
+    /// Callers that joined this attempt after it started (they share its result).
+    joined: Mutex<usize>,
+    joined_changed: std::sync::Condvar,
 }
 
 impl CloseAttempt {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(None),
+            changed: std::sync::Condvar::new(),
+            joined: Mutex::new(0),
+            joined_changed: std::sync::Condvar::new(),
+        }
+    }
+
     fn settle(&self, result: Result<(), HostError>) {
         *self.done.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
         self.changed.notify_all();
+    }
+
+    fn mark_joined(&self) {
+        *self.joined.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.joined_changed.notify_all();
     }
 }
 
@@ -147,12 +164,14 @@ impl UnresponsiveCloseInner {
         let attempt = {
             let mut slot = self.closing.lock().unwrap_or_else(PoisonError::into_inner);
             match slot.as_ref() {
-                Some(existing) => Arc::clone(existing),
+                Some(existing) => {
+                    // Joined under the slot lock: from here this caller holds the attempt and
+                    // will receive exactly its result, whenever it settles.
+                    existing.mark_joined();
+                    Arc::clone(existing)
+                }
                 None => {
-                    let created = Arc::new(CloseAttempt {
-                        done: Mutex::new(None),
-                        changed: std::sync::Condvar::new(),
-                    });
+                    let created = Arc::new(CloseAttempt::new());
                     *slot = Some(Arc::clone(&created));
                     drop(slot);
                     let worker = Arc::clone(&created);
@@ -206,6 +225,29 @@ impl UnresponsiveCloseInner {
         }
     }
 
+    /// Waits until `joiners` callers have joined the in-flight attempt (tests only): a test
+    /// releases a blocked attempt only once a second caller has provably joined it.
+    #[cfg(test)]
+    fn wait_for_joiners(&self, joiners: usize, within: Duration) -> bool {
+        let attempt = self
+            .closing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(attempt) = attempt else {
+            return false;
+        };
+        let joined = attempt
+            .joined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_joined, wait) = attempt
+            .joined_changed
+            .wait_timeout_while(joined, within, |count| *count < joiners)
+            .unwrap_or_else(PoisonError::into_inner);
+        !wait.timed_out()
+    }
+
     fn run_close(&self) -> Result<(), HostError> {
         self.connect()?;
         if self.stopped() {
@@ -247,6 +289,12 @@ impl UnresponsiveClose {
     pub fn close(&self) -> Result<(), HostError> {
         self.inner.close_shared()
     }
+
+    /// See [`UnresponsiveCloseInner::wait_for_joiners`] (tests only).
+    #[cfg(test)]
+    pub(crate) fn wait_for_joiners_for_tests(&self, joiners: usize, within: Duration) -> bool {
+        self.inner.wait_for_joiners(joiners, within)
+    }
 }
 
 fn log_abort_pending(task_id: &str, error: &str) {
@@ -260,12 +308,34 @@ fn log_abort_pending(task_id: &str, error: &str) {
 mod tests {
     use super::*;
 
-    fn panicking_close() -> UnresponsiveClose {
+    /// The first port lookup blocks until released and every lookup panics, so the first close
+    /// attempt is held in flight while a second caller joins it.
+    fn blocking_panicking_close(
+        lookups: Arc<std::sync::atomic::AtomicUsize>,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> UnresponsiveClose {
+        let entered = Mutex::new(entered);
+        let release = Mutex::new(release);
         create_unresponsive_close(UnresponsiveCloseInput {
             task_id: "st_00000001".into(),
             close_grace: Duration::from_millis(10),
             reattach: None,
-            port: Arc::new(|| -> Arc<dyn HostSessionPort> { panic!("port unavailable") }),
+            port: Arc::new(move || -> Arc<dyn HostSessionPort> {
+                if lookups.fetch_add(1, Ordering::SeqCst) == 0 {
+                    entered
+                        .lock()
+                        .expect("entered")
+                        .send(())
+                        .expect("entered listener");
+                    release
+                        .lock()
+                        .expect("release")
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("release signal");
+                }
+                panic!("port unavailable")
+            }),
             session: Arc::new(|| HostSessionIdentity {
                 routing_id: String::new(),
                 session_path: String::new(),
@@ -278,35 +348,50 @@ mod tests {
 
     #[test]
     fn a_panicking_close_settles_every_joiner_and_frees_the_slot() {
-        let close = Arc::new(panicking_close());
-        let (answers_tx, answers_rx) = std::sync::mpsc::channel();
-        for _ in 0..2 {
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let close = Arc::new(blocking_panicking_close(
+            Arc::clone(&lookups),
+            entered_tx,
+            release_rx,
+        ));
+        let first = {
             let close = Arc::clone(&close);
-            let answers = answers_tx.clone();
-            std::thread::spawn(move || {
-                answers.send(close.close()).expect("answer");
-            });
-        }
-        for _ in 0..2 {
-            let answer = answers_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("a panicking close still answers");
-            assert!(
-                answer.is_err_and(|error| error.message.contains("panicked")),
-                "a panicking close answers Err"
-            );
-        }
-        // The settled slot is free: a later tick starts (and settles) a new attempt.
-        let (later_tx, later_rx) = std::sync::mpsc::channel();
-        let later = Arc::clone(&close);
-        std::thread::spawn(move || {
-            later_tx.send(later.close()).expect("answer");
-        });
+            std::thread::spawn(move || close.close())
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first attempt reached the port");
+        let second = {
+            let close = Arc::clone(&close);
+            std::thread::spawn(move || close.close())
+        };
         assert!(
-            later_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("the next attempt answers")
-                .is_err()
+            close.wait_for_joiners_for_tests(1, Duration::from_secs(5)),
+            "the second caller joined the in-flight attempt"
         );
+        release_tx.send(()).expect("release the attempt");
+        let first = first
+            .join()
+            .expect("first caller")
+            .expect_err("a panicking close answers Err");
+        let second = second
+            .join()
+            .expect("joining caller")
+            .expect_err("the joiner shares that Err");
+        assert!(first.message.contains("panicked"), "{}", first.message);
+        assert_eq!(
+            second, first,
+            "every joiner receives the same settled result"
+        );
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            1,
+            "one attempt for both callers"
+        );
+        // The settled slot is free: a later caller starts (and settles) a new attempt.
+        assert!(close.close().is_err());
+        assert_eq!(lookups.load(Ordering::SeqCst), 2);
     }
 }

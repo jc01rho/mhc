@@ -1831,3 +1831,72 @@ fn a_save_first_tasks_directory_is_private() {
         .mode();
     assert_eq!(mode & 0o777, 0o700);
 }
+
+#[test]
+fn an_orphan_sidecar_is_never_read_and_does_not_block_its_id() {
+    // A crash between the primary and the sidecar removal leaves an orphan sidecar. load and
+    // save use the same rule as every reader: no primary, no sidecar.
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000031");
+    store.save(&record).expect("save");
+    store
+        .mark_spawn_failed(&record, None, MARKED_AT)
+        .expect("mark")
+        .expect("failed");
+    let primary = tasks_dir(root.path()).join("st_00000031.json");
+    let sidecar = tasks_dir(root.path()).join("st_00000031.json.spawn-failed");
+    std::fs::remove_file(&primary).expect("interrupted removal");
+    assert!(sidecar.exists());
+    assert_eq!(store.load("st_00000031").expect("load"), None);
+    assert!(
+        store
+            .list()
+            .expect("list")
+            .records
+            .iter()
+            .all(|listed| listed.task_id != "st_00000031")
+    );
+    store
+        .save(&record)
+        .expect("an orphan sidecar does not block the id");
+    assert!(
+        !sidecar.exists(),
+        "the orphan is cleared, not left to shadow the new record"
+    );
+    assert_eq!(
+        store
+            .load("st_00000031")
+            .expect("load")
+            .expect("record")
+            .status,
+        TaskStatus::Pending
+    );
+}
+
+#[test]
+fn a_tombstoned_records_sidecar_is_not_read_until_the_record_is_restored() {
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000032");
+    store.save(&record).expect("save");
+    let failed = store
+        .mark_spawn_failed(&record, None, MARKED_AT)
+        .expect("mark")
+        .expect("failed");
+    assert!(matches!(
+        store
+            .tombstone_if_expired("st_00000032", |_| false)
+            .expect("tombstone"),
+        TombstoneResult::Tombstoned(_)
+    ));
+    // Mid-expunge the task is gone for readers, and its id stays taken.
+    assert_eq!(store.load("st_00000032").expect("load"), None);
+    assert!(matches!(
+        store.save(&record),
+        Err(StoreError::Collision { .. })
+    ));
+    // A restored record resolves its spawn-failure sidecar again.
+    store.restore_expunging("st_00000032").expect("restore");
+    assert_eq!(store.load("st_00000032").expect("load"), Some(failed));
+}

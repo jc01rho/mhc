@@ -749,36 +749,22 @@ fn an_accepted_spawned_by_emits_no_warning() {
 #[test]
 fn a_dropped_spawned_by_without_a_sink_reaches_the_debug_log() {
     // The production builders (the CLI's native runtime, a runner without a sink) wire no
-    // `on_warning`; the warning must still surface. nextest runs each test in its own process,
-    // so the shared logger hook is this test's alone.
+    // `on_warning`; the warning must still surface. The logger hook is process-wide, so the
+    // capture goes through the crate's serializing guard (`capture_shared_log`).
     use crate::runners::rpc::spawn::{SPAWN_WARNING_LOG, build_rpc_spawn_for_engine};
-    use std::sync::Mutex;
-    let logged = Arc::new(Mutex::new(Vec::<String>::new()));
-    let sink = Arc::clone(&logged);
-    utils::logger::configure_shared_subunit_logger(Some(Arc::new(
-        move |message: &str, data: Option<&serde_json::Value>| {
-            if message == SPAWN_WARNING_LOG {
-                let text = data
-                    .and_then(|data| data.get("message"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                sink.lock().expect("logged").push(text);
-            }
-        },
-    )));
     let mut runtime = runtime(env(&[("PATH", "")]));
     runtime.resolve_rpc_entry = Arc::new(|| "/synthetic/production-entry.js".to_string());
     let runtime = no_executable(runtime);
     assert!(runtime.on_warning.is_none());
-    build_rpc_spawn_for_engine(&ancestry_spec(), &runtime, None);
-    utils::logger::configure_shared_subunit_logger(None);
-    let logged = logged.lock().expect("logged");
+    let (descriptor, logged) = crate::test_support::capture_shared_log(SPAWN_WARNING_LOG, || {
+        build_rpc_spawn_for_engine(&ancestry_spec(), &runtime, None)
+    });
+    assert!(!descriptor.args.iter().any(|arg| arg == "--spawned-by"));
     assert!(
         logged
             .iter()
-            .any(|line| line
-                .contains("launching /synthetic/production-entry.js without --spawned-by")),
+            .any(|data| data["message"].as_str().is_some_and(|line| line
+                .contains("launching /synthetic/production-entry.js without --spawned-by"))),
         "{logged:?}"
     );
 }
