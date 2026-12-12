@@ -341,6 +341,7 @@ fn designated_chain_only_children_start_only_on_an_engine_that_holds_their_chain
             build_spawn: Some(Arc::new(|_| RpcSpawnDescriptor::default())),
             model_admission: Some(Arc::new(|_| Ok(()))),
             designated_chain_only: true,
+            on_warning: None,
             ..Default::default()
         });
         let started = runner.start(&RpcRunnerSpec {

@@ -62,6 +62,9 @@ pub struct ControlCommandContext {
     pub wake: Arc<dyn Fn(Vec<String>) -> BoxFuture<'static, Value> + Send + Sync>,
     pub attachments: Arc<ControlAttachments>,
     pub rpc: RpcCommandContext,
+    /// Whether this endpoint has a presenter surface (senpi#5782): only then does
+    /// `get_protocol_info` advertise the MCP presenter frames.
+    pub presenters: bool,
 }
 
 pub const TUI_CONTROL_CAPABILITY: &str = "tui_control";
@@ -78,13 +81,74 @@ const TUI_CONTROL_BASE_COMMANDS: [&str; 9] = [
     "extension_ui_response",
 ];
 
+/// Every command this endpoint accepts when it has a presenter surface: the base set, the
+/// session controls, the host observe-and-drive set and the presenter frames (senpi
+/// `TUI_CONTROL_COMMANDS`). `get_protocol_info` filters the frames out without a surface.
+pub const TUI_CONTROL_COMMANDS: &[&str] = &[
+    "get_protocol_info",
+    "list_sessions",
+    "get_state",
+    "get_messages",
+    "get_entries",
+    "set_session_name",
+    "subscribe",
+    "wake",
+    "extension_ui_response",
+    "get_available_models",
+    "get_available_thinking_levels",
+    "set_model",
+    "set_thinking_level",
+    "interrupt",
+    "open_session",
+    "park_session",
+    "claim_session",
+    "get_snapshot",
+    "subscribe_sessions",
+    "unsubscribe_sessions",
+    "steer",
+    "follow_up",
+    "prompt",
+    "get_effect_status",
+    "set_client_info",
+    "attach_session",
+    "release_attachment",
+    "abort",
+    "mcp_presenter_context",
+    "mcp_form_presented",
+    "mcp_form_response",
+    "mcp_form_sync",
+    "mcp_presenter_secret_answer",
+];
+
+// Checked mirror of `tui_control_commands()` (see the equality test): the exported
+// literal cannot compose other consts, so drift is caught by test, not by type.
+
 fn tui_control_commands() -> Vec<&'static str> {
+    // Single source of truth: base set + session controls + host drive set + presenter
+    // frames. `TUI_CONTROL_COMMANDS` is the same composition, exported for consumers.
     TUI_CONTROL_BASE_COMMANDS
         .iter()
         .chain(SESSION_CONTROL_COMMANDS.iter())
         .chain(TUI_RPC_COMMANDS.iter())
+        .chain(crate::terminal_presenter_surface::TERMINAL_PRESENTER_COMMANDS.iter())
         .copied()
         .collect()
+}
+
+/// `TUI_CONTROL_COMMANDS` as `get_protocol_info` advertises it (senpi#5782): the presenter
+/// frames are listed only when the endpoint serves them.
+pub fn advertised_tui_control_commands(presenters: bool) -> Vec<&'static str> {
+    let commands = tui_control_commands();
+    if presenters {
+        commands
+    } else {
+        commands
+            .into_iter()
+            .filter(|command| {
+                !crate::terminal_presenter_surface::is_terminal_presenter_command(command)
+            })
+            .collect()
+    }
 }
 
 pub async fn run_control_command(
@@ -119,7 +183,7 @@ pub async fn run_control_command(
                     "generation": 0,
                     "engineVersion": build.text,
                     "engineOrdinal": build.ordinal,
-                    "commands": tui_control_commands(),
+                    "commands": advertised_tui_control_commands(context.presenters),
                 })),
             ))
         }
@@ -398,6 +462,33 @@ mod tests {
     }
 
     #[test]
+    fn presenter_frames_are_advertised_only_with_a_presenter_surface() {
+        // senpi#5782: without a presenter surface the five frames stay off the list.
+        let without = advertised_tui_control_commands(false);
+        let with_surface = advertised_tui_control_commands(true);
+        for frame in crate::terminal_presenter_surface::TERMINAL_PRESENTER_COMMANDS {
+            assert!(
+                !without.contains(&frame),
+                "{frame} advertised without a surface"
+            );
+            assert!(
+                with_surface.contains(&frame),
+                "{frame} missing with a surface"
+            );
+        }
+        assert!(without.contains(&"get_protocol_info"));
+        assert!(without.contains(&"open_session"));
+        let kept: Vec<_> = with_surface
+            .iter()
+            .filter(|command| {
+                !crate::terminal_presenter_surface::is_terminal_presenter_command(command)
+            })
+            .copied()
+            .collect();
+        assert_eq!(kept, without);
+    }
+
+    #[test]
     fn protocol_info_lists_every_accepted_command() {
         let commands = tui_control_commands();
         assert_eq!(commands.first(), Some(&"get_protocol_info"));
@@ -408,6 +499,21 @@ mod tests {
             TUI_CONTROL_BASE_COMMANDS.len()
                 + SESSION_CONTROL_COMMANDS.len()
                 + TUI_RPC_COMMANDS.len()
+                + crate::terminal_presenter_surface::TERMINAL_PRESENTER_COMMANDS.len()
+        );
+    }
+
+    #[test]
+    fn the_exported_command_list_matches_what_is_served() {
+        // LOW 2: compare against the production composition itself, never a test copy,
+        // so drifting the base set in production cannot pass both sides.
+        assert_eq!(TUI_CONTROL_COMMANDS, tui_control_commands().as_slice());
+        assert_eq!(
+            TUI_CONTROL_COMMANDS.len(),
+            TUI_CONTROL_BASE_COMMANDS.len()
+                + SESSION_CONTROL_COMMANDS.len()
+                + TUI_RPC_COMMANDS.len()
+                + crate::terminal_presenter_surface::TERMINAL_PRESENTER_COMMANDS.len()
         );
     }
 

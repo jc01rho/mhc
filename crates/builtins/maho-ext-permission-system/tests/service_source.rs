@@ -91,6 +91,7 @@ async fn once_requires_new_reply_but_always_allows_next_matching_request() {
         let mut service = PermissionService::new(vec![], vec![], PermissionEventEmitter::default());
         let first = service.ask(request("first"));
         service.reply(ReplyInput {
+            refusal: None,
             request_id: "first".into(),
             reply,
             message: None,
@@ -101,6 +102,7 @@ async fn once_requires_new_reply_but_always_allows_next_matching_request() {
         let pending = service.list();
         if reply == Reply::Once {
             service.reply(ReplyInput {
+                refusal: None,
                 request_id: "second".into(),
                 reply: Reply::Reject,
                 message: None,
@@ -169,6 +171,7 @@ async fn mixed_allowed_pending_request_emits_original_payload_and_once_reply() {
         serde_json::to_value([original.clone()]).expect("original payload")
     );
     service.reply(ReplyInput {
+        refusal: None,
         request_id: "mixed".into(),
         reply: Reply::Once,
         message: None,
@@ -209,6 +212,7 @@ async fn always_preserves_existing_approval_and_reevaluates_all_patterns() {
     let second_completion = service.ask(second);
     // When granting persistent approval.
     service.reply(ReplyInput {
+        refusal: None,
         request_id: "first".into(),
         reply: Reply::Always,
         message: None,
@@ -250,6 +254,7 @@ async fn corrected_rejection_emits_reject_for_original_and_cascade() {
     let second = service.ask(request("second"));
     // When rejecting the original with feedback.
     service.reply(ReplyInput {
+        refusal: None,
         request_id: "first".into(),
         reply: Reply::Reject,
         message: Some("use status".into()),

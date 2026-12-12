@@ -3,8 +3,9 @@
 //! bash tool environment, and `maho-tools` overlay registration.
 
 use maho_core::kill_guard::{
-    ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardSetting,
-    activate_kill_guard_runtime, active_kill_guard_environment, kill_guard_protected_pids,
+    ActivateKillGuardRuntimeOptions, KILL_GUARD_BASH_ENV, KILL_GUARD_BASH_KILL,
+    KILL_GUARD_SHIM_NAMES, KillGuardHolder, KillGuardSetting, activate_kill_guard_runtime,
+    active_kill_guard_environment, active_kill_guard_environment_in, kill_guard_protected_pids,
     read_kill_guard_setting, release_kill_guard_runtime,
 };
 use maho_core::sdk::{CreateAgentSessionOptions, create_agent_session};
@@ -18,6 +19,13 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// The runtime registry is process-wide: tests that hold runtimes take turns.
+static REGISTRY_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn registry_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    REGISTRY_TURN.blocking_lock()
+}
 
 struct HolderGuard(KillGuardHolder);
 
@@ -78,6 +86,73 @@ impl BashOperations for RecordingOps {
     }
 }
 
+/// senpi#5364: a shim directory deleted while the agent runs is back before the next command.
+#[cfg(unix)]
+#[test]
+fn a_deleted_shim_directory_is_reinstalled_before_the_environment_is_handed_out() {
+    let _turn = registry_turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("mkdir agent");
+    let _guard = HolderGuard::new(&agent_dir);
+    let shims = PathBuf::from(first_path_entry(&get_shell_env()));
+    std::fs::remove_dir_all(&shims).expect("remove shims");
+
+    let env = get_shell_env();
+
+    assert_eq!(PathBuf::from(first_path_entry(&env)), shims);
+    for name in KILL_GUARD_SHIM_NAMES
+        .into_iter()
+        .chain([KILL_GUARD_BASH_ENV, KILL_GUARD_BASH_KILL])
+    {
+        assert!(shims.join(name).exists(), "{name} is back");
+    }
+    let bash_env = env.get("BASH_ENV").map(String::as_str).unwrap_or("");
+    assert!(Path::new(bash_env).exists());
+}
+
+/// senpi#5364: the session's own layer reinstalls a deleted shim directory too, so a kernel is never handed an
+/// environment that names shims that are gone.
+#[cfg(unix)]
+#[test]
+fn a_deleted_shim_directory_is_reinstalled_for_the_session_dir_layer_too() {
+    let _turn = registry_turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("mkdir agent");
+    let _guard = HolderGuard::new(&agent_dir);
+    let shims = PathBuf::from(first_path_entry(&get_shell_env()));
+    std::fs::remove_dir_all(&shims).expect("remove shims");
+    let base = BTreeMap::from([("PATH".to_owned(), String::new())]);
+
+    let env = active_kill_guard_environment_in(&base, Some(&agent_dir));
+
+    assert!(Path::new(&env["BASH_ENV"]).exists());
+    assert!(shims.join(KILL_GUARD_BASH_ENV).exists());
+}
+
+/// senpi#5369: a kernel takes the layer of its own session's agent dir, not the most recently
+/// activated one.
+#[cfg(unix)]
+#[test]
+fn an_agent_dir_gets_its_own_runtime_layer_while_another_activated_later() {
+    let _turn = registry_turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = dir.path().join("agent-first");
+    let second = dir.path().join("agent-second");
+    std::fs::create_dir_all(&first).expect("mkdir first");
+    std::fs::create_dir_all(&second).expect("mkdir second");
+    let _first_guard = HolderGuard::new(&first);
+    let _second_guard = HolderGuard::new(&second);
+    let base = BTreeMap::from([("PATH".to_owned(), String::new())]);
+
+    let own = active_kill_guard_environment_in(&base, Some(&first));
+    let latest = active_kill_guard_environment_in(&base, None);
+
+    assert!(own["BASH_ENV"].starts_with(&shim_root(&first)));
+    assert!(latest["BASH_ENV"].starts_with(&shim_root(&second)));
+}
+
 #[test]
 fn settings_read_respects_only_user_settings_not_project_settings() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -117,6 +192,7 @@ fn settings_read_respects_only_user_settings_not_project_settings() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn runtime_delivery_holder_stack_and_user_vs_agent_bash() {
+    let _turn = REGISTRY_TURN.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let first = dir.path().join("agent-first");
     let second = dir.path().join("agent-second");

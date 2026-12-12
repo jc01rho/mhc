@@ -370,6 +370,14 @@ pub const OMO_CODE_REGISTRY: &[(&str, CodeEntry)] = &[
         },
     ),
     (
+        "not_applied",
+        CodeEntry {
+            namespaces: &["threads"],
+            next_action: "The switch is not in effect; repeat the call or pick another model.",
+            retires_with: None,
+        },
+    ),
+    (
         "queue_full",
         CodeEntry {
             namespaces: &["threads"],

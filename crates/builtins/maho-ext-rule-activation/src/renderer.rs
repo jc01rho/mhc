@@ -20,6 +20,33 @@ impl Component for NoticeText {
         wrap_text_with_ansi(&self.0, width.max(1))
     }
 }
+/// The expanded detail of a stream-rule hit: the remediation, then the detector's own reason and measurements.
+fn ttsr_detail_line(
+    remediation: &str,
+    rules: &[String],
+    stream: Option<&str>,
+    reason: Option<&str>,
+    detail: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> String {
+    let mut lines = vec![format!(
+        "remediation {remediation} · observed {}",
+        rules.join(", ")
+    )];
+    if let Some(reason) = reason {
+        lines.push(format!("{}: {reason}", stream.unwrap_or("stream")));
+    }
+    if let Some(detail) = detail {
+        lines.push(
+            detail
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    lines.join("\n")
+}
+
 pub fn render_rule_activation_entry(
     entry: &SessionEntry,
     options: &EntryRenderOptions,
@@ -58,6 +85,9 @@ pub fn render_rule_activation_entry(
             owner,
             rules,
             remediation,
+            stream,
+            reason,
+            detail,
         } => (
             tone(theme, "accent", &bold(&format!("⚠ Stream rule · {owner}"))),
             tone(
@@ -70,10 +100,12 @@ pub fn render_rule_activation_entry(
                     }
                 },
             ),
-            format!(
-                "remediation {} · observed {}",
+            ttsr_detail_line(
                 remediation.as_str(),
-                rules.join(", ")
+                &rules,
+                stream.as_deref(),
+                reason.as_deref(),
+                detail.as_ref(),
             ),
         ),
     };

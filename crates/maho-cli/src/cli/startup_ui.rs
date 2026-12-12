@@ -62,6 +62,8 @@ pub fn load_theme_resources(
             diagnostics.push(ResourceDiagnostic {
                 category: None,
                 diagnostic_type: ResourceDiagnosticType::Collision,
+                kind: Some(maho_core::diagnostics::ResourceDiagnosticKind::Collision),
+                hint: None,
                 message: format!("name \"{}\" collision", theme.name),
                 path: theme
                     .source_path
@@ -87,6 +89,8 @@ fn theme_warning(message: String, path: String) -> ResourceDiagnostic {
     ResourceDiagnostic {
         category: None,
         diagnostic_type: ResourceDiagnosticType::Warning,
+        kind: None,
+        hint: None,
         message,
         path: Some(path),
         collision: None,

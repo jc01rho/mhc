@@ -272,6 +272,7 @@ fn manager_harness(options: HarnessOptions) -> Harness {
     let stop_registry_clone = Arc::clone(&stop_registry);
 
     let manager = LspManager::new(LspManagerOptions {
+        diagnostics_freshness_timeout_ms: None,
         max_resident_clients: options.max_resident_clients.or(Some(6)),
         reaper_interval_ms: Some(60_000),
         idle_timeout_ms: Some(60_000_000),

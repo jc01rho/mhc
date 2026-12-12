@@ -235,7 +235,7 @@ pub fn create_memory_tools_with_options(
     memory.exposure = exposure;
     memory.execution_mode = Some(ToolExecutionMode::Sequential);
     memory.prompt_snippet = Some("memory - edit omo memory blocks (create/str_replace/insert/delete/rename/update_description); auto-commits each change".into());
-    memory.prompt_guidelines = Some(vec!["Record durable facts, preferences, and decisions with the memory tool as you learn them; every change is committed with the reason you provide.".into(), "Memory files are markdown with YAML frontmatter; keep each block's description accurate because the memory index surfaces it.".into(), "When creating, renaming, or deleting memory files, update [[path]] references in other memory files so they stay discoverable.".into()]);
+    memory.prompt_guidelines = Some(vec!["memory tool: record durable facts/preferences/decisions as learned. source on every write: user decision -> source user + whole user message verbatim in user_quote; own recommendation -> source agent, never 'the user agreed'.".into(), "Keep each block's description accurate (the memory index shows it). Create/rename/delete -> update [[path]] refs in other memory files.".into()]);
     let mut patch = ToolDefinition::new(
         MEMORY_APPLY_PATCH_TOOL_NAME,
         MEMORY_APPLY_PATCH_DESCRIPTION,

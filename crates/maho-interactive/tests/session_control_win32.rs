@@ -157,6 +157,7 @@ async fn registers_over_a_named_pipe_is_listed_by_host_status_all_and_is_attache
         agent_dir: agent_dir.to_string_lossy().into_owned(),
         surface: Arc::new(Surface),
         editor_revision: Arc::new(|| 0),
+        presenters: false,
     };
     let ControlEndpointOutcome::Registered {
         registration,

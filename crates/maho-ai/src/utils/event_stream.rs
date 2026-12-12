@@ -23,7 +23,7 @@ pub struct StreamError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamErrorKind {
     Other,
-    ProviderFailure(crate::types::ProviderDiagnostic),
+    ProviderFailure(Box<crate::types::ProviderDiagnostic>),
     OAuthRefreshUnavailable,
 }
 
@@ -44,6 +44,7 @@ impl StreamError {
             code: None,
             evidence: ProviderDiagnosticEvidence::StructuredStatus,
             resets_at: None,
+            account_pool: None,
         })
     }
 
@@ -60,7 +61,7 @@ impl StreamError {
     ) -> Self {
         Self {
             message: message.into(),
-            kind: StreamErrorKind::ProviderFailure(diagnostic),
+            kind: StreamErrorKind::ProviderFailure(Box::new(diagnostic)),
         }
     }
 
@@ -321,15 +322,22 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
         let Captured {
             value: mut event,
             capture: carried,
+            usage_at_push: carried_usage,
         } = event;
         let fresh = match self.inner.push_hook {
             // Classify raw provider errors and redact before capture or publication (senpi#4282).
             Some(hook) => hook(&mut event, &mut state.capture, &hint, carried.is_some()),
             None => None,
         };
+        // The partial's usage as it stood at this push; the provider keeps writing the shared
+        // partial while consumers handle earlier events (senpi#8230). `Usage` is `Copy`.
+        let usage_at_push = carried_usage.or_else(|| {
+            crate::utils::assistant_capture_record::event_partial_usage_for_push::<T>(&event)
+        });
         let event = Captured {
             value: event,
             capture: carried.or(fresh),
+            usage_at_push,
         };
         if (self.inner.is_complete)(&event.value) {
             state.done = true;

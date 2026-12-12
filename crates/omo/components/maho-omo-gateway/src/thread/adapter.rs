@@ -60,6 +60,8 @@ pub enum ExternalAdmissionKind {
     TurnConflict,
     HeldDraft,
     AlreadyAdmitted,
+    /// The engine enqueued nothing: the delivery stays with its sender (senpi#7890).
+    Busy,
 }
 
 impl ExternalAdmissionKind {
@@ -72,6 +74,7 @@ impl ExternalAdmissionKind {
             "turn_conflict" => Some(Self::TurnConflict),
             "held_draft" => Some(Self::HeldDraft),
             "already_admitted" => Some(Self::AlreadyAdmitted),
+            "busy" => Some(Self::Busy),
             _ => None,
         }
     }
@@ -119,6 +122,7 @@ impl GatewayAdmissionKind {
             ExternalAdmissionKind::TurnConflict => Self::TurnConflict,
             ExternalAdmissionKind::HeldDraft => Self::HeldDraft,
             ExternalAdmissionKind::AlreadyAdmitted => Self::AlreadyAdmitted,
+            ExternalAdmissionKind::Busy => Self::Queued,
         }
     }
 }
@@ -299,6 +303,9 @@ pub struct AdmitExternalMessageInput {
     pub sender: Option<DeliverySender>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_text: Option<String>,
+    /// A follow-up's promised turn id (#15871): the row starts alone at this id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_turn_epoch: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +321,10 @@ pub struct SessionRuntimePort {
     pub admission_gate: Arc<dyn Fn() -> SessionAdmissionGate + Send + Sync>,
     pub admit_external_message:
         Arc<dyn Fn(AdmitExternalMessageInput) -> Result<AdmitResult, String> + Send + Sync>,
+    /// upstream `reserveTurnsThrough` (#15871): the engine keeps every turn id through this one free for the
+    /// follow-ups promised them, and opens a promised follow-up at its own id (`start_turn_epoch`). `None`: the
+    /// engine takes no seat, so follow-ups are admitted as before and their promised ids are only receipts.
+    pub reserve_turns_through: Option<Arc<dyn Fn(i64) + Send + Sync>>,
     pub list_admitted_deliveries: Arc<dyn Fn() -> AdmissionLedger + Send + Sync>,
 }
 

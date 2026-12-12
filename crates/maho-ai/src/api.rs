@@ -61,6 +61,7 @@ pub use crate::openai_responses_compat::allowed_tools as openai_responses_allowe
 pub mod openai_responses_lazy;
 pub mod openai_responses_shared;
 mod openai_responses_siwc;
+pub mod openai_responses_unissued_reasoning;
 pub use openai_responses_shared::openai_responses_prompt_cache;
 pub mod openrouter_images;
 pub mod openrouter_images_lazy;

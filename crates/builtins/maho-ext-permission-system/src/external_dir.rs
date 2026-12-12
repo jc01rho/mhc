@@ -246,6 +246,20 @@ pub fn extract_external_paths(command: &str, cwd: &Path, home: &Path) -> Vec<Str
         .filter(|token| is_external_path(token, cwd, home))
         .collect()
 }
+const NETWORK_URL_SCHEMES: [&str; 12] = [
+    "http", "https", "ftp", "ftps", "sftp", "ssh", "git", "ws", "wss", "s3", "gs", "smb",
+];
+
+fn is_network_url(token: &str) -> bool {
+    let Some((scheme, rest)) = token.split_once("://") else {
+        return false;
+    };
+    NETWORK_URL_SCHEMES
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+        && !rest.is_empty()
+}
+
 /// Path-like shell tokens (external or not), plus bare credential file names.
 pub fn extract_command_paths(command: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -308,6 +322,9 @@ pub fn extract_command_paths(command: &str) -> Vec<String> {
                 || token.starts_with("..\\")
                 || token.contains('/')
                 || token.contains('\\');
+            if is_network_url(&token) {
+                return None;
+            }
             let credential_name = index > 0 && (token == "auth.json" || token == "auth.json.lock");
             if index == 0 && !pathlike {
                 return None;
@@ -334,8 +351,38 @@ pub fn extract_command_paths(command: &str) -> Vec<String> {
 }
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
     use super::*;
+
+    #[test]
+    fn network_urls_are_not_command_paths_but_file_urls_stay() {
+        assert!(extract_command_paths("curl -sS https://host.example/a/b").is_empty());
+        assert!(extract_command_paths("git clone ssh://git.example/org/repo").is_empty());
+        assert_eq!(
+            extract_command_paths("curl -o /tmp/out https://host.example/a/b"),
+            vec!["/tmp/out"]
+        );
+        assert!(
+            extract_command_paths("open file:///var/data/report.txt")
+                .iter()
+                .any(|path| path.contains("/var/data/report.txt"))
+        );
+    }
+
+    #[test]
+    fn an_unknown_scheme_traversal_token_is_still_a_command_path() {
+        for command in [
+            "cat ab://../../x",
+            "cat zz://secret/file",
+            "cat git@host:path/x",
+        ] {
+            assert!(
+                !extract_command_paths(command).is_empty(),
+                "{command} must stay visible to the path guard"
+            );
+        }
+        assert!(extract_command_paths("curl HTTPS://host.example/a").is_empty());
+        assert!(extract_command_paths("curl s3://bucket/key").is_empty());
+    }
 
     #[cfg(windows)]
     #[test]

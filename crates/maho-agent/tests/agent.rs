@@ -471,3 +471,369 @@ async fn parked_follow_up_from_error_ended_run_joins_next_prompt_first_turn_even
         ]
     );
 }
+
+fn agent_with_listener_timeout(timeout_ms: u64) -> Agent {
+    Agent::new(AgentOptions {
+        stream_fn: Some(unused_stream_fn()),
+        listener_timeout_ms: Some(timeout_ms),
+        ..AgentOptions::default()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_subscriber_settles_as_a_local_failure_and_accepts_another_prompt() {
+    let agent = agent_with_listener_timeout(100);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let ends = Arc::new(AtomicUsize::new(0));
+    let ends_seen = Arc::clone(&ends);
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let ends_seen = Arc::clone(&ends_seen);
+        let entered_tx = Arc::clone(&entered_tx);
+        let release_rx = Arc::clone(&release_rx);
+        Box::pin(async move {
+            if !matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. })
+                || ends_seen.fetch_add(1, Ordering::SeqCst) > 0
+            {
+                return;
+            }
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let rx = release_rx.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+        })
+    }));
+    let prompt_agent = agent.clone();
+    let first = tokio::spawn(async move {
+        prompt_agent.prompt(AgentPromptInput::text("first")).await;
+    });
+    let _ = entered_rx.await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .expect("timed-out subscriber must settle the run")
+        .expect("prompt task");
+    let last = agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("assistant message");
+    assert_eq!(last.stop_reason, StopReason::Error);
+    assert_eq!(
+        last.failure_source,
+        Some(maho_ai::types::AssistantFailureSource::Local)
+    );
+    assert!(!agent.state().is_streaming);
+    let _ = release_tx.send(());
+    agent.prompt(AgentPromptInput::text("second")).await;
+    assert!(ends.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abort_releases_a_held_subscriber_without_waiting_for_its_deadline() {
+    let agent = agent_with_listener_timeout(60_000);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let entered_tx = Arc::clone(&entered_tx);
+        let release_rx = Arc::clone(&release_rx);
+        Box::pin(async move {
+            if !matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. }) {
+                return;
+            }
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let rx = release_rx.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+        })
+    }));
+    let prompt_agent = agent.clone();
+    let prompt = tokio::spawn(async move {
+        prompt_agent.prompt(AgentPromptInput::text("first")).await;
+    });
+    let _ = entered_rx.await;
+    // A subscriber that never completes must not hold the abort: the agent stops waiting on it and
+    // its pending work detaches, whatever its own deadline is (senpi#4054).
+    let prompt_state = agent.clone();
+    let prompt_done = tokio::spawn(async move {
+        prompt_state.abort(None);
+        prompt
+            .await
+            .expect("the held subscriber's prompt task settles");
+    });
+    tokio::time::timeout(std::time::Duration::from_millis(500), prompt_done)
+        .await
+        .expect("abort releases the held subscriber without waiting out its deadline")
+        .expect("abort task");
+    assert!(!agent.state().is_streaming);
+    let _ = release_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_order_is_preserved_for_a_slow_subscriber_inside_its_budget() {
+    let agent = agent_with_listener_timeout(5_000);
+    let order: Arc<std::sync::Mutex<Vec<&'static str>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    let first_order = Arc::clone(&order);
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let first_order = Arc::clone(&first_order);
+        let release_rx = Arc::clone(&release_rx);
+        let entered_tx = Arc::clone(&entered_tx);
+        Box::pin(async move {
+            if !matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. }) {
+                return;
+            }
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let rx = release_rx.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            first_order.lock().unwrap().push("first");
+        })
+    }));
+    let second_order = Arc::clone(&order);
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let second_order = Arc::clone(&second_order);
+        Box::pin(async move {
+            if matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. }) {
+                second_order.lock().unwrap().push("second");
+            }
+        })
+    }));
+    let prompt_agent = agent.clone();
+    let prompt = tokio::spawn(async move {
+        prompt_agent.prompt(AgentPromptInput::text("first")).await;
+    });
+    // The second subscriber does not run until the slow first one finishes.
+    let _ = entered_rx.await;
+    assert_eq!(*order.lock().unwrap(), Vec::<&str>::new());
+    assert!(agent.state().is_streaming);
+    let _ = release_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), prompt)
+        .await
+        .expect("slow subscriber inside its budget completes")
+        .expect("prompt task");
+    assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn emitted_events_carry_the_usage_as_of_their_own_push() {
+    use maho_ai::types::{AssistantMessageEvent, Usage};
+    use maho_ai::utils::event_stream::AssistantMessageEventStream;
+
+    fn usage(input: u64, output: u64) -> Usage {
+        Usage {
+            input,
+            output,
+            total_tokens: input + output,
+            ..Default::default()
+        }
+    }
+    for mode in ["replaced", "mutated"] {
+        let stream_fn: StreamFn = Arc::new(move |_model, _context, _options| {
+            let stream = AssistantMessageEventStream::assistant();
+            let mut output = assistant(vec![], StopReason::Stop);
+            output.usage = usage(0, 0);
+            stream.push(AssistantMessageEvent::Start {
+                partial: output.clone(),
+            });
+            output.content.push(text_block(""));
+            stream.push(AssistantMessageEvent::TextStart {
+                content_index: 0,
+                partial: output.clone(),
+            });
+            if let maho_ai::types::ContentBlock::Text(text) = &mut output.content[0] {
+                text.text = "hi".to_owned();
+            }
+            stream.push(AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "hi".to_owned(),
+                partial: output.clone(),
+            });
+            if mode == "replaced" {
+                output.usage = usage(1, 1);
+            } else {
+                let next = usage(1, 1);
+                output.usage.input = next.input;
+                output.usage.output = next.output;
+                output.usage.total_tokens = next.total_tokens;
+            }
+            stream.push(AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message: output,
+            });
+            stream
+        });
+        let agent = agent_with(stream_fn);
+        let seen: Arc<std::sync::Mutex<Vec<(String, u64)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_sink = Arc::clone(&seen);
+        agent.subscribe(Arc::new(move |event, _signal| {
+            let seen_sink = Arc::clone(&seen_sink);
+            Box::pin(async move {
+                let (kind, message) = match &event {
+                    maho_agent::types::AgentEvent::MessageStart { message, .. } => {
+                        ("message_start", message)
+                    }
+                    maho_agent::types::AgentEvent::MessageUpdate { message, .. } => {
+                        ("message_update", message)
+                    }
+                    maho_agent::types::AgentEvent::MessageEnd { message } => {
+                        ("message_end", message)
+                    }
+                    _ => return,
+                };
+                if let Some(assistant) = message.as_assistant() {
+                    seen_sink
+                        .lock()
+                        .unwrap()
+                        .push((kind.to_owned(), assistant.usage.total_tokens));
+                }
+            })
+        }));
+        agent.prompt(AgentPromptInput::text("go")).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("message_start".to_owned(), 0),
+                ("message_update".to_owned(), 0),
+                ("message_update".to_owned(), 0),
+                ("message_end".to_owned(), 2),
+            ],
+            "mode {mode}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_keep_alive_route_ends_with_a_retryable_stall() {
+    use maho_ai::types::AssistantFailureSource;
+    let stream_fn: StreamFn =
+        Arc::new(|_model, _context, _options| AssistantMessageEventStream::assistant());
+    let mut model = test_model();
+    model.api = "anthropic-messages".to_owned();
+    let agent = Agent::new(AgentOptions {
+        stream_fn: Some(stream_fn),
+        initial_state: Some(PartialAgentState {
+            model: Some(model),
+            ..PartialAgentState::default()
+        }),
+        transport_silence_timeout_ms: Some(80),
+        timeout_ms: None,
+        stream_start_timeout_ms: None,
+        ..AgentOptions::default()
+    });
+    let statuses: Arc<std::sync::Mutex<Vec<Option<i64>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&statuses);
+    let _sub = agent.on_transport_silence(Arc::new(move |status| {
+        seen.lock().unwrap().push(status.silent_since);
+    }));
+    let seen = Arc::clone(&statuses);
+    let prompt_agent = agent.clone();
+    let prompt = tokio::spawn(async move {
+        prompt_agent.prompt(AgentPromptInput::text("go")).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), prompt)
+        .await
+        .expect("silence bound settles the run")
+        .expect("prompt task");
+    let last = agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("assistant message");
+    assert_eq!(last.stop_reason, StopReason::Error);
+    assert_ne!(last.failure_source, Some(AssistantFailureSource::Local));
+    let mut provider_message = last.clone();
+    let message = provider_message.error_message.clone().unwrap_or_default();
+    assert!(
+        message.starts_with("Provider transport went silent and timed out after 80ms"),
+        "unexpected error: {message}"
+    );
+    provider_message.stop_reason = StopReason::Error;
+    assert!(maho_ai::utils::retry::is_provider_stream_stall_error(
+        &provider_message
+    ));
+    let shown = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|status| status.is_some())
+        .count();
+    assert_eq!(
+        shown, 0,
+        "the 80ms bound ends the request before the 15s notice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_abort_reason_pauses_the_turn_instead_of_failing_it() {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+    let agent = agent_with(Arc::new(move |_model, _context, options| {
+        let stream = AssistantMessageEventStream::assistant();
+        let signal = options
+            .as_ref()
+            .and_then(|options| options.simple.stream.request.signal.clone());
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let stream_for_task = stream.clone();
+        tokio::spawn(async move {
+            if let Some(signal) = signal {
+                signal.cancelled().await;
+            }
+            let _ = &stream_for_task;
+        });
+        stream
+    }));
+    let prompt_agent = agent.clone();
+    let prompt = tokio::spawn(async move {
+        prompt_agent.prompt(AgentPromptInput::text("go")).await;
+    });
+    // Abort with the compaction reason once the stream has started, so the abort cannot be lost
+    // before the provider request exists.
+    tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+        .await
+        .expect("the provider stream starts")
+        .ok();
+    agent.abort(Some(
+        maho_agent::CompactionAbortError::new().into_abort_reason(),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(10), prompt)
+        .await
+        .expect("compaction pause settles the run")
+        .expect("prompt task");
+    let last = agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("assistant message");
+    assert_eq!(last.stop_reason, StopReason::Aborted);
+    assert_eq!(
+        last.abort_source,
+        Some(maho_ai::types::AbortSource::Compaction)
+    );
+}

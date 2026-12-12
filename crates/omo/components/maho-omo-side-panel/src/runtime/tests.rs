@@ -49,6 +49,7 @@ impl PanelReaders for Readers {
                 cost: None,
                 card: vec![],
                 category: None,
+                model: None,
                 parked_reason: None,
                 host: None,
                 turns: None,
