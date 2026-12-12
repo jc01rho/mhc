@@ -18079,6 +18079,15 @@ async fn binding_restore_marks_consumed_custody_interrupted() {
         session.opening_hold_key(),
         Some(crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
     );
+    // senpi#4800: recovery during binding installs the interrupted-run hold itself, quietly, like the early check.
+    assert_eq!(
+        session
+            .holds()
+            .into_iter()
+            .map(|hold| hold.key)
+            .collect::<Vec<_>>(),
+        vec![crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY.to_owned()]
+    );
 }
 
 /// senpi test/suite/regressions/4106-barrier-on-refused-turn.test.ts: a non-person prompt refused after an

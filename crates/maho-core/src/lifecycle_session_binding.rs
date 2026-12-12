@@ -14,6 +14,9 @@ pub trait LifecycleBindingHost: Send + Sync {
     /// `SessionLifecycleController::mark_interrupted_from_custody(delivered)` so consumed work holds the reopened
     /// session for a person (senpi#4204). `delivered` reports whether the transcript already holds a ticket's delivery.
     fn mark_interrupted_from_custody(&self, _delivered: &dyn Fn(&str) -> bool) {}
+    /// Recovery may discover interruption after bind_extensions' initial hold check: the owner installs the
+    /// interrupted-run hold quietly before restored state is published (senpi#4800).
+    fn hold_interrupted_run(&self) {}
     /// The current run when this process started it, not the run the session file left current (senpi#7053).
     fn run_started_here(&self) -> Option<String> {
         None
@@ -255,6 +258,7 @@ impl LifecycleSessionBinding {
             }
         });
         self.restored = true;
+        self.host.hold_interrupted_run();
         self.host.event("restore_complete", Value::Null);
         let queued = self.session.with_session_manager(|manager| {
             let mut records = std::collections::BTreeMap::new();
