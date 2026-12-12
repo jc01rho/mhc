@@ -370,7 +370,9 @@ mod tests {
             self.seen.lock().unwrap().push(verdict);
             match *self.mode.lock().unwrap() {
                 "refuse" => Box::pin(async { false }),
-                "silent" => Box::pin(std::future::pending()),
+                // "silent"/"never" never acknowledge: without one the push times out into an end request, with the
+                // other the never-stops stand-in keeps that end pending forever.
+                "silent" | "never" => Box::pin(std::future::pending()),
                 _ => Box::pin(async { true }),
             }
         }
@@ -513,6 +515,8 @@ mod tests {
                 _session_id: &str,
                 _reason: &'static str,
             ) -> BoxFuture<'static, bool> {
+                // Count the end request, then stay pending: the worker never stops, so the containment timers are the
+                // only thing that can fire.
                 self.0.ends.fetch_add(1, Ordering::SeqCst);
                 Box::pin(std::future::pending())
             }
@@ -523,7 +527,7 @@ mod tests {
                 self.0.on_containment_lost(session_id);
             }
         }
-        let stand_in = StandIn::new("silent");
+        let stand_in = StandIn::new("never");
         let delivery: Arc<dyn TelemetryDelivery> = Arc::new(NeverStops(stand_in.clone()));
         let mut state = SessionTelemetryState::new(TelemetryConsent::Granted);
         let task = tokio::spawn(async move {
