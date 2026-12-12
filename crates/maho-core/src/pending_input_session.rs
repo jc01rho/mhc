@@ -917,10 +917,11 @@ mod tests {
                 .is_ok()
         );
         journal.fail_when(|_| true);
-        let native_changed = AtomicU64::new(0);
+        let native_changed = Arc::new(AtomicU64::new(0));
+        let counted = native_changed.clone();
         let result = inputs
-            .change(edit_request("final"), || {
-                native_changed.fetch_add(1, Ordering::SeqCst);
+            .change(edit_request("final"), move || {
+                counted.fetch_add(1, Ordering::SeqCst);
                 QueuedInputChangeOutcome::Edited
             })
             .await;
@@ -951,9 +952,10 @@ mod tests {
             clearing.note_cleared();
             false
         });
+        let still_queued = native_queued.clone();
         let outcome = inputs
-            .change(edit_request("final"), || {
-                if native_queued.lock().map(|queued| *queued).unwrap_or(false) {
+            .change(edit_request("final"), move || {
+                if still_queued.lock().map(|queued| *queued).unwrap_or(false) {
                     QueuedInputChangeOutcome::Edited
                 } else {
                     QueuedInputChangeOutcome::NotFound
@@ -991,14 +993,21 @@ mod tests {
     #[tokio::test]
     async fn queues_a_repeated_identical_submit_once_and_refuses_a_reused_id() {
         let inputs = inputs_over(Arc::default(), Some(Arc::new(MemoryJournal::default())));
-        let enqueued = Mutex::new(Vec::<String>::new());
-        let enqueue = |id: &str| {
-            if let Ok(mut enqueued) = enqueued.lock() {
-                enqueued.push(id.to_owned());
+        let enqueued = Arc::new(Mutex::new(Vec::<String>::new()));
+        let enqueue = {
+            let enqueued = enqueued.clone();
+            move |id: &str| {
+                if let Ok(mut enqueued) = enqueued.lock() {
+                    enqueued.push(id.to_owned());
+                }
             }
         };
-        let first = inputs.admit(identified("c-1", "draft"), enqueue).await;
-        let again = inputs.admit(identified("c-1", "draft"), enqueue).await;
+        let first = inputs
+            .admit(identified("c-1", "draft"), enqueue.clone())
+            .await;
+        let again = inputs
+            .admit(identified("c-1", "draft"), enqueue.clone())
+            .await;
         assert_eq!(
             first.ok().flatten().map(|r| r.outcome),
             Some(OperationOutcome::Admitted)

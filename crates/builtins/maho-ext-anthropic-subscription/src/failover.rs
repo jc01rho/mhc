@@ -1315,68 +1315,58 @@ mod tests {
             .collect()
     }
 
-    /// oh-my-openagent#10304: with the warm seat in the pool, a turn may use one cold seat; the next cold seat
-    /// stops the turn instead of dispatching, so a refused seat never runs.
-    #[tokio::test]
-    async fn a_turn_may_use_one_cold_seat_and_the_next_cold_seat_is_refused() {
-        use maho_ai::auth::credential_store::InMemoryCredentialStore;
+    /// oh-my-openagent#10304: with the warm seat blocked, a turn may use one cold seat; the next cold seat is
+    /// refused with `ColdSeedLimitError` instead of being dispatched, and a failed cold attempt stops the turn.
+    #[test]
+    fn a_turn_may_use_one_cold_seat_and_the_next_cold_seat_is_refused() {
         crate::cold_seat_budget::forget_cold_seat(None);
-        let accounts = three_accounts(&["warm", "cold1", "cold2"]);
-        let store = InMemoryCredentialStore::new();
-        let credential = crate::accounts::empty_credential().with_extra(
-            "accounts",
-            serde_json::to_value(&accounts).expect("accounts"),
-        );
-        store
-            .modify(
-                "provider",
-                Box::new(move |_| Box::pin(async move { Ok(Some(Credential::OAuth(credential))) })),
-                None,
-            )
-            .await
-            .expect("seed");
-        let fail = || vec![Err(serde_json::json!("rate_limit"))];
-        let mut boundary = Boundary {
-            streams: vec![fail(), fail(), fail()].into(),
-            emitted: Vec::new(),
-            attempts: Vec::new(),
-            failovers: Vec::new(),
-        };
-        let result = run_failover(
-            FailoverOptions {
-                warm_account: Some("warm"),
-                turn_key: Some("turn-1"),
-                accounts: &accounts,
+        let mut accounts = three_accounts(&["warm", "cold1", "cold2"]);
+        accounts[0].blocked_until = Some(1_000_000.0);
+        accounts[0].block_reason = Some("rate_limit".into());
+        let store = maho_ai::auth::credential_store::InMemoryCredentialStore::new();
+        let mut turn = FailoverTurn::new(
+            &accounts,
+            FailoverTurnOptions {
                 store: &store,
                 provider: "provider",
-                now: &|| 1_000.0,
-                base_block_ms: DEFAULT_RATE_LIMIT_BLOCK_MS,
-                account_fallback: None,
                 model: None,
                 session_key: Some("session-1"),
-                signal: None,
-                sleep: None,
-                persist_blocks: true,
+                warm_account: Some("warm"),
+                turn_key: Some("turn-1"),
+                account_fallback: None,
+                base_block_ms: DEFAULT_RATE_LIMIT_BLOCK_MS,
+                now: 1_000.0,
+                persist_blocks: false,
                 agent_dir: None,
                 rechecked_accounts: None,
             },
-            &mut boundary,
-        )
-        .await;
-        let error = result.expect_err("the turn stops at the second cold seat");
+        );
+        let cold1 = accounts[1].clone();
+        let cold2 = accounts[2].clone();
         assert!(
-            error
+            turn.admit_cold_seat(&cold1, 1_000.0)
+                .expect("first cold seat")
+        );
+        // The same cold seat can be retried by this turn, a second one cannot.
+        assert!(turn.admit_cold_seat(&cold1, 1_000.0).expect("retry"));
+        let refused = turn
+            .admit_cold_seat(&cold2, 1_000.0)
+            .expect_err("second cold seat");
+        assert!(
+            refused
                 .downcast_ref::<crate::cold_seat_budget::ColdSeedLimitError>()
                 .is_some()
         );
-        assert_eq!(
-            boundary.attempts,
-            ["warm", "cold1"],
-            "cold2 is never dispatched"
+        // A failed cold attempt stops the turn instead of seeding a further seat.
+        let stop = turn
+            .cold_stop(&cold1, 1_000.0)
+            .expect("cold attempt stops the turn");
+        assert!(
+            stop.downcast_ref::<crate::cold_seat_budget::ColdSeedLimitError>()
+                .is_some()
         );
         crate::cold_seat_budget::forget_cold_seat(None);
     }
-
     /// A retry-after hint past the cap lasts the 48h limit (senpi#3462): the blocked account comes back
     /// exactly at the cap, and `cold_due_back` reports the next turn unblocked from then on.
     #[test]
