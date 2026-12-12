@@ -275,6 +275,9 @@ struct TakeoverContext {
     restore_grace_ms: Option<u64>,
     /// Upstream `own` ends with `flushRestoreDigest`: deliver the decided digest once a model is bound.
     flush: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Upstream `state.onMonitorDurability`: re-publish whether persistent monitors survive an unload, once a writer
+    /// is bound or after a manifest write failed (senpi#3872).
+    on_durability: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Upstream `state.restoreInFlight`, awaited by shutdown.
     restore_tasks: RestoreTasks,
     /// Set by shutdown: the grace window ends at once.
@@ -471,8 +474,12 @@ impl TakeoverContext {
             terminal_now_ms(),
         )
         .await;
+        lifecycle.writer.on_persist_failure = self.on_durability.clone();
         crate::extension_state::replace_lifecycle(&mut slot, &self.recorded, Some(lifecycle));
         drop(slot);
+        if let Some(publish) = &self.on_durability {
+            publish();
+        }
         // Upstream restores on a detached promise: session_start never waits on a grace window.
         let this = self.clone();
         let task = tokio::spawn(async move {
@@ -1130,6 +1137,7 @@ impl Extension for TerminalExtension {
             let encoded=maho_core::session_sidecar_store::encoded_session_id(&session_id);
             let reload=matches!(event,maho_ext_api::types::ExtensionEvent::SessionStart(event) if event.reason==maho_ext_api::types::SessionReason::Reload);
             let now=terminal_now_ms();
+            let on_durability:Arc<dyn Fn()+Send+Sync>={let (sender,monitors,state)=(sender.clone(),monitors.clone(),state.clone());Arc::new(move||crate::extension_state::publish_monitor_wake_state(&sender,&monitors,&state))};
             // A reload generation inherits the lease (same pid) and only rebinds the recorder so
             // manifest coverage continues; a fresh generation acquires the lease and restores.
             let mut lifecycle=crate::terminal_state::TerminalStateLifecycle::new(&session_dir,&session_id);
@@ -1144,7 +1152,9 @@ impl Extension for TerminalExtension {
                 lifecycle.writer.seed_from_disk().await;
                 let mut slot=state.lock().await;
                 crate::tools::monitor_manifest_binding::bind_and_drain(&session_id,&mut lifecycle.writer,now).await;
+                lifecycle.writer.on_persist_failure=Some(on_durability.clone());
                 crate::extension_state::replace_lifecycle(&mut slot,&recorded,Some(lifecycle));
+                on_durability();
                 return Ok(EventResult::None);
             }
             // A sizes-only startup (`--print-prompt-sizes`) inspects; it never takes the session's terminal lease or
@@ -1153,7 +1163,7 @@ impl Extension for TerminalExtension {
             let (settings,shell)=configuration.lock().map_err(|_|ExtensionFailure::new("terminal configuration state poisoned"))?.clone();
             // Upstream `startPersistence`: a new generation gets a fresh digest slot.
             let generation={let mut digests=digests.lock().unwrap_or_else(std::sync::PoisonError::into_inner);digests.generation+=1;digests.slot=crate::restore_digest::create_digest_slot();digests.notify_off=settings.notify==crate::settings::NotifyMode::Off;digests.generation};
-            let context=TakeoverContext {state:state.clone(),recorded,manager:manager.clone(),monitors:monitors.clone(),digests:digests.clone(),terminal_dir:terminal_dir.clone(),encoded:encoded.clone(),shell,settings,generation,decided,keeper_interval_ms:None,restore_grace_ms:None,restore_tasks,grace_stop:{let fresh=Arc::new(tokio::sync::watch::channel(false).0);*grace_stop.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=fresh.clone();fresh},flush:Some({let digests=digests.clone();let sender=sender.clone();let ctx=ctx.clone();Arc::new(move ||flush_restore_digest(&digests,&sender,&ctx,ctx.model.is_some()))}),ui:Some(ctx.ui.clone())};
+            let context=TakeoverContext {state:state.clone(),recorded,manager:manager.clone(),monitors:monitors.clone(),digests:digests.clone(),terminal_dir:terminal_dir.clone(),encoded:encoded.clone(),shell,settings,generation,decided,keeper_interval_ms:None,restore_grace_ms:None,restore_tasks,grace_stop:{let fresh=Arc::new(tokio::sync::watch::channel(false).0);*grace_stop.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=fresh.clone();fresh},flush:Some({let digests=digests.clone();let sender=sender.clone();let ctx=ctx.clone();Arc::new(move ||flush_restore_digest(&digests,&sender,&ctx,ctx.model.is_some()))}),on_durability:Some(on_durability.clone()),ui:Some(ctx.ui.clone())};
             // Upstream `startPersistence`: nothing on disk to restore means the lease and the
             // recorder wait for the first durable need (`ensurePersistence`); the restore is
             // decided at once.
@@ -2930,6 +2940,7 @@ mod persistence_tests {
             keeper_interval_ms,
             restore_grace_ms: None,
             flush: None,
+            on_durability: None,
             restore_tasks: Arc::default(),
             grace_stop: Arc::new(tokio::sync::watch::channel(false).0),
             ui: None,

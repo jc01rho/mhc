@@ -7351,6 +7351,16 @@ impl AgentSession {
             .map(str::to_owned)
             .collect()
     }
+    /// Active wake sources with work a reopen would not re-arm: what an unload must not tear down unasked
+    /// (senpi `unrestorableWakeSources`).
+    pub fn unrestorable_wake_sources(&self) -> Vec<String> {
+        self.state()
+            .wake_sources
+            .unrestorable_sources()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
     pub fn paused_notice_count(&self) -> usize {
         lock(&self.engine_turn_hold).notice_count()
     }

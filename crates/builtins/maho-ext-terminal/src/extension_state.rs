@@ -199,10 +199,61 @@ pub fn monitor_state_payload(snapshot: &[MonitorSnapshotEntry]) -> Value {
 /// `onMonitorState` minus the manifest sync: the state event on the bus and over RPC, and on a
 /// transition the wake-source state, naming each watch by its stable `mon_` id because runtime ids
 /// churn on restore and item ids feed the custody signature.
+/// The `terminal-monitors` wake source: the live watches, and how many of them a reopen of the session re-arms.
+/// `durable`: this generation's manifest writer is bound (it holds the lease) and none of its writes failed, so
+/// the teardown records the persistent watches suspended and the reopen brings them back (senpi#3872).
+pub fn monitor_wake_state(snapshot: &[MonitorSnapshotEntry], durable: bool) -> Value {
+    let restorable = if durable {
+        snapshot
+            .iter()
+            .filter(|entry| entry.persistent == Some(true))
+            .count()
+    } else {
+        0
+    };
+    json!({"source":"terminal-monitors","activeCount":snapshot.len(),"restorableCount":restorable,"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()})
+}
+
+/// Persistent watches survive an unload only while a manifest writer is bound and its writes succeed. Without a
+/// writer they sit in memory only (a foreign lease holder, a failed acquire, the lazy window before the first bind).
+pub fn writer_is_durable(slot: &Option<crate::terminal_state::TerminalStateLifecycle>) -> bool {
+    slot.as_ref()
+        .is_some_and(|lifecycle| lifecycle.writer.persist_failure.is_none())
+}
+
+/// Re-publish the monitor wake source when only the durability of the live watches changed: a writer bound (first
+/// registration, lease takeover, reload rebind) or a manifest write failed. Runs on the async runtime, after the
+/// caller released the lifecycle lock; without one nothing is published.
+pub fn publish_monitor_wake_state(
+    sender: &Arc<ExtensionApi>,
+    monitors: &Arc<Mutex<crate::monitor_registry::MonitorRegistry>>,
+    lifecycle: &Lifecycle,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let (sender, monitors, lifecycle) = (sender.clone(), monitors.clone(), lifecycle.clone());
+    handle.spawn(async move {
+        let durable = {
+            let slot = lifecycle.lock().await;
+            writer_is_durable(&slot)
+        };
+        let snapshot = monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot();
+        sender.events.emit(
+            crate::shared::WAKE_SOURCE_STATE_EVENT,
+            &monitor_wake_state(&snapshot, durable),
+        );
+    });
+}
+
 pub fn emit_monitor_state(
     sender: &ExtensionApi,
     snapshot: &[MonitorSnapshotEntry],
     transition: bool,
+    durable: bool,
 ) {
     let payload = monitor_state_payload(snapshot);
     sender
@@ -214,7 +265,10 @@ pub fn emit_monitor_state(
     if !transition {
         return;
     }
-    sender.events.emit(crate::shared::WAKE_SOURCE_STATE_EVENT,&json!({"source":"terminal-monitors","activeCount":snapshot.len(),"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()}));
+    sender.events.emit(
+        crate::shared::WAKE_SOURCE_STATE_EVENT,
+        &monitor_wake_state(snapshot, durable),
+    );
 }
 
 /// Whether a fire-window change is fire bookkeeping: a fire only grows the window count, or rolls
@@ -268,7 +322,11 @@ pub fn bind_monitor_events(
             let transition = previous
                 .as_deref()
                 .is_none_or(|previous| !is_fire_only(previous, &snapshot));
-            emit_monitor_state(&sender, &snapshot, transition);
+            let durable = {
+                let slot = lifecycle.lock().await;
+                writer_is_durable(&slot)
+            };
+            emit_monitor_state(&sender, &snapshot, transition, durable);
             if transition
                 && let Some(lifecycle) = lifecycle.lock().await.as_mut()
                 && let Err(error) = lifecycle
@@ -348,7 +406,11 @@ pub fn bundle_sinks(state: &TerminalExtensionState) -> TerminalEventSinks {
             remove_ended_monitor_state_dir(&event, ctx.as_ref());
         }),
         on_monitor_state: Arc::new(move |snapshot: &[MonitorSnapshotEntry], transition: bool| {
-            emit_monitor_state(&monitor_state.sender, snapshot, transition);
+            let durable = monitor_state
+                .lifecycle
+                .try_lock()
+                .is_ok_and(|slot| writer_is_durable(&slot));
+            emit_monitor_state(&monitor_state.sender, snapshot, transition, durable);
             if !transition {
                 return;
             }
@@ -609,6 +671,38 @@ mod tests {
         assert_eq!(seen[0].1["source"], "terminal-monitors");
         assert_eq!(seen[0].1["monitors"][0]["id"], "mon_build");
         assert_eq!(seen[0].1, seen[1].1);
+    }
+
+    /// senpi#3872: persistent watches are restorable only while a healthy manifest writer is bound.
+    #[test]
+    fn restorable_count_claims_persistent_watches_only_while_a_healthy_writer_is_bound() {
+        let snapshot = [
+            MonitorSnapshotEntry {
+                id: "persistent".to_owned(),
+                persistent: Some(true),
+                ..Default::default()
+            },
+            MonitorSnapshotEntry {
+                id: "ephemeral".to_owned(),
+                ..Default::default()
+            },
+        ];
+        let durable = monitor_wake_state(&snapshot, true);
+        assert_eq!(durable["activeCount"], 2);
+        assert_eq!(durable["restorableCount"], 1);
+        assert_eq!(monitor_wake_state(&snapshot, false)["restorableCount"], 0);
+
+        assert!(!writer_is_durable(&None));
+        let dir = tempfile::tempdir().unwrap();
+        let mut slot = Some(crate::terminal_state::TerminalStateLifecycle::new(
+            dir.path(),
+            "durable",
+        ));
+        assert!(writer_is_durable(&slot));
+        slot.as_mut().unwrap().writer.persist_failure = Some(
+            maho_core::session_sidecar_store::SidecarError::Invalid("disk full".to_owned()),
+        );
+        assert!(!writer_is_durable(&slot));
     }
 
     /// `onMonitorState(snapshot, false)` publishes the state event (bus and RPC) but no wake-source
