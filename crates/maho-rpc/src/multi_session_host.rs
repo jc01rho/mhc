@@ -6744,7 +6744,7 @@ mod handoff_tests {
             .join()
             .unwrap();
     }
-    fn peer(core: &HostCore, id: &str) -> tokio::io::BufReader<tokio::io::DuplexStream> {
+    pub(super) fn peer(core: &HostCore, id: &str) -> tokio::io::BufReader<tokio::io::DuplexStream> {
         let (write, read) = tokio::io::duplex(64 * 1024);
         core.register_connection(
             id,
@@ -6772,7 +6772,7 @@ mod handoff_tests {
     }
     /// A host whose in-process sessions run one faux turn held at its first chunk until `gate` opens; `disposed`
     /// fires when a runtime is torn down. An open naming a `sessionPath` persists the session at that path.
-    fn gated_core(
+    pub(super) fn gated_core(
         dir: &std::path::Path,
     ) -> (
         std::sync::Arc<HostCore>,
@@ -6944,7 +6944,7 @@ mod handoff_tests {
         ));
         (core, gate, calls, disposed)
     }
-    async fn reply_to(
+    pub(super) async fn reply_to(
         reader: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
         id: &str,
     ) -> serde_json::Value {
@@ -8935,6 +8935,7 @@ async fn serve_socket_connection(
 }
 #[cfg(test)]
 mod tests {
+    use super::handoff_tests::{gated_core, peer, reply_to};
     use super::*;
     fn test_core() -> (
         std::sync::Arc<HostCore>,
