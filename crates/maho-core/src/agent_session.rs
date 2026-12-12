@@ -727,6 +727,9 @@ struct AgentSessionState {
     base_system_prompt: String,
     custom_system_prompt_source: Option<String>,
     append_system_prompt_sources: Vec<String>,
+    /// A session's own literal instructions (senpi `appendSystemPromptText`, `open_session.persona`): appended after
+    /// the append sources and never read as a file path.
+    append_system_prompt_text: Option<String>,
     context_files_enabled: bool,
     /// senpi `DefaultResourceLoader.agentsFiles` / `systemPrompt` / `appendSystemPrompt`: resolved
     /// once per resource load (or source change) and read by every prompt rebuild until `/reload`.
@@ -4752,6 +4755,7 @@ impl AgentSession {
             base_system_prompt: String::new(),
             custom_system_prompt_source: None,
             append_system_prompt_sources: Vec::new(),
+            append_system_prompt_text: None,
             context_files_enabled: true,
             loaded_context_files: None,
             resolved_system_prompt: None,
@@ -16390,6 +16394,7 @@ impl AgentSession {
             return resolved;
         }
         let (custom, append) = self.system_prompt_sources();
+        let text = self.append_system_prompt_text();
         let resolved = (
             crate::resource_loader::resolve_prompt_input(custom.as_deref(), "system prompt"),
             append
@@ -16400,10 +16405,25 @@ impl AgentSession {
                         "append system prompt",
                     )
                 })
+                .chain(text)
                 .collect(),
         );
         self.state().resolved_system_prompt = Some(resolved.clone());
         resolved
+    }
+
+    /// senpi `appendSystemPromptText`: the session's own literal instructions (`open_session.persona.appendSystemPrompt`),
+    /// appended after the append sources and never resolved as a file path.
+    pub fn set_append_system_prompt_text(&self, text: Option<String>) {
+        let mut state = self.state();
+        state.append_system_prompt_text = text;
+        state.resolved_system_prompt = None;
+        drop(state);
+        self.rebuild_system_prompt();
+    }
+
+    pub fn append_system_prompt_text(&self) -> Option<String> {
+        self.state().append_system_prompt_text.clone()
     }
 
     pub fn system_prompt_sources(&self) -> (Option<String>, Vec<String>) {
@@ -23149,7 +23169,7 @@ impl AgentSession {
         // read a spent provider as usable while another task holds the lock.
         let spent = self.state().spent_accounts.clone();
         let now = self.fallback_now();
-        let usable = |model: &Model| !spent.is_spent(&model.provider, now);
+        let usable = |model: &Model| !spent.is_model_spent(model, now);
         // Preserve the explicit override and original-model geometry on healthy sessions.
         // A held downswitch uses its target only when the original account cannot serve.
         if usable(session_model) {
@@ -23219,7 +23239,8 @@ impl AgentSession {
         }) {
             return Ok(available);
         }
-        let raw = spent.account_error(&session_model.provider, now);
+        // The account hold, or a gateway upstream hold on this model's vendor (senpi#4577).
+        let raw = spent.spent_error(session_model, now);
         Err(
             crate::retry_fallback::usage_limit::account_usage_limit_error(
                 &session_model.provider,
