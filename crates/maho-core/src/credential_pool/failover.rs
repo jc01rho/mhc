@@ -423,14 +423,17 @@ pub async fn run_credential_failover<H: FailoverHost>(
         };
         // senpi#5894, deferred: release only now that this attempt's outcome is settled, for the slots the
         // request will not try next. The next candidate keeps its probe lease until the failover reaches it;
-        // when the turn ends, every slot that was listed but never attempted gives its lease back.
-        // The current slot joins the attempted set for this check: it is tried now, so it is not a next
-        // candidate, and slots already attempted are not released twice.
+        // when the turn ends here (success, or no untried candidate left), every listed-but-unattempted slot
+        // gives its lease back exactly once. `candidates` still holds the current slot, so the next-candidate
+        // probe must run over the untried remainder, never over the whole list.
         let already_tried = |name: &str| name == slot.name || attempted.contains(&name.to_owned());
-        let next_candidate = host
-            .select(&candidates)
-            .is_some_and(|next| !already_tried(&next.name));
-        if !next_candidate {
+        let untried: Vec<RunSlot> = candidates
+            .iter()
+            .filter(|candidate| !already_tried(&candidate.name))
+            .cloned()
+            .collect();
+        let next_candidate = host.select(&untried).is_some();
+        if failure.is_none() || !next_candidate {
             for listed in slots.iter().filter(|listed| !already_tried(&listed.name)) {
                 host.release_slot(listed).await;
             }
