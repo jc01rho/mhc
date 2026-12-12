@@ -191,8 +191,8 @@ fn discard_clears_only_the_obsolete_monitor_slot() {
 
 #[tokio::test]
 async fn register_with_runtime_sets_owner() {
-    // Gate LOW-a: register_with_runtime wires the owner so SessionStart registration succeeds.
-    use maho_ext_api::Extension;
+    // Gate LOW-a: register_with_runtime wires the owner (extension.rs set_owner path),
+    // so SessionStart idle-Escape registration resolves the callback instead of panicking.
     let mut api = maho_ext_api::ExtensionApi::new(
         maho_ext_api::LoadedExtension::new("goal", "/tmp".into(), Default::default()),
         Default::default(),
@@ -200,10 +200,26 @@ async fn register_with_runtime_sets_owner() {
         Default::default(),
     );
     let runtime = crate::extension::GoalExtension::default().register_with_runtime(&mut api);
-    let owner_set = runtime
-        .owner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some();
-    assert!(owner_set, "owner set by register_with_runtime");
+    let ui = Arc::new(crate::test_context::Ui::default());
+    let mut context = crate::test_context::context();
+    context.ui = ui.clone();
+    let _session = crate::test_context::bind_session(&mut context);
+    runtime
+        .event(
+            &maho_ext_api::ExtensionEvent::SessionStart(maho_ext_api::SessionStartEvent {
+                sizes_only: false,
+                reason: maho_ext_api::SessionReason::Startup,
+                initial_model_provenance: None,
+                previous_session_file: None,
+                attended: None,
+            }),
+            &context,
+        )
+        .await
+        .expect("SessionStart with owner set must register without panic");
+    assert_eq!(
+        ui.idle_handlers.lock().unwrap().len(),
+        1,
+        "idle handler registered via the owner-backed callback path"
+    );
 }

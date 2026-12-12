@@ -27,9 +27,10 @@ async fn real_ui_idle_escape_consumes_before_double_escape_and_clears_on_reset()
         *flag.lock().unwrap() = true;
         true
     });
-    <_ as ExtensionUi>::on_idle_escape(&*mode.extension_ui, handler)
-        .expect("idle escape registration")
-        .expect("Some unsubscribe from the real TUI UI");
+    let unsubscribe: maho_ext_api::UiUnsubscribe =
+        <_ as ExtensionUi>::on_idle_escape(&*mode.extension_ui, handler)
+            .expect("idle escape registration")
+            .expect("Some unsubscribe from the real TUI UI");
 
     // First Escape at the idle empty editor: consumed by the handler, no double-escape armed.
     mode.handle_input_at("\x1b", 1_000);
@@ -45,6 +46,7 @@ async fn real_ui_idle_escape_consumes_before_double_escape_and_clears_on_reset()
     *consumed.lock().unwrap() = false;
     mode.handle_input_at("\x1b", 2_000);
     assert!(!*consumed.lock().unwrap(), "reset cleared the idle handler");
+    unsubscribe();
 }
 
 #[test]

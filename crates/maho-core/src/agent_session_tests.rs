@@ -19259,7 +19259,7 @@ async fn extension_ctx_abort_user_routes_through_bound_handler() {
     let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = called.clone();
     session
-        .bind_extensions(maho_core::agent_session::ExtensionBindings {
+        .bind_extensions(ExtensionBindings {
             abort_handler: Some(Arc::new(move || {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             })),

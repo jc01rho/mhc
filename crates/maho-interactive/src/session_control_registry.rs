@@ -38,6 +38,14 @@ const PLATFORM: &str = if cfg!(windows) { "win32" } else { "linux" };
 /// directory is refused (senpi row 57). On win32 the path is only the logical address (the
 /// listener binds a named pipe hashed from it), so it never moves (senpi#4267).
 pub fn resolve_tui_socket(agent_dir: &str, instance_id: &str) -> Result<String, String> {
+    resolve_tui_socket_in(agent_dir, instance_id, &std::env::temp_dir())
+}
+
+fn resolve_tui_socket_in(
+    agent_dir: &str,
+    instance_id: &str,
+    temp_root: &Path,
+) -> Result<String, String> {
     let name = maho_rpc::tui_socket::tui_socket_name(instance_id);
     let primary = Path::new(agent_dir).join("rpc").join("tui").join(&name);
     let primary_text = primary.to_string_lossy().into_owned();
@@ -52,7 +60,7 @@ pub fn resolve_tui_socket(agent_dir: &str, instance_id: &str) -> Result<String, 
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let fallback_name = format!("senpi-rpc-{}", digest.get(..8).unwrap_or(&digest));
-    let scoped_root = std::env::temp_dir().join(&fallback_name);
+    let scoped_root = temp_root.join(&fallback_name);
     // Test launchers supply a short owned TMPDIR. A normal user's long macOS temp path still needs
     // the original short system fallback to fit sun_path.
     let root = if scoped_root.join(&name).to_string_lossy().len() <= MAX_SOCKET_PATH_BYTES {
@@ -243,21 +251,13 @@ mod tests {
     #[test]
     fn a_long_tmpdir_fallback_stays_in_the_owned_root_without_the_tui_level() {
         // Remaining LOW: resolve-level fallback root (senpi ffefe42a5c/edca995d07).
-        // Drive resolve_tui_socket itself with TMPDIR pointed at a short owned root;
+        // Drive the resolve path itself with a short owned temp root (injected seam);
         // the socket must land directly in senpi-rpc-<8hex>/ with no tui/ segment.
         let base = tempfile::tempdir().expect("base");
         let root = base.path().join("r");
         std::fs::create_dir(&root).expect("root");
         let agent_dir = root.join("deep-".repeat(40)).to_string_lossy().into_owned();
-        // SAFETY: test-only TMPDIR override, restored immediately below.
-        unsafe {
-            std::env::set_var("TMPDIR", &root);
-        }
-        let socket = resolve_tui_socket(&agent_dir, "instance").expect("resolve");
-        // SAFETY: test-only TMPDIR override cleanup.
-        unsafe {
-            std::env::remove_var("TMPDIR");
-        }
+        let socket = resolve_tui_socket_in(&agent_dir, "instance", &root).expect("resolve");
         let expected_root = fallback_root_for(&root, &agent_dir);
         assert!(
             socket.starts_with(&format!("{}/", expected_root.to_string_lossy())),
