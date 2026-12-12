@@ -19,6 +19,25 @@ pub struct ArmedTimer {
     pub total_ms: f64,
     pub drain_fire: bool,
 }
+/// Progress facts of the last clean agent_end (`afterAgentEnd`). Todo progress needs the continuation
+/// signature, so the delivery owner combines these with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnProgress {
+    /// A tool effect that differs from every recent one; the seeding first effect is not progress.
+    pub tool_effect: bool,
+    /// A tool effect not seen recently, the first one included (`newEffect`).
+    pub new_tool_effect: bool,
+    /// A human-input monitor delivery.
+    pub human_input: bool,
+    pub used_tools: bool,
+    /// The reply answered a monitor wake: a backstop or drain fire, or a monitor event (senpi#5160).
+    pub answered_monitor_wake: bool,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToolEffect {
+    pub progress: bool,
+    pub new_effect: bool,
+}
 #[derive(Default)]
 pub struct MonitorAwareGoalContinuation {
     goal: Option<crate::types::Goal>,
@@ -33,10 +52,10 @@ pub struct MonitorAwareGoalContinuation {
     pub recent_normalized_output_hashes: Vec<String>,
     pub toolless_continuation_streak: u64,
     recent_tool_effects: Vec<String>,
-    /// Progress facts of the last clean agent_end (`afterAgentEnd`): a new tool effect, and a
-    /// human-input monitor delivery. Todo progress needs the continuation signature, so the
-    /// delivery owner combines these with it.
-    pub last_turn_progress: (bool, bool),
+    pub last_turn_progress: TurnProgress,
+    idle_reply_streak: u64,
+    /// The next turn answers an admitted monitor-delayed continuation (a backstop or drain fire).
+    pub awaiting_monitor_wake_reply: bool,
     toolless_streak_goal_id: Option<String>,
     pub consecutive_length_recoveries: BTreeMap<String, u64>,
     pending_system_recovery: Option<PendingGoalRecovery>,
@@ -276,12 +295,23 @@ impl MonitorAwareGoalContinuation {
         if now < timer.due_at_ms {
             return None;
         }
+        if !self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.status == crate::types::GoalStatus::Active)
+        {
+            self.armed_timer = None;
+            self.scheduled_cache = None;
+            return None;
+        }
+        // The fire can race the end of a turn: a decline keeps the wait, so the deadline retry or
+        // agent_settled delivers it once the session is idle (senpi#4050).
+        if !idle || pending_messages {
+            return None;
+        }
         self.armed_timer = None;
         let schedule = self.scheduled_cache.take();
         let goal = self.goal.as_ref()?;
-        if goal.status != crate::types::GoalStatus::Active || !idle || pending_messages {
-            return None;
-        }
         if timer.kind == GoalWaitKind::Monitor
             && !self.has_active_wake_sources()
             && !timer.drain_fire
@@ -308,6 +338,16 @@ impl MonitorAwareGoalContinuation {
     pub fn sync_goal(&mut self, goal: Option<&crate::types::Goal>) {
         if goal.map(|goal| goal.id.as_str()) != self.goal.as_ref().map(|goal| goal.id.as_str()) {
             self.reset_continuation_state();
+        }
+        // Only a resume (`/goal resume`, an accepted message) clears a stop, so the resumed goal
+        // starts a fresh idle count (senpi#5160).
+        if self
+            .goal
+            .as_ref()
+            .is_some_and(|current| current.continuation_stopped_at.is_some())
+            && goal.is_some_and(|goal| goal.continuation_stopped_at.is_none())
+        {
+            self.idle_reply_streak = 0;
         }
         self.goal = goal.cloned();
         if !goal.is_some_and(|goal| goal.status == crate::types::GoalStatus::Active) {
@@ -376,6 +416,40 @@ impl MonitorAwareGoalContinuation {
     }
     pub fn scheduled_continuation(&self) -> Option<GoalWaitKind> {
         self.armed_timer.map(|timer| timer.kind)
+    }
+    /// Cancel parked work before the asynchronous user-abort accounting can yield (senpi#4050).
+    pub fn cancel_wait(&mut self) {
+        self.armed_timer = None;
+        self.held_timer = None;
+        self.scheduled_cache = None;
+        self.reset_continuation_state();
+    }
+    /// Unattended replies in a row that made no progress, the count the idle guard reads (senpi#5160).
+    pub fn idle_reply_streak(&self) -> u64 {
+        self.idle_reply_streak
+    }
+    /// `#recordIdleReply` (senpi#5160): a tool-less reply adds one; a new tool effect (the first one
+    /// included), human input or todo progress resets; a tool turn repeating a recent effect, a
+    /// truncated reply, or a reply to a monitor wake holds the count.
+    pub fn record_idle_reply(
+        &mut self,
+        messages: &[maho_agent::types::AgentMessage],
+        turn: TurnProgress,
+        progressed: bool,
+    ) {
+        if self.ended_turn_was_user_initiated || progressed {
+            self.idle_reply_streak = 0;
+            return;
+        }
+        if turn.used_tools || turn.answered_monitor_wake {
+            return;
+        }
+        if crate::last_assistant_message::last_assistant_message(messages)
+            .is_some_and(|message| message.stop_reason == maho_ai::types::StopReason::Length)
+        {
+            return;
+        }
+        self.idle_reply_streak += 1;
     }
     pub fn has_staged_recovery(&self) -> bool {
         self.pending_system_recovery.is_some() || self.pending_provider_recovery.is_some()
@@ -527,24 +601,33 @@ impl MonitorAwareGoalContinuation {
         self.consecutive_length_recoveries.clear();
         self.recent_normalized_output_hashes.clear();
         self.recent_tool_effects.clear();
-        self.last_turn_progress = (false, false);
+        self.last_turn_progress = TurnProgress::default();
+        self.idle_reply_streak = 0;
+        self.awaiting_monitor_wake_reply = false;
         self.toolless_continuation_streak = 0;
         self.toolless_streak_goal_id = None;
     }
     /// `#recordToolEffect`: a tool turn is progress only when its calls and outcomes differ from
     /// every recent tool turn. With no history (first turn, or after a reload or input reset) there
-    /// is nothing to prove change against, so it only seeds.
-    pub fn record_tool_effect(&mut self, messages: &[maho_agent::types::AgentMessage]) -> bool {
+    /// is nothing to prove change against, so it only seeds the no-progress guard; `new_effect`
+    /// still reports it, because for the idle-reply streak a first real action is new.
+    pub fn record_tool_effect(
+        &mut self,
+        messages: &[maho_agent::types::AgentMessage],
+    ) -> ToolEffect {
         let Some(fingerprint) = crate::continuation::tool_effect_fingerprint(messages) else {
-            return false;
+            return ToolEffect::default();
         };
-        let repeated =
-            self.recent_tool_effects.is_empty() || self.recent_tool_effects.contains(&fingerprint);
+        let seen = self.recent_tool_effects.contains(&fingerprint);
+        let seeding = self.recent_tool_effects.is_empty();
         self.recent_tool_effects.push(fingerprint);
         if self.recent_tool_effects.len() > crate::continuation::GOAL_TOOL_EFFECT_WINDOW {
             self.recent_tool_effects.remove(0);
         }
-        !repeated
+        ToolEffect {
+            progress: !seen && !seeding,
+            new_effect: !seen,
+        }
     }
     pub fn ask_user_wait_ms(&self, now: f64, idle_timeout_ms: f64) -> Option<f64> {
         if self.wake_sources.get("ask-user").copied().unwrap_or(0.0) <= 0.0 {
@@ -608,6 +691,7 @@ impl MonitorAwareGoalContinuation {
             }
             self.toolless_continuation_streak = 0;
             self.toolless_streak_goal_id = None;
+            self.idle_reply_streak = 0;
             return WakeSourceChange::Drained;
         }
         if deadline != self.ask_user_deadline_at_ms {
@@ -1151,10 +1235,150 @@ mod tests {
             )]
         };
         let mut monitor = MonitorAwareGoalContinuation::default();
-        assert!(!monitor.record_tool_effect(&turn("a")));
-        assert!(monitor.record_tool_effect(&turn("b")));
-        assert!(!monitor.record_tool_effect(&turn("a")));
+        assert_eq!(
+            monitor.record_tool_effect(&turn("a")),
+            ToolEffect {
+                progress: false,
+                new_effect: true
+            }
+        );
+        assert_eq!(
+            monitor.record_tool_effect(&turn("b")),
+            ToolEffect {
+                progress: true,
+                new_effect: true
+            }
+        );
+        assert_eq!(
+            monitor.record_tool_effect(&turn("a")),
+            ToolEffect::default()
+        );
         monitor.reset_continuation_state();
-        assert!(!monitor.record_tool_effect(&turn("c")));
+        assert_eq!(
+            monitor.record_tool_effect(&turn("c")),
+            ToolEffect {
+                progress: false,
+                new_effect: true
+            }
+        );
+    }
+    fn active_goal() -> crate::types::Goal {
+        serde_json::from_value(serde_json::json!({"id":"g","threadId":"s","objective":"work","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":0,"updatedAt":0})).unwrap()
+    }
+    fn reply(
+        text: &str,
+        stop_reason: maho_ai::types::StopReason,
+    ) -> Vec<maho_agent::types::AgentMessage> {
+        vec![maho_agent::types::AgentMessage::Llm(
+            maho_ai::types::Message::Assistant(std::sync::Arc::new(
+                maho_ai::providers::faux::faux_assistant_message(
+                    text,
+                    maho_ai::providers::faux::FauxAssistantMessageOptions {
+                        stop_reason: Some(stop_reason),
+                        ..Default::default()
+                    },
+                ),
+            )),
+        )]
+    }
+    // senpi#4050 issue-4050-goal-wait-deadline.test.ts "keeps a declined busy/pending wake recoverable".
+    #[test]
+    fn declined_busy_or_pending_wake_stays_recoverable_until_the_session_settles() {
+        for (idle, pending) in [(false, false), (true, true)] {
+            let mut monitor = MonitorAwareGoalContinuation::default();
+            monitor.sync_goal(Some(&active_goal()));
+            monitor.set_wake_source_count("terminal-monitors", 1.0, &[], 0.0, 1000.0);
+            monitor.arm_timer(GoalWaitKind::Monitor, 1000.0, 1000.0, false, 0.0);
+            assert!(
+                monitor
+                    .take_due_continuation(1000.0, idle, pending)
+                    .is_none()
+            );
+            assert_eq!(
+                monitor.scheduled_continuation(),
+                Some(GoalWaitKind::Monitor)
+            );
+            let due = monitor.take_due_continuation(1500.0, true, false).unwrap();
+            assert_eq!(
+                due.path,
+                crate::continuation::GoalContinuationPath::MonitorDelayed
+            );
+            assert_eq!(monitor.scheduled_continuation(), None);
+            assert!(monitor.take_due_continuation(2500.0, true, false).is_none());
+        }
+    }
+    #[test]
+    fn cancel_wait_drops_armed_and_held_waits() {
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&active_goal()));
+        monitor.set_wake_source_count("terminal-monitors", 1.0, &[], 0.0, 1000.0);
+        monitor.arm_timer(GoalWaitKind::Monitor, 1000.0, 1000.0, false, 0.0);
+        monitor.cancel_wait();
+        assert_eq!(monitor.scheduled_continuation(), None);
+        monitor.hold_direct_input("input", 0.0);
+        monitor.arm_timer(GoalWaitKind::UserGrace, 1000.0, 1000.0, false, 0.0);
+        assert!(monitor.held_timer.is_some());
+        monitor.cancel_wait();
+        assert!(monitor.held_timer.is_none());
+        assert!(monitor.take_due_continuation(5000.0, true, false).is_none());
+    }
+    // senpi#5160 `#recordIdleReply`: what adds to, holds and resets the idle-reply streak.
+    #[test]
+    fn idle_reply_streak_counts_tool_less_replies_and_holds_or_resets_on_the_rest() {
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&active_goal()));
+        let idle = reply("Still waiting.", maho_ai::types::StopReason::Stop);
+        let quiet = TurnProgress::default();
+        monitor.record_idle_reply(&idle, quiet, false);
+        monitor.record_idle_reply(&idle, quiet, false);
+        assert_eq!(monitor.idle_reply_streak(), 2);
+        let held = [
+            TurnProgress {
+                used_tools: true,
+                ..quiet
+            },
+            TurnProgress {
+                answered_monitor_wake: true,
+                ..quiet
+            },
+        ];
+        for turn in held {
+            monitor.record_idle_reply(&idle, turn, false);
+        }
+        monitor.record_idle_reply(
+            &reply("Cut off", maho_ai::types::StopReason::Length),
+            quiet,
+            false,
+        );
+        assert_eq!(monitor.idle_reply_streak(), 2);
+        monitor.record_idle_reply(&idle, quiet, true);
+        assert_eq!(monitor.idle_reply_streak(), 0);
+        monitor.record_idle_reply(&idle, quiet, false);
+        monitor.ended_turn_was_user_initiated = true;
+        monitor.record_idle_reply(&idle, quiet, false);
+        assert_eq!(monitor.idle_reply_streak(), 0);
+    }
+    // senpi#5160 (c531b12d): a wake-source drain and a resume that clears the stop start the count over.
+    #[test]
+    fn idle_reply_streak_resets_on_drain_and_on_resume_from_a_stop() {
+        let idle = reply("Still waiting.", maho_ai::types::StopReason::Stop);
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&active_goal()));
+        monitor.set_wake_source_count("terminal-monitors", 1.0, &[], 0.0, 1000.0);
+        monitor.record_idle_reply(&idle, TurnProgress::default(), false);
+        assert_eq!(monitor.idle_reply_streak(), 1);
+        assert_eq!(
+            monitor.set_wake_source_count("terminal-monitors", 0.0, &[], 0.0, 1000.0),
+            WakeSourceChange::Drained
+        );
+        assert_eq!(monitor.idle_reply_streak(), 0);
+
+        monitor.record_idle_reply(&idle, TurnProgress::default(), false);
+        let mut stopped = active_goal();
+        stopped.continuation_stopped_at = Some(5000);
+        monitor.sync_goal(Some(&stopped));
+        assert_eq!(monitor.idle_reply_streak(), 1);
+        monitor.sync_goal(Some(&active_goal()));
+        assert_eq!(monitor.idle_reply_streak(), 0);
     }
 }

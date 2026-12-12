@@ -50,6 +50,9 @@ pub struct Ui {
     pub selection: std::sync::Mutex<Option<String>>,
     pub choices: std::sync::Mutex<Vec<Vec<String>>>,
     pub notices: std::sync::Mutex<Vec<String>>,
+    /// `None` models a host without terminal input; `Some` collects the subscribed handlers.
+    pub terminal_inputs: Arc<std::sync::Mutex<Option<Vec<TerminalInputHandler>>>>,
+    pub status_changed: tokio::sync::Notify,
 }
 impl ExtensionUi for Ui {
     fn select<'a>(
@@ -87,6 +90,23 @@ impl ExtensionUi for Ui {
             .lock()
             .unwrap()
             .push((key.into(), text.map(str::to_owned)));
+        self.status_changed.notify_one();
+    }
+    fn on_terminal_input(
+        &self,
+        handler: TerminalInputHandler,
+    ) -> Result<UiUnsubscribe, ExtensionFailure> {
+        let mut inputs = self.terminal_inputs.lock().unwrap();
+        let Some(handlers) = inputs.as_mut() else {
+            return Err(ExtensionFailure::new("Terminal input is not available"));
+        };
+        handlers.push(handler.clone());
+        let inputs = Arc::clone(&self.terminal_inputs);
+        Ok(Box::new(move || {
+            if let Some(handlers) = inputs.lock().unwrap().as_mut() {
+                handlers.retain(|existing| !Arc::ptr_eq(existing, &handler));
+            }
+        }))
     }
     fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
     fn set_header(&self, _: Option<ComponentFactory>) {}

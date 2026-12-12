@@ -359,10 +359,15 @@ impl GoalRuntime {
                         .monitor
                         .lock()
                         .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                    let answered_monitor_wake =
+                        std::mem::take(&mut monitor.awaiting_monitor_wake_reply)
+                            || messages
+                                .iter()
+                                .any(crate::continuation::is_monitor_notification);
                     monitor.sync_goal(goal.as_ref());
                     monitor.reset_length_recovery_after_clean_stop(goal.as_ref(), messages);
                     monitor.reset_provider_retry_backoff();
-                    monitor.last_turn_progress = (false, false);
+                    monitor.last_turn_progress = Default::default();
                     if let Some(goal) = goal
                         .as_ref()
                         .filter(|goal| goal.status == GoalStatus::Active)
@@ -380,7 +385,13 @@ impl GoalRuntime {
                         );
                         monitor.record_settled_continuation_turn(&goal.id, messages, used_tools);
                         let tool_effect = monitor.record_tool_effect(messages);
-                        monitor.last_turn_progress = (tool_effect, human_input);
+                        monitor.last_turn_progress = crate::monitor_continuation::TurnProgress {
+                            tool_effect: tool_effect.progress,
+                            new_tool_effect: tool_effect.new_effect,
+                            human_input,
+                            used_tools: crate::continuation::continuation_turn_used_tools(messages),
+                            answered_monitor_wake,
+                        };
                     }
                 }
                 if route == crate::agent_end_continuation::GoalAgentEndRoute::ProviderFailure {
@@ -541,6 +552,10 @@ impl GoalRuntime {
                 }
             }
             ExtensionEvent::SessionAbort => {
+                self.monitor
+                    .lock()
+                    .map_err(|error| ExtensionFailure::new(error.to_string()))?
+                    .cancel_wait();
                 if goal
                     .as_ref()
                     .is_some_and(|goal| goal.status == GoalStatus::Active)

@@ -3,6 +3,10 @@ use crate::types::{Goal, GoalStatus};
 pub const GOAL_CONTINUATION_CAP: u64 = 8;
 pub const GOAL_STALL_TOOLLESS_THRESHOLD: u64 = 3;
 pub const GOAL_REPETITION_HASH_STREAK: usize = 3;
+/// Unattended replies in a row that change nothing, whatever their wording, before the goal stops (senpi#5160).
+/// Measured tool-less stretches that later recovered into tool use were p99 7 (omo#10280), so 8 sits just above
+/// them and still leaves the stall check (at 3) several answers.
+pub const GOAL_IDLE_REPLY_STREAK: u64 = 8;
 pub const GOAL_LENGTH_RECOVERY_LIMIT: u64 = 1;
 /// Consecutive automatic continuations without progress before the goal blocks (omo#10280).
 /// Progress is a new tool effect, a changed todo state, or new human input (direct, or a
@@ -32,6 +36,8 @@ pub struct GoalContinuationInput<'a> {
     pub consecutive_length_recoveries: u64,
     pub recent_normalized_output_hashes: &'a [String],
     pub toolless_continuation_streak: u64,
+    /// Unattended replies in a row that made no progress (senpi#5160); see `is_idle_reply_loop`.
+    pub idle_reply_streak: u64,
     pub continuation_pending: bool,
     pub last_turn_stuck_on_context_overflow: bool,
 }
@@ -42,6 +48,7 @@ pub enum DenyReason {
     Cap,
     Stale,
     Repetition,
+    Idle,
     LengthExhausted,
     NoProgress,
     ContextOverflow,
@@ -84,16 +91,25 @@ pub fn is_malformed_tool_use_turn(message: &maho_ai::types::AssistantMessage) ->
 }
 /// `MONITOR_NOTIFICATION_CUSTOM_TYPE` in builtin/monitor-state-event.ts.
 pub const MONITOR_NOTIFICATION_CUSTOM_TYPE: &str = "senpi-monitor:notification";
-/// `isHumanInputMonitorNotification`: a delivered monitor notification carrying a person's words.
-pub fn is_human_input_monitor_notification(message: &maho_agent::types::AgentMessage) -> bool {
+fn monitor_notification(
+    message: &maho_agent::types::AgentMessage,
+) -> Option<&maho_agent::harness::messages::CustomMessage> {
     let maho_agent::types::AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
         custom,
     )) = message
     else {
-        return false;
+        return None;
     };
-    custom.custom_type == MONITOR_NOTIFICATION_CUSTOM_TYPE
-        && custom
+    (custom.custom_type == MONITOR_NOTIFICATION_CUSTOM_TYPE).then_some(custom)
+}
+/// `isMonitorNotification`: any delivered monitor notification, the input of a monitor-event turn.
+pub fn is_monitor_notification(message: &maho_agent::types::AgentMessage) -> bool {
+    monitor_notification(message).is_some()
+}
+/// `isHumanInputMonitorNotification`: a delivered monitor notification carrying a person's words.
+pub fn is_human_input_monitor_notification(message: &maho_agent::types::AgentMessage) -> bool {
+    monitor_notification(message).is_some_and(|custom| {
+        custom
             .details
             .as_ref()
             .and_then(|details| details.get("monitors"))
@@ -103,6 +119,7 @@ pub fn is_human_input_monitor_notification(message: &maho_agent::types::AgentMes
                     monitor.get("humanInput") == Some(&serde_json::Value::Bool(true))
                 })
             })
+    })
 }
 pub fn continuation_turn_used_tools(messages: &[maho_agent::types::AgentMessage]) -> bool {
     messages.iter().any(|message| {
@@ -184,6 +201,9 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     {
         return Deny(DenyReason::Repetition);
     }
+    if is_idle_reply_loop(input) {
+        return Deny(DenyReason::Idle);
+    }
     // Monitor-delayed deliveries are exempt: armed-wake waiting is rate-limited by the cache-aware timer.
     if input.path != GoalContinuationPath::MonitorDelayed
         && input
@@ -217,6 +237,15 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
         prompt,
         stall_notice: input.toolless_continuation_streak >= GOAL_STALL_TOOLLESS_THRESHOLD,
     }
+}
+/// Reworded "still waiting" replies hash differently, so the exact-hash streak never forms; a run of replies that
+/// make no progress is the same loop (senpi#5160). Only unattended paths: monitor-delayed waits are paced by their
+/// backstop timer.
+fn is_idle_reply_loop(input: &GoalContinuationInput<'_>) -> bool {
+    matches!(
+        input.path,
+        GoalContinuationPath::Immediate | GoalContinuationPath::UserGrace
+    ) && input.idle_reply_streak >= GOAL_IDLE_REPLY_STREAK
 }
 pub fn normalize_assistant_text(text: &str) -> String {
     text.to_lowercase()
@@ -382,8 +411,42 @@ mod tests {
             consecutive_length_recoveries: 0,
             recent_normalized_output_hashes: &[],
             toolless_continuation_streak: 0,
+            idle_reply_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
+        }
+    }
+    #[test]
+    fn idle_reply_streak_stops_only_unattended_paths_at_the_threshold() {
+        let goal = goal();
+        for path in [
+            GoalContinuationPath::Immediate,
+            GoalContinuationPath::UserGrace,
+        ] {
+            let mut input = input(&goal);
+            input.path = path;
+            input.idle_reply_streak = GOAL_IDLE_REPLY_STREAK - 1;
+            assert!(matches!(
+                evaluate_goal_continuation(&input),
+                GoalContinuationVerdict::Continue { .. }
+            ));
+            input.idle_reply_streak = GOAL_IDLE_REPLY_STREAK;
+            assert_eq!(
+                evaluate_goal_continuation(&input),
+                GoalContinuationVerdict::Deny(DenyReason::Idle)
+            );
+        }
+        for path in [
+            GoalContinuationPath::MonitorDelayed,
+            GoalContinuationPath::SessionStart,
+        ] {
+            let mut input = input(&goal);
+            input.path = path;
+            input.idle_reply_streak = GOAL_IDLE_REPLY_STREAK;
+            assert!(matches!(
+                evaluate_goal_continuation(&input),
+                GoalContinuationVerdict::Continue { .. }
+            ));
         }
     }
     #[test]

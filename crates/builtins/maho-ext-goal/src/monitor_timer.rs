@@ -38,21 +38,49 @@ impl GoalContinuationTimer {
                 let ctx = reading_ctx.clone();
                 let delivery = delivery.clone();
                 Box::pin(async move {
-                    let idle = ctx.is_idle();
-                    let pending = ctx.has_pending_messages()?;
-                    let due = {
-                        let mut monitor = monitor
-                            .lock()
-                            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                        if monitor.armed_timer != Some(expected) {
-                            return Ok(());
+                    let mut expected = expected;
+                    let mut retried = false;
+                    loop {
+                        let idle = ctx.is_idle();
+                        let pending = ctx.has_pending_messages()?;
+                        let due = {
+                            let mut monitor = monitor
+                                .lock()
+                                .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                            if monitor.armed_timer != Some(expected) {
+                                return Ok(());
+                            }
+                            monitor.take_due_continuation(now(), idle, pending)
+                        };
+                        if let Some(due) = due {
+                            delivery(due).await?;
                         }
-                        monitor.take_due_continuation(now(), idle, pending)
-                    };
-                    if let Some(due) = due {
-                        delivery(due).await?;
+                        let next = monitor
+                            .lock()
+                            .map_err(|error| ExtensionFailure::new(error.to_string()))?
+                            .armed_timer;
+                        let delay_ms = match next {
+                            None => return Ok(()),
+                            // Declined while busy or before its instant: an independent deadline
+                            // retries once a second later, and agent_settled re-arms it (senpi#4050).
+                            Some(next) if next == expected => {
+                                if retried {
+                                    return Ok(());
+                                }
+                                retried = true;
+                                1000.0
+                            }
+                            // The delivery re-parked the wait, such as a grace that a live wake
+                            // source outlived (senpi#5160): follow the new deadline.
+                            Some(next) => {
+                                expected = next;
+                                retried = false;
+                                (next.due_at_ms - now()).max(0.0)
+                            }
+                        };
+                        tokio::time::sleep(std::time::Duration::from_secs_f64(delay_ms / 1000.0))
+                            .await;
                     }
-                    Ok(())
                 })
             }),
         )
@@ -188,6 +216,63 @@ mod tests {
         timer.cancel().await.unwrap();
         assert!(!timer.running());
         assert!(receive.recv().await.is_none());
+    }
+    // senpi#4050 issue-4050-goal-wait-deadline.test.ts: a primary fire that is declined (here: it
+    // ran before the wall clock reached the deadline) is retried once by the independent deadline
+    // a second later, and the wait is delivered exactly once.
+    #[tokio::test(start_paused = true)]
+    async fn declined_fire_is_retried_once_by_the_deadline_and_delivers_once() {
+        let goal: crate::types::Goal = serde_json::from_value(serde_json::json!({"id":"g","threadId":"s","objective":"work","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":0,"updatedAt":0})).unwrap();
+        let mut desired = crate::monitor_continuation::MonitorAwareGoalContinuation::default();
+        desired.sync_goal(Some(&goal));
+        desired.arm_timer(
+            crate::wait_progress::GoalWaitKind::UserGrace,
+            1000.0,
+            1000.0,
+            false,
+            0.0,
+        );
+        let monitor = Arc::new(std::sync::Mutex::new(desired));
+        // Arming reads 0; the primary fire reads 999 (not yet due); the retry reads 2000.
+        let readings = Arc::new(std::sync::Mutex::new(vec![2000.0, 999.0, 0.0]));
+        let now: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(move || {
+            let mut readings = readings.lock().unwrap();
+            if readings.len() > 1 {
+                readings.pop().unwrap()
+            } else {
+                readings[0]
+            }
+        });
+        let mut ctx = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut ctx);
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let started = tokio::time::Instant::now();
+        let mut timer = GoalContinuationTimer::default();
+        timer
+            .sync_monitor(
+                monitor.clone(),
+                now,
+                ctx,
+                Arc::new(move |due| {
+                    let send = send.clone();
+                    Box::pin(async move {
+                        send.send(due.path).unwrap();
+                        Ok(())
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), receive.recv())
+                .await
+                .unwrap(),
+            Some(crate::continuation::GoalContinuationPath::UserGrace)
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+        assert_eq!(monitor.lock().unwrap().scheduled_continuation(), None);
+        assert!(receive.recv().await.is_none());
+        session.dispose().await;
     }
     #[tokio::test]
     async fn cancelled_delivery_drops_its_signal_without_firing() {

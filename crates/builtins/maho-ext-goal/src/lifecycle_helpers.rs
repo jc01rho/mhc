@@ -25,6 +25,12 @@ pub fn queue_hidden_goal_prompt(
     )
 }
 pub const GOAL_STALE_STOP_NOTICE: &str = "Goal auto-continuation stopped because progress is stale. Send a message or run /goal resume to continue.";
+pub fn goal_idle_stop_notice() -> String {
+    format!(
+        "Goal paused: {} replies in a row made no progress. Send a message or run /goal resume when ready.",
+        crate::continuation::GOAL_IDLE_REPLY_STREAK
+    )
+}
 /// Persisted outcome of one admission: the current goal, the verdict and, for a denial, whether this
 /// call durably recorded the stop (`recordGoalContinuationStopped(...).recorded`).
 pub struct GoalContinuationAdmission {
@@ -216,7 +222,10 @@ pub fn blocked_reason_for_continuation_guard(reason: DenyReason) -> Option<&'sta
         DenyReason::Repetition => Some(REPETITION_BLOCKED_REASON),
         DenyReason::LengthExhausted => Some(LENGTH_EXHAUSTED_BLOCKED_REASON),
         DenyReason::ContextOverflow => Some(CONTEXT_OVERFLOW_BLOCKED_REASON),
-        DenyReason::NotEligible | DenyReason::SingleFlight | DenyReason::Stale => None,
+        DenyReason::NotEligible
+        | DenyReason::SingleFlight
+        | DenyReason::Stale
+        | DenyReason::Idle => None,
     }
 }
 fn deny_reason_name(reason: DenyReason) -> &'static str {
@@ -227,6 +236,7 @@ fn deny_reason_name(reason: DenyReason) -> &'static str {
         DenyReason::Stale => "stale",
         DenyReason::NoProgress => "no-progress",
         DenyReason::Repetition => "repetition",
+        DenyReason::Idle => "idle",
         DenyReason::LengthExhausted => "length-exhausted",
         DenyReason::ContextOverflow => "context-overflow",
     }
@@ -248,10 +258,19 @@ pub fn report_denied_continuation(
         ctx.ui
             .notify(GOAL_STALE_STOP_NOTICE, maho_ext_api::NotificationType::Info);
     }
+    if reason == DenyReason::Idle && ctx.has_ui {
+        ctx.ui.notify(
+            &goal_idle_stop_notice(),
+            maho_ext_api::NotificationType::Info,
+        );
+    }
     let unattended = goal.unattended_continuations.unwrap_or(0);
     let no_progress = goal.no_progress_continuations.unwrap_or(0);
-    if let Some(blocked_reason) = blocked_reason_for_continuation_guard(reason) {
-        if ctx.has_ui {
+    let blocked_reason = blocked_reason_for_continuation_guard(reason);
+    if blocked_reason.is_some() || reason == DenyReason::Idle {
+        if let Some(blocked_reason) = blocked_reason
+            && ctx.has_ui
+        {
             ctx.ui.notify(
                 &continuation_cap_recovery_hint(blocked_reason),
                 maho_ext_api::NotificationType::Warning,
@@ -268,7 +287,10 @@ pub fn report_denied_continuation(
         }
     };
     if let Err(error)=api.append_entry("goal-continuation-stopped",Some(serde_json::json!({"goalId":goal.id,"reason":name,"consecutiveContinuations":input.consecutive_continuations,"unattendedContinuations":unattended,"noProgressContinuations":no_progress,"at":at}))) { warn("goal-continuation-stopped",error); }
-    if matches!(reason, DenyReason::Stale | DenyReason::Repetition) {
+    if matches!(
+        reason,
+        DenyReason::Stale | DenyReason::Repetition | DenyReason::Idle
+    ) {
         let branch: Vec<serde_json::Value> = ctx
             .session_manager
             .get_branch()
@@ -405,6 +427,7 @@ mod tests {
             consecutive_length_recoveries: 0,
             recent_normalized_output_hashes: &[],
             toolless_continuation_streak: 0,
+            idle_reply_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
         }
@@ -599,6 +622,7 @@ mod tests {
             DenyReason::NotEligible,
             DenyReason::SingleFlight,
             DenyReason::Stale,
+            DenyReason::Idle,
         ] {
             assert_eq!(blocked_reason_for_continuation_guard(reason), None);
         }
@@ -736,6 +760,7 @@ mod tests {
             consecutive_length_recoveries: 0,
             recent_normalized_output_hashes: &[],
             toolless_continuation_streak: 0,
+            idle_reply_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
         }

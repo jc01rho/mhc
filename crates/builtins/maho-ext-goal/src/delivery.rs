@@ -22,6 +22,7 @@ pub struct GoalDelivery {
     wait: tokio::sync::Mutex<crate::wait_ticker::GoalWaitTicker>,
     context: Mutex<Option<ExtensionContext>>,
     subscriptions: Mutex<Vec<maho_ext_api::BusSubscription>>,
+    wait_interrupt: Mutex<Option<maho_ext_api::UiUnsubscribe>>,
     todo_backstop: Mutex<crate::todo_owed_backstop::TodoOwedBackstop>,
     pub lifecycle: Arc<crate::lifecycle_facts::GoalLifecycleCollector>,
     neutral_lifecycle: Mutex<Option<Arc<maho_ext_api::goal_lifecycle::GoalLifecycleService>>>,
@@ -61,6 +62,7 @@ impl GoalDelivery {
             )),
             context: Mutex::new(None),
             subscriptions: Mutex::new(Vec::new()),
+            wait_interrupt: Mutex::new(None),
             todo_backstop: Default::default(),
             lifecycle: Default::default(),
             neutral_lifecycle: Default::default(),
@@ -121,11 +123,12 @@ impl GoalDelivery {
                 &branch,
             )),
         );
-        let (hashes, streak, lengths) = {
+        let (hashes, streak, idle, lengths) = {
             let monitor = self.runtime.monitor.lock().map_err(failure)?;
             (
                 monitor.recent_normalized_output_hashes.clone(),
                 monitor.toolless_continuation_streak,
+                monitor.idle_reply_streak(),
                 monitor
                     .consecutive_length_recoveries
                     .get(&goal.id)
@@ -148,6 +151,7 @@ impl GoalDelivery {
             consecutive_length_recoveries: lengths,
             recent_normalized_output_hashes: &hashes,
             toolless_continuation_streak: streak,
+            idle_reply_streak: idle,
             continuation_pending: self.pending.load(Ordering::Acquire),
             last_turn_stuck_on_context_overflow:
                 crate::lifecycle_helpers::is_last_turn_stuck_on_context_overflow(
@@ -183,6 +187,13 @@ impl GoalDelivery {
             {
                 self.pending.store(false, Ordering::Release);
                 return Err(error);
+            }
+            if path == GoalContinuationPath::MonitorDelayed {
+                self.runtime
+                    .monitor
+                    .lock()
+                    .map_err(failure)?
+                    .awaiting_monitor_wake_reply = true;
             }
         }
         self.runtime
@@ -259,6 +270,19 @@ impl GoalDelivery {
                     let ctx = context.clone();
                     Box::pin(async move {
                         if let Some(owner) = owner {
+                            // A wake source armed during the grace owns the resumption; park on it
+                            // instead of re-prompting (senpi#5160).
+                            let repark = due.path == GoalContinuationPath::UserGrace
+                                && owner
+                                    .runtime
+                                    .monitor
+                                    .lock()
+                                    .map_err(failure)?
+                                    .has_active_wake_sources();
+                            if repark {
+                                owner.backstop(&ctx, &due.goal, None).await?;
+                                return owner.sync_wait(&ctx).await;
+                            }
                             let sources = owner
                                 .runtime
                                 .monitor
@@ -277,6 +301,9 @@ impl GoalDelivery {
                 }),
             )
             .await?;
+        self.sync_wait(ctx).await
+    }
+    async fn sync_wait(&self, ctx: &ExtensionContext) -> Result<(), ExtensionFailure> {
         let (timer, counts) = {
             let monitor = self.runtime.monitor.lock().map_err(failure)?;
             (monitor.armed_timer, monitor.wake_sources.clone())
@@ -297,6 +324,84 @@ impl GoalDelivery {
             wait.stop().await?;
         }
         Ok(())
+    }
+    /// `onUserAbort`: what `session_abort` does, for an Escape that stops a parked wait (senpi#4050).
+    async fn user_abort(self: &Arc<Self>, ctx: &ExtensionContext) -> Result<(), ExtensionFailure> {
+        let goal = self
+            .runtime
+            .event(&ExtensionEvent::SessionAbort, ctx)
+            .await?;
+        self.event(&ExtensionEvent::SessionAbort, ctx, goal.as_ref())
+            .await
+    }
+    fn unsubscribe_wait_interrupt(&self) {
+        let unsubscribe = self
+            .wait_interrupt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(unsubscribe) = unsubscribe {
+            unsubscribe();
+        }
+    }
+    /// Escape while the session idles on a parked wait cancels the wait and stops the goal without
+    /// starting a model turn (senpi#4050). Hosts without a terminal-input surface skip it.
+    fn subscribe_wait_interrupt(self: &Arc<Self>, ctx: &ExtensionContext) {
+        self.unsubscribe_wait_interrupt();
+        if ctx.mode != maho_ext_api::ExtensionMode::Tui || !ctx.has_ui {
+            return;
+        }
+        let owner = Arc::downgrade(self);
+        let context = ctx.clone();
+        let executor = tokio::runtime::Handle::current();
+        let subscribed = ctx.ui.on_terminal_input(Arc::new(move |data: &str| {
+            let owner = owner.upgrade()?;
+            let parked = owner
+                .runtime
+                .monitor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .scheduled_continuation()
+                .is_some();
+            if !parked
+                || !context.is_idle()
+                || maho_tui::keys::is_key_release(data)
+                || !maho_tui::keybindings::get_keybindings().matches(data, "app.interrupt")
+            {
+                return None;
+            }
+            owner
+                .runtime
+                .monitor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cancel_wait();
+            let ctx = context.clone();
+            executor.spawn(async move {
+                if let Err(error) = owner.user_abort(&ctx).await
+                    && !crate::stale_context::is_stale_extension_context_error(&error)
+                    && ctx.has_ui
+                {
+                    ctx.ui.notify(
+                        &format!(
+                            "Could not stop the goal: {}. Try /goal pause.",
+                            error.message
+                        ),
+                        maho_ext_api::NotificationType::Error,
+                    );
+                }
+            });
+            Some(maho_ext_api::TerminalInputResult {
+                consume: Some(true),
+                data: None,
+            })
+        }));
+        if let Ok(unsubscribe) = subscribed {
+            *self
+                .wait_interrupt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(unsubscribe);
+        }
     }
     fn subscribe(self: &Arc<Self>, ctx: &ExtensionContext) {
         *self
@@ -517,6 +622,7 @@ impl GoalDelivery {
                 ));
                 self.pending.store(false, Ordering::Release);
                 self.subscribe(ctx);
+                self.subscribe_wait_interrupt(ctx);
                 if let Some(goal) = goal {
                     let reason = if start.reason == maho_ext_api::SessionReason::Resume {
                         "resume"
@@ -597,7 +703,7 @@ impl GoalDelivery {
                     )
                     && let Some(goal) = goal.filter(|goal| goal.status == GoalStatus::Active)
                 {
-                    let (sources, user, (tool_effect, human_input)) = {
+                    let (sources, user, progress) = {
                         let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
                         (
                             monitor.has_active_wake_sources(),
@@ -629,12 +735,13 @@ impl GoalDelivery {
                         goal.last_continuation_signature.as_deref(),
                         Some(&signature),
                     );
-                    let made_progress = tool_effect || human_input || todo_progress;
+                    let made_progress =
+                        progress.tool_effect || progress.human_input || todo_progress;
                     let reset = !user && (made_progress || signature_changed);
                     let refreshed = if reset {
                         crate::store::reset_continuation_streak_with_progress(
                             &(self.reference)(ctx),
-                            human_input,
+                            progress.human_input,
                             made_progress,
                         )
                         .await
@@ -643,19 +750,33 @@ impl GoalDelivery {
                         None
                     };
                     let goal = refreshed.as_ref().unwrap_or(goal);
+                    self.runtime
+                        .monitor
+                        .lock()
+                        .map_err(failure)?
+                        .record_idle_reply(
+                            messages,
+                            progress,
+                            progress.new_tool_effect || progress.human_input || todo_progress,
+                        );
                     if user {
                         let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
                         monitor.ended_turn_was_user_initiated = false;
-                        monitor.arm_timer(
-                            crate::wait_progress::GoalWaitKind::UserGrace,
-                            10000.0,
-                            10000.0,
-                            false,
-                            (self.now)(),
-                        );
-                    } else if sources {
+                        // A user turn that ends with a live wake source parks on it instead of
+                        // arming the grace (senpi#5160).
+                        if !sources {
+                            monitor.arm_timer(
+                                crate::wait_progress::GoalWaitKind::UserGrace,
+                                10000.0,
+                                10000.0,
+                                false,
+                                (self.now)(),
+                            );
+                        }
+                    }
+                    if sources {
                         self.backstop(ctx, goal, None).await?;
-                    } else {
+                    } else if !user {
                         self.queue(ctx, goal, GoalContinuationPath::Immediate)
                             .await?;
                     }
@@ -777,6 +898,7 @@ impl GoalDelivery {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 self.pending.store(false, Ordering::Release);
+                self.unsubscribe_wait_interrupt();
                 self.subscriptions.lock().map_err(failure)?.clear();
                 *self.context.lock().map_err(failure)? = None;
                 self.timer.lock().await.cancel().await?;
@@ -1343,6 +1465,15 @@ mod tests {
                 false,
             )
         }
+        fn same_status_peek_turn(turn: usize) -> Vec<AgentMessage> {
+            tool_turn(
+                turn,
+                "bash_output",
+                serde_json::json!({"bash_id": "bash_3"}),
+                "(no new output)",
+                false,
+            )
+        }
         fn advancing_poll_turn(turn: usize) -> Vec<AgentMessage> {
             tool_turn(
                 turn,
@@ -1369,18 +1500,64 @@ mod tests {
                 .unwrap(),
             ))
         }
+        /// Records sent continuations and appended entries, and signals every send.
+        #[derive(Default)]
+        struct Sent {
+            messages: Mutex<Vec<maho_ext_api::CustomMessage>>,
+            entries: Mutex<Vec<(String, Option<serde_json::Value>)>>,
+            changed: tokio::sync::Notify,
+        }
+        impl maho_ext_api::ExtensionActions for Sent {
+            fn send_message(
+                &self,
+                message: maho_ext_api::CustomMessage,
+                _: maho_ext_api::SendMessageOptions,
+            ) -> Result<(), ExtensionFailure> {
+                self.messages.lock().unwrap().push(message);
+                self.changed.notify_one();
+                Ok(())
+            }
+            fn send_user_message(
+                &self,
+                _: maho_ext_api::UserMessageContent,
+                _: maho_ext_api::SendUserMessageOptions,
+            ) -> Result<(), ExtensionFailure> {
+                panic!("unexpected user message")
+            }
+            fn append_entry(
+                &self,
+                kind: &str,
+                data: Option<serde_json::Value>,
+            ) -> Result<(), ExtensionFailure> {
+                self.entries.lock().unwrap().push((kind.into(), data));
+                Ok(())
+            }
+            fn get_all_tools(&self) -> Result<Vec<maho_ext_api::ToolInfo>, ExtensionFailure> {
+                Ok(Vec::new())
+            }
+        }
         struct Harness {
             reference: crate::types::GoalStoreRef,
             runtime: Arc<GoalRuntime>,
             owner: Arc<GoalDelivery>,
-            capture: Arc<Capture>,
+            capture: Arc<Sent>,
             branch: Arc<Branch>,
             context: ExtensionContext,
+            now: Arc<dyn Fn() -> f64 + Send + Sync>,
             session: maho_core::agent_session::AgentSession,
             _dir: tempfile::TempDir,
         }
         impl Harness {
             async fn start() -> Self {
+                Self::start_with_now(Arc::new(|| 0.0)).await
+            }
+            /// A harness whose clock follows tokio time, for paused-clock tests of the timers.
+            async fn start_with_clock() -> Self {
+                let started = tokio::time::Instant::now();
+                Self::start_with_now(Arc::new(move || started.elapsed().as_secs_f64() * 1000.0))
+                    .await
+            }
+            async fn start_with_now(now: Arc<dyn Fn() -> f64 + Send + Sync>) -> Self {
                 let dir = tempfile::tempdir().unwrap();
                 let reference = crate::types::GoalStoreRef {
                     base_dir: dir.path().into(),
@@ -1389,8 +1566,8 @@ mod tests {
                 let stored = reference.clone();
                 let resolver: crate::accounting_hooks::GoalStoreReference =
                     Arc::new(move |_| stored.clone());
-                let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 0.0)));
-                let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+                let runtime = Arc::new(GoalRuntime::new(resolver.clone(), now.clone()));
+                let capture = Arc::new(Sent::default());
                 let transport = ExtensionRuntime::default();
                 transport.bind(capture.clone());
                 let api = ExtensionApi::new(
@@ -1402,7 +1579,7 @@ mod tests {
                 let owner = Arc::new(GoalDelivery::new(
                     runtime.clone(),
                     resolver,
-                    Arc::new(|| 0.0),
+                    now.clone(),
                     &api,
                 ));
                 let mut context = crate::test_context::context();
@@ -1423,9 +1600,71 @@ mod tests {
                     capture,
                     branch,
                     context,
+                    now,
                     session,
                     _dir: dir,
                 }
+            }
+            async fn start_session(&self) {
+                self.dispatch(ExtensionEvent::SessionStart(
+                    maho_ext_api::SessionStartEvent {
+                        sizes_only: false,
+                        reason: SessionReason::Startup,
+                        initial_model_provenance: None,
+                        previous_session_file: None,
+                        attended: None,
+                    },
+                ))
+                .await;
+            }
+            /// What a `wake_source_state` publication does, then the owner's reconcile.
+            async fn set_wake_sources(&self, count: f64) {
+                self.runtime.monitor.lock().unwrap().set_wake_source_count(
+                    "terminal-monitors",
+                    count,
+                    &[],
+                    (self.now)(),
+                    1_800_000.0,
+                );
+                self.owner.reconcile(&self.context).await.unwrap();
+            }
+            fn scheduled(&self) -> Option<crate::wait_progress::GoalWaitKind> {
+                self.runtime
+                    .monitor
+                    .lock()
+                    .unwrap()
+                    .scheduled_continuation()
+            }
+            /// `runTurns`: ends each turn in order, stopping once the goal is paused.
+            async fn run(&self, turns: Vec<Vec<AgentMessage>>) {
+                for messages in turns {
+                    if paused(&self.goal()) {
+                        break;
+                    }
+                    self.turn(messages).await;
+                }
+            }
+            async fn wait_for_sent(&self, count: usize) {
+                tokio::time::timeout(std::time::Duration::from_secs(3600), async {
+                    while self.sent() < count {
+                        self.capture.changed.notified().await;
+                    }
+                })
+                .await
+                .expect("goal continuation delivered");
+            }
+            fn stopped_entries(&self, reason: &str) -> usize {
+                self.capture
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(kind, data)| {
+                        kind == "goal-continuation-stopped"
+                            && data.as_ref().and_then(|data| data["reason"].as_str())
+                                == Some(reason)
+                    })
+                    .count()
             }
             async fn dispatch(&self, event: ExtensionEvent) {
                 let goal = self.runtime.event(&event, &self.context).await.unwrap();
@@ -1457,7 +1696,7 @@ mod tests {
                 .await;
             }
             fn sent(&self) -> usize {
-                self.capture.0.lock().unwrap().len()
+                self.capture.messages.lock().unwrap().len()
             }
             fn goal(&self) -> Goal {
                 crate::store::read_goal(&self.reference).unwrap().unwrap()
@@ -1474,6 +1713,33 @@ mod tests {
             }
         }
         const LIMIT: usize = crate::continuation::GOAL_NO_PROGRESS_CONTINUATION_LIMIT as usize;
+        const IDLE: usize = crate::continuation::GOAL_IDLE_REPLY_STREAK as usize;
+        /// Reworded idle replies: no two normalize to the same text, so an exact-hash streak never forms.
+        const IDLE_REPLIES: [&str; 4] = [
+            "I read this as a no-verdict wake - I'll remain idle and stop immediately. Waiting.",
+            "I read this as another no-verdict wake - I'll stay idle and stop immediately. Waiting.",
+            "Still no verdict; staying idle and stopping now.",
+            "No verdict yet, so I remain idle.",
+        ];
+        fn idle_turns(count: usize) -> Vec<Vec<AgentMessage>> {
+            (0..count)
+                .map(|index| narration(IDLE_REPLIES[index % IDLE_REPLIES.len()]))
+                .collect()
+        }
+        fn recheck_turn(turn: usize) -> Vec<AgentMessage> {
+            tool_turn(
+                turn,
+                "bash",
+                serde_json::json!({"command": format!("test -f verdict.md # {turn}")}),
+                "verdict.md: absent",
+                false,
+            )
+        }
+        fn with_monitor_event(text: &str) -> Vec<AgentMessage> {
+            let mut messages = vec![monitor_notification(false)];
+            messages.extend(narration(text));
+            messages
+        }
         fn assert_blocked_no_progress(goal: &Goal) {
             assert_eq!(goal.status, GoalStatus::Blocked);
             assert_eq!(
@@ -1481,16 +1747,26 @@ mod tests {
                 Some(crate::continuation_recovery::NO_PROGRESS_BLOCKED_REASON)
             );
         }
+        fn paused(goal: &Goal) -> bool {
+            goal.status != GoalStatus::Active || goal.continuation_stopped_at.is_some()
+        }
+        fn assert_paused_idle(goal: &Goal) {
+            assert_eq!(goal.status, GoalStatus::Active);
+            assert!(goal.continuation_stopped_at.is_some());
+            assert_eq!(goal.blocked_reason, None);
+        }
+        // senpi#5160 moved this stall from the no-progress guard to the idle-reply guard.
         #[tokio::test]
-        async fn stops_a_varied_narration_loop_with_no_tool_use_at_the_guard() {
+        async fn stops_a_varied_narration_loop_at_the_idle_reply_guard_long_before_this_one() {
             let harness = Harness::start().await;
             for index in 1..=LIMIT + 1 {
                 harness
                     .turn(narration(&format!("still thinking about it, take {index}")))
                     .await;
             }
-            assert_eq!(harness.sent(), LIMIT);
-            assert_blocked_no_progress(&harness.goal());
+            assert_eq!(harness.sent(), IDLE - 1);
+            assert_paused_idle(&harness.goal());
+            assert!(harness.stopped_entries("idle") >= 1);
             harness.finish().await;
         }
         #[tokio::test]
@@ -1536,7 +1812,7 @@ mod tests {
         async fn human_input_monitor_delivery_resets_the_guard_and_machine_status_does_not() {
             let harness = Harness::start().await;
             for index in 1..LIMIT {
-                harness.turn(narration(&format!("waiting {index}"))).await;
+                harness.turn(same_status_peek_turn(index)).await;
             }
             assert_eq!(
                 harness.goal().no_progress_continuations,
@@ -1553,7 +1829,7 @@ mod tests {
 
             let harness = Harness::start().await;
             for index in 1..LIMIT {
-                harness.turn(narration(&format!("waiting {index}"))).await;
+                harness.turn(same_status_peek_turn(index)).await;
             }
             let mut machine = vec![monitor_notification(false)];
             machine.extend(narration("build is still running"));
@@ -1561,6 +1837,303 @@ mod tests {
             assert_eq!(harness.goal().no_progress_continuations, Some(LIMIT as u64));
             harness.turn(narration("still waiting on the build")).await;
             assert_blocked_no_progress(&harness.goal());
+            harness.finish().await;
+        }
+        // Port of test/suite/regressions/5160-goal-idle-reply-loop.test.ts (senpi f697e30f, c531b12d).
+        #[tokio::test]
+        async fn trips_the_idle_guard_on_reworded_tool_less_replies() {
+            let harness = Harness::start().await;
+            harness.run(idle_turns(IDLE)).await;
+            assert_eq!(harness.sent(), IDLE - 1);
+            assert_paused_idle(&harness.goal());
+            assert_eq!(harness.stopped_entries("idle"), 1);
+            harness.finish().await;
+        }
+        #[tokio::test]
+        async fn still_trips_when_idle_replies_are_broken_only_by_an_unchanged_recheck() {
+            let harness = Harness::start().await;
+            let mut turns = Vec::new();
+            for cycle in 1..=6 {
+                turns.extend(idle_turns(3));
+                turns.push(recheck_turn(cycle));
+            }
+            let total = turns.len();
+            harness.run(turns).await;
+            assert!(harness.sent() < total);
+            assert_paused_idle(&harness.goal());
+            harness.finish().await;
+        }
+        #[tokio::test(start_paused = true)]
+        async fn pauses_resumably_with_an_idle_reason_and_the_next_user_turn_resumes_it() {
+            let harness = Harness::start_with_clock().await;
+            harness.run(idle_turns(IDLE)).await;
+            assert_paused_idle(&harness.goal());
+            assert_eq!(harness.stopped_entries("idle"), 1);
+            let before = harness.sent();
+            // What an accepted direct message does, then the user's own turn.
+            crate::store::reset_continuation_streak(&harness.reference, true)
+                .await
+                .unwrap();
+            harness.runtime.monitor.lock().unwrap().note_user_prompt();
+            harness.turn(narration("Back on it.")).await;
+            harness.wait_for_sent(before + 1).await;
+            assert_eq!(harness.sent(), before + 1);
+            let goal = harness.goal();
+            assert_eq!(goal.status, GoalStatus::Active);
+            assert_eq!(goal.continuation_stopped_at, None);
+            harness.finish().await;
+        }
+        #[tokio::test]
+        async fn resets_the_idle_streak_on_the_sessions_first_new_tool_effect() {
+            let harness = Harness::start().await;
+            let mut turns = idle_turns(IDLE - 1);
+            turns.push(edit_turn(1));
+            turns.extend(idle_turns(1));
+            let total = turns.len();
+            harness.run(turns).await;
+            assert_eq!(harness.sent(), total);
+            assert!(!paused(&harness.goal()));
+            harness.finish().await;
+        }
+        #[tokio::test]
+        async fn keeps_continuing_while_tool_using_turns_interleave_with_idle_replies() {
+            let harness = Harness::start().await;
+            let mut turns = Vec::new();
+            for cycle in 1..=4 {
+                turns.push(edit_turn(cycle));
+                turns.extend(idle_turns(3));
+            }
+            let total = turns.len();
+            harness.run(turns).await;
+            assert_eq!(harness.sent(), total);
+            assert!(!paused(&harness.goal()));
+            harness.finish().await;
+        }
+        #[tokio::test(start_paused = true)]
+        async fn parks_a_user_grace_continuation_on_a_live_wake_source_and_resumes_when_it_drains()
+        {
+            let harness = Harness::start_with_clock().await;
+            harness.set_wake_sources(1.0).await;
+            harness.runtime.monitor.lock().unwrap().note_user_prompt();
+            harness
+                .turn(narration("Armed a monitor for the build."))
+                .await;
+            assert_eq!(
+                harness.scheduled(),
+                Some(crate::wait_progress::GoalWaitKind::Monitor)
+            );
+            // Three grace periods pass with no grace timer and no delivery.
+            tokio::time::sleep(std::time::Duration::from_millis(
+                crate::continuation::GOAL_USER_GRACE_DELAY_MS * 3,
+            ))
+            .await;
+            assert_eq!(
+                harness.scheduled(),
+                Some(crate::wait_progress::GoalWaitKind::Monitor)
+            );
+            assert_eq!(harness.sent(), 0);
+            harness.set_wake_sources(0.0).await;
+            harness.wait_for_sent(1).await;
+            assert_eq!(
+                harness.capture.messages.lock().unwrap()[0].custom_type,
+                "goal-continuation"
+            );
+            harness.finish().await;
+        }
+        #[tokio::test(start_paused = true)]
+        async fn parks_a_grace_timer_that_a_wake_source_outlived() {
+            let harness = Harness::start_with_clock().await;
+            harness.runtime.monitor.lock().unwrap().note_user_prompt();
+            harness
+                .turn(narration("Started the background build."))
+                .await;
+            assert_eq!(
+                harness.scheduled(),
+                Some(crate::wait_progress::GoalWaitKind::UserGrace)
+            );
+            harness.set_wake_sources(1.0).await;
+            tokio::time::sleep(std::time::Duration::from_millis(
+                crate::continuation::GOAL_USER_GRACE_DELAY_MS + 100,
+            ))
+            .await;
+            assert_eq!(
+                harness.scheduled(),
+                Some(crate::wait_progress::GoalWaitKind::Monitor)
+            );
+            assert_eq!(harness.sent(), 0);
+            harness.wait_for_sent(1).await;
+            assert_eq!(harness.sent(), 1);
+            harness.finish().await;
+        }
+        #[tokio::test(start_paused = true)]
+        async fn does_not_pause_a_goal_whose_idle_replies_answered_monitor_wakes() {
+            let harness = Harness::start_with_clock().await;
+            harness.set_wake_sources(1.0).await;
+            harness
+                .turn(narration("Armed a monitor for the build."))
+                .await;
+            // Ten tool-less replies while waiting: backstop wakes alternate with monitor-event turns.
+            for wake in 0..10 {
+                let text = IDLE_REPLIES[wake % IDLE_REPLIES.len()];
+                let messages = if wake % 2 == 0 {
+                    harness.wait_for_sent(harness.sent() + 1).await;
+                    narration(text)
+                } else {
+                    with_monitor_event(text)
+                };
+                harness.turn(messages).await;
+                assert!(!paused(&harness.goal()));
+            }
+            let drained = harness.sent() + 1;
+            harness.set_wake_sources(0.0).await;
+            harness.wait_for_sent(drained).await;
+            let before = harness.sent();
+            let mut after = vec![narration(
+                "The build finished green; moving on to the release notes.",
+            )];
+            after.extend(idle_turns(IDLE - 1));
+            let total = after.len();
+            harness.run(after).await;
+            // The reply to the drain fire is not counted either, so seven more idle replies continue.
+            assert_eq!(harness.sent(), before + total);
+            assert!(!paused(&harness.goal()));
+            harness.finish().await;
+        }
+        #[tokio::test]
+        async fn holds_the_idle_count_on_a_reply_to_a_monitor_event() {
+            let harness = Harness::start().await;
+            harness.run(idle_turns(IDLE - 1)).await;
+            harness
+                .run(vec![with_monitor_event(
+                    "The build log moved on; nothing to do yet.",
+                )])
+                .await;
+            assert_eq!(harness.sent(), IDLE);
+            assert!(!paused(&harness.goal()));
+            // Held, not reset: the next idle reply is the eighth that counts.
+            harness.run(idle_turns(1)).await;
+            assert_eq!(harness.sent(), IDLE);
+            assert_paused_idle(&harness.goal());
+            harness.finish().await;
+        }
+        #[tokio::test(start_paused = true)]
+        async fn starts_the_idle_count_over_when_a_waits_wake_sources_drain() {
+            let harness = Harness::start_with_clock().await;
+            harness.run(idle_turns(IDLE - 1)).await;
+            harness.set_wake_sources(1.0).await;
+            harness
+                .run(vec![narration("Waiting on the deploy job.")])
+                .await;
+            assert_eq!(
+                harness.scheduled(),
+                Some(crate::wait_progress::GoalWaitKind::Monitor)
+            );
+            let drained = harness.sent() + 1;
+            harness.set_wake_sources(0.0).await;
+            harness.wait_for_sent(drained).await;
+            let before = harness.sent();
+            harness.run(vec![narration("The deploy finished.")]).await;
+            assert_eq!(harness.sent(), before + 1);
+            assert!(!paused(&harness.goal()));
+            harness.finish().await;
+        }
+        #[tokio::test]
+        async fn gives_a_goal_paused_as_idle_a_fresh_idle_count_after_a_resume() {
+            let harness = Harness::start().await;
+            harness.run(idle_turns(IDLE)).await;
+            assert_paused_idle(&harness.goal());
+            // `/goal resume` and an accepted message both clear the stop.
+            crate::store::reset_continuation_streak(&harness.reference, true)
+                .await
+                .unwrap();
+            let before = harness.sent();
+            harness.turn(narration("Picking the work back up.")).await;
+            assert_eq!(harness.sent(), before + 1);
+            assert!(!paused(&harness.goal()));
+            harness.finish().await;
+        }
+        // Port of test/suite/regressions/issue-4050-goal-wait-input.test.ts (senpi 940b786b, 0f86eb42).
+        fn terminal_ui() -> Arc<crate::test_context::Ui> {
+            let ui = Arc::new(crate::test_context::Ui::default());
+            *ui.terminal_inputs.lock().unwrap() = Some(Vec::new());
+            ui
+        }
+        fn terminal_handlers(
+            ui: &crate::test_context::Ui,
+        ) -> Vec<maho_ext_api::TerminalInputHandler> {
+            ui.terminal_inputs
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default()
+        }
+        #[tokio::test]
+        async fn starts_hosts_without_terminal_input_and_subscribes_only_a_tui_with_ui() {
+            for mode in [
+                maho_ext_api::ExtensionMode::Tui,
+                maho_ext_api::ExtensionMode::Rpc,
+                maho_ext_api::ExtensionMode::Print,
+            ] {
+                let mut harness = Harness::start().await;
+                harness.context.mode = mode;
+                harness.context.has_ui = mode == maho_ext_api::ExtensionMode::Tui;
+                harness.start_session().await;
+                harness.finish().await;
+            }
+            for (mode, has_ui, subscribed) in [
+                (maho_ext_api::ExtensionMode::Tui, true, 1),
+                (maho_ext_api::ExtensionMode::Tui, false, 0),
+                (maho_ext_api::ExtensionMode::Rpc, true, 0),
+            ] {
+                let mut harness = Harness::start().await;
+                let ui = terminal_ui();
+                harness.context.ui = ui.clone();
+                harness.context.mode = mode;
+                harness.context.has_ui = has_ui;
+                harness.start_session().await;
+                assert_eq!(terminal_handlers(&ui).len(), subscribed);
+                harness.finish().await;
+                assert!(terminal_handlers(&ui).is_empty());
+            }
+        }
+        #[tokio::test]
+        async fn escape_cancels_the_parked_wait_without_starting_a_model_turn() {
+            maho_tui::keybindings::set_keybindings(maho_tui::keybindings::KeybindingsManager::new(
+                maho_core::keybindings::keybindings().clone(),
+                Default::default(),
+            ));
+            let mut harness = Harness::start().await;
+            let ui = terminal_ui();
+            harness.context.ui = ui.clone();
+            harness.context.has_ui = true;
+            harness.start_session().await;
+            harness.set_wake_sources(1.0).await;
+            harness.turn(narration("Waiting for the event.")).await;
+            assert_eq!(
+                harness.scheduled(),
+                Some(crate::wait_progress::GoalWaitKind::Monitor)
+            );
+            let sent = harness.sent();
+            let handlers = terminal_handlers(&ui);
+            assert_eq!(handlers.len(), 1);
+            assert_eq!(
+                handlers[0]("\u{1b}"),
+                Some(maho_ext_api::TerminalInputResult {
+                    consume: Some(true),
+                    data: None,
+                })
+            );
+            assert_eq!(harness.scheduled(), None);
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while harness.goal().status != GoalStatus::Blocked {
+                    ui.status_changed.notified().await;
+                }
+            })
+            .await
+            .expect("Escape stops the goal");
+            assert_eq!(harness.sent(), sent);
+            assert_eq!(harness.scheduled(), None);
+            assert_eq!(handlers[0]("\u{1b}"), None);
             harness.finish().await;
         }
     }
