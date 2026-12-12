@@ -8611,9 +8611,8 @@ mod tests {
             ),
         )
         .unwrap();
-        let spawn: crate::session_worker_client::SpawnSessionWorker = std::sync::Arc::new(|| {
-            Err(std::io::Error::other("no worker"))
-        });
+        let spawn: crate::session_worker_client::SpawnSessionWorker =
+            std::sync::Arc::new(|| Err(std::io::Error::other("no worker")));
         let registry = crate::worker_session_registry::WorkerSessionRegistry::new(
             serde_json::json!({}),
             spawn,
