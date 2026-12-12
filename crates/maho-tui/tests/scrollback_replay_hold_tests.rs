@@ -70,9 +70,18 @@ fn growing_table(rows: usize) -> String {
         .map(|line| line.chars().count())
         .max()
         .unwrap_or(0);
+    // Upstream pads with '.' (`line.padEnd(width, ".")`): `Text` already pads every row to the
+    // terminal width with spaces, so space padding would leave earlier rows unchanged and the
+    // frame would never re-lay out rows above the viewport.
     lines
         .iter()
-        .map(|line| format!("{line:<width$}", width = width))
+        .map(|line| {
+            let mut padded = line.clone();
+            while padded.chars().count() < width {
+                padded.push('.');
+            }
+            padded
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
