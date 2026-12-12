@@ -26,6 +26,9 @@ pub struct MonitorAwareGoalContinuation {
     cache_warm_iteration: f64,
     pub wake_sources: BTreeMap<String, f64>,
     pub armed_timer: Option<ArmedTimer>,
+    /// The independent deadline retry, armed beside the primary wait so losing its callback cannot lose the
+    /// deadline (senpi#4050). Mirrors the primary timer's due time while armed.
+    pub deadline_timer: Option<ArmedTimer>,
     pub held_timer: Option<HeldTimer>,
     direct_input_holds: BTreeSet<String>,
     pub ended_turn_was_user_initiated: bool,
@@ -226,6 +229,14 @@ impl MonitorAwareGoalContinuation {
         crate::continuation::GoalContinuationPath,
         PendingGoalRecovery,
     )> {
+        // senpi#4050: a due parked wait whose timer callback was lost recovers here at settle.
+        if let Some(timer) = self.armed_timer.filter(|timer| timer.due_at_ms <= now)
+            && self.direct_input_holds.is_empty()
+            && let Some(due) = self.take_due_continuation(now, true, false)
+        {
+            let _ = due;
+            self.due_at_settle = Some(timer);
+        }
         let system = self.pending_system_recovery.take();
         let provider = self.pending_provider_recovery.take();
         if let Some(pending) = system
@@ -247,6 +258,7 @@ impl MonitorAwareGoalContinuation {
             crate::provider_retry::provider_retry_delay_ms(attempt, retry_at, now as i64) as f64;
         if delay_ms > 0.0 {
             self.armed_timer = None;
+            self.deadline_timer = None;
             self.held_timer = None;
             self.scheduled_cache = None;
             self.provider_retry_delay_ms = Some(delay_ms);
@@ -312,6 +324,7 @@ impl MonitorAwareGoalContinuation {
         self.goal = goal.cloned();
         if !goal.is_some_and(|goal| goal.status == crate::types::GoalStatus::Active) {
             self.armed_timer = None;
+            self.deadline_timer = None;
             self.held_timer = None;
             self.scheduled_cache = None;
             self.pending_system_recovery = None;
@@ -374,6 +387,10 @@ impl MonitorAwareGoalContinuation {
         self.arm_timer(GoalWaitKind::Monitor, remaining, delay, false, now);
         Some(schedule)
     }
+    /// The deadline retry is armed independently: losing the primary callback must not lose the wait (senpi#4050).
+    pub fn deadline_continuation(&self) -> Option<GoalWaitKind> {
+        self.deadline_timer.map(|timer| timer.kind)
+    }
     pub fn scheduled_continuation(&self) -> Option<GoalWaitKind> {
         self.armed_timer.map(|timer| timer.kind)
     }
@@ -421,6 +438,8 @@ impl MonitorAwareGoalContinuation {
             self.arm_timer(held.kind, remaining, held.total_ms, held.drain_fire, now);
         }
     }
+    /// The parked wait recovered at settle, if any (senpi#4050).
+    pub due_at_settle: Option<ArmedTimer>,
     pub fn arm_timer(
         &mut self,
         kind: GoalWaitKind,
@@ -438,6 +457,7 @@ impl MonitorAwareGoalContinuation {
                 drain_fire,
             });
             self.armed_timer = None;
+            self.deadline_timer = None;
         } else {
             self.armed_timer = Some(ArmedTimer {
                 kind,
@@ -445,10 +465,18 @@ impl MonitorAwareGoalContinuation {
                 total_ms,
                 drain_fire,
             });
+            // Independently armed deadline retry: losing the primary callback must not lose the wait.
+            self.deadline_timer = Some(ArmedTimer {
+                kind,
+                due_at_ms: now + remaining_ms + 1_000.,
+                total_ms,
+                drain_fire,
+            });
         }
     }
     pub fn note_user_prompt(&mut self) {
         self.armed_timer = None;
+        self.deadline_timer = None;
         self.held_timer = None;
         self.scheduled_cache = None;
         self.ended_turn_was_user_initiated = true;
@@ -517,6 +545,14 @@ impl MonitorAwareGoalContinuation {
         } else {
             self.toolless_continuation_streak += 1;
         }
+    }
+    /// Cancel parked work before asynchronous user-abort accounting can yield (senpi#4050).
+    pub fn cancel_wait(&mut self) {
+        self.armed_timer = None;
+        self.deadline_timer = None;
+        self.held_timer = None;
+        self.scheduled_cache = None;
+        self.reset_continuation_state();
     }
     pub fn reset_continuation_state(&mut self) {
         self.pending_system_recovery = None;
