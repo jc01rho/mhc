@@ -251,11 +251,12 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A stepped engine: answers `get_protocol_info` on one turn per connection, then stays silent.
-    /// `accepted` counts the connections it took; `answered` counts the probes it answered.
+    /// A stepped engine: answers `get_protocol_info` on one turn per connection, then stays silent. Every answer
+    /// names the connection it came on (`"connection": 1` for the first one accepted), so a test can tell which
+    /// engine connection a client's hop is. `accepted` counts the connections it took; `answered` counts the
+    /// probes it answered.
     fn stepped_engine(
         listener: tokio::net::UnixListener,
-        tag: &'static str,
     ) -> (
         tokio::task::JoinHandle<()>,
         Arc<AtomicUsize>,
@@ -268,7 +269,7 @@ mod tests {
         let counted_b = answered.clone();
         let serve = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                counted_a.fetch_add(1, Ordering::SeqCst);
+                let connection = counted_a.fetch_add(1, Ordering::SeqCst) + 1;
                 let answered = counted_b.clone();
                 tokio::spawn(async move {
                     let mut lines = tokio::io::BufReader::new(socket);
@@ -281,7 +282,7 @@ mod tests {
                             "type": "response",
                             "command": "get_protocol_info",
                             "success": true,
-                            "data": {"capabilities": [], "connection": tag},
+                            "data": {"capabilities": [], "connection": connection},
                         });
                         answered.fetch_add(1, Ordering::SeqCst);
                         if lines
@@ -307,7 +308,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let engine_path = temp.path().join("engine.sock");
         let listener = tokio::net::UnixListener::bind(&engine_path).unwrap();
-        let (serve, accepted, answered) = stepped_engine(listener, "engine");
+        let (serve, accepted, answered) = stepped_engine(listener);
         let opens = Arc::new(AtomicUsize::new(0));
         let counted = opens.clone();
         let path = engine_path.to_string_lossy().into_owned();
@@ -351,11 +352,8 @@ mod tests {
             .expect("one engine turn after the spare")
             .unwrap();
         assert!(line.contains("\"id\":\"x\""), "{line}");
-        assert_eq!(
-            accepted.load(Ordering::SeqCst),
-            1,
-            "no engine accept for the client"
-        );
+        // The client's hop is the engine connection the spare opened beforehand, not one accepted for the client.
+        assert!(line.contains("\"connection\":1"), "{line}");
 
         // The next client takes the refilled spare (a second engine connection), never the same hop.
         let mut second = tokio::time::timeout(bound, async {
@@ -379,7 +377,9 @@ mod tests {
             .expect("the refilled spare answers")
             .unwrap();
         assert!(line.contains("\"id\":\"y\""), "{line}");
-        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        // The refill is the engine's second connection, never the hop the first client already holds.
+        assert!(line.contains("\"connection\":2"), "{line}");
+        assert!(accepted.load(Ordering::SeqCst) >= 2);
         assert!(opens.load(Ordering::SeqCst) >= 2);
         spare.dispose();
         serve.abort();

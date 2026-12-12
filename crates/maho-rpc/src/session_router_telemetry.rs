@@ -392,6 +392,13 @@ mod tests {
         }
     }
 
+    /// Lets spawned tasks run after the paused clock moved; they need no time, only turns of the scheduler.
+    async fn settle() {
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     fn host(stand_in: &Arc<StandIn>) -> Arc<dyn TelemetryDelivery> {
         stand_in.clone()
     }
@@ -544,26 +551,24 @@ mod tests {
         });
         let bound = std::time::Duration::from_millis(TELEMETRY_CONTAINMENT_BOUND_MS);
         assert_eq!(bound, std::time::Duration::from_millis(4_000));
-        // The decline must be pushed before the clock moves. A timeout over these flags would be armed from the
-        // PAUSED clock, which never passes on its own, so wait for them on one pass without a time bound:
-        // `StandIn::deliver` records the verdict, and `NeverStops::end_worker` counts the end before it stays
-        // pending, so both land before `advance` puts the notify timer due.
-        loop {
-            if stand_in.ends.load(Ordering::SeqCst) == 1 && !stand_in.verdicts().is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        // The spawned declaration pushes the decline and arms both containment timers; they must exist before the
+        // paused clock moves, and the end request only comes after the acknowledgement window, so settle by
+        // scheduler turns, not by flags the clock has to release.
+        settle().await;
+        assert_eq!(stand_in.verdicts().len(), 1);
         tokio::time::advance(
             bound - std::time::Duration::from_millis(TELEMETRY_CONTAINMENT_NOTIFY_MS),
         )
         .await;
+        settle().await;
+        assert_eq!(stand_in.ends.load(Ordering::SeqCst), 1);
         assert_eq!(stand_in.contained(), ["s9"]);
         assert!(stand_in.lost().is_empty());
         tokio::time::advance(std::time::Duration::from_millis(
             TELEMETRY_CONTAINMENT_NOTIFY_MS,
         ))
         .await;
+        settle().await;
         assert_eq!(stand_in.lost(), ["s9"]);
         task.abort();
     }
