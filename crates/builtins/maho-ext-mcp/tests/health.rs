@@ -359,9 +359,11 @@ async fn modern_liveness_probe_asks_server_discover() {
 
 // health-busy-connection.test.ts "keeps a long call on a serial server alive when a second call arrives after the
 // ping window" (D-33): a request on the wire is the liveness evidence, so no probe is sent and nothing renews.
-// The clock is paused from the start: the stale window is advanced explicitly, and the long call's own 10 s budget
-// (on the same clock) cannot expire while it is gated — real time must not decide this test.
-#[tokio::test(start_paused = true)]
+// The connect handshake runs on the real clock (a paused clock auto-advances past its 2 s budget while the socket
+// is still pending); the clock is paused once the connection is up: the stale window is advanced explicitly, and
+// the long call's own 10 s budget (on the same clock) cannot expire while it is gated — real time must not decide
+// the rest of this test.
+#[tokio::test]
 async fn a_call_on_the_wire_keeps_a_busy_legacy_connection_without_a_probe() {
     let peer = Peer {
         hold_calls: true,
@@ -372,6 +374,7 @@ async fn a_call_on_the_wire_keeps_a_busy_legacy_connection_without_a_probe() {
     let connection = connection(url, root.path());
     let health = Arc::new(McpHealthState::default());
     health.ensure_connection(&connection).await.unwrap();
+    tokio::time::pause();
     let pings = peer.count("ping");
     let mut states = connection.on_state_change();
     let client = connection.client().unwrap();
@@ -383,7 +386,9 @@ async fn a_call_on_the_wire_keeps_a_busy_legacy_connection_without_a_probe() {
                 .track_mcp_request(client.request(
                     "tools/call",
                     json!({"name": "tool_1"}),
-                    Duration::from_secs(10),
+                    // Longer than the stale window the clock is advanced by below, so the gated call's own budget
+                    // (on the same clock) cannot expire before the test releases it.
+                    Duration::from_millis(MCP_PING_STALE_MS + 60_000),
                 ))
                 .await
         }
