@@ -1833,6 +1833,13 @@ pub trait ExtensionContextActions: Send + Sync {
         None
     }
     fn is_project_trusted(&self) -> bool;
+    /// senpi `refreshProjectTrust`: the trust decision read fresh, so a trust withdrawn mid-turn (a "Do not trust"
+    /// saved by this or another process) is seen at once. An action the project trust gates awaits it before acting,
+    /// and a failed read rejects so the action refuses. A host with no trust store answers from its cached decision.
+    fn refresh_project_trust(&self) -> ExtensionFuture<'_, bool> {
+        let trusted = self.is_project_trusted();
+        Box::pin(async move { Ok(trusted) })
+    }
     fn get_signal(&self) -> Option<AbortSignal>;
     fn get_steering_signal(&self) -> Option<AbortSignal> {
         None
@@ -2908,6 +2915,14 @@ impl ExtensionContext {
                 || (self.is_project_trusted_fn)(),
                 ExtensionContextActions::is_project_trusted,
             )
+    }
+    /// senpi `ctx.refreshProjectTrust`, see [`ExtensionContextActions::refresh_project_trust`]. Optional like upstream's:
+    /// `None` for a context built outside a session runner (no bound actions), which has no fresh read to offer.
+    pub fn refresh_project_trust(&self) -> Option<ExtensionFuture<'_, bool>> {
+        self.assert_active_or_panic();
+        self.session_manager
+            .extension_context_actions()
+            .map(ExtensionContextActions::refresh_project_trust)
     }
     pub fn is_compacting(&self) -> bool {
         self.assert_active_or_panic();
