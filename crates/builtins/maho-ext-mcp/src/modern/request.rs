@@ -446,23 +446,37 @@ fn remote_code(error: &McpError) -> Option<i64> {
         .and_then(|cause| cause.get("code"))
         .and_then(Value::as_i64)
 }
+/// The most `tools/list` pages one header-mismatch re-list reads.
+const MAX_RELIST_PAGES: usize = 100;
 /// Upstream `relistForHeaderMismatch`: lists every page of tools through the same transport, which rebuilds its
 /// Mcp-Param header map. A tool that is no longer offered (or whose annotations became invalid and were filtered
-/// out) is announced to the catalog as a list change, and the call fails instead of being resent.
+/// out) is announced to the catalog as a list change, and the call fails instead of being resent. A server that keeps
+/// offering another page cannot hold the call past `timeout` (the whole walk's budget) or past
+/// `MAX_RELIST_PAGES` pages.
 async fn relist_for_header_mismatch(
     client: &Arc<McpClient>,
     name: Option<&Value>,
     signal: &AbortSignal,
     timeout: Duration,
 ) -> Result<(), Fail> {
+    let started = tokio::time::Instant::now();
     let mut cursor: Option<Value> = None;
     let mut offered = false;
+    let mut pages = 0;
     loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(code(McpMrtrErrorCode::Timeout));
+        }
+        if pages >= MAX_RELIST_PAGES {
+            return Err(code(McpMrtrErrorCode::InputLimit));
+        }
+        pages += 1;
         let params = cursor
             .take()
             .map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
         let page = client
-            .request_guarded("tools/list", params, timeout, Some(signal), None)
+            .request_guarded("tools/list", params, remaining, Some(signal), None)
             .await?;
         offered |= page
             .get("tools")
@@ -689,7 +703,7 @@ pub async fn mcp_request_with_clock(
                 Err(error) => {
                     // HeaderMismatch before any input round: re-list once so the header map is current, then resend once.
                     let replayable = round == 0 && !relisted && method == "tools/call" && streamable_http;
-                    if !replayable || read_modern_server_error(&error).is_none_or(|(code, _)| code != HEADER_MISMATCH) {
+                    if !replayable || read_modern_server_error(&error).is_none_or(|(code, _)| code != Some(HEADER_MISMATCH)) {
                         return Err(error.into());
                     }
                     relisted = true;
@@ -848,7 +862,7 @@ pub async fn mcp_request_with_clock(
                         read_modern_server_error(&error).unwrap_or_default();
                     Err(McpMrtrError::with_details(
                         McpMrtrErrorCode::ServerError,
-                        Some(remote_code),
+                        remote_code,
                         None,
                         McpMrtrErrorDetails {
                             remote_message,
@@ -889,7 +903,7 @@ async fn forward_progress(
         tokio::select! {
             biased;
             () = &mut silence, if idle.is_some() => {
-                return Err(McpError::new(McpErrorKind::Timeout, "MCP request timed out without progress"));
+                return Err(McpMrtrError::new(McpMrtrErrorCode::Timeout).into());
             }
             update = updates.recv(), if open => match update {
                 Ok(message) => {

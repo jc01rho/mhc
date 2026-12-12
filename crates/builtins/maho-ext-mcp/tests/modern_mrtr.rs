@@ -1588,6 +1588,96 @@ async fn a_stopped_multi_input_batch_never_dispatches_partial_answers() {
     }
 }
 
+/// senpi#7856 `resetTimeoutOnProgress`: a modern call that reports no progress for its request timeout ends with the
+/// MRTR timeout code, not a transport failure.
+#[tokio::test(start_paused = true)]
+async fn a_modern_call_without_progress_ends_at_its_idle_timeout() {
+    let _frozen = freeze_time();
+    let clock = ManualClock::new();
+    let server = MrtrStub::start(vec![], false).await;
+    let (_conn, client, _origin, _root) = connect_mrtr(&server, None).await;
+    server.hang.store(true, Ordering::SeqCst);
+    let options = McpRequestOptions {
+        reset_timeout_on_progress: true,
+        on_progress: Some(Arc::new(|_: Value| {})),
+        ..Default::default()
+    };
+    let request_clock = clock.clone();
+    let pending = tokio::spawn(async move {
+        mcp_request_with_clock(
+            &client,
+            "tools/call",
+            json!({"name": "test"}),
+            Duration::from_millis(1000),
+            &options,
+            Arc::new(request_clock),
+        )
+        .await
+    });
+    server.next_request().await;
+    tokio::time::advance(Duration::from_millis(1000)).await;
+    let err = within("the idle request", pending)
+        .await
+        .unwrap()
+        .expect_err("should time out without progress");
+    let mrtr = as_mcp_mrtr_error(&err).expect("mcp mrtr error");
+    assert_eq!(mrtr.code, McpMrtrErrorCode::Timeout);
+    assert_eq!(server.requests().len(), 1);
+    within("every timer to clear", clock.settled()).await;
+    server.close();
+}
+
+/// senpi#7852 `relistForHeaderMismatch`: a header mismatch re-lists the server's tools; a tool that is no longer
+/// offered fails the call with its own error and the call is not resent.
+#[tokio::test]
+async fn a_header_mismatch_for_a_removed_tool_reports_it_unavailable_without_a_resend() {
+    let server = MrtrStub::start(
+        vec![json!({"error": {"code": -32020, "message": "Header mismatch"}})],
+        false,
+    )
+    .await;
+    let (_conn, client, origin, _root) = connect_mrtr(&server, Some(MrtrUi::default_ui())).await;
+    let err = client
+        .request_with_options(
+            "tools/call",
+            json!({"name": "removed"}),
+            Duration::from_secs(5),
+            &mcp_request_options(Some(origin), None),
+        )
+        .await
+        .expect_err("the removed tool fails");
+    let mrtr = as_mcp_mrtr_error(&err).expect("mcp mrtr error");
+    assert_eq!(mrtr.code, McpMrtrErrorCode::ToolUnavailable);
+    assert_eq!(server.requests().len(), 1);
+    server.close();
+}
+
+/// senpi#7852: when the re-list still offers the tool, the call is resent once and completes.
+#[tokio::test]
+async fn a_header_mismatch_for_an_offered_tool_resends_the_call_once() {
+    let server = MrtrStub::start(
+        vec![json!({"error": {"code": -32020, "message": "Header mismatch"}})],
+        false,
+    )
+    .await;
+    let (_conn, client, origin, _root) = connect_mrtr(&server, Some(MrtrUi::default_ui())).await;
+    let result = client
+        .request_with_options(
+            "tools/call",
+            json!({"name": "fixture"}),
+            Duration::from_secs(5),
+            &mcp_request_options(Some(origin), None),
+        )
+        .await
+        .expect("the resent call completes");
+    assert_eq!(
+        result["content"],
+        json!([{"type": "text", "text": "final tool"}])
+    );
+    assert_eq!(server.requests().len(), 2);
+    server.close();
+}
+
 /// A terminal host's selector widgets: every `select` mounts one widget whose answer slot the test fills by index,
 /// like upstream feeding `handleInput` to a captured `ExtensionSelectorComponent`. Enter picks the first choice,
 /// Escape cancels, and a settled widget ignores further input (upstream `answerSettled`).

@@ -56,6 +56,24 @@ fn http_failure(status: u16, text: Option<String>) -> McpError {
     )
     .into()
 }
+/// The most bytes of a failed response's body that are read; `SERVER_ERROR_TEXT_LIMIT` characters of it are kept, so
+/// four bytes per character covers any of them.
+const ERROR_BODY_READ_LIMIT: usize = SERVER_ERROR_TEXT_LIMIT * 4;
+/// At most `ERROR_BODY_READ_LIMIT` bytes of `response`'s body as text; a body that cannot be read gives none.
+async fn read_error_text(mut response: reqwest::Response) -> Option<String> {
+    let mut body = Vec::new();
+    while body.len() < ERROR_BODY_READ_LIMIT {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = ERROR_BODY_READ_LIMIT - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&body).into_owned())
+}
 fn invalid_result() -> McpError {
     McpMrtrError::new(McpMrtrErrorCode::InvalidResult).into()
 }
@@ -269,9 +287,13 @@ impl ModernHttpTransport {
                     .await
                 }
                 other => {
-                    let text = if !private && other.is_some_and(|media| media.starts_with("text/"))
-                    {
-                        response.text().await.ok()
+                    // Only a short plain-text body is ever surfaced, so only that much is read; an event stream
+                    // never ends on its own and is never read as text.
+                    let text = if !private
+                        && other.is_some_and(|media| {
+                            media.starts_with("text/") && media != "text/event-stream"
+                        }) {
+                        read_error_text(response).await
                     } else {
                         None
                     };
