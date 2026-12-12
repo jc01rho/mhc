@@ -124,6 +124,93 @@ mod tests {
         }
     }
 
+    /// 2026-12-08T10:00:00Z, the clock senpi's 8286 regression pins.
+    const NOW: f64 = 1_796_724_000_000.0;
+    /// A billing block's re-probe time: a deadline, never a reset.
+    const BILLING_PROBE: f64 = 1_796_724_300_000.0;
+    /// A failed login is stored with a far deadline; it still lasts until a new login.
+    const LOGIN_HOLD: f64 = 1_796_896_800_000.0;
+
+    fn blocked(name: &str, reason: &str, until: f64) -> crate::accounts::AccountSlot {
+        crate::accounts::AccountSlot {
+            name: name.into(),
+            blocked_until: Some(until),
+            block_reason: Some(reason.into()),
+            ..Default::default()
+        }
+    }
+
+    fn refusal_of(accounts: &[crate::accounts::AccountSlot]) -> anyhow::Error {
+        anyhow::Error::new(
+            crate::affinity::select_account(
+                accounts,
+                &crate::affinity::AffinityOptions::default(),
+                NOW,
+            )
+            .expect_err("every account is blocked"),
+        )
+    }
+
+    #[test]
+    fn a_pool_of_failed_logins_asks_to_sign_in_again_naming_every_account() {
+        // Gate M4 (senpi#8286 "asks for a new login"): select_account -> diagnostic -> sanitize.
+        let diagnostic = pool_refusal_diagnostic(&refusal_of(&[
+            blocked("work", "auth_error", LOGIN_HOLD),
+            blocked("home", "auth_error", LOGIN_HOLD),
+        ]))
+        .expect("auth diagnostic");
+        assert_eq!(diagnostic.category, Category::Auth);
+        assert_eq!(
+            diagnostic.code.as_deref(),
+            Some("account_pool_auth_blocked")
+        );
+        let pool = diagnostic.account_pool.expect("pool detail");
+        // A failed login's stored deadline is not when it comes back, so it is listed without one.
+        assert_eq!(
+            pool.accounts
+                .iter()
+                .map(|a| (a.name.as_str(), a.reason.as_str(), a.blocked_until))
+                .collect::<Vec<_>>(),
+            vec![("work", "auth_error", None), ("home", "auth_error", None)]
+        );
+        assert_eq!(
+            pool.next_step,
+            maho_ai::provider_diagnostic_account_pool::AccountPoolNextStep::Relogin {
+                accounts: vec!["work".into(), "home".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn a_pool_nothing_brings_back_names_the_account_to_unblock_without_parking() {
+        // Gate M4 (senpi#8286 "names the account to unblock"): billing + failed login, no rate limit.
+        let diagnostic = pool_refusal_diagnostic(&refusal_of(&[
+            blocked("work", "billing", BILLING_PROBE),
+            blocked("home", "auth_error", LOGIN_HOLD),
+        ]))
+        .expect("unavailable diagnostic");
+        assert_eq!(diagnostic.category, Category::Unknown);
+        assert_eq!(diagnostic.code.as_deref(), Some("account_pool_unavailable"));
+        assert_eq!(diagnostic.resets_at, None);
+        let pool = diagnostic.account_pool.expect("pool detail");
+        assert_eq!(
+            pool.accounts
+                .iter()
+                .map(|a| (a.name.as_str(), a.reason.as_str(), a.blocked_until))
+                .collect::<Vec<_>>(),
+            vec![
+                ("work", "billing", Some(BILLING_PROBE as i64)),
+                ("home", "auth_error", None)
+            ]
+        );
+        assert_eq!(
+            pool.next_step,
+            maho_ai::provider_diagnostic_account_pool::AccountPoolNextStep::Unblock {
+                account: "work".into()
+            }
+        );
+    }
+
     #[test]
     fn a_pool_waiting_only_on_rate_limits_is_a_rate_limit_with_the_soonest_reset() {
         let diagnostic = pool_refusal_diagnostic(&anyhow::Error::new(refusal(None, Some(SOONEST))))
