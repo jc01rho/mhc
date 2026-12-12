@@ -51,6 +51,42 @@ pub fn apply_bash_timeout(input: &Value, defaults: BashTimeoutDefaults) -> Value
 /// `eval_only` is true when the session withholds `bash` and only exposes it as `tool.bash(...)`
 /// inside an eval cell. The policy then names the callable form, never the bare tool that a
 /// model would try to invoke directly.
+/// Which bash the session carries decides whether the timeout policy is attached and whether a
+/// foreground window is described (senpi#5345): no `bash` tool at all keeps the policy off, a host
+/// that exposes only the handler surface (no tool list) keeps it, and core bash has no foreground
+/// window to describe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BashToolKind {
+    /// The tool list was read and no `bash` tool is registered.
+    Missing,
+    /// No tool list is exposed (handler-only host): keep the policy as the terminal section does.
+    Unknown,
+    /// The core bash tool (no foreground window).
+    Core,
+    /// Any other bash (the terminal/eval form, with a foreground window).
+    Other { foreground_window_seconds: f64 },
+}
+
+/// Resolves the policy the session's bash affords: `None` attaches no policy.
+pub fn bash_timeout_policy(
+    kind: BashToolKind,
+    defaults: BashTimeoutDefaults,
+    eval_only: bool,
+) -> Option<String> {
+    match kind {
+        BashToolKind::Missing => None,
+        BashToolKind::Unknown => Some(build_bash_timeout_prompt(defaults, Some(60.), eval_only)),
+        BashToolKind::Core => Some(build_bash_timeout_prompt(defaults, None, eval_only)),
+        BashToolKind::Other {
+            foreground_window_seconds,
+        } => Some(build_bash_timeout_prompt(
+            defaults,
+            Some(foreground_window_seconds),
+            eval_only,
+        )),
+    }
+}
+
 pub fn build_bash_timeout_prompt(
     defaults: BashTimeoutDefaults,
     foreground_window_seconds: Option<f64>,

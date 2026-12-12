@@ -380,6 +380,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod refusal_tests {
     use super::*;
 

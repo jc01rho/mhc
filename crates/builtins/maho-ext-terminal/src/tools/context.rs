@@ -35,8 +35,6 @@ impl TerminalExitView {
         )
     }
 }
-/// Writes bytes into a session's PTY.
-pub type PtyWriteFn = dyn Fn(&[u8]) -> Result<(), String> + Send + Sync;
 /// A PTY session's exit as the launch barrier watches it: unset while running.
 pub type PtyExitState = Option<Result<PtyExit, String>>;
 /// Registers a session (id, command, start time) when it turns background.
@@ -44,20 +42,20 @@ pub type BackgroundStartFn = dyn Fn(&str, &str, f64) + Send + Sync;
 /// Notified with a background session's id and exit.
 pub type BackgroundExitFn = dyn Fn(&str, TerminalExitView) + Send + Sync;
 
-/// What the launch barrier sees of a started session (upstream passes `{ pid, write, onExit }`): its pid, a writer
-/// into the PTY, and the exit watch `onExit` listens on.
+/// What the launch barrier sees of a started session (upstream passes `{ pid, onExit }`): its pid and the exit watch
+/// `onExit` listens on.
 pub struct TerminalLaunchSession {
     pub pid: Option<u32>,
-    pub write: Arc<PtyWriteFn>,
     pub exit: tokio::sync::watch::Receiver<PtyExitState>,
 }
 pub type TerminalBarrierFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
-/// The tool child's execution barrier for terminal launches (senpi#3566 todo 9): `wrap` rewrites the launch behind a
-/// go-line shim, and `release` records the started session with the server and only then lets the command run.
-/// Absent on the in-process path, which spawns exactly as before.
+/// The tool child's execution barrier for terminal launches (senpi#3566 todo 9). When set, every command starts
+/// behind the go-line shim inside its PTY (`spawn::gate_options`), and `admit` records the started session with the
+/// server before the go-line lets the command run. Absent on the in-process path, where only a session attestation
+/// gates the command.
 pub trait TerminalLaunchBarrier: Send + Sync {
-    fn wrap(&self, command: &str, args: &[String]) -> (String, Vec<String>);
-    fn release(&self, session: TerminalLaunchSession) -> TerminalBarrierFuture<'_>;
+    /// Records a started, still gated session; the command runs once this resolves, and never when it rejects.
+    fn admit(&self, session: TerminalLaunchSession) -> TerminalBarrierFuture<'_>;
 }
 /// What a command launched on the tool child runs with: the barrier, the environment the server built (the shell
 /// environment with the session's PI_* overrides), and the cwd of the call.

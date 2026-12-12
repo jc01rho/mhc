@@ -253,14 +253,41 @@ pub fn create_local_shell_operations(
         resolve_shell_config,
     }
 }
+/// Git Bash turns a cmd.exe-style `>nul` into a literal `nul` file; this routes such redirects to
+/// `/dev/null` before the command reaches the shell (senpi#3765).
+pub struct WindowsNulBashOperations<T: BashOperations> {
+    inner: T,
+}
+impl<T: BashOperations> BashOperations for WindowsNulBashOperations<T> {
+    fn exec<'a>(
+        &'a self,
+        command: &'a str,
+        cwd: &'a Path,
+        options: BashExecOptions,
+    ) -> ToolFuture<'a, BashExit> {
+        Box::pin(async move {
+            let mapped = crate::windows_nul_redirect::map_windows_nul_redirects(command);
+            self.inner.exec(&mapped, cwd, options).await
+        })
+    }
+}
+/// The core bash tool's parameter schema; a session whose `bash` tool carries exactly this is on core bash, not a
+/// terminal-owned one (senpi#5345).
+pub fn core_bash_parameters() -> serde_json::Value {
+    json!({"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout":{"type":"number","description":"Timeout in seconds (optional)"}},"required":["command"]})
+}
 pub fn create_local_bash_operations(shell: Option<&str>) -> Arc<dyn BashOperations> {
     let shell_path = shell.map(str::to_owned);
-    Arc::new(create_local_shell_operations(
+    let operations = create_local_shell_operations(
         "bash",
         Arc::new(move || {
             crate::shell::get_shell_config(shell_path.as_deref()).map_err(ToolError::Message)
         }),
-    ))
+    );
+    if cfg!(windows) {
+        return Arc::new(WindowsNulBashOperations { inner: operations });
+    }
+    Arc::new(operations)
 }
 #[derive(Clone)]
 pub struct BashSpawnContext {
@@ -736,7 +763,7 @@ pub fn create_shell_tool_definition(
             "Execute a {} command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
             config.shell_name
         ),
-        json!({"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout":{"type":"number","description":"Timeout in seconds (optional, no default timeout)"}},"required":["command"]}),
+        core_bash_parameters(),
         execute,
     );
     tool.output_schema = Some(
@@ -961,6 +988,53 @@ mod shell_lifecycle_tests {
         })
         .await;
         assert!(matches!(result, Err(ToolError::Message(_))));
+    }
+
+    struct RecordingOperations(Arc<Mutex<Vec<String>>>);
+    impl BashOperations for RecordingOperations {
+        fn exec<'a>(
+            &'a self,
+            command: &'a str,
+            _cwd: &'a Path,
+            _options: BashExecOptions,
+        ) -> ToolFuture<'a, BashExit> {
+            self.0.lock().expect("commands").push(command.to_owned());
+            Box::pin(async { Ok(BashExit { exit_code: Some(0) }) })
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_nul_wrapper_hands_the_shell_dev_null() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let operations = WindowsNulBashOperations {
+            inner: RecordingOperations(Arc::clone(&seen)),
+        };
+        operations
+            .exec(
+                "echo kept 2>nul; echo tail >>nul",
+                Path::new("."),
+                BashExecOptions {
+                    on_data: Arc::new(|_, _| Ok(())),
+                    redact_secrets_in_output: false,
+                    signal: AbortSignal::default(),
+                    timeout: None,
+                    env: BTreeMap::new(),
+                    session_id: None,
+                },
+            )
+            .await
+            .expect("execute");
+        assert_eq!(
+            *seen.lock().expect("commands"),
+            ["echo kept 2>/dev/null; echo tail >>/dev/null"]
+        );
+    }
+
+    /// senpi#5345: a session is on core bash when its `bash` tool carries exactly this schema.
+    #[test]
+    fn the_core_bash_definition_carries_the_schema_a_session_is_recognised_by() {
+        let tool = create_bash_tool_definition(PathBuf::from("."), BashToolOptions::default());
+        assert_eq!(tool.parameters, core_bash_parameters());
     }
 
     #[cfg(unix)]

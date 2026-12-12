@@ -1,3 +1,4 @@
+use crate::go_line_echo::GoLineEchoFilter;
 use crate::pipe_fallback::{PipeFallbackSession, should_use_pipe_fallback};
 use crate::shared::MAX_SESSION_OUTPUT_CHARS;
 use maho_pty::{PtyExit, PtySession, PtySessionOptions};
@@ -31,6 +32,8 @@ struct OutputState {
     pending_utf8: Vec<u8>,
     dropped_chars: usize,
     consumed: usize,
+    /// A gated command's go-line echo, dropped from the front of its output (senpi#7120).
+    go_line_echo: Option<GoLineEchoFilter>,
 }
 
 /// `String::from_utf16_lossy` over the retained ring without making it contiguous.
@@ -132,6 +135,24 @@ impl OutputState {
         let tail = String::from_utf8_lossy(&self.pending_utf8).into_owned();
         self.pending_utf8.clear();
         tail
+    }
+
+    /// What the go-line filter still holds, as it passes through the decoded text.
+    fn filter_go_line(&mut self, decoded: String) -> String {
+        match self.go_line_echo.as_mut() {
+            Some(filter) => filter.push(&decoded),
+            None => decoded,
+        }
+    }
+
+    /// The output still held at exit: the go-line filter's front and the decoder's unfinished tail.
+    fn take_tail(&mut self) -> String {
+        let held = self
+            .go_line_echo
+            .as_mut()
+            .map(GoLineEchoFilter::flush)
+            .unwrap_or_default();
+        held + &self.decode_end()
     }
 
     fn append(&mut self, text: &str) {
@@ -295,6 +316,7 @@ fn ingest_chunk(
     listeners: &OutputObservers,
 ) {
     let decoded = state.decode(chunk);
+    let decoded = state.filter_go_line(decoded);
     let text = match redaction {
         Some(redaction) => {
             let mut guard = redaction
@@ -320,7 +342,7 @@ fn finish_redaction(
     screen: &Mutex<Option<crate::screen::TerminalScreen>>,
     listeners: &OutputObservers,
 ) {
-    let tail = state.decode_end();
+    let tail = state.take_tail();
     let text = {
         let mut guard = redaction
             .0
@@ -332,6 +354,16 @@ fn finish_redaction(
     };
     redaction.1.notify_all();
     deliver(state, text, screen, listeners);
+}
+
+/// `onExit` without redaction: publish the go-line filter's held front and the decoder's tail.
+fn finish_plain(
+    state: &mut OutputState,
+    screen: &Mutex<Option<crate::screen::TerminalScreen>>,
+    listeners: &OutputObservers,
+) {
+    let tail = state.take_tail();
+    deliver(state, tail, screen, listeners);
 }
 
 fn stop_redaction(redaction: Option<&Redaction>) {
@@ -418,11 +450,25 @@ impl TerminalRuntimeSession {
         scrollback: usize,
         redact_secrets_in_output: bool,
     ) -> Result<Self, RuntimeError> {
+        Self::start_gated(command, options, scrollback, redact_secrets_in_output, None)
+    }
+    /// `start_with_runtime_options` for a gated command: `go_line` is the token its PTY shim waits for, whose echo is
+    /// not output (`TerminalRuntimeOptions.goLine`, senpi#7120).
+    pub fn start_gated(
+        command: &str,
+        options: PtySessionOptions,
+        scrollback: usize,
+        redact_secrets_in_output: bool,
+        go_line: Option<&str>,
+    ) -> Result<Self, RuntimeError> {
         let boot_at_ms = crate::process_identity::process_boot_at_ms(None);
         let argv = std::iter::once(options.command.clone())
             .chain(options.args.iter().cloned())
             .collect::<Vec<_>>();
-        let output = Arc::new(Mutex::new(OutputState::default()));
+        let output = Arc::new(Mutex::new(OutputState {
+            go_line_echo: go_line.map(GoLineEchoFilter::new),
+            ..OutputState::default()
+        }));
         let sink = Arc::clone(&output);
         let observers: OutputObservers = Arc::new(Mutex::new(vec![]));
         let listeners = observers.clone();
@@ -500,10 +546,13 @@ impl TerminalRuntimeSession {
                 Err(_) => Err("terminal exit waiter panicked".to_owned()),
             };
             // onExit: stop the idle timer and publish what the redactor still holds (`push(decode()) + finish()`).
-            if let Some(redaction) = &exit_redaction
-                && let Ok(mut state) = exit_output.lock()
-            {
-                finish_redaction(&mut state, redaction, &release_screen, &exit_listeners);
+            if let Ok(mut state) = exit_output.lock() {
+                match &exit_redaction {
+                    Some(redaction) => {
+                        finish_redaction(&mut state, redaction, &release_screen, &exit_listeners);
+                    }
+                    None => finish_plain(&mut state, &release_screen, &exit_listeners),
+                }
             }
             if let Ok(mut guard) = release_screen.lock()
                 && let Some(mut parser) = guard.take()
