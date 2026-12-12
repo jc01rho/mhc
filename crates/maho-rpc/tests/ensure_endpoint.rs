@@ -259,6 +259,15 @@ async fn host_runner_reuse_reports_identity_without_recording_spawn_environment(
     assert_eq!(result.payload["instanceId"], "existing");
     assert_eq!(result.payload["generation"], 2.);
     assert_eq!(result.payload["reused"], true);
+    // senpi#7818: the answer says where the ensure's time went: its own steps, in order, and no start phases for a
+    // reuse (which grants no environment, so it has no env_scope step).
+    let steps = result.payload["startup"]["steps_ms"].as_object().unwrap();
+    assert_eq!(
+        steps.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["probe_before", "ensure", "probe_after"]
+    );
+    assert!(steps.values().all(serde_json::Value::is_u64));
+    assert_eq!(result.payload["startup"]["phases"], serde_json::json!([]));
     let paths = maho_rpc::host_daemon_paths::create_host_daemon_paths(socket, temp.path());
     assert!(!paths.dir.join("env-keys.json").exists());
 }

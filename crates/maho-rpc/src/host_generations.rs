@@ -9,6 +9,15 @@ use crate::{
 };
 use serde::Serialize;
 use std::{collections::HashSet, fs};
+/// The engine host child of a generation: the process its supervisor spawned (where extensions run), as the
+/// supervisor recorded it from its own spawn handle (senpi#7925). `os_start` is the OS start clock
+/// `host_child_observation::observe_process` reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostChildRow {
+    pub pid: u32,
+    pub os_start: String,
+}
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostGenerationRow {
@@ -25,6 +34,38 @@ pub struct HostGenerationRow {
     pub sessions: usize,
     pub current: bool,
     pub alive: bool,
+    /// Present only while the recorded host child is live, not a zombie, still the child of this row's supervisor
+    /// `pid`, and its OS start re-read now equals the recorded one. Absent otherwise, and from engines that predate it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostChildRow>,
+}
+/// The host child the generation's supervisor recorded, only while one fresh observation proves the record still names
+/// it: its parent is the supervisor `supervisor_pid`, it has not exited, and its OS start equals the recorded
+/// `osStart`. A reused pid, a reparented or exited child, or a record without `osStart` yields nothing.
+fn live_host_child(
+    generation: &crate::host_daemon_paths::HostGenerationPaths,
+    supervisor_pid: u32,
+) -> Option<HostChildRow> {
+    let raw = read_file_or_undefined(&generation.child_pid_file)
+        .ok()
+        .flatten();
+    let record = parse_json(raw.as_deref())?;
+    let pid = record
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)?;
+    let os_start = record.get("osStart")?.as_str()?;
+    match crate::host_child_observation::observe_process(pid) {
+        crate::host_child_observation::ProcessObservation::Present {
+            ppid,
+            os_start: observed,
+        } if ppid == supervisor_pid && observed == os_start => Some(HostChildRow {
+            pid,
+            os_start: observed,
+        }),
+        _ => None,
+    }
 }
 #[derive(Debug, Default, PartialEq)]
 pub struct PrunedDaemonState {
@@ -229,6 +270,11 @@ pub fn read_generation_rows_with(
         if !alive && !options.include_dead {
             continue;
         }
+        let host = if alive {
+            live_host_child(&generation_paths(paths, &instance_id), pid)
+        } else {
+            None
+        };
         let metrics = if alive {
             read_host_process_metrics(pid, platform())
         } else {
@@ -253,6 +299,7 @@ pub fn read_generation_rows_with(
             current: current.as_ref() == Some(&instance_id),
             instance_id,
             alive,
+            host,
         });
     }
     rows.sort_by(|a, b| a.generation.total_cmp(&b.generation));
@@ -361,6 +408,67 @@ mod tests {
         assert_eq!(
             prune_dead_generations(&paths).unwrap().generations,
             vec!["child"]
+        );
+    }
+    // senpi#7925: a generation row names its host child `{ pid, osStart }` only while a fresh observation proves the
+    // record: the child of that row's supervisor, live, with the recorded OS start. Anything else leaves it out.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_row_names_its_host_child_only_while_the_record_is_proven() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths("socket", temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        let generation = generation_paths(&paths, "gen");
+        crate::host_daemon_paths::create_generation_directory(&generation).unwrap();
+        // This test process plays the supervisor; its own child is the host child.
+        let own = std::process::id();
+        fs::write(
+            &generation.pid_file,
+            serde_json::json!({"pid":own,"generation":1}).to_string(),
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let os_start = crate::host_child_observation::child_os_start(pid, own).unwrap();
+        let record = |value: serde_json::Value| {
+            fs::write(&generation.child_pid_file, value.to_string()).unwrap();
+            read_generation_rows(&paths).unwrap().remove(0)
+        };
+
+        let row = record(serde_json::json!({"pid":pid,"processStartTime":null,"osStart":os_start}));
+        assert_eq!(
+            row.host,
+            Some(HostChildRow {
+                pid,
+                os_start: os_start.clone()
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&row).unwrap()["host"],
+            serde_json::json!({"pid":pid,"osStart":os_start})
+        );
+        // A record whose start no longer matches (a reused pid), one without osStart (an older engine), and one that
+        // names a process this supervisor did not spawn are all left out.
+        let reused = record(serde_json::json!({"pid":pid,"osStart":"1"}));
+        assert_eq!(reused.host, None);
+        assert!(serde_json::to_value(&reused).unwrap().get("host").is_none());
+        assert_eq!(record(serde_json::json!({"pid":pid})).host, None);
+        let foreign = crate::host_child_observation::observe_process(1);
+        if let crate::host_child_observation::ProcessObservation::Present { os_start, .. } = foreign
+        {
+            assert_eq!(
+                record(serde_json::json!({"pid":1,"osStart":os_start})).host,
+                None
+            );
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            record(serde_json::json!({"pid":pid,"osStart":os_start})).host,
+            None
         );
     }
     // senpi `readGenerationRows(paths, { includeDead })`: a dead record is an `alive: false` row with no memory.

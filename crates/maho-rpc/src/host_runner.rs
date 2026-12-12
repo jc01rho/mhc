@@ -194,7 +194,19 @@ pub async fn ensure_outcome(
     agent_dir: &std::path::Path,
     request: EnsureRequest,
 ) -> std::io::Result<HostOutcome> {
-    let before = crate::host_probe::probe_protocol_info(socket, 10000).await;
+    // Where the ensure's time went (senpi#7818): its own steps, each one of a second or more named on stderr the
+    // moment it finishes (senpi#7898), and the phases of a generation it started.
+    let origin = std::time::Instant::now();
+    let mut timer = crate::host_startup_timeline::StepTimer::new(
+        move || origin.elapsed().as_secs_f64() * 1000.0,
+        |line: &str| crate::host_supervisor_log::write_stderr_line(line),
+    );
+    let before = timer
+        .step(
+            "probe_before",
+            crate::host_probe::probe_protocol_info(socket, 10000),
+        )
+        .await;
     if request.policy == crate::host_decision::HostDecisionPolicy::Fallback
         && let crate::host_decision::HostDecision::Fallback { reason, .. } =
             crate::host_decision::decide_host_action(
@@ -213,22 +225,31 @@ pub async fn ensure_outcome(
             serde_json::Map::from_iter([
                 ("reason".into(), reason.into()),
                 ("socket".into(), socket.into()),
+                ("startup".into(), startup_answer(&timer, &[])),
             ]),
         ));
     }
-    let prepared =
-        crate::host_ensure::prepare_ensure_host(socket, agent_dir, request.client, request.policy)
+    let EnsureRequest {
+        client,
+        policy,
+        launch,
+        start,
+        handoff,
+        env_keys,
+    } = request;
+    let ensured = timer
+        .step("ensure", async {
+            let prepared =
+                crate::host_ensure::prepare_ensure_host(socket, agent_dir, client, policy)
+                    .await
+                    .map_err(std::io::Error::other)?;
+            crate::host_ensure::ensure_prepared_host(
+                prepared, socket, agent_dir, &launch, start, handoff,
+            )
             .await
-            .map_err(std::io::Error::other)?;
-    let ensured = crate::host_ensure::ensure_prepared_host(
-        prepared,
-        socket,
-        agent_dir,
-        &request.launch,
-        request.start,
-        request.handoff,
-    )
-    .await?;
+        })
+        .await?;
+    let mut startup = Vec::new();
     let (pid, reused) = match ensured {
         crate::host_ensure::EnsuredHost::Refused(reason) => {
             return Ok(refusal(
@@ -237,6 +258,7 @@ pub async fn ensure_outcome(
                 serde_json::Map::from_iter([
                     ("reason".into(), reason.into()),
                     ("socket".into(), socket.into()),
+                    ("startup".into(), startup_answer(&timer, &[])),
                 ]),
             ));
         }
@@ -262,17 +284,21 @@ pub async fn ensure_outcome(
                 None,
             )
             .with_holder(holder);
-            return Ok(refusal(
-                false,
-                before.as_ref(),
-                ensure_refusal_body(socket, &error),
-            ));
+            return Ok(refusal(false, before.as_ref(), {
+                let mut body = ensure_refusal_body(socket, &error);
+                body.insert("startup".into(), startup_answer(&timer, &[]));
+                body
+            }));
         }
         crate::host_ensure::EnsuredHost::Reused { pid } => (pid, true),
         crate::host_ensure::EnsuredHost::Started(host) => {
+            startup = started_startup(host.startup);
             (host.child.id().unwrap_or_default(), false)
         }
         crate::host_ensure::EnsuredHost::HandedOff(host) => {
+            // A handoff started a generation too: its phases are reported and named exactly as a fresh start's
+            // (senpi#7818), so a long install_gone replacement does not vanish from `startup`.
+            startup = started_startup(host.startup);
             (host.child.id().unwrap_or_default(), false)
         }
     };
@@ -280,15 +306,26 @@ pub async fn ensure_outcome(
     crate::host_gc_pass::schedule_opportunistic_host_gc(
         crate::host_gc_pass::OpportunisticGcOptions::new(agent_dir, socket),
     );
-    let host = crate::host_probe::probe_protocol_info(socket, 10000).await;
+    let host = timer
+        .step(
+            "probe_after",
+            crate::host_probe::probe_protocol_info(socket, 10000),
+        )
+        .await;
+    // Only a spawn grants an environment; a reuse inherited whatever the client that started it did.
     if !reused {
-        let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
-        crate::host_daemon_env::write_daemon_env_keys(&paths, &request.env_keys)
-            .map_err(|error| error.source)?;
+        timer
+            .step("env_scope", async {
+                let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
+                crate::host_daemon_env::write_daemon_env_keys(&paths, &env_keys)
+                    .map_err(|error| error.source)
+            })
+            .await?;
     }
     let mut payload = identity_payload(socket, pid, host.as_ref());
     payload["action"] = ensure_action(reused, before.as_ref(), host.as_ref()).into();
     payload["reused"] = reused.into();
+    payload["startup"] = startup_answer(&timer, &startup);
     Ok(HostOutcome {
         exit_code: HOST_EXIT_OK,
         payload,
@@ -640,6 +677,32 @@ pub async fn stop_outcome_with(
         ]),
     ))
 }
+/// A start this ensure performed, whether fresh or a handoff replacement: name each completed phase on stderr as
+/// it completes (senpi#7898) and hand the marks to the answer's `startup.phases` (senpi#7818).
+fn started_startup(
+    startup: Vec<crate::host_startup_timeline::StartupMark>,
+) -> Vec<crate::host_startup_timeline::StartupMark> {
+    for mark in &startup {
+        crate::host_supervisor_log::write_stderr_line(
+            &crate::host_startup_timeline::startup_mark_line(mark),
+        );
+    }
+    startup
+}
+
+/// The `startup` object every ensure answer carries (senpi#7818): the steps the command itself took, and the
+/// phases of a generation it started (none when it started nothing). Refusals and fallbacks carry it too, so the
+/// ensure answer's schema does not depend on its verdict.
+fn startup_answer<N: Fn() -> f64, W: FnMut(&str)>(
+    timer: &crate::host_startup_timeline::StepTimer<N, W>,
+    phases: &[crate::host_startup_timeline::StartupMark],
+) -> serde_json::Value {
+    serde_json::json!({
+        "steps_ms": timer.steps_ms(),
+        "phases": crate::host_startup_timeline::startup_phase_spans(phases),
+    })
+}
+
 pub fn ensure_action(
     reused: bool,
     before: Option<&HostProtocolInfo>,
@@ -761,6 +824,42 @@ mod tests {
         assert_eq!(ensure_action(false, Some(&before), None), "handoff");
         assert_eq!(ensure_action(true, Some(&before), None), "reuse");
         assert_eq!(ensure_action(false, Some(&before), Some(&before)), "start");
+    }
+    // senpi#7818/#7898 review: a started generation's phases reach the answer (and its stderr line) whether the
+    // ensure started it fresh or handed off to it - the install_gone replacement is a start like any other.
+    #[test]
+    fn a_started_generation_reports_its_phases_in_the_answer() {
+        use crate::host_startup_timeline::{
+            PUBLIC_VERIFIED, StartupMark, startup_mark_line, startup_phase_spans,
+        };
+        let marks = vec![StartupMark {
+            phase: PUBLIC_VERIFIED,
+            at_ms: 1_250.0,
+        }];
+        let spans = startup_phase_spans(&marks);
+        assert_eq!(
+            spans,
+            vec![crate::host_startup_timeline::StartupPhaseSpan {
+                phase: PUBLIC_VERIFIED,
+                at_ms: 1_250,
+                took_ms: 1_250,
+            }]
+        );
+        assert_eq!(
+            startup_mark_line(&marks[0]),
+            "senpi host ensure: startup phase public_verified done at 1250 ms"
+        );
+        // The collection both Started and HandedOff go through keeps the marks for the answer.
+        assert_eq!(started_startup(marks.clone()), marks);
+    }
+    // senpi#7818 review: refusal and fallback answers carry the same `startup` object (steps taken, no phases), so
+    // the ensure answer's schema does not depend on its verdict.
+    #[tokio::test]
+    async fn refusal_and_fallback_answers_carry_startup() {
+        let timer = crate::host_startup_timeline::StepTimer::new(|| 0.0, |_: &str| {});
+        let answer = startup_answer(&timer, &[]);
+        assert_eq!(answer["steps_ms"], serde_json::json!({}));
+        assert_eq!(answer["phases"], serde_json::json!([]));
     }
     #[test]
     fn stop_binding_compares_instance_generation_pid_and_start_time() {
