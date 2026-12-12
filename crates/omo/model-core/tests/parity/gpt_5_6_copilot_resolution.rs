@@ -87,12 +87,6 @@ fn each_requirement_selects_its_copilot_gpt_model_with_its_configured_variant() 
             "medium",
         ),
         (
-            "momus",
-            &AGENT_MODEL_REQUIREMENTS["momus"],
-            "github-copilot/gpt-6-astra",
-            "high",
-        ),
-        (
             "unspecified-low",
             &CATEGORY_MODEL_REQUIREMENTS["unspecified-low"],
             "github-copilot/gpt-5.6-sol",
@@ -131,15 +125,20 @@ fn warm_cache_does_not_pick_up_transformed_vercel_astra() {
 }
 
 #[test]
-fn warm_cache_prefers_the_copilot_rung_over_a_transformed_vercel_astra() {
+fn momus_on_a_copilot_only_setup_reaches_the_copilot_claude_opus_rung_never_copilot_gpt_6_astra() {
+    // omo a081fe1547: momus has no GPT-6 Astra rung on any lane, so a Copilot-only setup
+    // reaches its Claude Opus rung (github-copilot is a provider of that rung).
     let result = resolve(
         &AGENT_MODEL_REQUIREMENTS["momus"].fallback_chain,
-        &["github-copilot/gpt-6-astra", "vercel/openai/gpt-6-astra"],
+        &[
+            "github-copilot/gpt-6-astra",
+            "github-copilot/claude-opus-5-5",
+        ],
     );
 
     assert_eq!(
         result,
-        provider_fallback("github-copilot/gpt-6-astra", "high")
+        provider_fallback("github-copilot/claude-opus-5-5", "max")
     );
 }
 
@@ -160,18 +159,21 @@ fn copilot_is_never_included_in_a_gpt_5_6_xhigh_rung() {
 }
 
 #[test]
-fn momus_prefers_native_astra_xhigh_over_the_copilot_astra_rung_when_both_are_available() {
+fn momus_takes_native_gpt_6_2_astra_xhigh_and_passes_over_gpt_6_astra_on_every_lane() {
+    // omo a081fe1547: GPT-6 Astra is passed over on every lane; the native GPT-6.2
+    // Astra xhigh rung wins.
     let result = resolve(
         &AGENT_MODEL_REQUIREMENTS["momus"].fallback_chain,
         &[
             "chatgpt-subscription/gpt-6-astra",
             "github-copilot/gpt-6-astra",
+            "chatgpt-subscription/gpt-6.2-astra",
         ],
     );
 
     assert_eq!(
         result,
-        provider_fallback("chatgpt-subscription/gpt-6-astra", "xhigh")
+        provider_fallback("chatgpt-subscription/gpt-6.2-astra", "xhigh")
     );
 }
 

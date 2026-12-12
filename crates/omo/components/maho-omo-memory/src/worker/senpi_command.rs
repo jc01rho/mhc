@@ -35,6 +35,7 @@ pub fn resolve_senpi_launch(
         parent_env: env.clone(),
         resolve_rpc_entry: Arc::new(String::new),
         resolve_senpi_executable: None,
+        on_warning: None,
     };
     if let Some(launcher) = resolve_senpi_launcher(&task_runtime) {
         return Ok(Launcher {
