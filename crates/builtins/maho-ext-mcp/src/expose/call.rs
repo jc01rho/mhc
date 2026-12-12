@@ -97,8 +97,9 @@ pub async fn call_mcp_tool_for(
                 if !ready.is_current() {
                     continue;
                 }
-                // While the call is on the wire no liveness probe is sent; its answer counts as one.
-                let result = match &entry.runtime {
+                // While the call is on the wire no liveness probe is sent; its answer counts as one. The request goes
+                // to `ready.entry`, so its own runtime tracks it.
+                let result = match &ready.entry.runtime {
                     Some(runtime) => {
                         runtime
                             .health
@@ -121,7 +122,7 @@ pub async fn call_mcp_tool_for(
         };
         match entry.runtime.as_ref() {
             Some(runtime) => {
-                crate::health::with_mcp_retriable_failed_send_retry(&runtime.connection, attempt)
+                crate::health::with_mcp_connection_failed_send_retry(&runtime.connection, attempt)
                     .await
             }
             None => attempt().await,
@@ -200,7 +201,7 @@ async fn call_offered(
         };
         if let Some(runtime) = &entry.runtime {
             // While the call is on the wire no liveness probe is sent; its answer counts as one.
-            crate::health::with_mcp_retriable_failed_send_retry(&runtime.connection, || {
+            crate::health::with_mcp_connection_failed_send_retry(&runtime.connection, || {
                 runtime
                     .health
                     .track_mcp_request(send(entry, args, call_id, signal, on_update))

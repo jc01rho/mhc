@@ -124,7 +124,34 @@ where
 }
 pub async fn with_mcp_retriable_failed_send_retry<T, F, Fut>(
     connection: &Arc<ServerConnection>,
+    operation: F,
+) -> Result<T, McpError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, McpError>>,
+{
+    retry_failed_send(connection, operation, is_retriable_mcp_error).await
+}
+/// The `tools/call` variant of [`with_mcp_retriable_failed_send_retry`]: only a failure of the connection itself
+/// replays the call. A gateway status (502, 503) is left to the HTTP retry layer, which resends a `tools/call` only
+/// where it cannot have run.
+pub async fn with_mcp_connection_failed_send_retry<T, F, Fut>(
+    connection: &Arc<ServerConnection>,
+    operation: F,
+) -> Result<T, McpError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, McpError>>,
+{
+    retry_failed_send(connection, operation, |error| {
+        crate::errors::is_connection_failure_mcp_error(error)
+    })
+    .await
+}
+async fn retry_failed_send<T, F, Fut>(
+    connection: &Arc<ServerConnection>,
     mut operation: F,
+    retriable: impl Fn(&Value) -> bool,
 ) -> Result<T, McpError>
 where
     F: FnMut() -> Fut,
@@ -134,7 +161,7 @@ where
         Ok(value) => Ok(value),
         Err(error) if crate::modern::errors::as_mcp_mrtr_error(&error).is_some() => Err(error),
         Err(error)
-            if is_retriable_mcp_error(&error_value(&error))
+            if retriable(&error_value(&error))
                 && !is_mcp_session_expired_error(&error_value(&error)) =>
         {
             connection.mark_failure(
@@ -144,7 +171,7 @@ where
             connection.renew().await?;
             let result = operation().await;
             if let Err(error) = &result
-                && is_retriable_mcp_error(&error_value(error))
+                && retriable(&error_value(error))
                 && !is_mcp_session_expired_error(&error_value(error))
             {
                 connection.mark_failure(
@@ -258,7 +285,7 @@ impl McpHealthState {
             }
         }
         // A modern connection has no session to validate; a failed request reports a dead server by itself.
-        if crate::modern::request::is_modern_mcp_client_arc(&connection.client()?) {
+        if crate::modern::request::is_modern_mcp_client(&connection.client()?) {
             return Ok(());
         }
         // A request on the wire is itself the liveness evidence; a single-threaded server could not answer a probe now.
