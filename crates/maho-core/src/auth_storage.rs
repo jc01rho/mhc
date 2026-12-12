@@ -1048,8 +1048,9 @@ impl AuthStorage {
     /// Hands out each pending notice once per process (senpi#3486). With `persist_seen` the notices are
     /// also recorded as seen; a run nobody reads (RPC) leaves them pending.
     pub fn take_pending_notices(&self, persist_seen: bool) -> Vec<AuthNotice> {
+        let pending = self.pending_notices();
+        let pending_ids: Vec<String> = pending.iter().map(|notice| notice.id.clone()).collect();
         let taken: Vec<AuthNotice> = {
-            let pending = self.pending_notices();
             let mut already = Self::lock_set(&self.taken_notices);
             pending
                 .into_iter()
@@ -1057,8 +1058,9 @@ impl AuthStorage {
                 .collect()
         };
         if persist_seen {
-            let ids: Vec<String> = taken.iter().map(|notice| notice.id.clone()).collect();
-            self.mark_notices_seen(&ids);
+            // A notice an earlier non-persisting call already handed out is still pending on disk: this run
+            // shows it too, so it is recorded here rather than skipped with the once-per-process filter.
+            self.mark_notices_seen(&pending_ids);
         }
         taken
     }
