@@ -289,8 +289,8 @@ impl GatewayEngine {
         };
         let settle = |result: GatewayDeliveryResult| {
             // An undispatched refusal (the other device took nothing: its service is updating, its host routed no
-            // key, or it did not answer in bound) is never completed under the send's key, so the advised retry
-            // under the same key is a fresh send that delivers once instead of replaying the refusal (#15004).
+            // key, or it did not answer in bound) is abandoned rather than completed under the send's key
+            // (#15004), so its refusal is not replayed as the send's answer.
             // No result this settle can receive is undispatched today: every `Error` it is handed is a row-read
             // refusal or an internal failure, none of which `undispatched()` admits, so this branch is inert until
             // an undispatched answer reaches this settle. When one does, the abandon marks the receipt uncertain;
