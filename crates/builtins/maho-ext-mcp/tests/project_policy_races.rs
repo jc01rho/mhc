@@ -4,6 +4,10 @@ use std::{collections::BTreeMap, sync::Arc};
 /// `Project MCP server … wants: …` with `Allow`/`Deny` choices. The first such prompt (during attach) is denied
 /// at once; a later one is reported on `entered` and held until its signal aborts. Any other select is answered
 /// `None` without being counted as a grant prompt.
+struct BlockingUi {
+    entered: tokio::sync::mpsc::UnboundedSender<AbortSignal>,
+    calls: std::sync::atomic::AtomicUsize,
+}
 impl ExtensionUi for BlockingUi {
     fn select<'a>(
         &'a self,
