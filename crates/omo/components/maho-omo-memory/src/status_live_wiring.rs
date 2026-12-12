@@ -122,13 +122,17 @@ impl MemoryFooterStatusLive {
         context: Option<&MemoryIdentityContext>,
         session_id: Option<&str>,
         run_id: &str,
-        _now_ms: i64,
+        now_ms: i64,
         ui: Option<&mut dyn MemoryFooterUi>,
     ) {
         let (Some(context), Some(session_id), Some(ui)) = (context, session_id, ui) else {
             return;
         };
         let identity = context.identity.clone();
+        // Seed the shared-phase anchor from the caller's clock so the first
+        // paint shows the current epoch phase; explicit test anchors set via
+        // set_now_ms on the inner live are honored by activate()'s guard.
+        self.live.seed_now_ms(now_ms);
         self.live.activate(session_id, &identity, run_id, ui);
     }
     /// Ends this session's spinner for `run_id` and restores its `mem:` line.
@@ -202,6 +206,10 @@ impl MemoryFooterStatusLive {
     }
     pub fn tick_session(&mut self, session: &str, ui: &mut dyn MemoryFooterUi) {
         self.live.tick_session(session, ui);
+    }
+    /// Repaint at an explicit wall-clock instant (shared 90ms boundary driver).
+    pub fn tick_session_at(&mut self, session: &str, ui: &mut dyn MemoryFooterUi, now_ms: i64) {
+        self.live.tick_session_at(session, ui, now_ms);
     }
     pub fn animating_sessions(&self) -> Vec<String> {
         self.live.animating_sessions()
@@ -302,7 +310,14 @@ mod tests {
         let mut idle = Ui::default();
         wiring.activate(Some(&context), Some("busy"), "run", now, Some(&mut busy));
         assert_eq!(wiring.animating_sessions(), ["busy"]);
-        assert_eq!(busy.0, ["mem:agent ⠋ reflecting"]);
+        // First paint uses the caller's clock phase (shared epoch spinner);
+        // `now` is the repo head-commit time, so compute the expected glyph
+        // from it instead of assuming phase 0.
+        let expected = format!(
+            "mem:agent {} reflecting",
+            crate::status_live::spinner_frame_at(now)
+        );
+        assert_eq!(busy.0, [expected]);
         assert!(idle.0.is_empty());
         wiring.settle(Some(&context), Some("idle"), "run", now, Some(&mut idle));
         assert!(!idle.0.iter().any(|line| line.ends_with("reflecting")));
