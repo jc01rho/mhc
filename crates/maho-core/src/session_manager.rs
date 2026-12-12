@@ -589,6 +589,54 @@ pub fn build_session_context(entries: &[Value], leaf_id: Option<&str>) -> Sessio
     })
 }
 
+/// The summary replaces the user's own turns, so it carries the language they were written in,
+/// read from the user messages before the compaction (omo#11527).
+fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], path: &[&Value]) {
+    let Some((head_entry, head_messages)) = projected.first_mut() else {
+        return;
+    };
+    if entry_type(head_entry) != "compaction" {
+        return;
+    }
+    let Some(end) = path
+        .iter()
+        .position(|entry| entry.get("id") == head_entry.get("id"))
+    else {
+        return;
+    };
+    let user_messages: Vec<Value> = path[..end]
+        .iter()
+        .filter_map(|entry| {
+            if entry_type(entry) == "message" {
+                entry
+                    .get("message")
+                    .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            } else {
+                None
+            }
+        })
+        .cloned()
+        .collect();
+    let Some(user_language) = crate::user_language::latest_reply_language(&user_messages) else {
+        return;
+    };
+    for message in head_messages.iter_mut() {
+        let is_compaction_summary =
+            message.get("role").and_then(Value::as_str) == Some("compactionSummary");
+        let object = if is_compaction_summary {
+            message.as_object_mut()
+        } else {
+            None
+        };
+        if let Some(object) = object {
+            object.insert(
+                "userLanguage".to_owned(),
+                Value::String(user_language.clone()),
+            );
+        }
+    }
+}
+
 /// `build_session_context` over an already-walked path. The settings scan and the entry selection
 /// read only short fields (type, id, parentId, model and thinking fields, firstKeptEntryId, the
 /// retention policy), so they run on the path as given; `materialize` turns just the selected
@@ -616,13 +664,14 @@ fn build_session_context_from_path<'a>(
                 .filter_map(|entry| entry.get("id").and_then(Value::as_str))
                 .collect()
         });
-    let selected = context_entry_refs(path);
-    let projected: Vec<(&Value, Vec<Value>)> = selected
+    let selected = context_entry_refs(path.clone());
+    let mut projected: Vec<(&Value, Vec<Value>)> = selected
         .iter()
         .copied()
         .zip(materialize(selected.clone()))
         .map(|(entry, full)| (entry, session_entry_to_context_messages(&full)))
         .collect();
+    annotate_compaction_user_language(&mut projected, &path);
     let mut retained_messages: Vec<Value> = Vec::new();
     if let Some(retained_ids) = &retained_ids {
         for (entry, messages) in &projected {
