@@ -12,9 +12,11 @@ use crate::lsp::process::KillSignal;
 use crate::lsp::process::SpawnOptions;
 use crate::lsp::process::SpawnedProcess;
 use crate::lsp::process::spawn_process;
+use crate::lsp::server_requests::client_settings_value;
+use crate::lsp::server_requests::register_server_request_handlers;
+use crate::lsp::server_requests::workspace_folders_for;
 use crate::lsp::transport_protocol::DiagnosticsParams;
 use crate::lsp::transport_protocol::create_lsp_spawn_env;
-use crate::lsp::transport_protocol::parse_configuration_items;
 use crate::lsp::transport_protocol::parse_diagnostics_params;
 use crate::lsp::types::ResolvedServer;
 use crate::lsp::workspace_mutation_controller::WorkspaceApplyEditResponse;
@@ -31,6 +33,10 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 const STDERR_CHUNK_LIMIT: usize = 100;
+
+/// Upstream `TYPESCRIPT_TSSERVER_REQUEST`: the executeCommand the TypeScript server advertises
+/// for queued tsserver checks.
+pub const TYPESCRIPT_TSSERVER_REQUEST: &str = "typescript.tsserverRequest";
 
 /// TS `LspClientTimeoutOptions`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -63,6 +69,7 @@ pub struct LspClientTransport {
     publish_diagnostics_hook: Mutex<Option<PublishDiagnosticsHook>>,
     diagnostic_pull_supported: AtomicBool,
     document_formatting_supported: AtomicBool,
+    typescript_server_requests_supported: AtomicBool,
 }
 
 impl std::fmt::Debug for LspClientTransport {
@@ -93,6 +100,7 @@ impl LspClientTransport {
             publish_diagnostics_hook: Mutex::new(None),
             diagnostic_pull_supported: AtomicBool::new(false),
             document_formatting_supported: AtomicBool::new(false),
+            typescript_server_requests_supported: AtomicBool::new(false),
         }
     }
 
@@ -144,6 +152,16 @@ impl LspClientTransport {
     pub fn set_document_formatting_supported(&self, supported: bool) {
         self.document_formatting_supported
             .store(supported, Ordering::SeqCst);
+    }
+
+    pub fn set_typescript_server_requests_supported(&self, supported: bool) {
+        self.typescript_server_requests_supported
+            .store(supported, Ordering::SeqCst);
+    }
+
+    pub fn supports_typescript_server_requests(&self) -> bool {
+        self.typescript_server_requests_supported
+            .load(Ordering::SeqCst)
     }
 
     fn stderr_tail(&self, count: usize) -> Option<String> {
@@ -230,20 +248,7 @@ impl LspClientTransport {
             }
             Ok(())
         });
-        connection.on_request("workspace/configuration", |params| async move {
-            let items: Vec<Value> = parse_configuration_items(&params)
-                .into_iter()
-                .map(|item| match item.section.as_deref() {
-                    Some("json") => json!({ "validate": { "enable": true } }),
-                    _ => json!({}),
-                })
-                .collect();
-            Ok(Value::Array(items))
-        });
-        connection.on_request("client/registerCapability", |_| async { Ok(Value::Null) });
-        connection.on_request("window/workDoneProgress/create", |_| async {
-            Ok(Value::Null)
-        });
+        register_server_request_handlers(&connection, &self.root);
         if let Some(handler) = lock(&self.workspace_apply_edit_handler).clone() {
             connection.on_request("workspace/applyEdit", move |params| {
                 let response = handler(params);
@@ -416,7 +421,7 @@ impl LspClientTransport {
             "processId": std::process::id(),
             "rootUri": root_uri,
             "rootPath": self.root,
-            "workspaceFolders": [{ "uri": root_uri, "name": "workspace" }],
+            "workspaceFolders": workspace_folders_for(&self.root),
             "capabilities": {
                 "textDocument": {
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
@@ -468,11 +473,21 @@ impl LspClientTransport {
                 .is_some_and(|v| v == &Value::Bool(true) || v.is_object())
         });
         self.set_document_formatting_supported(formatting_supported);
+        let commands = caps
+            .and_then(|c| c.get("executeCommandProvider"))
+            .and_then(|provider| provider.get("commands"))
+            .and_then(Value::as_array);
+        let typescript_supported = commands.is_some_and(|commands| {
+            commands
+                .iter()
+                .any(|command| command.as_str() == Some(TYPESCRIPT_TSSERVER_REQUEST))
+        });
+        self.set_typescript_server_requests_supported(typescript_supported);
         self.send_notification("initialized", Some(json!({})))
             .await?;
         self.send_notification(
             "workspace/didChangeConfiguration",
-            Some(json!({ "settings": { "json": { "validate": { "enable": true } } } })),
+            Some(json!({ "settings": client_settings_value() })),
         )
         .await
     }

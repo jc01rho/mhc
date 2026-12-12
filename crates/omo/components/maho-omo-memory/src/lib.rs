@@ -47,6 +47,7 @@ pub mod identity_adoption;
 pub mod identity_runtime;
 pub mod in_process_memory_child;
 pub mod index;
+pub mod journal_residency;
 pub mod journal_wiring;
 pub mod kibitzer_backoff;
 pub mod kibitzer_bounds;
