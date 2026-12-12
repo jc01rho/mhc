@@ -384,8 +384,10 @@ mod tests {
     fn self_ancestor_chain_reaching_the_root_refuses_everything() {
         // Upstream windows-process-tree.mjs (3c7923ff35) walks the ancestors set from self
         // (9999) up through 5003 to the root 100 itself, so the root is refused and
-        // `refused.includes(rootPid) ? []` signals nothing. (When the chain stops below
-        // the root, only the root is signalled — see the sibling refusal tests.)
+        // `refused.includes(rootPid) ? []` signals nothing. A self-ancestor inside the tree
+        // always pulls the root in too (tree and ancestor walks share the created_at order),
+        // so the root-only path is reached through a protected descendant instead — see
+        // refused_descendant_limits_signalling_to_the_root.
         let rows = "100 4 200 node.exe\r\n5003 100 300 bash.exe\r\n9999 5003 400 node.exe";
         let args = windows_taskkill_args_with(100, false, &Rows(rows), 9999, None).unwrap();
         assert!(
@@ -394,15 +396,5 @@ mod tests {
         );
         let forced = windows_taskkill_args_with(100, true, &Rows(rows), 9999, None).unwrap();
         assert!(forced.is_empty());
-    }
-
-    #[test]
-    fn self_ancestor_below_the_root_limits_signalling_to_the_root() {
-        // Self (9999) descends from 5003, whose chain stops above the root via a creation
-        // inversion (9999 created before its parent 5003): ancestors = {9999, 5003} only,
-        // the root 100 is not refused, so upstream signals only the root.
-        let rows = "100 4 200 node.exe\r\n5003 100 300 bash.exe\r\n9999 5003 250 node.exe";
-        let args = windows_taskkill_args_with(100, false, &Rows(rows), 9999, None).unwrap();
-        assert_eq!(args, vec!["/PID", "100"]);
     }
 }
