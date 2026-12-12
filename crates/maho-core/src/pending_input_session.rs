@@ -406,6 +406,7 @@ impl SessionPendingInputs {
             Arc::new(apply_native) as Arc<dyn Fn() -> QueuedInputChangeOutcome + Send + Sync>
         )));
         let client_message_id = request.client_message_id.clone();
+        let divergence: Arc<Mutex<Option<(String, String)>>> = Arc::default();
         let effect_id = request
             .effect_id
             .clone()
@@ -415,6 +416,7 @@ impl SessionPendingInputs {
                 let native_slot = native_slot.clone();
                 let effect_id = effect_id.clone();
                 let inputs = self.clone();
+                let divergence = divergence.clone();
                 move |tx| async move {
                     let Some(current) = tx.current(&request.client_message_id) else {
                         return Ok::<_, PendingInputError>(None);
@@ -453,6 +455,10 @@ impl SessionPendingInputs {
                         return Ok(Some(QueuedInputChangeOutcome::NotFound));
                     }
                     if native != outcome {
+                        *divergence
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some((outcome.as_str().to_owned(), native.as_str().to_owned()));
                         return Err(PendingInputError::Journal(
                             "pending_input_divergence".to_owned(),
                         ));
@@ -508,11 +514,15 @@ impl SessionPendingInputs {
                     );
                     return Err(SessionPendingInputError::Store(error));
                 }
-                if error.code() == "pending_input_divergence" {
+                let observed = divergence
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some((recorded, native)) = observed {
                     return Err(SessionPendingInputError::Divergence {
                         client_message_id,
-                        recorded: String::new(),
-                        native: String::new(),
+                        recorded,
+                        native,
                     });
                 }
                 Err(SessionPendingInputError::Store(error))
