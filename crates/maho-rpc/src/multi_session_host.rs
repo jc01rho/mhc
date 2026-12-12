@@ -4724,7 +4724,7 @@ impl HostCore {
                         entry.context_overlay.as_ref(),
                         live.as_ref(),
                     );
-                    let incomplete = incomplete_park_record(record.as_ref(), live.as_ref());
+                    let incomplete = incomplete_park_record(record.as_ref());
                     (record, incomplete)
                 })
                 .unwrap_or((None, false));
@@ -4770,7 +4770,7 @@ impl HostCore {
                 live.as_ref(),
             );
             // senpi#7380: an idle park whose record could not be completed stays resident; the next sweep retries.
-            if incomplete_park_record(record.as_ref(), live.as_ref()) {
+            if incomplete_park_record(record.as_ref()) {
                 return;
             }
             entry.close.attachments = 0;
@@ -5869,14 +5869,11 @@ fn worker_live_choices(
 /// Whether a park would write a record lacking a launch choice the live session could not supply (senpi#7380).
 fn incomplete_park_record(
     record: Option<&crate::host_handover_parked::HandoverParkedEntry>,
-    live: Option<&crate::host_handover_parked_open::LiveLaunchChoices>,
 ) -> bool {
     record.is_some_and(|record| {
-        !crate::host_handover_parked_open::missing_launch_choices(record, live).is_empty()
+        !crate::host_handover_parked_open::missing_launch_choices(record).is_empty()
     })
 }
-/// The routing ids of the listed sessions other than `durable_session_id` itself whose context names it as parent
-/// or root (senpi#7480 `openChildSessions`).
 /// How many listed sessions other than `durable_session_id` itself name it as parent or root, rows with no
 /// session id included (the `children_live` refusal's count, senpi#7480 review LOW 7).
 fn open_child_session_count(rows: &[serde_json::Value], durable_session_id: &str) -> usize {
@@ -5888,6 +5885,8 @@ fn open_child_session_count(rows: &[serde_json::Value], durable_session_id: &str
         })
         .count()
 }
+/// The routing ids of the listed sessions other than `durable_session_id` itself whose context names it as parent
+/// or root (senpi#7480 `openChildSessions`).
 fn open_child_session_ids(rows: &[serde_json::Value], durable_session_id: &str) -> Vec<String> {
     rows.iter()
         .filter(|row| {

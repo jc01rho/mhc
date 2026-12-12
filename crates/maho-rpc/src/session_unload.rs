@@ -367,12 +367,15 @@ async fn claim_and_unload(
     } else {
         None
     };
+    // The children left running are recorded on the effect only by an unload that asked to detach: every other
+    // unload keeps its one `Done` transition.
     let effect = match (
         &effect,
         command["effectId"].as_str(),
         ready.session.effect_session(),
+        &detached,
     ) {
-        (Some(_), Some(effect_id), Some(effects)) => EffectLedger::for_session(&effects)
+        (Some(_), Some(effect_id), Some(effects), Some(_)) => EffectLedger::for_session(&effects)
             .await
             .transition(
                 effect_id,

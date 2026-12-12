@@ -162,10 +162,7 @@ pub fn complete_parked_entry(
 /// What the completed park record still lacks (senpi#7380 `missingLaunchChoices`): judged on the entry AFTER
 /// completion, because a live session that could not name its model or thinking level supplies neither, and the
 /// record then lacks them just the same.
-pub fn missing_launch_choices(
-    entry: &HandoverParkedEntry,
-    _live: Option<&LiveLaunchChoices>,
-) -> Vec<&'static str> {
+pub fn missing_launch_choices(entry: &HandoverParkedEntry) -> Vec<&'static str> {
     let mut missing = Vec::new();
     if entry.model.is_none() {
         missing.push("model");
@@ -431,7 +428,7 @@ mod tests {
         );
         assert_eq!(completed.thinking_level.as_deref(), Some("medium"));
         assert_eq!(completed.permission_preset.as_deref(), Some("ask"));
-        assert!(missing_launch_choices(&completed, Some(&live)).is_empty());
+        assert!(missing_launch_choices(&completed).is_empty());
         let mut named = bare.clone();
         named.model = Some(ParkedModel {
             provider: "anthropic".into(),
@@ -445,7 +442,7 @@ mod tests {
         assert_eq!(kept.permission_preset.as_deref(), Some("ask"));
         // A live session that cannot be read leaves what the profile lacks missing: the idle sweep keeps it resident.
         assert_eq!(
-            missing_launch_choices(&bare, None),
+            missing_launch_choices(&bare),
             vec!["model", "thinkingLevel"]
         );
         assert_eq!(complete_parked_entry(bare, None).model, None);
@@ -462,16 +459,13 @@ mod tests {
         let empty = LiveLaunchChoices::from_state(&serde_json::json!({}), None);
         let completed = complete_parked_entry(bare.clone(), Some(&empty));
         assert_eq!(
-            missing_launch_choices(&completed, Some(&empty)),
+            missing_launch_choices(&completed),
             vec!["model", "thinkingLevel"]
         );
         let partial =
             LiveLaunchChoices::from_state(&serde_json::json!({"thinkingLevel":"low"}), None);
         let completed = complete_parked_entry(bare.clone(), Some(&partial));
-        assert_eq!(
-            missing_launch_choices(&completed, Some(&partial)),
-            vec!["model"]
-        );
+        assert_eq!(missing_launch_choices(&completed), vec!["model"]);
         let named = HandoverParkedEntry {
             model: Some(ParkedModel {
                 provider: "faux".into(),
@@ -480,7 +474,7 @@ mod tests {
             thinking_level: Some("low".into()),
             ..bare
         };
-        assert!(missing_launch_choices(&named, Some(&empty)).is_empty());
+        assert!(missing_launch_choices(&named).is_empty());
     }
 
     // senpi#7380: a client's open of a parked path takes the recorded choices it omits; a choice it names wins.
