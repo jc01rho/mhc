@@ -14618,7 +14618,7 @@ impl AgentSession {
     }
 
     /// senpi `this._promptSurface ?? resolvePromptSurface(process.env)`.
-    fn effective_prompt_surface(&self) -> maho_ext_api::PromptSurface {
+    pub fn effective_prompt_surface(&self) -> maho_ext_api::PromptSurface {
         if let Some(surface) = self.state().prompt_surface {
             return surface;
         }

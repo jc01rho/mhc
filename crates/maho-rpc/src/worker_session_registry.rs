@@ -241,8 +241,8 @@ impl WorkerSessionRegistry {
         entry.last_command_at = now;
         Ok(was_parked)
     }
-    /// senpi `attach` (the profile half): an attach that names another surface or browser engine moves the live
-    /// session to it, and a named permission preset is sent even when the record already names it (senpi#2842).
+    /// senpi `attach` (the profile half): a named surface, browser engine or permission preset is sent even when the
+    /// record already names it, since only the worker sees its live session (senpi#2842, senpi#2852).
     ///
     /// NATIVE-DIVERGENCE(senpi awaits the setters before `attachments++`): the native attach takes the attachment
     /// under the registry lock and applies the profile after it, since the worker requests await.
@@ -256,14 +256,8 @@ impl WorkerSessionRegistry {
             let Some(entry) = state.entries.get_mut(handle) else {
                 return Ok(());
             };
-            let surface = requested
-                .prompt_surface
-                .clone()
-                .filter(|surface| entry.profile.prompt_surface.as_ref() != Some(surface));
-            let engine = requested
-                .browser_engine
-                .clone()
-                .filter(|engine| entry.profile.browser_engine.as_ref() != Some(engine));
+            let surface = requested.prompt_surface.clone();
+            let engine = requested.browser_engine.clone();
             let preset = requested.runtime.permission_preset.clone();
             if let Some(surface) = &surface {
                 entry.profile.prompt_surface = Some(surface.clone());

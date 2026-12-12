@@ -349,3 +349,47 @@ impl maho_rpc::effect_session::EffectSession for RouteSession {
     }
     fn set_thinking_level(&self, _: &str, _: bool, _: Option<String>) {}
 }
+
+/// senpi#2852: a resent attach that names the prompt surface and browser engine the record already holds repairs a
+/// live session that drifted from them, like the permission preset (senpi#2842).
+#[tokio::test]
+async fn a_resent_attach_repairs_a_live_session_that_drifted_from_the_record() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let runtime = runtime_in(&temp).await;
+    let mut profile = RpcSessionLaunchProfile {
+        prompt_surface: Some("app".into()),
+        browser_engine: Some("builtin".into()),
+        ..Default::default()
+    };
+    profile.runtime.cwd = temp.path().to_string_lossy().into_owned();
+    let mut entry = maho_rpc::session_registry_opening::build_opening_entry(
+        maho_rpc::session_registry_opening::OpeningInput {
+            profile: &profile,
+            session_path: None,
+            requested_durable_id: None,
+            retain_on_disconnect: true,
+            now: 0.,
+        },
+    )
+    .entry;
+    entry.runtime = Some(Arc::clone(&runtime));
+    maho_rpc::session_registry_attach::apply_attached_profile(&mut entry, &profile);
+
+    // The drift a lost attach would leave: the record says app/builtin, the live session runs terminal/none.
+    runtime
+        .session()
+        .set_prompt_surface(maho_ext_api::PromptSurface::Terminal);
+    runtime.session().set_browser_engine("none".into());
+    assert_eq!(entry.profile.prompt_surface.as_deref(), Some("app"));
+    assert_eq!(entry.profile.browser_engine.as_deref(), Some("builtin"));
+
+    maho_rpc::session_registry_attach::apply_attached_profile(&mut entry, &profile);
+    assert_eq!(
+        runtime.session().effective_prompt_surface(),
+        maho_ext_api::PromptSurface::App
+    );
+    assert_eq!(
+        runtime.session().browser_engine().as_deref(),
+        Some("builtin")
+    );
+}

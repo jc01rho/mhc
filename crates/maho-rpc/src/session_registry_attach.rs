@@ -147,12 +147,10 @@ pub fn attach_to_open_session(
 /// The live launch choices shared by attach-on-open and claiming an already-built session.
 pub fn apply_attached_profile(entry: &mut RpcSessionEntry, profile: &RpcSessionLaunchProfile) {
     // The surface, browser engine and permission preset follow the client: an attach that names one moves the
-    // live session to it; an attach without one keeps what the session has.
-    if let Some(surface) = profile
-        .prompt_surface
-        .as_ref()
-        .filter(|surface| entry.profile.prompt_surface.as_ref() != Some(*surface))
-    {
+    // live session to it; an attach without one keeps what the session has. Each is applied even when the record
+    // already names it: the record is not the live session, so a resent attach also repairs a session that drifted
+    // from it (senpi#2842 for the preset, senpi#2852 for the surface and engine).
+    if let Some(surface) = profile.prompt_surface.as_ref() {
         entry.profile.prompt_surface = Some(surface.clone());
         if let Some(runtime) = &entry.runtime
             && let Some(surface) = prompt_surface(surface)
@@ -160,17 +158,12 @@ pub fn apply_attached_profile(entry: &mut RpcSessionEntry, profile: &RpcSessionL
             runtime.session().set_prompt_surface(surface);
         }
     }
-    if let Some(engine) = profile
-        .browser_engine
-        .as_ref()
-        .filter(|engine| entry.profile.browser_engine.as_ref() != Some(*engine))
-    {
+    if let Some(engine) = profile.browser_engine.as_ref() {
         entry.profile.browser_engine = Some(engine.clone());
         if let Some(runtime) = &entry.runtime {
             runtime.session().set_browser_engine(engine.clone());
         }
     }
-    // The preset is recorded even when the record already names it (senpi#2842).
     // NATIVE-DIVERGENCE(senpi `entry.runtime?.setPermissionPreset`): maho-core exposes no live preset seam, so
     // only the record moves.
     if let Some(preset) = &profile.runtime.permission_preset {
