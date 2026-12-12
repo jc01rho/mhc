@@ -426,7 +426,9 @@ impl PendingInputStore {
             for input in std::iter::once(&last.input).chain(last.batch.as_deref().unwrap_or(&[])) {
                 changes.insert(input.client_message_id.clone(), input.clone());
             }
-            let unsent = std::mem::take(&mut self.state().unsent_consumption);
+            // Kept until the checkpoint below is durable: if its append fails, the next recovery attempt still needs
+            // these to release what an earlier write left marked delivered.
+            let unsent = self.state().unsent_consumption.clone();
             for previous in unsent {
                 let delivered = inputs
                     .get(&previous.client_message_id)
@@ -472,6 +474,7 @@ impl PendingInputStore {
             state.cursor = cursor;
             if recover {
                 state.unavailable = None;
+                state.unsent_consumption.clear();
                 state.recovery_effects.take()
             } else {
                 None
@@ -806,6 +809,8 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     //! senpi `test/suite/pending-input-store.test.ts`.
+    use std::collections::VecDeque;
+
     use super::test_support::*;
     use super::*;
     use crate::pending_input_projection::PendingInputState;
@@ -1315,5 +1320,135 @@ mod tests {
             Some("pending_input_append_uncertain"),
             "recovery replays the (empty) journal and retries the submit, which fails uncertain again"
         );
+    }
+
+    /// What one append of a `ScriptedJournal` does; the steps are consumed in call order.
+    enum AppendStep {
+        /// Lands in the journal and reports success.
+        Record,
+        /// Lands in the journal first, then reports the write as uncertain (senpi#4045).
+        LandThenUncertain,
+        /// Appends nothing and refuses the write with a plain journal error.
+        Refuse,
+    }
+
+    /// The recovery checkpoint's own durability is scripted here: a refused checkpoint must not consume the
+    /// unsent-consumption evidence the next attempt needs to release a delivered input.
+    struct ScriptedJournal {
+        inner: Arc<MemoryJournal>,
+        appends: Mutex<VecDeque<AppendStep>>,
+    }
+
+    impl ScriptedJournal {
+        fn new(inner: Arc<MemoryJournal>, appends: VecDeque<AppendStep>) -> Self {
+            Self {
+                inner,
+                appends: Mutex::new(appends),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PendingInputJournal for ScriptedJournal {
+        async fn append(
+            &self,
+            record: &PendingInputJournalRecord,
+        ) -> Result<(), PendingInputError> {
+            let step = {
+                let mut appends = self
+                    .appends
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                appends.pop_front().unwrap_or(AppendStep::Record)
+            };
+            match step {
+                AppendStep::Record => self.inner.append(record).await,
+                AppendStep::LandThenUncertain => {
+                    self.inner.append(record).await?;
+                    Err(PendingInputError::AppendUncertain {
+                        cursor: record.cursor,
+                        message: "EIO".into(),
+                    })
+                }
+                AppendStep::Refuse => Err(PendingInputError::Journal("disk full".into())),
+            }
+        }
+
+        async fn read(&self) -> Result<Vec<PendingInputJournalRecord>, PendingInputError> {
+            self.inner.read().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_recovery_checkpoint_keeps_the_unsent_consumption_for_the_next_attempt() {
+        let inner = Arc::new(MemoryJournal::default());
+        let journal = Arc::new(ScriptedJournal::new(
+            inner.clone(),
+            VecDeque::from(vec![
+                AppendStep::Record,            // submit
+                AppendStep::Record,            // reserve
+                AppendStep::LandThenUncertain, // consumed lands, the owner is told it failed
+                AppendStep::Refuse, // the first recovery checkpoint never becomes durable
+                AppendStep::Record, // the second one does
+            ]),
+        ));
+        let mut options = options(journal, "life-1");
+        options.uncommitted_attempts_are_unsent = true;
+        let store = PendingInputStore::open(options)
+            .await
+            .unwrap_or_else(|error| panic!("open: {error}"));
+        assert!(store.submit(submit_request()).await.is_ok());
+        assert!(
+            store
+                .apply("c-1", PendingInputEvent::Reserve { token: token() })
+                .await
+                .is_ok()
+        );
+        let consumed = store
+            .apply("c-1", PendingInputEvent::Consumed { token: token() })
+            .await;
+        assert_eq!(
+            consumed.err().map(|error| error.code()),
+            Some("pending_input_append_uncertain")
+        );
+        let landed = vec![
+            PendingInputPhase::Queued,
+            PendingInputPhase::Sending,
+            PendingInputPhase::Delivered,
+        ];
+        assert_eq!(
+            inner.phases("c-1"),
+            landed,
+            "the consumption reached the journal even though the owner was told it failed"
+        );
+        // The next command's recovery checkpoint is refused, so the release never becomes durable.
+        let refused = store.apply("c-1", PendingInputEvent::Teardown).await;
+        assert_eq!(
+            refused.err().map(|error| error.code()),
+            Some("pending_input_store_unavailable")
+        );
+        assert_eq!(
+            inner.phases("c-1"),
+            landed,
+            "a refused checkpoint appended nothing"
+        );
+        // A second attempt still holds the unsent consumption, so it releases the delivered input.
+        assert!(
+            store
+                .apply("c-1", PendingInputEvent::Teardown)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            inner.phases("c-1"),
+            vec![
+                PendingInputPhase::Queued,
+                PendingInputPhase::Sending,
+                PendingInputPhase::Delivered,
+                PendingInputPhase::Queued,
+            ],
+            "the retried checkpoint releases the input the consumption left marked delivered"
+        );
+        assert_eq!(projection(&store, "c-1").state, PendingInputState::Queued);
     }
 }

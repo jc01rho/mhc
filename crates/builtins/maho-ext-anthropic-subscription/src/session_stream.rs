@@ -17,6 +17,8 @@ pub struct SessionRegistry {
     pub dispatch_shapes: BTreeMap<String, DispatchShape>,
     /// `claude_sdk_oauth_checkpoint_recovered`: the rejected and the recovered boundary of the last recovery.
     pub checkpoint_recoveries: BTreeMap<String, (usize, usize)>,
+    /// The idle-resident cap in place of the process environment's (`SENPI_CLAUDE_SDK_OAUTH_MAX_IDLE_SESSIONS`).
+    pub max_idle_entries: Option<usize>,
     generation: u64,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,21 +73,36 @@ impl SessionRegistry {
         }
         Ok(())
     }
-    /// Closes least-recently-used idle entries beyond the idle cap; in-use entries are never candidates.
-    pub async fn trim_idle(&mut self, max_idle: usize) {
-        let idle: Vec<String> = {
+    /// The idle-resident cap: this registry's own, else the process environment's.
+    fn max_idle(&self) -> usize {
+        self.max_idle_entries.unwrap_or_else(|| {
+            crate::session_registry::resolve_max_idle_entries(
+                &std::env::vars().collect::<BTreeMap<_, _>>(),
+            )
+        })
+    }
+    /// Closes least-recently-used idle entries beyond the idle cap; in-use entries are never candidates. `settling` is
+    /// the entry whose turn just cleared: it counts as idle here but is never the victim (senpi `trimIdle`).
+    pub async fn trim_idle(&mut self, max_idle: usize, settling: Option<&str>) {
+        let (idle, settling_counts): (Vec<String>, usize) = {
             let mut entries: Vec<_> = self
                 .entries
                 .values()
-                .filter(|entry| entry.evictable())
+                .filter(|entry| entry.evictable() && Some(entry.session_id.as_str()) != settling)
                 .collect();
             entries.sort_by_key(|entry| entry.last_used_at);
-            entries
-                .iter()
-                .map(|entry| entry.session_id.clone())
-                .collect()
+            let counted = settling
+                .and_then(|session| self.entries.get(session))
+                .is_some_and(|entry| entry.evictable());
+            (
+                entries
+                    .iter()
+                    .map(|entry| entry.session_id.clone())
+                    .collect(),
+                usize::from(counted),
+            )
         };
-        let excess = idle.len().saturating_sub(max_idle);
+        let excess = (idle.len() + settling_counts).saturating_sub(max_idle);
         for session in idle.into_iter().take(excess) {
             let _ = self.close(&session).await;
         }
@@ -214,10 +231,7 @@ impl SessionRegistry {
         if !matches!(decision, Decision::Delta { .. }) {
             self.close(input.session).await?;
             self.evict_expired(input.now).await;
-            let max_idle = crate::session_registry::resolve_max_idle_entries(
-                &std::env::vars().collect::<std::collections::BTreeMap<_, _>>(),
-            );
-            self.trim_idle(max_idle).await;
+            self.trim_idle(self.max_idle(), None).await;
             if self.entries.len() >= SESSION_REGISTRY_MAX_ENTRIES {
                 let oldest = self
                     .entries
@@ -546,6 +560,11 @@ impl SessionRegistry {
                 };
                 self.bindings.remember(input.session, &binding);
             }
+        }
+        // The turn has settled: the idle cap holds here too, not only when the next entry is admitted, so a burst of
+        // sessions that each finish a turn cannot leave more than the cap resident until another one starts.
+        if result.is_ok() {
+            self.trim_idle(self.max_idle(), Some(input.session)).await;
         }
         result
     }

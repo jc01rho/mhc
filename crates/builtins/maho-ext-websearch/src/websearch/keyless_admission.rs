@@ -49,10 +49,14 @@ impl EngineAdmission {
             KEYLESS_MAX_IN_FLIGHT
         }
     }
+    /// Hands free capacity to waiters, one slot each: the slot is reserved here (`in_flight` rises) so the loop stops at
+    /// capacity and a woken waiter does not count itself in again. Waking every waiter for one free slot would let them
+    /// all through, past the process-wide bound and the single probe of a recovering engine.
     fn wake(&mut self) {
         while self.in_flight < self.capacity()
             && let Some(waiter) = self.waiters.pop_front()
         {
+            self.in_flight += 1;
             waiter.notify_one();
         }
     }
@@ -118,16 +122,21 @@ impl KeylessAdmission {
                     if signal.is_some_and(|signal| signal.is_aborted()) {
                         let mut engines = self.lock();
                         if let Some(state) = engines.get_mut(key) {
+                            let queued = state.waiters.len();
                             state.waiters.retain(|queued| !Arc::ptr_eq(queued, &waiter));
+                            if state.waiters.len() == queued {
+                                // Not in the queue any more: it was woken with a slot already reserved for it, and
+                                // an abort that wins the race must give that slot back.
+                                state.in_flight = state.in_flight.saturating_sub(1);
+                                state.wake();
+                            }
                         }
                         return None;
                     }
                 }
             }
         }
-        let mut engines = self.lock();
-        let state = engines.entry(key.to_owned()).or_default();
-        state.in_flight += 1;
+        // The slot was reserved for this waiter when it was woken.
         Some(SlotRelease {
             engines: self.engines.clone(),
             key: key.to_owned(),
@@ -227,6 +236,35 @@ mod tests {
         drop(second);
     }
 
+    fn in_flight(admission: &KeylessAdmission, key: &str) -> usize {
+        admission.lock().get(key).map_or(0, |state| state.in_flight)
+    }
+
+    /// One freed slot wakes one waiter, with the slot reserved for it: the rest stay queued, so the in-flight bound
+    /// holds. Waking every waiter for one slot would let them all through at once.
+    #[tokio::test]
+    async fn a_freed_slot_is_reserved_for_one_waiter_and_the_others_stay_queued() {
+        let admission = Arc::new(KeylessAdmission::new());
+        let first = admission.acquire("startpage", None).await.expect("slot");
+        let _second = admission.acquire("startpage", None).await.expect("slot");
+        let waiting: Vec<_> = (0..3)
+            .map(|_| {
+                let admission = admission.clone();
+                tokio::spawn(async move { admission.acquire("startpage", None).await })
+            })
+            .collect();
+        while waiters(&admission, "startpage") < 3 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(in_flight(&admission, "startpage"), KEYLESS_MAX_IN_FLIGHT);
+        // Dropping the slot frees one place and wakes exactly one waiter, reserving that place for it.
+        drop(first);
+        assert_eq!(in_flight(&admission, "startpage"), KEYLESS_MAX_IN_FLIGHT);
+        assert_eq!(waiters(&admission, "startpage"), 2);
+        for task in waiting {
+            task.abort();
+        }
+    }
     /// senpi#4178: a blocked engine recovers through a single probe; a success clears the cooldown.
     #[test]
     fn a_block_doubles_the_cooldown_and_a_success_clears_it() {

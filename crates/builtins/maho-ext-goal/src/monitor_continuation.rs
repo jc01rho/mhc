@@ -35,11 +35,9 @@ pub struct MonitorAwareGoalContinuation {
     cache_warm_iteration: f64,
     pub wake_sources: BTreeMap<String, f64>,
     pub armed_timer: Option<ArmedTimer>,
-    /// The independent deadline retry, armed beside the primary wait so losing its callback cannot lose the
-    /// deadline (senpi#4050). Mirrors the primary timer's due time while armed.
+    /// The independent deadline retry, armable beside the primary wait so losing its callback cannot lose the
+    /// deadline (senpi#4050). Armed one second after the primary wait's due time.
     pub deadline_timer: Option<ArmedTimer>,
-    /// The parked wait recovered at settle, if any (senpi#4050).
-    pub due_at_settle: Option<ArmedTimer>,
     pub held_timer: Option<HeldTimer>,
     direct_input_holds: BTreeSet<String>,
     pub ended_turn_was_user_initiated: bool,
@@ -239,19 +237,13 @@ impl MonitorAwareGoalContinuation {
     /// the instant it frees up.
     pub fn after_agent_settled(
         &mut self,
-        now: f64,
+        _now: f64,
     ) -> Option<(
         crate::continuation::GoalContinuationPath,
         PendingGoalRecovery,
     )> {
-        // senpi#4050: a due parked wait whose timer callback was lost recovers here at settle.
-        if let Some(timer) = self.armed_timer.filter(|timer| timer.due_at_ms <= now)
-            && self.direct_input_holds.is_empty()
-            && let Some(due) = self.take_due_continuation(now, true, false)
-        {
-            let _ = due;
-            self.due_at_settle = Some(timer);
-        }
+        // senpi#4050: an armed wait whose callback was declined while the session was busy stays recorded, so
+        // the reconcile that follows settlement re-arms its timers and delivers it as soon as the run is idle.
         let system = self.pending_system_recovery.take();
         let provider = self.pending_provider_recovery.take();
         if let Some(pending) = system
@@ -293,6 +285,26 @@ impl MonitorAwareGoalContinuation {
             pending,
         ))
     }
+    /// Consumes the wait for whichever arm fired: the primary timer, or the independent deadline retry when the
+    /// primary callback was lost (senpi#4050). Whichever arm delivers clears both, so the wait is delivered once.
+    pub fn take_current_continuation(
+        &mut self,
+        expected: ArmedTimer,
+        now: f64,
+        idle: bool,
+        pending_messages: bool,
+    ) -> Option<DueGoalContinuation> {
+        if self.armed_timer != Some(expected) && self.deadline_timer != Some(expected) {
+            return None;
+        }
+        // This callback can race the end of a turn. Do not consume its only recovery state on a decline: the
+        // independent deadline retries once, and the reconcile after settlement retries as soon as the run is
+        // idle (senpi#4050).
+        if !idle || pending_messages {
+            return None;
+        }
+        self.take_due_continuation(now, idle, pending_messages)
+    }
     pub fn take_due_continuation(
         &mut self,
         now: f64,
@@ -304,6 +316,8 @@ impl MonitorAwareGoalContinuation {
             return None;
         }
         self.armed_timer = None;
+        // The wait is taken: neither arm may deliver it again (senpi#4050).
+        self.deadline_timer = None;
         let schedule = self.scheduled_cache.take();
         let goal = self.goal.as_ref()?;
         if goal.status != crate::types::GoalStatus::Active || !idle || pending_messages {
@@ -455,6 +469,8 @@ impl MonitorAwareGoalContinuation {
             return;
         }
         if let Some(timer) = self.armed_timer.take() {
+            // The held wait is re-armed with both arms once the input is decided (senpi#4050).
+            self.deadline_timer = None;
             self.held_timer = Some(HeldTimer {
                 kind: timer.kind,
                 remaining_ms: (timer.due_at_ms - now).max(0.0),
@@ -1062,6 +1078,38 @@ mod tests {
         goal.status = crate::types::GoalStatus::Blocked;
         monitor.sync_goal(Some(&goal));
         assert!(monitor.armed_timer.is_none());
+    }
+    #[test]
+    fn deadline_arm_recovers_a_lost_primary_without_double_delivery() {
+        let goal:crate::types::Goal=serde_json::from_value(serde_json::json!({"id":"g","threadId":"s","objective":"work","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":0,"updatedAt":0})).unwrap();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        monitor.set_wake_source_count("task", 1.0, &[], 0.0, 1000.0);
+        monitor.arm_timer(GoalWaitKind::Monitor, 1000.0, 1000.0, false, 0.0);
+        let deadline = monitor.deadline_timer.unwrap();
+        assert_eq!(deadline.due_at_ms, 2000.0);
+        // A busy session declines the wake without consuming the wait's only recovery state.
+        assert!(
+            monitor
+                .take_current_continuation(deadline, 2000.0, false, false)
+                .is_none()
+        );
+        assert!(monitor.armed_timer.is_some() && monitor.deadline_timer.is_some());
+        // The independent deadline arm delivers the wait its lost primary never got to.
+        let due = monitor
+            .take_current_continuation(deadline, 2000.0, true, false)
+            .unwrap();
+        assert_eq!(
+            due.path,
+            crate::continuation::GoalContinuationPath::MonitorDelayed
+        );
+        assert!(monitor.armed_timer.is_none() && monitor.deadline_timer.is_none());
+        // The already-taken wait can never be delivered a second time.
+        assert!(
+            monitor
+                .take_current_continuation(deadline, 2000.0, true, false)
+                .is_none()
+        );
     }
     #[test]
     fn overlapping_rejected_inputs_preserve_original_deadline() {

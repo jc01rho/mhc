@@ -122,9 +122,49 @@ impl std::fmt::Display for ColdSeedLimitError {
 }
 impl std::error::Error for ColdSeedLimitError {}
 
+/// The seat and turn identity a stream's failover runs under (senpi `residentAuthLaneMessages`): only the resident
+/// lane has a session transcript (hence a warm seat) to follow, and the turn is identified by the hashes of the
+/// messages it sends, so its own retries share one record. Any other request runs with neither, which leaves the
+/// cold-seat limit off.
+pub fn cold_seat_identity<'a>(
+    resident_lane: bool,
+    preferred_account: Option<&'a str>,
+    context: &serde_json::Value,
+) -> (Option<&'a str>, Option<String>) {
+    if !resident_lane {
+        return (None, None);
+    }
+    let hashes =
+        crate::session_sync::sent_message_hashes(&crate::session_sync::sent_messages(context));
+    (
+        preferred_account,
+        Some(crate::session_sync::sent_hash_prefix_digest(
+            &hashes,
+            hashes.len(),
+        )),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stream hands failover the session's warm seat and a turn key taken from what the turn sends; a turn that
+    /// sends something else is another turn, and a non-resident request has no warm seat to protect.
+    #[test]
+    fn the_stream_identifies_the_warm_seat_and_the_turn() {
+        let first = serde_json::json!({"messages": [{"role": "user", "content": "one"}]});
+        let second = serde_json::json!({"messages": [{"role": "user", "content": "two"}]});
+        let (warm, key) = cold_seat_identity(true, Some("alpha"), &first);
+        assert_eq!(warm, Some("alpha"));
+        assert!(key.is_some());
+        assert_eq!(key, cold_seat_identity(true, Some("alpha"), &first).1);
+        assert_ne!(key, cold_seat_identity(true, Some("alpha"), &second).1);
+        assert_eq!(
+            cold_seat_identity(false, Some("alpha"), &first),
+            (None, None)
+        );
+    }
 
     /// oh-my-openagent#10304: a turn may pay one cold seat; its own retries share the record.
     #[test]

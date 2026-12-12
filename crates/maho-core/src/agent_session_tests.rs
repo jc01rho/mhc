@@ -18678,6 +18678,44 @@ fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
     assert_eq!(native, ["answer", "first", "second"]);
 }
 
+/// Several inputs that go ahead each get their own order, even once the lowest queued order is 0: an unsigned order
+/// cannot go below it, so the queued orders move up and the relative order of everything queued is kept.
+#[test]
+fn consecutive_ahead_inputs_keep_distinct_sortable_orders() {
+    let session = test_session();
+    for (text, ahead) in [
+        ("first", false),
+        ("second", false),
+        ("ahead-1", true),
+        ("ahead-2", true),
+        ("ahead-3", true),
+    ] {
+        session.queue_expanded_input(
+            text.to_string(),
+            None,
+            StreamingBehavior::FollowUp,
+            None,
+            Some(InputSource::Extension),
+            None,
+            ahead,
+        );
+    }
+    let ordered = session.get_queued_input_order();
+    // Each later ahead input goes in front of the earlier ones, so the queue reads newest-ahead first.
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|input| input.text.as_str())
+            .collect::<Vec<_>>(),
+        ["ahead-3", "ahead-2", "ahead-1", "first", "second"]
+    );
+    let mut orders: Vec<u64> = ordered.iter().map(|input| input.enqueue_order).collect();
+    let sorted = orders.clone();
+    orders.sort_unstable();
+    orders.dedup();
+    assert_eq!(orders, sorted, "no two queued inputs share an order");
+    assert_eq!(orders.len(), 5);
+}
 #[test]
 fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
     // The message knows only its text, so two queued inputs with the same text cannot be told apart: attributing

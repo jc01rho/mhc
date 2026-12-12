@@ -4463,6 +4463,13 @@ fn upgrade_session_cell(cell: &SessionCell) -> Option<AgentSession> {
 /// Claims a released wake once its turn is admitted; `false` leaves the wake in custody.
 type ReleasedWakeAdmit = Box<dyn Fn() -> bool + Send + Sync>;
 
+/// A peer's guarded resume (senpi#7104), asked again wherever its turn is finally admitted: `true` while no newer Stop,
+/// pause or held command refuses it.
+type ResumeGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The room made below the queued orders when input that goes ahead would need an order under 0.
+const QUEUED_ORDER_GAP: u64 = 1 << 20;
+
 /// The erased handler a native bus channel carries: a callback over the `Arc<dyn Any>` payload
 /// that each subscriber downcasts to its own concrete snapshot type.
 type ErasedHandler = Arc<dyn Fn(&Arc<dyn std::any::Any + Send + Sync>) + Send + Sync>;
@@ -6848,9 +6855,12 @@ impl AgentSession {
         }
         // senpi#7104: a peer's guarded resume is admitted only while no newer Stop or pause seq landed and no
         // held slash command (which runs before the turn and cannot be rolled back) is waiting.
-        let mut guarded: Option<Box<dyn FnMut() + Send>> = None;
+        // The guard is asked again where the turn is finally admitted, not only here (senpi's `guard`): a Stop or a
+        // pause that lands after this check must still refuse the release. The first refusal is kept for the answer.
+        let refusal: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+        let mut guard: Option<ResumeGuard> = None;
         if unless_stopped {
-            if let Some(reason) = self.guarded_resume_refusal(request) {
+            if let Some(reason) = self.guarded_resume_refusal(request, seq) {
                 let mut answer = idle;
                 answer["reason"] = reason.into();
                 return Ok(answer);
@@ -6861,9 +6871,15 @@ impl AgentSession {
                 return Ok(answer);
             }
             self.human_input_admitted(HumanInputKind::Resume);
-            let session = self.clone();
-            guarded = Some(Box::new(move || {
-                session.drop_guarded_resume_release();
+            let (session, request, refusal) = (self.clone(), request.clone(), refusal.clone());
+            guard = Some(Arc::new(move || {
+                match session.guarded_resume_refusal(&request, seq) {
+                    Some(reason) => {
+                        lock(&refusal).get_or_insert(reason);
+                        false
+                    }
+                    None => true,
+                }
             }));
         }
         let inherited =
@@ -6907,8 +6923,14 @@ impl AgentSession {
         }
         let notices = self.paused_notice_count();
         let inputs = self.paused_held_input_count();
-        self.resume_session().await?;
-        let _ = guarded;
+        self.resume_session_guarded(guard).await?;
+        if let Some(reason) = *lock(&refusal) {
+            // A refusal after the release began: the hold was kept (`abandon_release`), nothing was delivered.
+            let mut answer = idle;
+            answer["reason"] = reason.into();
+            answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
+            return Ok(answer);
+        }
         let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":notices>0||inputs>0,"deliveredNotices":notices,"deliveredHeldInputs":inputs});
         if let Some(effect) = request["effectId"].as_str() {
             self.with_session_manager_mut(|manager| {
@@ -6922,13 +6944,13 @@ impl AgentSession {
     }
 
     /// senpi#7104: why a peer's guarded resume is refused right now, or `None` when it may proceed.
-    fn guarded_resume_refusal(&self, request: &Value) -> Option<&'static str> {
+    fn guarded_resume_refusal(&self, request: &Value, pause_seq: u64) -> Option<&'static str> {
         if self.automatic_input_hold_live() {
             return Some("stopped");
         }
-        if let Some(expected) = request["expectedSeq"].as_u64()
-            && !lock(&self.engine_turn_hold).is_current_pause_seq(expected)
-        {
+        // Upstream compares with the request's seq, or with the seq this request saw when it began.
+        let expected = request["expectedSeq"].as_u64().unwrap_or(pause_seq);
+        if !lock(&self.engine_turn_hold).is_current_pause_seq(expected) {
             return Some("stale");
         }
         // A held slash command runs before the turn and its effects cannot be rolled back.
@@ -6958,11 +6980,6 @@ impl AgentSession {
         commands.iter().any(|command| command.name == name)
     }
 
-    /// senpi#7104: a guarded resume whose release the guard refused leaves the hold in place (`abandonRelease`)
-    /// instead of consuming it as rejected input.
-    fn drop_guarded_resume_release(&self) {
-        lock(&self.engine_turn_hold).abandon_release();
-    }
     /// senpi `_resumeCause`: only the interruption gate held (no user Stop) resumes as "interrupted".
     pub fn resume_cause(&self) -> crate::stop_resume_directive::ResumeCause {
         let holds = self.holds();
@@ -6980,26 +6997,42 @@ impl AgentSession {
         }
     }
     pub async fn resume_session(&self) -> Result<(), String> {
+        self.resume_session_guarded(None).await
+    }
+
+    /// `resume_session` for a peer's guarded resume (senpi#7104): `guard` is asked again where the released wake is
+    /// admitted and before held input is delivered; a refusal keeps the hold and delivers nothing.
+    async fn resume_session_guarded(&self, guard: Option<ResumeGuard>) -> Result<(), String> {
         self.human_input_admitted(HumanInputKind::Resume);
         let mut hold =
             crate::engine_turn_hold::SharedEngineTurnHold(Arc::clone(&self.engine_turn_hold));
         let sender = self.clone();
         let announcer = self.clone();
+        let admitted = guard.clone();
+        let refused = guard.clone();
+        let guard_refused = move || refused.as_ref().is_some_and(|guard| !guard());
         self.engine_turn_release
             .resume(
                 &mut hold,
                 move |message, source, notice_ids| {
                     let session = sender.clone();
+                    let guard = admitted.clone();
                     async move {
                         session
-                            .send_released_wake(message, source, notice_ids)
+                            .send_released_wake(message, source, notice_ids, guard)
                             .await
                     }
                 },
                 move |sources| async move { announcer.emit_held_wakes_released(sources).await },
+                guard
+                    .as_ref()
+                    .map(|_| &guard_refused as &(dyn Fn() -> bool + Send + Sync)),
             )
             .await
             .map_err(|error| error.to_string())?;
+        if guard_refused() {
+            return Ok(());
+        }
         self.dispatch_hold_changed("resumed").await;
         self.deliver_held_inputs().await?;
         self.refresh_lifecycle();
@@ -7013,6 +7046,7 @@ impl AgentSession {
         message: Value,
         source: String,
         notice_ids: Vec<String>,
+        guard: Option<ResumeGuard>,
     ) -> Result<bool, String> {
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         self.wait_for_idle().await;
@@ -7024,7 +7058,9 @@ impl AgentSession {
         }
         let claimer = self.clone();
         let admit: ReleasedWakeAdmit = Box::new(move || {
-            lock(&claimer.engine_turn_hold).consume(&source, Some(notice_ids.as_slice()))
+            // The final admission asks the peer-resume guard again (upstream `guard?.() ?? true) && admit()`).
+            guard.as_ref().is_none_or(|guard| guard())
+                && lock(&claimer.engine_turn_hold).consume(&source, Some(notice_ids.as_slice()))
         });
         if !self
             .trigger_custom_message_turn_with(custom, None, generation, Some(admit))
@@ -21909,17 +21945,30 @@ impl AgentSession {
     }
 
     /// Reserve a global order for input temporarily owned outside the native queues.
-    /// An order that sorts before every input still queued, for input that goes ahead of it.
+    /// An order that sorts before every input still queued, for input that goes ahead of it. Orders are unsigned, so
+    /// once the lowest one is 0 there is nothing below it: the queued orders (and the counter) are first moved up by
+    /// a gap, which keeps their relative order, so every input that goes ahead still gets its own sortable order.
     fn order_ahead_of_queued(&self) -> u64 {
-        let lowest = self
-            .state()
+        let mut state = self.state();
+        let lowest = state
             .queued_input_order
             .iter()
             .map(|input| input.enqueue_order)
             .min();
         match lowest {
-            Some(lowest) => lowest.saturating_sub(1),
-            None => self.reserve_queued_input_order(),
+            Some(0) => {
+                state
+                    .queued_input_order
+                    .iter_mut()
+                    .for_each(|input| input.enqueue_order += QUEUED_ORDER_GAP);
+                state.next_queued_input_order += QUEUED_ORDER_GAP;
+                QUEUED_ORDER_GAP - 1
+            }
+            Some(lowest) => lowest - 1,
+            None => {
+                state.next_queued_input_order += 1;
+                state.next_queued_input_order
+            }
         }
     }
 

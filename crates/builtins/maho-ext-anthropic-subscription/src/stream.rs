@@ -264,6 +264,11 @@ pub fn stream_anthropic_subscription(
         {
             pool_error = Some(error);
         }
+        let (warm_account, turn_key) = crate::cold_seat_budget::cold_seat_identity(
+            resident_lane,
+            preferred_account.as_deref(),
+            &serde_json::to_value(&context).unwrap_or_default(),
+        );
         let mut failover = pool.as_ref().map(|pool| {
             crate::failover::FailoverTurn::new(
                 &pool.accounts,
@@ -272,8 +277,8 @@ pub fn stream_anthropic_subscription(
                     provider: crate::auth_lane::PROVIDER_ID,
                     model: Some(&model.id),
                     session_key: session,
-                    warm_account: None,
-                    turn_key: None,
+                    warm_account,
+                    turn_key: turn_key.as_deref(),
                     account_fallback: Some(account_fallback),
                     base_block_ms: crate::failover::DEFAULT_RATE_LIMIT_BLOCK_MS,
                     now: (deps.now)() as f64,

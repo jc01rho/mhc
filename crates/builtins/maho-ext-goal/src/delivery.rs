@@ -121,7 +121,7 @@ impl GoalDelivery {
                 &branch,
             )),
         );
-        let (hashes, streak, lengths) = {
+        let (hashes, streak, lengths, idle_streak) = {
             let monitor = self.runtime.monitor.lock().map_err(failure)?;
             (
                 monitor.recent_normalized_output_hashes.clone(),
@@ -131,6 +131,7 @@ impl GoalDelivery {
                     .get(&goal.id)
                     .copied()
                     .unwrap_or(0),
+                monitor.idle_reply_streak(),
             )
         };
         let input = GoalContinuationInput {
@@ -147,7 +148,7 @@ impl GoalDelivery {
             current_signature: Some(&signature),
             consecutive_length_recoveries: lengths,
             recent_normalized_output_hashes: &hashes,
-            idle_reply_streak: 0,
+            idle_reply_streak: idle_streak,
             toolless_continuation_streak: streak,
             continuation_pending: self.pending.load(Ordering::Acquire),
             last_turn_stuck_on_context_overflow:

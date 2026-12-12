@@ -54,6 +54,9 @@ pub fn probe_name_folding(folder: &Path) -> NameFolding {
     }
 }
 
+/// Whether the folder's file system names one file for two spellings that differ only in letter case. A probe file is
+/// created and then reached through its own name in the other case: listing the folder and comparing the probe's
+/// name with itself ignoring case would hold on every file system, so the other spelling must actually open.
 fn folder_case_folds(folder: &Path) -> bool {
     let probe = folder.join(format!(".senpi-fold-probe-{}", std::process::id()));
     let name = probe
@@ -61,25 +64,15 @@ fn folder_case_folds(folder: &Path) -> bool {
         .expect("probe name")
         .to_string_lossy()
         .into_owned();
+    // The name has lower-case letters, so its upper-case spelling differs from it.
+    let swapped = folder.join(name.to_ascii_uppercase());
     if std::fs::write(&probe, b"").is_err() {
         return false;
     }
-    let folded = std::fs::read_dir(folder).is_ok_and(|mut entries| {
-        entries.any(|entry| {
-            entry
-                .map(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&name)
-                })
-                .unwrap_or(false)
-        })
-    });
+    let folded = std::fs::symlink_metadata(&swapped).is_ok();
     let _ = std::fs::remove_file(&probe);
     folded
 }
-
 /// Spellings that differ only in what a file system may fold are asked of the target's own file system,
 /// never assumed: on one that keeps `Notes` and `notes` apart they are two files, and only one of them is
 /// the move's.
@@ -111,6 +104,27 @@ pub fn same_landing_target(
 mod tests {
     use super::*;
 
+    /// The probe asks the folder's own file system: where the other-case spelling of a file just created does not
+    /// open, letter case is not folded, so `Notes` and `notes` stay two targets (senpi#8120 review).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_probe_sees_a_case_sensitive_folder_as_not_folding() {
+        let root = tempfile::tempdir().expect("root");
+        // A Linux temp directory keeps `a` and `A` apart unless it is mounted case-insensitive, so check that first.
+        std::fs::write(root.path().join("a"), b"").expect("lower");
+        let sensitive = !root.path().join("A").exists();
+        if !sensitive {
+            return;
+        }
+        assert!(!probe_name_folding(root.path()).letter_case);
+        // The probe leaves nothing behind in the folder it asked.
+        let left: Vec<_> = std::fs::read_dir(root.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["a"]);
+    }
     /// senpi#4016/#8120: a retry spelled through a link or another case names the same landing file.
     #[test]
     fn same_landing_target_compares_real_paths_and_case_folding() {

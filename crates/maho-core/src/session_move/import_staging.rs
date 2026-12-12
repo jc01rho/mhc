@@ -33,13 +33,16 @@ pub async fn make_attempt_staging(session_dir: &Path, move_id: &str) -> Result<P
     }
 }
 
-/// Once this move landed nothing of its staging can land again: what attempts that died left is removed with it.
-/// Removes this attempt's folder, then the move's folder once it has emptied.
+/// Removes this attempt's folder, then the move's folder once it has emptied, so nothing of an attempt outlives it
+/// and the move's folder does not linger empty.
 pub async fn discard_attempt_staging(staging: &Path, move_folder: &Path) {
     discard(staging).await;
     let _ = tokio::fs::remove_dir(move_folder).await;
 }
 
+/// Once this move landed nothing of its staging can land again: what attempts that died left is removed with it. An
+/// attempt still staging loses its folder too, and answers the landed session (`import_moved_session`). Only a
+/// landed attempt may call this: an attempt that merely ended must discard its own folder (`discard_attempt_staging`).
 pub async fn discard_move_staging(session_dir: &Path, move_id: &str) -> Result<(), String> {
     discard(&move_staging_folder(session_dir, move_id)).await;
     Ok(())

@@ -422,6 +422,28 @@ mod tests {
             last_turn_stuck_on_context_overflow: false,
         }
     }
+    /// The streak the delivery owner reads from the monitor is the one the idle-reply guard judges: eight replies in
+    /// a row that made no progress end the run, and the count handed to the evaluation is the monitor's, not zero.
+    #[test]
+    fn the_monitors_idle_reply_streak_reaches_the_idle_guard() {
+        let goal = goal();
+        let mut monitor = crate::monitor_continuation::MonitorAwareGoalContinuation::default();
+        for _ in 0..GOAL_IDLE_REPLY_STREAK {
+            monitor.record_idle_reply(&[], false, false, false);
+        }
+        assert_eq!(monitor.idle_reply_streak(), GOAL_IDLE_REPLY_STREAK);
+        let mut input = input(&goal);
+        input.idle_reply_streak = monitor.idle_reply_streak();
+        assert_eq!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Deny(DenyReason::Idle)
+        );
+        input.idle_reply_streak = 0;
+        assert_ne!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Deny(DenyReason::Idle)
+        );
+    }
     #[test]
     fn persisted_cap_applies_to_every_path() {
         let goal = goal();
