@@ -835,6 +835,7 @@ impl Extension for TerminalExtension {
             recorded_background_ids: recorded_background_ids.clone(),
             ensure_persistence: ensure_persistence.clone(),
             monitors: Arc::default(),
+            wake_generation: Arc::default(),
         };
         let sinks = crate::extension_state::bundle_sinks(&terminal_state);
         let (on_monitor_event, on_monitor_ended) = (
@@ -1135,14 +1136,15 @@ impl Extension for TerminalExtension {
         let start_restore_tasks = restore_tasks.clone();
         let start_grace_stop = grace_stop.clone();
         let start_ensure = ensure_persistence.clone();
-        api.on(EventKind::SessionStart,Arc::new(move |event,ctx| {let ensure=start_ensure.clone();let state=start_lifecycle.clone();let manager=lifecycle_manager.clone();let monitors=lifecycle_monitors.clone();let configuration=lifecycle_settings.clone();let sender=lifecycle_sender.clone();let digests=lifecycle_digests.clone();let keeper=lifecycle_keeper.clone();let decided=lifecycle_decided.clone();let restore_tasks=start_restore_tasks.clone();let grace_stop=start_grace_stop.clone();let recorded=start_recorded.clone();Box::pin(async move {
+        let start_wake = terminal_state.wake_generation.clone();
+        api.on(EventKind::SessionStart,Arc::new(move |event,ctx| {let wake=start_wake.clone();let ensure=start_ensure.clone();let state=start_lifecycle.clone();let manager=lifecycle_manager.clone();let monitors=lifecycle_monitors.clone();let configuration=lifecycle_settings.clone();let sender=lifecycle_sender.clone();let digests=lifecycle_digests.clone();let keeper=lifecycle_keeper.clone();let decided=lifecycle_decided.clone();let restore_tasks=start_restore_tasks.clone();let grace_stop=start_grace_stop.clone();let recorded=start_recorded.clone();Box::pin(async move {
             *ensure.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=None;
             let Some((session_dir,terminal_dir))=terminal_state_dir(ctx) else {return Ok(EventResult::None);};
             let session_id=ctx.session_manager.session_id().to_owned();
             let encoded=maho_core::session_sidecar_store::encoded_session_id(&session_id);
             let reload=matches!(event,maho_ext_api::types::ExtensionEvent::SessionStart(event) if event.reason==maho_ext_api::types::SessionReason::Reload);
             let now=terminal_now_ms();
-            let on_durability:Arc<dyn Fn()+Send+Sync>={let (sender,monitors,state)=(sender.clone(),monitors.clone(),state.clone());Arc::new(move||crate::extension_state::publish_monitor_wake_state(&sender,&monitors,&state))};
+            let on_durability:Arc<dyn Fn()+Send+Sync>={let (sender,monitors,state,wake)=(sender.clone(),monitors.clone(),state.clone(),wake.clone());Arc::new(move||crate::extension_state::publish_monitor_wake_state(&sender,&monitors,&state,&wake))};
             // A reload generation inherits the lease (same pid) and only rebinds the recorder so
             // manifest coverage continues; a fresh generation acquires the lease and restores.
             let mut lifecycle=crate::terminal_state::TerminalStateLifecycle::new(&session_dir,&session_id);

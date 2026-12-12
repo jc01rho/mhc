@@ -84,10 +84,11 @@ fn read_device_id(path: &std::path::Path) -> Option<String> {
         .then_some(id)
 }
 
-/// The CLI's installation id under `directory`, created on first use. A new id is written whole to a private temp
-/// file and then published: linked into place when no file exists, so concurrent first runs agree on whichever link
-/// landed first and no reader ever sees a half-written file; renamed over a file that is not a v4 UUID, so a corrupt
-/// id is repaired instead of kept.
+/// The CLI's installation id under `directory`, created on first use. Everything after the first look runs under an
+/// exclusive lock on `device-id.lock`, so concurrent first runs and concurrent repairs of a corrupt id take turns:
+/// whoever holds the lock reads again, and publishes only if there is still no valid id. A new id is written whole to
+/// a private temp file and then published, so no reader ever sees a half-written file: linked into place when no
+/// file exists, renamed over a file that is not a v4 UUID so a corrupt id is repaired instead of kept.
 pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result<String> {
     std::fs::create_dir_all(directory)?;
     #[cfg(unix)]
@@ -99,9 +100,24 @@ pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result
     if let Some(existing) = read_device_id(&path) {
         return Ok(existing);
     }
-    // The file's state as this call saw it: absent, or present but not a v4 UUID. The publish step below follows
-    // this observation, not a second look at the path, so a first run that landed in between is never overwritten.
-    let corrupt = path.exists();
+    let mut lock_options = std::fs::OpenOptions::new();
+    lock_options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options.mode(0o600);
+    }
+    let lock_file = lock_options.open(directory.join("device-id.lock"))?;
+    // A file system without locks (`Unsupported`) keeps the old behaviour: the publish below is still atomic.
+    if let Err(error) = lock_file.lock()
+        && error.kind() != std::io::ErrorKind::Unsupported
+    {
+        return Err(error.into());
+    }
+    // The lock is released when `lock_file` drops, after the id is published and read back.
+    if let Some(existing) = read_device_id(&path) {
+        return Ok(existing);
+    }
     let temp = directory.join(format!(
         "device-id.{}.{}.tmp",
         std::process::id(),
@@ -121,13 +137,8 @@ pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result
         let _ = std::fs::remove_file(&temp);
         return Err(error.into());
     }
-    let published = if corrupt {
-        // A concurrent repair may have landed a valid id since this call read the corrupt one: keep the winner.
-        if read_device_id(&path).is_some() {
-            Ok(())
-        } else {
-            std::fs::rename(&temp, &path)
-        }
+    let published = if path.exists() {
+        std::fs::rename(&temp, &path)
     } else {
         match std::fs::hard_link(&temp, &path) {
             Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
@@ -136,8 +147,10 @@ pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result
     };
     let _ = std::fs::remove_file(&temp);
     published?;
-    read_device_id(&path)
-        .ok_or_else(|| anyhow::anyhow!("Could not create a device id at {}", path.display()))
+    let id = read_device_id(&path)
+        .ok_or_else(|| anyhow::anyhow!("Could not create a device id at {}", path.display()));
+    drop(lock_file);
+    id
 }
 
 fn get_or_create_device_id() -> anyhow::Result<String> {
@@ -339,27 +352,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Concurrent first runs all return the id that ends up on disk: the first link wins and the others follow it.
+    /// Concurrent first runs and concurrent repairs of a corrupt id all return the id that ends up on disk: the
+    /// publish is serialized by the lock, so nobody's answer is overwritten afterwards.
     #[test]
-    fn concurrent_first_runs_agree_on_the_published_device_id() {
-        let dir = std::env::temp_dir().join(format!("maho-ai-device-id-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let (dir, start) = (dir.clone(), start.clone());
-                std::thread::spawn(move || {
-                    start.wait();
-                    get_or_create_device_id_in(&dir).expect("device id")
+    fn concurrent_first_runs_and_repairs_agree_on_the_published_device_id() {
+        for corrupt in [None, Some("not-a-uuid")] {
+            let dir =
+                std::env::temp_dir().join(format!("maho-ai-device-id-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("dir");
+            if let Some(text) = corrupt {
+                std::fs::write(dir.join("device-id"), text).expect("corrupt");
+            }
+            let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let (dir, start) = (dir.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        get_or_create_device_id_in(&dir).expect("device id")
+                    })
                 })
-            })
-            .collect();
-        let ids: Vec<String> = handles
-            .into_iter()
-            .map(|handle| handle.join().expect("join"))
-            .collect();
-        let on_disk = read_device_id(&dir.join("device-id")).expect("published id");
-        assert!(ids.iter().all(|id| *id == on_disk), "{ids:?} vs {on_disk}");
-        let _ = std::fs::remove_dir_all(&dir);
+                .collect();
+            let ids: Vec<String> = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("join"))
+                .collect();
+            let on_disk = read_device_id(&dir.join("device-id")).expect("published id");
+            assert!(
+                ids.iter().all(|id| *id == on_disk),
+                "{corrupt:?}: {ids:?} vs {on_disk}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

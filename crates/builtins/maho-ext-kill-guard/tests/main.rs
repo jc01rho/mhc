@@ -9,7 +9,8 @@ use maho_ext_api::{
     SourceInfo, Theme, ToolCallEvent, ToolCallEventResult, ToolSessionManager, UiFuture,
 };
 use maho_ext_kill_guard::{
-    KillGuardExtension, command_of, meta_byte_refusal, plain_submitted_lines,
+    KillGuardExtension, command_of, meta_byte_refusal, meta_byte_refusal_with,
+    plain_submitted_lines,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -543,6 +544,51 @@ fn non_ascii_bash_input_is_refused_under_a_non_utf8_locale() {
 
 type LocaleVariables<'a> = Vec<(&'a str, &'a str)>;
 
+/// A UTF-8 locale name the host does not provide makes the shell run the C locale: refused like any non-UTF-8
+/// locale, but only for non-ASCII input and only when the host answers with another character map.
+#[test]
+fn a_utf8_name_the_host_does_not_provide_is_refused_like_a_non_utf8_locale() {
+    let input = json!({ "input": META_EDITED });
+    let named = || env_of(&[("LANG", "en_US.UTF-8")]);
+
+    let refused =
+        meta_byte_refusal_with(&input, named, None, |_| Some("ANSI_X3.4-1968".to_owned()))
+            .expect("the shell would run the C locale");
+    let reason = refused.reason.unwrap_or_default();
+    assert!(reason.contains(KILL_GUARD_TAG), "{reason}");
+    assert!(reason.contains("en_US.UTF-8"), "{reason}");
+    assert!(reason.contains("ANSI_X3.4-1968"), "{reason}");
+    assert!(reason.contains("not UTF-8"), "{reason}");
+
+    for charmap in ["UTF-8", "utf8", " UTF-8\n"] {
+        assert!(
+            meta_byte_refusal_with(&input, named, None, |_| Some(charmap.to_owned())).is_none(),
+            "{charmap:?}"
+        );
+    }
+    // The host cannot be asked: the name's verdict stands.
+    assert!(meta_byte_refusal_with(&input, named, None, |_| None).is_none());
+    // ASCII input and a non-UTF-8 name never need the host's answer.
+    assert!(
+        meta_byte_refusal_with(
+            &json!({ "input": "echo ok" }),
+            || panic!("ASCII input must not read the environment"),
+            None,
+            |_| panic!("ASCII input must not ask the host"),
+        )
+        .is_none()
+    );
+    assert!(
+        meta_byte_refusal_with(
+            &input,
+            || env_of(&[("LC_ALL", "C")]),
+            None,
+            |_| panic!("a non-UTF-8 name needs no host answer"),
+        )
+        .is_some()
+    );
+}
+
 #[test]
 fn non_ascii_bash_input_is_judged_as_typed_under_a_utf8_locale_and_ascii_is_never_refused() {
     let utf8_cases: [(&str, LocaleVariables, Option<LocaleVariables>); 5] = [
@@ -602,7 +648,9 @@ async fn bash_input_hook_refuses_meta_bytes_under_the_c_locale_and_judges_text_u
         .expect("call ok");
     assert!(refused.is_some_and(|r| r.contains(KILL_GUARD_TAG) && r.contains("not UTF-8")));
 
-    maho_ext_api::process_env::set("LC_ALL", "en_US.UTF-8");
+    // The hook asks the host which character map the name gives the shell, so the UTF-8 name is one every
+    // libc provides rather than a locale a runner may not have installed.
+    maho_ext_api::process_env::set("LC_ALL", "C.UTF-8");
     assert_eq!(
         h.call("bash_input", meta_edited).await.expect("call ok"),
         None

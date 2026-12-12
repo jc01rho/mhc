@@ -48,17 +48,75 @@ fn is_utf8_locale(locale: &str) -> bool {
 /// set (`""` for none, the C locale), or `None` for a UTF-8 locale. `env` is the environment the PTY
 /// shell starts with: the process's own, overlaid by the session's caller env.
 ///
-/// The verdict is by the locale's name, as upstream does (senpi#5373, senpi#8117): the codeset the PTY shell
-/// actually ends up with is not observable from this process, and a UTF-8 locale that is named but not installed
-/// makes the shell fall back to the C locale. That residual gap is accepted rather than probed, because
-/// `locale -a` differs per platform and would make the verdict depend on the environment.
+/// This is the verdict by the locale's NAME, as upstream decides it (senpi#5373, senpi#8117). A UTF-8 name that the
+/// host does not provide makes the shell fall back to the C locale, which only [`host_charmap`] can see.
 fn non_utf8_locale(env: &BTreeMap<String, String>) -> Option<String> {
-    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+    let locale = named_locale(env);
+    (!is_utf8_locale(locale)).then(|| locale.to_owned())
+}
+
+/// The locale the shell is asked for: the first of `LC_ALL`, `LC_CTYPE` and `LANG` that is set, `""` for none.
+fn named_locale(env: &BTreeMap<String, String>) -> &str {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
         .iter()
         .filter_map(|key| env.get(*key))
         .find(|value| !value.is_empty())
-        .map_or("", String::as_str);
-    (!is_utf8_locale(locale)).then(|| locale.to_owned())
+        .map_or("", String::as_str)
+}
+
+/// Whether a `locale charmap` answer names UTF-8 (`UTF-8`, or `utf8` on some libcs).
+fn is_utf8_charmap(charmap: &str) -> bool {
+    matches!(
+        charmap.trim().to_ascii_lowercase().as_str(),
+        "utf-8" | "utf8"
+    )
+}
+
+/// The character map the PTY shell really gets for `env`, from `locale charmap` run with the same `LC_ALL`,
+/// `LC_CTYPE` and `LANG`: a UTF-8 locale that is named but not installed answers the C locale's map here, which
+/// the locale's name cannot show. Asked once per distinct triple. `None` when it cannot be asked (no `locale`
+/// program, or a platform without one), where the verdict stays the name's.
+#[cfg(unix)]
+fn host_charmap(env: &BTreeMap<String, String>) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    const NAMES: [&str; 3] = ["LC_ALL", "LC_CTYPE", "LANG"];
+    static ASKED: OnceLock<Mutex<HashMap<[String; 3], Option<String>>>> = OnceLock::new();
+    let key = NAMES.map(|name| env.get(name).cloned().unwrap_or_default());
+    let asked = ASKED.get_or_init(Default::default);
+    if let Some(known) = asked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return known.clone();
+    }
+    let mut command = std::process::Command::new("locale");
+    command.arg("charmap");
+    for (name, value) in NAMES.iter().zip(&key) {
+        if value.is_empty() {
+            command.env_remove(name);
+        } else {
+            command.env(name, value);
+        }
+    }
+    let charmap = command
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    asked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, charmap.clone());
+    charmap
+}
+
+#[cfg(not(unix))]
+fn host_charmap(_env: &BTreeMap<String, String>) -> Option<String> {
+    None
 }
 
 /// Refuses a `bash_input` call whose text or keys hold a character >= U+0080 under a locale that is
@@ -70,10 +128,35 @@ fn non_utf8_locale(env: &BTreeMap<String, String>) -> Option<String> {
 /// written verbatim, and every named key is ASCII, so a non-ASCII key is always such a character.
 /// The PTY shell's environment is `process_env` (only read for non-ASCII input) overlaid by the
 /// session's caller env `session_env`, as the terminal's bash tool builds it.
+///
+/// This judges the locale by its name alone; [`meta_byte_refusal_on_host`] also asks the host which character
+/// map a UTF-8 name really gives the shell.
 pub fn meta_byte_refusal(
     input: &JsonValue,
     process_env: impl FnOnce() -> BTreeMap<String, String>,
     session_env: Option<BTreeMap<String, String>>,
+) -> Option<ToolCallEventResult> {
+    meta_byte_refusal_with(input, process_env, session_env, |_| None)
+}
+
+/// [`meta_byte_refusal`] for a UTF-8 locale name the host may not provide: a name that passes is confirmed with
+/// [`host_charmap`], and one the shell would run as the C locale is refused like any other non-UTF-8 locale. When
+/// the host cannot be asked, the name's verdict stands.
+pub fn meta_byte_refusal_on_host(
+    input: &JsonValue,
+    process_env: impl FnOnce() -> BTreeMap<String, String>,
+    session_env: Option<BTreeMap<String, String>>,
+) -> Option<ToolCallEventResult> {
+    meta_byte_refusal_with(input, process_env, session_env, host_charmap)
+}
+
+/// The verdict behind both, with the host's answer for `env` injected as `charmap` (asked only for non-ASCII input
+/// under a UTF-8 name).
+pub fn meta_byte_refusal_with(
+    input: &JsonValue,
+    process_env: impl FnOnce() -> BTreeMap<String, String>,
+    session_env: Option<BTreeMap<String, String>>,
+    charmap: impl FnOnce(&BTreeMap<String, String>) -> Option<String>,
 ) -> Option<ToolCallEventResult> {
     let text = input.get("input").and_then(JsonValue::as_str).unwrap_or("");
     let keys = input
@@ -93,7 +176,16 @@ pub fn meta_byte_refusal(
     }
     let mut terminal_env = process_env();
     terminal_env.extend(session_env.unwrap_or_default());
-    let locale = non_utf8_locale(&terminal_env)?;
+    let locale = match non_utf8_locale(&terminal_env) {
+        Some(locale) => locale,
+        None => {
+            let actual = charmap(&terminal_env).filter(|map| !is_utf8_charmap(map))?;
+            format!(
+                "{}, which this host does not provide, so the shell runs {actual}",
+                named_locale(&terminal_env)
+            )
+        }
+    };
     let shown = if locale.is_empty() {
         "unset"
     } else {
@@ -301,7 +393,7 @@ impl Extension for KillGuardExtension {
                     };
                     if call.tool_name == "bash_input" {
                         // Each submitted line runs, each line break a command separator; a refused call writes nothing.
-                        let meta_bytes = meta_byte_refusal(
+                        let meta_bytes = meta_byte_refusal_on_host(
                             &call.input,
                             maho_ext_api::process_env::vars,
                             ctx.session_env(),

@@ -94,6 +94,42 @@ pub struct TerminalExtensionState {
     /// The live monitor registry, bound once it exists. A republish after a contended lifecycle lock reads the
     /// current watches from it, never the snapshot it was told about before the wait.
     pub monitors: MonitorSlot,
+    /// Bumped by every monitor state event before it is published, so a wake-state publication prepared earlier can
+    /// tell that a newer event exists and must not overwrite it.
+    pub wake_generation: WakeGeneration,
+}
+
+/// See [`TerminalExtensionState::wake_generation`].
+pub type WakeGeneration = Arc<std::sync::atomic::AtomicU64>;
+
+/// How often a publication re-reads the watches when newer events keep arriving; the last read stands.
+const WAKE_PUBLISH_ROUNDS: usize = 8;
+
+/// Publishes the monitor wake source from `read`, the watches as they are when it is called. A read that a newer
+/// state event overtook is dropped unpublished (that event publishes its own state), and one that is overtaken after
+/// it went out is read and published again, so the last state out is the latest one. No lock is held while the
+/// event is emitted.
+fn publish_latest_wake_state(
+    sender: &ExtensionApi,
+    generation: &WakeGeneration,
+    durable: bool,
+    mut read: impl FnMut() -> Vec<MonitorSnapshotEntry>,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    for _ in 0..WAKE_PUBLISH_ROUNDS {
+        let seen = generation.load(SeqCst);
+        let snapshot = read();
+        if generation.load(SeqCst) != seen {
+            continue;
+        }
+        sender.events.emit(
+            crate::shared::WAKE_SOURCE_STATE_EVENT,
+            &monitor_wake_state(&snapshot, durable),
+        );
+        if generation.load(SeqCst) == seen {
+            return;
+        }
+    }
 }
 
 /// The shared monitor registry as the sinks see it: empty until the extension builds the registry.
@@ -235,24 +271,29 @@ pub fn publish_monitor_wake_state(
     sender: &Arc<ExtensionApi>,
     monitors: &Arc<Mutex<crate::monitor_registry::MonitorRegistry>>,
     lifecycle: &Lifecycle,
+    generation: &WakeGeneration,
 ) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let (sender, monitors, lifecycle) = (sender.clone(), monitors.clone(), lifecycle.clone());
+    generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (sender, monitors, lifecycle, generation) = (
+        sender.clone(),
+        monitors.clone(),
+        lifecycle.clone(),
+        generation.clone(),
+    );
     handle.spawn(async move {
         let durable = {
             let slot = lifecycle.lock().await;
             writer_is_durable(&slot)
         };
-        let snapshot = monitors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot();
-        sender.events.emit(
-            crate::shared::WAKE_SOURCE_STATE_EVENT,
-            &monitor_wake_state(&snapshot, durable),
-        );
+        publish_latest_wake_state(&sender, &generation, durable, || {
+            monitors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot()
+        });
     });
 }
 
@@ -265,36 +306,36 @@ fn republish_wake_state_of(
     held: &[MonitorSnapshotEntry],
     lifecycle: &Lifecycle,
     monitors: &MonitorSlot,
+    generation: &WakeGeneration,
 ) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let (sender, held, lifecycle, monitors) = (
+    let (sender, held, lifecycle, monitors, generation) = (
         sender.clone(),
         held.to_vec(),
         lifecycle.clone(),
         monitors.clone(),
+        generation.clone(),
     );
     handle.spawn(async move {
         let durable = {
             let slot = lifecycle.lock().await;
             writer_is_durable(&slot)
         };
-        let registry = monitors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let snapshot = match registry {
-            Some(registry) => registry
+        publish_latest_wake_state(&sender, &generation, durable, || {
+            let registry = monitors
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .snapshot(),
-            None => held,
-        };
-        sender.events.emit(
-            crate::shared::WAKE_SOURCE_STATE_EVENT,
-            &monitor_wake_state(&snapshot, durable),
-        );
+                .clone();
+            match registry {
+                Some(registry) => registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot(),
+                None => held.clone(),
+            }
+        });
     });
 }
 
@@ -456,6 +497,11 @@ pub fn bundle_sinks(state: &TerminalExtensionState) -> TerminalEventSinks {
             remove_ended_monitor_state_dir(&event, ctx.as_ref());
         }),
         on_monitor_state: Arc::new(move |snapshot: &[MonitorSnapshotEntry], transition: bool| {
+            if transition {
+                monitor_state
+                    .wake_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             let durable = match monitor_state.lifecycle.try_lock() {
                 Ok(slot) => writer_is_durable(&slot),
                 Err(_) => {
@@ -465,6 +511,7 @@ pub fn bundle_sinks(state: &TerminalExtensionState) -> TerminalEventSinks {
                             snapshot,
                             &monitor_state.lifecycle,
                             &monitor_state.monitors,
+                            &monitor_state.wake_generation,
                         );
                     }
                     false
@@ -653,6 +700,7 @@ mod tests {
             recorded_background_ids: Arc::default(),
             ensure_persistence: Arc::default(),
             monitors: Arc::default(),
+            wake_generation: Arc::default(),
         }
     }
 
@@ -783,6 +831,35 @@ mod tests {
             "the republish reads the watches after the wait"
         );
         registry.lock().unwrap().dispose();
+    }
+    /// A snapshot read while a newer state event arrives is not published: the newer event publishes its own state,
+    /// and the publication reads again, so the one state that goes out is the latest.
+    #[test]
+    fn a_snapshot_overtaken_by_a_newer_state_event_is_read_again_not_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let (seen, _subscriptions) = record(&state, &[crate::shared::WAKE_SOURCE_STATE_EVENT]);
+        let watch = |id: &str| MonitorSnapshotEntry {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        let mut reads = 0;
+        publish_latest_wake_state(&state.sender, &state.wake_generation, false, || {
+            reads += 1;
+            if reads == 1 {
+                // A newer state event lands while this read is in flight.
+                state
+                    .wake_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                vec![watch("stale")]
+            } else {
+                vec![watch("a"), watch("b")]
+            }
+        });
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the overtaken read is not published");
+        assert_eq!(seen[0].1["activeCount"], 2);
+        assert_eq!(reads, 2);
     }
     /// senpi#3872: persistent watches are restorable only while a healthy manifest writer is bound.
     #[test]
