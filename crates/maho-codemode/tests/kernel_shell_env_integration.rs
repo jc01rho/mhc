@@ -5,7 +5,7 @@
 use maho_codemode::kernels::kernel_path_env::KERNEL_BASH_ENV;
 use maho_codemode::tool::image_resize::*;
 use maho_ext_api::*;
-use serde_json::{JsonValue, json};
+use serde_json::{Value as JsonValue, json};
 use std::{path::Path, sync::Arc};
 
 struct Images;
@@ -22,7 +22,7 @@ impl EvalImageSdk for Images {
         &'a self,
         _: &'a str,
         _: &'a str,
-    ) -> ImageFuture<'a, Option<ResizedImage>> {
+    ) -> ImageFuture<'a, Option<EvalImageContent>> {
         Box::pin(async { panic!("factory setup must not convert images") })
     }
 }
@@ -390,32 +390,32 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
 /// its worker-core env application) must replace it with the session's resolved value.
 #[tokio::test]
 async fn trusted_project_shell_path_reaches_a_live_cell_through_session_start() {
-    let previous = std::env::var(KERNEL_BASH_ENV).ok();
-    std::env::set_var(KERNEL_BASH_ENV, r"C:\inherited\bash.exe");
+    let previous = maho_ext_api::process_env::var(KERNEL_BASH_ENV);
+    maho_ext_api::process_env::set(KERNEL_BASH_ENV, r"C:\inherited\bash.exe");
     let seen = session_start_cell(
         true,
         "JSON.stringify(process.env.SENPI_KERNEL_BASH ?? null)",
     )
     .await;
     match previous {
-        Some(value) => std::env::set_var(KERNEL_BASH_ENV, value),
-        None => std::env::remove_var(KERNEL_BASH_ENV),
+        Some(value) => maho_ext_api::process_env::set(KERNEL_BASH_ENV, &value),
+        None => maho_ext_api::process_env::delete(KERNEL_BASH_ENV),
     }
     assert_eq!(seen, json!(r"C:\project\bash.exe"), "{seen:?}");
 }
 
 #[tokio::test]
 async fn untrusted_project_shell_path_falls_back_to_the_agent_dir_setting_in_a_live_cell() {
-    let previous = std::env::var(KERNEL_BASH_ENV).ok();
-    std::env::set_var(KERNEL_BASH_ENV, r"C:\inherited\bash.exe");
+    let previous = maho_ext_api::process_env::var(KERNEL_BASH_ENV);
+    maho_ext_api::process_env::set(KERNEL_BASH_ENV, r"C:\inherited\bash.exe");
     let seen = session_start_cell(
         false,
         "JSON.stringify(process.env.SENPI_KERNEL_BASH ?? null)",
     )
     .await;
     match previous {
-        Some(value) => std::env::set_var(KERNEL_BASH_ENV, value),
-        None => std::env::remove_var(KERNEL_BASH_ENV),
+        Some(value) => maho_ext_api::process_env::set(KERNEL_BASH_ENV, &value),
+        None => maho_ext_api::process_env::delete(KERNEL_BASH_ENV),
     }
     assert_eq!(seen, json!(r"C:\global\bash.exe"), "{seen:?}");
 }
