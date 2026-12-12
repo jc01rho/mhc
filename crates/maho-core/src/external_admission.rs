@@ -37,7 +37,6 @@ impl Drop for EmittedSubscription {
 }
 /// A durable-custody reservation (senpi `PendingLane` function): held while the restored delivery is still owned.
 pub type RestoredOwnership = Arc<dyn Fn() -> bool + Send + Sync>;
-#[derive(Default)]
 /// Outcome of `reserve_admission` (senpi#6074).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReserveOutcome {
@@ -50,6 +49,7 @@ pub enum ReserveOutcome {
     OwnershipRefused,
 }
 
+#[derive(Default)]
 struct AdmissionLedger {
     epoch: u64,
     pending: IndexMap<String, String>,
