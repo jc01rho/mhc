@@ -11,12 +11,10 @@ use crate::tools::task::categories::{list_task_agents, list_task_categories};
 pub const TASK_PROMPT_SNIPPET: &str =
     "Spawn one child or fan out a batch; use task_send to continue an existing child.";
 
-pub const TASK_PROMPT_GUIDELINES: [&str; 5] = [
-    "Use run_in_background=true only for parallel independent work; the default waits and returns the result.",
-    "NEVER pass model together with category: category-routed tasks take their model from omo.json (categories.<name>.models).",
-    "Continue an existing child with task_send(to=\"st_...\", message=\"...\"); task always spawns.",
-    "Use task_output for one midpoint status or transcript peek; use task_cancel to end a child.",
-    "Pass task_summary (one line, <=80 chars) on every spawn: the user's footer/widget UI shows it instead of the raw prompt, so it should say WHAT was delegated.",
+pub const TASK_PROMPT_GUIDELINES: [&str; 3] = [
+    "Use run_in_background=true only for parallel independent work; the default (false) waits and returns the result.",
+    "task_output: one midpoint status or transcript peek. task_cancel ends a child.",
+    "Every spawn: task_summary, one line <=80 chars, says WHAT was delegated (the user's UI shows it instead of the prompt).",
 ];
 
 pub struct DescriptionInput<'a> {

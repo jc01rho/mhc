@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::invocations::{InvokedKind, invoked_kinds};
+use crate::invocations::{InvokedKind, ProjectScripts, invoked_kinds_with};
 
 /// The check kinds a cell can run: [`InvokedKind`] without the lookup kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -128,8 +128,8 @@ fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-fn check_kinds(line: &str) -> Vec<CellCheckKind> {
-    invoked_kinds(line, 0)
+fn check_kinds(line: &str, project: ProjectScripts) -> Vec<CellCheckKind> {
+    invoked_kinds_with(line, project, 0)
         .into_iter()
         .filter_map(CellCheckKind::from_invoked)
         .collect()
@@ -243,13 +243,19 @@ pub fn cell_command_lines(code: &str) -> Vec<CellCommandLines> {
 
 #[must_use]
 pub fn cell_invoked_kinds(code: &str) -> CellInvokedKinds {
+    cell_invoked_kinds_with(code, crate::invocations::NO_CHECK_SCRIPT)
+}
+
+/// [`cell_invoked_kinds`] with project script knowledge (omo aad1face3c).
+#[must_use]
+pub fn cell_invoked_kinds_with(code: &str, project: ProjectScripts) -> CellInvokedKinds {
     let mut kinds: Vec<CellCheckKind> = Vec::new();
     let mut offset: i64 = -1;
     for entry in cell_command_lines(code) {
         let more: Vec<CellCheckKind> = entry
             .lines
             .iter()
-            .flat_map(|line| check_kinds(line))
+            .flat_map(|line| check_kinds(line, project))
             .collect();
         found(&mut kinds, &mut offset, entry.at, &more);
     }
