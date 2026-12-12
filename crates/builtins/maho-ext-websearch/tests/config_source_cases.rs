@@ -50,9 +50,13 @@ async fn overflow_json_optional_numbers_are_ignored_at_file_boundary() {
     std::fs::create_dir(cwd.path().join(".senpi")).unwrap();
     std::fs::write(cwd.path().join(".senpi/websearch.json"),r#"{"provider":"duckduckgo-html","maxResults":1e400,"timeoutMs":-1e400,"priority":1e400,"weight":1e400}"#).unwrap();
     let ConfigLoadResult::Ok { config, .. } =
-        maho_ext_websearch::websearch::config::load_websearch_config(cwd.path(), home.path())
-            .await
-            .unwrap()
+        maho_ext_websearch::websearch::config::load_websearch_config_for(
+            cwd.path(),
+            home.path(),
+            true,
+        )
+        .await
+        .unwrap()
     else {
         panic!("JSON.parse accepts overflow numbers; optionalNumber ignores nonfinite values")
     };
@@ -80,9 +84,13 @@ async fn raw_config_preserves_finite_numbers_types_and_last_duplicate_key() {
     )
     .unwrap();
     let ConfigLoadResult::Ok { config, .. } =
-        maho_ext_websearch::websearch::config::load_websearch_config(cwd.path(), home.path())
-            .await
-            .unwrap()
+        maho_ext_websearch::websearch::config::load_websearch_config_for(
+            cwd.path(),
+            home.path(),
+            true,
+        )
+        .await
+        .unwrap()
     else {
         panic!("expected raw configuration")
     };
@@ -110,10 +118,13 @@ async fn raw_config_rejects_malformed_json_even_in_ignored_fields() {
             format!(r#"{{"provider":"duckduckgo-html","ignored":{value}}}"#),
         )
         .unwrap();
-        let result =
-            maho_ext_websearch::websearch::config::load_websearch_config(cwd.path(), home.path())
-                .await
-                .unwrap();
+        let result = maho_ext_websearch::websearch::config::load_websearch_config_for(
+            cwd.path(),
+            home.path(),
+            true,
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(
                 result,

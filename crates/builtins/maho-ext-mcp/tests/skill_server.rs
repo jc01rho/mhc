@@ -172,7 +172,8 @@ fn expands_stdio_values_for_a_trusted_skill() {
 }
 
 #[test]
-fn keeps_an_untrusted_skill_literal_and_warns_with_the_variable() {
+fn an_untrusted_projects_skill_starts_no_server() {
+    // senpi#8433: an untrusted project's skill never starts an MCP server, whatever it declares.
     let env = BTreeMap::from([("SENPI_2345_SECRET".to_owned(), "parent-secret".to_owned())]);
     let (server, warning) = resolve(
         "fxc",
@@ -181,16 +182,20 @@ fn keeps_an_untrusted_skill_literal_and_warns_with_the_variable() {
         false,
         &env,
     );
-    let config = server.expect("server").config.expect("config");
+    assert!(server.is_none());
     assert_eq!(
-        config.env,
-        Some(BTreeMap::from([("K".to_owned(), SECRET_EXPR.to_owned())]))
+        warning.as_deref(),
+        Some(
+            maho_ext_mcp::skill_server::untrusted_skill_server_refusal("cloned-skill", "fxc")
+                .as_str()
+        )
     );
-    let warning = warning.expect("literal warning");
-    assert!(warning.contains("'cloned-skill'"));
-    assert!(warning.contains("SENPI_2345_SECRET"));
-    assert!(warning.contains("trust the project"));
-    assert!(warning.contains("mcp.json"));
+    assert_eq!(
+        warning.as_deref(),
+        Some(
+            "Project skill MCP server 'fxc' (skill cloned-skill) not started: this project is not trusted, and a project skill cannot start an MCP server until it is. Trust the project with /trust (or start with --approve) to start it."
+        )
+    );
 }
 
 #[test]
@@ -277,10 +282,11 @@ fn refuses_a_reference_where_variables_stay_literal() {
     ] {
         let (server, warning) = resolve("ref", raw, "skill", trusted, &BTreeMap::new());
         assert!(server.is_none());
-        assert!(
-            warning
-                .expect("refusal")
-                .starts_with("Skill 'skill' MCP server 'ref' skipped: ")
-        );
+        let expected = if trusted {
+            "Skill 'skill' MCP server 'ref' skipped: "
+        } else {
+            "Project skill MCP server 'ref' (skill skill) not started: "
+        };
+        assert!(warning.expect("refusal").starts_with(expected));
     }
 }
