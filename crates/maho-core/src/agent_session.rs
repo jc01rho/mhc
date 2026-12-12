@@ -9148,39 +9148,6 @@ impl AgentSession {
         }
     }
 
-    /// senpi `abort({ keepQueued: true })` (senpi#7861): ends the run exactly as [`Self::abort`], but the input queued
-    /// behind it and not yet delivered to it starts the next turn once the session is idle, from the same queue
-    /// entries (nothing is re-sent, so nothing runs twice). An abort that ends no run, or a session a Stop or run hold
-    /// pauses (or one that needs a person to continue), leaves the queue waiting as a plain abort does.
-    pub async fn abort_keep_queued(&self) {
-        let resumes_queue = self.is_streaming() || self.state().retry_abort_controller.is_some();
-        self.abort().await;
-        if !resumes_queue || !self.can_run_kept_queue() {
-            return;
-        }
-        let session = self.clone();
-        let guard = self.work_barrier.begin();
-        let generation = self.user_abort_generation.load(Ordering::SeqCst);
-        tokio::spawn(async move {
-            if let Err(error) = session.continue_session_internal(Some(generation)).await {
-                session.emit(AgentSessionEvent::ContinuationError {
-                    error_message: error,
-                });
-            }
-            drop(guard);
-        });
-    }
-
-    /// senpi `_canRunKeptQueue`: no run is active, no Stop or run hold pauses the session, no human continuation is
-    /// required, and something is queued.
-    fn can_run_kept_queue(&self) -> bool {
-        !self.is_streaming()
-            && !self.agent_run_active.load(Ordering::SeqCst)
-            && !self.automatic_input_hold_live()
-            && !self.requires_human_continuation()
-            && self.agent.has_queued_messages()
-    }
-
     /// senpi `abortTurnForDeadline`: end the turn through the normal system abort, then wait out the
     /// grace, releasing the turn's held extension handlers when the run does not settle in it.
     async fn abort_for_deadline(&self) {
