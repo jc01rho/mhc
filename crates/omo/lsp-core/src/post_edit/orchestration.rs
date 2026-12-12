@@ -9,11 +9,12 @@ use std::sync::PoisonError;
 const DEFAULT_MAX_CONCURRENCY: usize = 4;
 const CLEAN_DIAGNOSTICS_TEXT: &str = "No diagnostics found";
 
-/// TS `PostEditDiagnosticsOutcome`: rendered diagnostics text or a structured
-/// `not_configured` marker.
+/// TS `PostEditDiagnosticsOutcome`: rendered diagnostics text, a `freshness_timeout` note,
+/// or a structured `not_configured` marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostEditDiagnosticsOutcome {
     Text(String),
+    FreshnessTimeout(String),
     NotConfigured { extension: String },
     NotInstalled(PostEditNotInstalledOutcome),
 }
@@ -44,6 +45,7 @@ pub struct PostEditDiagnosticsBlock {
 pub enum PostEditObservationKind {
     Block,
     Clean,
+    Guidance,
     NotConfigured,
     NotInstalled,
 }
@@ -148,6 +150,14 @@ where
                     _ => PostEditObservationKind::NotInstalled,
                 }
             }
+            PostEditDiagnosticsOutcome::FreshnessTimeout(text) => {
+                result.blocks.push(PostEditDiagnosticsBlock {
+                    file_path: file_path.clone(),
+                    diagnostics: text,
+                    blocking: false,
+                });
+                PostEditObservationKind::Guidance
+            }
             PostEditDiagnosticsOutcome::NotConfigured { extension } => {
                 cache.add(extension);
                 PostEditObservationKind::NotConfigured
@@ -225,6 +235,9 @@ where
                 Ok(PostEditDiagnosticsOutcome::NotInstalled(mut outcome)) => {
                     outcome.text = outcome.text.trim().to_string();
                     PostEditDiagnosticsOutcome::NotInstalled(outcome)
+                }
+                Ok(PostEditDiagnosticsOutcome::FreshnessTimeout(text)) => {
+                    PostEditDiagnosticsOutcome::FreshnessTimeout(text.trim().to_string())
                 }
                 Ok(not_configured) => not_configured,
                 Err(error) => {

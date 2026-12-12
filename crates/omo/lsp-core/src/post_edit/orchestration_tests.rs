@@ -263,3 +263,34 @@ async fn non_not_configured_failures_always_retry() {
     assert_eq!(second.blocks, vec![block("b.foo", "daemon unavailable")]);
     assert_eq!(cache.not_configured_extensions(), Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn freshness_timeout_reports_a_non_blocking_note() {
+    // given (#9271): diagnostics never arrived within the freshness window.
+    let result = collect_post_edit_diagnostics(CollectPostEditDiagnosticsInput {
+        file_paths: &paths(&["src/file.ts"]),
+        cache: None,
+        max_concurrency: None,
+        locate_file: None,
+        run_diagnostics: |_| async {
+            Ok(PostEditDiagnosticsOutcome::FreshnessTimeout(
+                "The server has not published diagnostics for this edit.".into(),
+            ))
+        },
+    })
+    .await;
+
+    // then: a guidance block, not a blocking defect.
+    assert_eq!(
+        result.blocks,
+        vec![PostEditDiagnosticsBlock {
+            file_path: "src/file.ts".to_string(),
+            diagnostics: "The server has not published diagnostics for this edit.".to_string(),
+            blocking: false,
+        }]
+    );
+    assert_eq!(
+        result.observations[0].kind,
+        PostEditObservationKind::Guidance
+    );
+}

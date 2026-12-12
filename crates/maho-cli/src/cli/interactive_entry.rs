@@ -138,8 +138,11 @@ pub async fn run(
     let auth_notices = (!auth_messages.is_empty() || !auth_notice_ids.is_empty()).then(|| {
         maho_interactive::interactive_mode::AuthNotices {
             messages: auth_messages,
+            // A failed seen-file write is recorded as an auth error; it comes back to the
+            // TUI to show (senpi#3499).
             mark_seen: Some(Box::new(move || {
-                auth_storage.mark_notices_seen(&auth_notice_ids)
+                auth_storage.mark_notices_seen(&auth_notice_ids);
+                auth_storage.drain_errors()
             })),
         }
     });
@@ -285,6 +288,7 @@ pub async fn run(
         rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
     }
     screen.do_render(&mut terminal);
+    mode.after_frame_written();
     // An installed fd is found with a local PATH/bin stat, so `@` mentions work from the first
     // keystroke; the background check below only re-installs the provider when it changes the path.
     let local_fd_path =
@@ -1019,16 +1023,17 @@ async fn resolve_interactive_startup_theme(
     // `--no-themes` limits discovery to the explicit CLI theme paths (resource-loader.ts:758-760).
     let mut theme_paths: Vec<PathBuf> = Vec::new();
     if !parsed.no_themes {
-        let mut settings = startup_theme_settings_manager(session);
-        let manager = maho_core::package_manager::DefaultPackageManager::new(
-            maho_core::package_manager::PackageManagerOptions {
-                cwd: &cwd,
-                agent_dir: &agent_dir,
-                settings_manager: &mut settings,
-            },
-        );
-        match manager.resolve(None).await {
-            Ok(paths) => theme_paths.extend(
+        let settings = startup_theme_settings_manager(session);
+        match maho_core::resource_loader::resolve_package_paths_memoized(
+            &cwd,
+            &agent_dir,
+            &settings,
+            &[],
+            false,
+        )
+        .await
+        {
+            Ok((paths, _)) => theme_paths.extend(
                 paths
                     .themes
                     .into_iter()
@@ -1062,6 +1067,8 @@ async fn resolve_interactive_startup_theme(
             theme_diagnostics.push(maho_core::diagnostics::ResourceDiagnostic {
                 category: None,
                 diagnostic_type: maho_core::diagnostics::ResourceDiagnosticType::Error,
+                kind: None,
+                hint: None,
                 message: "Theme path does not exist".into(),
                 path: Some(path),
                 collision: None,

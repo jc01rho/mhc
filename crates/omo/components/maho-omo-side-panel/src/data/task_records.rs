@@ -2,6 +2,8 @@ use crate::store::{PanelChildStatus, PanelChildUpdate};
 use senpi_task::state::recovery_presentation::{
     RecoveryRecord, RecoveryState, recovery_presentation,
 };
+use senpi_task::state::{EffectiveModelRecord, ResolvedModelRecord};
+use senpi_task::status_line::{StatusTargetInput, format_task_model};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -17,6 +19,10 @@ pub struct PanelTaskRecord {
     pub name: Option<String>,
     pub category: Option<String>,
     pub agent_type: Option<String>,
+    /// The planned model string, the resolved plan, and the model the child actually runs on (#10705).
+    pub model: Option<String>,
+    pub resolved_model: Option<ResolvedModelRecord>,
+    pub effective_model: Option<EffectiveModelRecord>,
     pub failure_kind: Option<String>,
     pub error_message: Option<String>,
     pub suspension_reason: Option<String>,
@@ -73,10 +79,18 @@ pub fn panel_child_from_record(record: &PanelTaskRecord) -> PanelChildUpdate {
             .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
             .and_then(|value| u64::try_from(value.timestamp_millis()).ok())
     };
+    // The model the child actually runs on, so a fallback hop shows the fallback, not the plan.
+    let model = format_task_model(&StatusTargetInput {
+        resolved_model: record.resolved_model.as_ref(),
+        effective_model: record.effective_model.as_ref(),
+        model: record.model.as_deref(),
+        ..Default::default()
+    });
     PanelChildUpdate {
         id: record.task_id.clone(),
         name: Some(name),
         category: record.category.clone(),
+        model,
         status: Some(status),
         parked_reason,
         host: match record.runner_kind.as_deref() {
@@ -117,6 +131,41 @@ pub fn panel_children_from_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_child_that_fell_back_off_its_planned_model_shows_the_model_it_runs_on() {
+        let record: PanelTaskRecord = serde_json::from_value(serde_json::json!({
+            "task_id":"child","status":"running","created_at":"2026-10-20T00:00:00Z",
+            "parent_session_id":"parent","category":"unspecified-high",
+            "model":"anthropic/claude-opus-5-5",
+            "resolved_model":{
+                "provider":"anthropic","model_id":"claude-opus-5-5","display":"claude-opus-5-5",
+                "reasoning":"max","source":"category"
+            },
+            "effective_model":{
+                "provider":"apitopia","model_id":"glm-5.3","display":"glm-5.3","source":"fallback"
+            }
+        }))
+        .expect("record");
+        let child = panel_child_from_record(&record);
+        assert_eq!(child.category.as_deref(), Some("unspecified-high"));
+        assert_eq!(child.model.as_deref(), Some("apitopia/glm-5.3"));
+
+        let planned: PanelTaskRecord = serde_json::from_value(serde_json::json!({
+            "task_id":"child","status":"running","created_at":"2026-10-20T00:00:00Z",
+            "model":"openai/gpt-6.2-sol"
+        }))
+        .expect("record");
+        assert_eq!(
+            panel_child_from_record(&planned).model.as_deref(),
+            Some("openai/gpt-6.2-sol")
+        );
+        let unknown: PanelTaskRecord = serde_json::from_value(serde_json::json!({
+            "task_id":"child","status":"running","created_at":"2026-10-20T00:00:00Z","category":"quick"
+        }))
+        .expect("record");
+        assert!(panel_child_from_record(&unknown).model.is_none());
+    }
+
     #[test]
     fn detached_children_are_parked_and_scoped_to_their_parent() {
         let mut record:PanelTaskRecord=serde_json::from_value(serde_json::json!({

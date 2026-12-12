@@ -6,6 +6,7 @@ mod event_log;
 pub(crate) mod input_effects_parse;
 mod model_refusals_parse;
 mod parent_model_fallback_parse;
+pub(crate) mod private_directory;
 mod provisional_exit_parse;
 mod record_lock;
 mod record_parse;
@@ -20,7 +21,9 @@ pub use event_log::redact_event_payload;
 pub use record_lock::with_task_record_lock;
 pub(crate) use record_lock::with_task_record_lock_options;
 pub use record_parse::parse_task_record;
-pub use record_store::{TaskRecordStore, TaskRecordStoreResidentFigures, to_storable_task_record};
+pub use record_store::{
+    TaskRecordStore, TaskRecordStoreResidentFigures, describe_store_error, to_storable_task_record,
+};
 pub use types::{
     ListTaskRecordsResult, PersistedTaskEvent, StateDirConfig, StoreError, TaskRecordDiagnostic,
     TombstoneResult, resolve_state_dir,

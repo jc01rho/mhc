@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-pub const SESSION_ENVIRONMENT_KEYS: [&str; 8] = [
+pub const SESSION_ENVIRONMENT_KEYS: [&str; 9] = [
     "PI_SESSION_ID",
     "PI_SESSION_FILE",
     "PI_SESSION_CWD",
@@ -9,6 +9,7 @@ pub const SESSION_ENVIRONMENT_KEYS: [&str; 8] = [
     "PI_MODEL",
     "PI_REASONING_LEVEL",
     "OMO_BROWSER_ENGINE",
+    "SENPI_KERNEL_BASH",
 ];
 
 pub type SessionEnvironment = HashMap<String, String>;
@@ -85,4 +86,41 @@ pub fn session_environment_from_context(
         thinking_level: thinking,
         browser_engine: context.browser_engine(),
     })
+}
+
+/// Session environment with the kernel shell entry (senpi#3989) merged in: on win32 the bash
+/// tool's Git Bash goes first on PATH when promotable and is named in `SENPI_KERNEL_BASH`.
+/// The fork bundles no bun directory into kernel PATHs today, so the bundled-bun step upstream
+/// carries is the identity here.
+///
+/// `windows` lets a test host force the win32 gate (the production caller passes `None`,
+/// which resolves to the compile-time target); off win32 the entry stays empty and the
+/// worker's `applySessionEnvironment` deletes any inherited `SENPI_KERNEL_BASH`.
+pub fn session_environment_from_extension_context(
+    context: &maho_ext_api::ExtensionContext,
+) -> SessionEnvironment {
+    session_environment_from_extension_context_opts(context, None, None)
+}
+
+/// [`session_environment_from_extension_context`] with the shell-entry gates overridable.
+pub fn session_environment_from_extension_context_opts(
+    context: &maho_ext_api::ExtensionContext,
+    windows: Option<bool>,
+    is_file: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+) -> SessionEnvironment {
+    let mut env = session_environment_from_context(context);
+    let process_env: HashMap<String, String> =
+        maho_ext_api::process_env::vars().into_iter().collect();
+    let shell_entry = crate::kernels::kernel_path_env::kernel_shell_env(
+        &crate::kernels::kernel_path_env::KernelShellEnvOptions {
+            read_shell_path: Some(&|| {
+                crate::kernels::kernel_path_env::session_shell_path_from_context(context)
+            }),
+            env: Some(&process_env),
+            is_file,
+            windows,
+        },
+    );
+    env.extend(shell_entry);
+    env
 }

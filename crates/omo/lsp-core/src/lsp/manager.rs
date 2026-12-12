@@ -109,6 +109,7 @@ pub struct ClientSnapshot {
 /// TS `LspManagerOptions`.
 #[derive(Clone, Default)]
 pub struct LspManagerOptions {
+    pub diagnostics_freshness_timeout_ms: Option<u64>,
     pub idle_timeout_ms: Option<u64>,
     pub init_timeout_ms: Option<u64>,
     pub max_resident_clients: Option<usize>,
@@ -180,12 +181,16 @@ impl LspManager {
         let init_timeout_ms = options.init_timeout_ms.unwrap_or(INIT_TIMEOUT_MS) as f64;
         let reaper_interval_ms = options.reaper_interval_ms.unwrap_or(REAPER_INTERVAL_MS);
         let timers = options.timers.clone().unwrap_or_else(real_timer_provider);
+        let freshness_timeout = options.diagnostics_freshness_timeout_ms;
         let client_factory = options.client_factory.unwrap_or_else(|| {
-            Arc::new(|root: &str, server: &ResolvedServer| {
+            Arc::new(move |root: &str, server: &ResolvedServer| {
                 Ok(Arc::new(LspClient::new(
                     root,
                     server.clone(),
-                    LspClientOptions::default(),
+                    LspClientOptions {
+                        diagnostics_freshness_timeout_ms: freshness_timeout,
+                        ..LspClientOptions::default()
+                    },
                 )) as SharedClient)
             })
         });
@@ -776,13 +781,31 @@ fn default_slot() -> &'static Mutex<Option<Arc<LspManager>>> {
     DEFAULT_MANAGER.get_or_init(|| Mutex::new(None))
 }
 
-/// TS `getLspManager`: the process-wide default manager.
+/// TS `getLspManager`: the process-wide default manager. The freshness budget comes from
+/// `OMO_LSP_DIAGNOSTICS_FRESHNESS_TIMEOUT_MS` when it is an integer in 1..=2147483647.
 pub fn get_lsp_manager() -> Arc<LspManager> {
     default_slot()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get_or_insert_with(|| LspManager::new(LspManagerOptions::default()))
+        .get_or_insert_with(|| {
+            LspManager::new(LspManagerOptions {
+                diagnostics_freshness_timeout_ms: env_freshness_timeout_ms(),
+                ..LspManagerOptions::default()
+            })
+        })
         .clone()
+}
+
+fn env_freshness_timeout_ms() -> Option<u64> {
+    let raw = std::env::var("OMO_LSP_DIAGNOSTICS_FRESHNESS_TIMEOUT_MS").ok()?;
+    env_freshness_timeout_ms_for(&raw)
+}
+
+fn env_freshness_timeout_ms_for(raw: &str) -> Option<u64> {
+    let budget: i64 = raw.trim().parse().ok()?;
+    u64::try_from(budget)
+        .ok()
+        .filter(|value| (1..=2_147_483_647).contains(value))
 }
 
 /// TS `disposeDefaultLspManager`.

@@ -52,12 +52,15 @@ pub async fn process_file_arguments(
                 )),
             }
         } else {
+            // 공백만 있는 파일은 비어 있는 것과 같으므로 확장 텍스트에 넣지 않는다(#3521).
             let content = String::from_utf8_lossy(&bytes);
-            let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
-            text.push_str(&format!(
-                "<file name=\"{}\">\n{content}\n</file>\n",
-                path.display()
-            ));
+            if !content.trim().is_empty() {
+                let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+                text.push_str(&format!(
+                    "<file name=\"{}\">\n{content}\n</file>\n",
+                    path.display()
+                ));
+            }
         }
     }
     Ok(ProcessedFiles { text, images })
