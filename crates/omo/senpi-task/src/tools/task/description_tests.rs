@@ -64,6 +64,18 @@ fn given_loaded_agents_when_built_then_it_lists_available_agent_types() {
 }
 
 #[test]
+fn given_guidelines_when_read_then_background_spawn_is_qualified() {
+    let guideline = TASK_PROMPT_GUIDELINES
+        .iter()
+        .find(|guideline| guideline.contains("run_in_background"))
+        .expect("background guideline");
+    assert!(
+        guideline.contains("only for parallel independent work"),
+        "{guideline}"
+    );
+}
+
+#[test]
 fn given_guidelines_when_read_then_task_summary_usage_is_advertised() {
     assert!(
         TASK_PROMPT_GUIDELINES
@@ -109,8 +121,12 @@ fn given_description_when_built_then_it_forbids_category_with_model_and_names_co
 
 #[test]
 fn given_prompt_guidelines_when_read_then_they_carry_category_model_exclusivity_rule() {
+    // omo bbead9dab0 (#12139): the model/category rule lives in the tool
+    // description alone; guidelines keep only what it does not state.
     let joined = TASK_PROMPT_GUIDELINES.join("\n");
-    assert!(joined.contains("model"));
-    assert!(joined.contains("category"));
-    assert!(joined.contains("omo.json"));
+    assert!(!joined.contains("omo.json"), "{joined}");
+    assert!(!joined.contains("task_send"), "{joined}");
+    assert!(joined.contains("task_summary"));
+    let description = build(&empty_config());
+    assert!(description.contains("NEVER combine model with category"));
 }
