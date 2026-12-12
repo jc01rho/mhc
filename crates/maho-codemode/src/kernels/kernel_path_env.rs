@@ -227,17 +227,18 @@ pub fn normalize_shell_path_value(value: &str, windows: bool, home_dir: &str) ->
         return home_dir.to_owned();
     }
     if let Some(rest) = normalized.strip_prefix("~/") {
-        return Path::new(home_dir)
-            .join(rest)
-            .to_string_lossy()
-            .into_owned();
+        // On win32 the rest's separators canonicalize to backslashes (maho-core does the same);
+        // off win32 the join keeps the host form.
+        let rest = if windows {
+            rest.replace('/', "\\")
+        } else {
+            rest.to_owned()
+        };
+        return join_with_home(home_dir, &rest);
     }
     if normalized.strip_prefix("~\\").is_some() && windows {
         let rest = &normalized[2..];
-        return Path::new(home_dir)
-            .join(rest)
-            .to_string_lossy()
-            .into_owned();
+        return join_with_home(home_dir, rest);
     }
     if let Some(rest) = normalized.strip_prefix("file://") {
         return rest.to_owned();
@@ -247,6 +248,16 @@ pub fn normalize_shell_path_value(value: &str, windows: bool, home_dir: &str) ->
 
 fn normalize_shell_path_value_host(value: &str) -> String {
     normalize_shell_path_value(value, cfg!(windows), &home_dir_string())
+}
+
+fn join_with_home(home_dir: &str, rest: &str) -> String {
+    if home_dir.ends_with(['\\', '/']) {
+        format!("{home_dir}{rest}")
+    } else if home_dir.is_empty() {
+        rest.to_owned()
+    } else {
+        format!("{home_dir}\\{rest}")
+    }
 }
 
 fn home_dir_string() -> String {

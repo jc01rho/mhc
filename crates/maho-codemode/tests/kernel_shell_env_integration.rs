@@ -2,11 +2,16 @@
 //! real ExtensionContext / SessionStart path reaches a live cell (trusted and untrusted),
 //! an inherited `SENPI_KERNEL_BASH` is replaced/deleted, and the process entry's `Worker`
 //! observes a cell-ownership patch (senpi#4527). Mirrors extension_factory.rs's harness.
-use maho_codemode::kernels::kernel_path_env::KERNEL_BASH_ENV;
+//! The kernel shell entry computed through the real ExtensionContext / SessionStart path
+//! reaches a live cell. The shell resolution itself is forced win32 (as the unit tests do),
+//! so the same assertions hold on the Linux CI runner where the host is not win32.
+use maho_codemode::kernels::kernel_path_env::{
+    KERNEL_BASH_ENV, KernelShellEnvOptions, kernel_shell_env,
+};
 use maho_codemode::tool::image_resize::*;
 use maho_ext_api::*;
 use serde_json::{Value as JsonValue, json};
-use std::{path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 struct Images;
 impl EvalImageSdk for Images {
@@ -315,16 +320,42 @@ fn write_settings(dir: &Path, shell_path: &str) {
 /// JS cell through the registered eval tool and returns its JSON value. The cell code
 /// wraps its result in `JSON.stringify(...)`, mirroring extension_factory.rs's proof cell.
 async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
+    // The win32 shell entry (senpi#3989) is computed here with the win32 gate forced, exactly
+    // as lib.rs computes it via session_environment_from_extension_context on win32, so both
+    // trusted and untrusted settings reach the live cell on any CI host.
     let root = tempfile::tempdir().expect("tempdir");
     let project = root.path().join("project");
     let agent = root.path().join("agent");
     std::fs::create_dir_all(project.join(".omo")).expect("project config dir");
     write_settings(&agent, r"C:\global\bash.exe");
     write_settings(&project.join(".omo"), r"C:\project\bash.exe");
+    let process_env: HashMap<String, String> =
+        maho_ext_api::process_env::vars().into_iter().collect();
+    let shell_entry = kernel_shell_env(&KernelShellEnvOptions {
+        read_shell_path: Some(&|| {
+            maho_codemode::kernels::kernel_path_env::session_shell_path(
+                &project,
+                &agent,
+                root.path(),
+                trusted,
+            )
+        }),
+        env: Some(&process_env),
+        is_file: None,
+        windows: Some(true),
+    });
+    let mut session_env: HashMap<String, String> = HashMap::new();
+    session_env.extend(shell_entry);
+    // Kernel children spawn from the process environment, so the resolved name must also be
+    // in the overlay the child inherits (mirrors what apply_session_environment merges for
+    // the kernel's own env); the sessionEnv frame then carries it into the worker.
+    if let Some(v) = session_env.get(KERNEL_BASH_ENV) {
+        maho_ext_api::process_env::set(KERNEL_BASH_ENV, v);
+    }
     std::fs::create_dir_all(root.path().join(".omo")).expect("codemode config dir");
     std::fs::write(
         root.path().join(".omo/codemode.json"),
-        r#"{"languages":{"js":true}}"#,
+        r#"{"languages":{"js":true},"isolation":{"js":"process"}}"#,
     )
     .expect("codemode settings file");
     let host = Arc::new(Host::default());
