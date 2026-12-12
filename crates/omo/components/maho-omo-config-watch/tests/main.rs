@@ -1,6 +1,8 @@
 //! Single integration-test binary for this crate: each file under tests/ is one module, so
 //! the crate links one test executable instead of one per file.
 
+#[path = "apply_guidance.rs"]
+pub mod apply_guidance;
 #[path = "baseline.rs"]
 pub mod baseline;
 #[path = "config_reload_harness.rs"]
