@@ -230,6 +230,8 @@ struct Peer {
     methods: Arc<Mutex<Vec<String>>>,
     gate: Arc<tokio::sync::Notify>,
     hold_calls: bool,
+    /// Once set, a modern `server/discover` answers with a JSON-RPC error.
+    discover_fails: Arc<std::sync::atomic::AtomicBool>,
     call_seen: Arc<tokio::sync::Notify>,
     ping_seen: Arc<tokio::sync::Notify>,
 }
@@ -260,6 +262,11 @@ impl Peer {
                             .into_response()
                     };
                     let result = match method.as_str() {
+                        "server/discover"
+                            if peer.modern && peer.discover_fails.load(Ordering::SeqCst) =>
+                        {
+                            return error(-32603);
+                        }
                         "server/discover" if peer.modern => json!({
                             "resultType": "complete",
                             "supportedVersions": ["2026-07-28"],
@@ -352,6 +359,28 @@ async fn modern_liveness_probe_asks_server_discover() {
     }
     assert_eq!(peer.count("ping"), 0);
     assert_eq!(peer.count("server/discover"), 4);
+    assert_eq!(connection.state(), ServerConnectionState::Connected);
+    connection.dispose().await.unwrap();
+    server.abort();
+}
+
+// modern-health-no-ping.test.ts: any JSON-RPC answer to `server/discover`, even an error, proves the server alive.
+#[tokio::test]
+async fn a_discover_error_still_proves_a_modern_server_alive() {
+    let peer = Peer {
+        modern: true,
+        ..Default::default()
+    };
+    let (url, server) = peer.serve().await;
+    let root = tempfile::tempdir().unwrap();
+    let connection = connection(url, root.path());
+    connection.connect().await.unwrap();
+    peer.discover_fails.store(true, Ordering::SeqCst);
+    maho_ext_mcp::health::probe_mcp_liveness(&connection, Duration::from_secs(2))
+        .await
+        .expect("a JSON-RPC error answer is a live server");
+    assert_eq!(peer.count("server/discover"), 2);
+    assert_eq!(peer.count("ping"), 0);
     assert_eq!(connection.state(), ServerConnectionState::Connected);
     connection.dispose().await.unwrap();
     server.abort();

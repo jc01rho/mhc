@@ -308,3 +308,24 @@ async fn legacy_transport_never_resends_a_tools_call_answered_with_502() {
     connection.dispose().await.unwrap();
     server.abort();
 }
+
+// http-retry.test.ts: a Retry-After past the cap is not waited for. A digit string whose millisecond product does not
+// fit saturates above the cap instead of overflowing.
+#[test]
+fn an_enormous_retry_after_exceeds_the_cap_without_overflowing() {
+    use maho_ext_mcp::http_retry::{MCP_MAX_RETRY_AFTER_MS, parse_retry_after};
+    for value in ["18446744073709551615", "99999999999999999999999999"] {
+        let wait = parse_retry_after(value, NOW_MS).expect("a delay");
+        assert!(wait > MCP_MAX_RETRY_AFTER_MS, "{value}");
+        let outcome = McpAttemptOutcome::Status {
+            status: 503,
+            retry_after: Some(value.into()),
+        };
+        assert_eq!(
+            mcp_retry_delay(McpRequestClass::ReadOnly, 0, &outcome, NOW_MS, 1.0),
+            None,
+            "{value}"
+        );
+    }
+    assert_eq!(parse_retry_after("2", NOW_MS), Some(2_000));
+}
