@@ -99,6 +99,7 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
                     for name in server.keys() {
                         if ![
                             "type",
+                            "protocol",
                             "command",
                             "args",
                             "cwd",
@@ -127,6 +128,7 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
                     }
                     for field in [
                         "type",
+                        "protocol",
                         "url",
                         "command",
                         "args",
@@ -178,6 +180,9 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
                                 }
                             }
                             "type" => check_literals(value, &path, &["stdio", "http", "sse"])?,
+                            "protocol" => {
+                                check_literals(value, &path, &["auto", "legacy", "2026-07-28"])?
+                            }
                             "lifecycle" => {
                                 check_literals(value, &path, &["lazy", "eager", "keep-alive"])?
                             }

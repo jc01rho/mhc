@@ -92,6 +92,7 @@ fn sse_response(body: Body) -> Response {
 fn client_info() -> ModernClientInfo {
     ModernClientInfo {
         name: "senpi".into(),
+        title: None,
         version: "test".into(),
     }
 }
