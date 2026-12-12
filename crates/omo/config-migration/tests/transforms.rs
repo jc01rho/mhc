@@ -375,6 +375,56 @@ fn importable_keys_match_the_opencode_contract_minus_the_deliberately_omitted() 
         config_migration::OMITTED_LEGACY_OPENCODE_KEYS,
         ["agents", "categories"]
     );
+    let mut importable = config_migration::IMPORTABLE_OPENCODE_KEYS.to_vec();
+    importable.sort();
+    assert_eq!(
+        importable,
+        vec![
+            "agent_definitions",
+            "agent_order",
+            "auto_update",
+            "babysitting",
+            "background_task",
+            "browser_automation_engine",
+            "claude_code",
+            "comment_checker",
+            "default_mode",
+            "default_run_agent",
+            "disabled_agents",
+            "disabled_commands",
+            "disabled_hooks",
+            "disabled_mcps",
+            "disabled_providers",
+            "disabled_skills",
+            "disabled_tools",
+            "experimental",
+            "git_master",
+            "goal",
+            "hashline_edit",
+            "i18n",
+            "keyword_detector",
+            "mcp_env_allowlist",
+            "model_capabilities",
+            "model_fallback",
+            "models",
+            "monitor",
+            "new_task_system_enabled",
+            "notification",
+            "openclaw",
+            "ralph_loop",
+            "runtime_fallback",
+            "sisyphus",
+            "sisyphus_agent",
+            "skills",
+            "start_work",
+            "team_mode",
+            "telemetry",
+            "tmux",
+            "tui",
+            "ulw_execute",
+            "websearch",
+        ]
+    );
     for key in config_migration::OMITTED_LEGACY_OPENCODE_KEYS {
         assert!(
             !config_migration::IMPORTABLE_OPENCODE_KEYS.contains(&key),
@@ -443,6 +493,42 @@ fn an_unmapped_legacy_key_is_dropped_and_reported() {
         json!({ "tmux": { "enabled": true } })
     );
     assert_eq!(result.diagnostics, vec!["not imported: foo".to_string()]);
+}
+
+#[test]
+fn user_diagnostics_exclude_keys_dropped_only_by_the_project_source() {
+    // given (#10957): a user source and a project source that drops a different key.
+    let root = user_root();
+    let project = DiscoveredLegacyConfigSource {
+        project_root: Some("/home/alice/project".into()),
+        ..source(
+            LegacyConfigSourceKind::ProjectConfig,
+            "/home/alice/project/.opencode/oh-my-openagent.json",
+        )
+    };
+
+    // when
+    let result = transform_open_code_sources(&TransformOpenCodeSourcesInput {
+        discovered: &[root.clone(), project.clone()],
+        scope: &OpenCodeTransformScope::User,
+        sources: &[
+            loaded(
+                &root,
+                json!({ "lsp": { "typescript": {} }, "disabled_hooks": ["comment-checker"] }),
+            ),
+            loaded(
+                &project,
+                json!({ "project_only_key": true, "disabled_hooks": ["comment-checker"] }),
+            ),
+        ],
+    });
+
+    // then: only the user scope's dropped key is reported; the project-only key is not.
+    assert_eq!(result.diagnostics, vec!["not imported: lsp".to_string()]);
+    assert_eq!(
+        result.document["[opencode]"]["disabled_hooks"],
+        json!(["comment-checker"])
+    );
 }
 
 #[test]

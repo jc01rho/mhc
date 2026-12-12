@@ -112,7 +112,13 @@ fn an_agent_model_without_a_provider_is_named_as_ignored() -> Result<(), std::io
             "agents": {
                 "plan-consultant": {
                     "model": "claude-opus-5-5",
-                    "models": ["claude-fable-5-1", "anthropic/claude-opus-5-5"]
+                    "models": [
+                        "claude-fable-5-1",
+                        "anthropic/claude-opus-5-5",
+                        { "model": "opus" },
+                        { "model": "claude-haiku-5-5" },
+                        { "model": "anthropic/claude-haiku-5-5" }
+                    ]
                 },
                 "oracle": { "model": "opus" },
                 "explore": { "model": "anthropic/claude-haiku-5-5" }
@@ -138,7 +144,8 @@ fn an_agent_model_without_a_provider_is_named_as_ignored() -> Result<(), std::io
         bare.iter().map(|(path, _)| *path).collect::<Vec<_>>(),
         vec![
             "agents.plan-consultant.model",
-            "agents.plan-consultant.models.0"
+            "agents.plan-consultant.models.0",
+            "agents.plan-consultant.models.3"
         ]
     );
     assert!(bare[0].1.contains("claude-opus-5-5"), "{}", bare[0].1);

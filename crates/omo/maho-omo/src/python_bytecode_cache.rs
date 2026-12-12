@@ -228,6 +228,41 @@ mod tests {
         assert_eq!(std::fs::read_dir(&prefix).expect("read").count(), 3);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn prune_does_not_follow_symlinks_inside_the_prefix() {
+        // given: stale-looking links inside the prefix pointing outside it.
+        let now = SystemTime::now();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = dir.path().join("pycache");
+        let outside_file = dir.path().join("outside.pyc");
+        let outside_dir = dir.path().join("outside-dir");
+        bytecode(&outside_file, ago(now, PYTHON_BYTECODE_MAX_AGE_MS + 60_000));
+        std::fs::create_dir_all(&outside_dir).expect("mkdir");
+        let inside_file = outside_dir.join("mod.cpython-312.pyc");
+        bytecode(&inside_file, ago(now, PYTHON_BYTECODE_MAX_AGE_MS + 60_000));
+        std::fs::create_dir_all(&prefix).expect("mkdir");
+        std::os::unix::fs::symlink(&outside_file, prefix.join("linked.pyc")).expect("symlink file");
+        std::os::unix::fs::symlink(&outside_dir, prefix.join("linked-dir")).expect("symlink dir");
+
+        // when
+        let result = prune_python_bytecode_cache(
+            &prefix,
+            PruneOptions {
+                now: Some(now),
+                ..PruneOptions::default()
+            },
+        );
+
+        // then: nothing inside the prefix was removed through the links, and both
+        // targets outside it are untouched.
+        assert_eq!(result.removed, 0);
+        assert!(outside_file.exists());
+        assert!(inside_file.exists());
+        assert!(prefix.join("linked.pyc").exists());
+        assert!(prefix.join("linked-dir").exists());
+    }
+
     #[test]
     fn prune_without_a_prefix_directory_does_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");

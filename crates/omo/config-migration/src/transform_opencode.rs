@@ -18,6 +18,8 @@ use crate::types::{DiscoveredLegacyConfigSource, LegacyConfigSourceKind};
 struct LoadedConfig<'a> {
     metadata: &'a DiscoveredLegacyConfigSource,
     value: Map<String, Value>,
+    /// Keys this source dropped as not imported, reported only if it feeds the document.
+    not_imported: Vec<String>,
 }
 
 /// Legacy top-level keys upstream leaves unimported (`agents` and `categories` overrides moved to the
@@ -194,10 +196,9 @@ fn history_strings(history: &Map<String, Value>, config_path: &str) -> Vec<Strin
 fn loaded_configs<'a>(
     discovered: &'a [DiscoveredLegacyConfigSource],
     sources: &[LoadedLegacyConfigSource],
-) -> (Vec<LoadedConfig<'a>>, Vec<String>) {
+) -> Vec<LoadedConfig<'a>> {
     let history_by_config_path = legacy_migration_history(discovered, sources);
     let mut configs = Vec::new();
-    let mut not_imported_set: Vec<String> = Vec::new();
     for source in sources {
         let Some(metadata) = discovered
             .iter()
@@ -217,15 +218,30 @@ fn loaded_configs<'a>(
         configs.push(LoadedConfig {
             metadata,
             value: imported,
+            not_imported,
         });
-        for key in not_imported {
-            if !not_imported_set.contains(&key) {
-                not_imported_set.push(key);
+    }
+    configs
+}
+
+/// `not imported: <key>` diagnostics for exactly the configs this scope feeds into its document:
+/// user and profile configs for the user scope, the project's configs for a project scope. A key
+/// dropped only by a project source must not leak into the user document's diagnostics.
+fn not_imported_diagnostics<'a>(
+    configs: impl Iterator<Item = &'a LoadedConfig<'a>>,
+) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for config in configs {
+        for key in &config.not_imported {
+            if !keys.contains(key) {
+                keys.push(key.clone());
             }
         }
     }
-    not_imported_set.sort();
-    (configs, not_imported_set)
+    keys.sort();
+    keys.iter()
+        .map(|key| format!("not imported: {key}"))
+        .collect()
 }
 
 fn merged_configs(configs: &[&LoadedConfig<'_>]) -> Map<String, Value> {
@@ -241,7 +257,7 @@ fn document_with_history(
     profiles: Map<String, Value>,
     discovered: &[DiscoveredLegacyConfigSource],
     sources: &[LoadedLegacyConfigSource],
-    not_imported: &[String],
+    diagnostics: Vec<String>,
 ) -> ConfigMigrationTransformResult {
     let history = legacy_migration_history(discovered, sources);
     let mut document = Map::new();
@@ -256,10 +272,7 @@ fn document_with_history(
         document.insert("legacy_migrations".into(), Value::Object(history));
     }
     ConfigMigrationTransformResult {
-        diagnostics: not_imported
-            .iter()
-            .map(|key| format!("not imported: {key}"))
-            .collect(),
+        diagnostics,
         document,
     }
 }
@@ -278,7 +291,11 @@ fn transform_user_sources(
     discovered: &[DiscoveredLegacyConfigSource],
     sources: &[LoadedLegacyConfigSource],
 ) -> ConfigMigrationTransformResult {
-    let (configs, not_imported) = loaded_configs(discovered, sources);
+    let configs = loaded_configs(discovered, sources);
+    let not_imported = not_imported_diagnostics(configs.iter().filter(|config| {
+        config.metadata.kind == LegacyConfigSourceKind::UserConfig
+            || config.metadata.kind == LegacyConfigSourceKind::ProfileConfig
+    }));
     let root_configs: Vec<&LoadedConfig<'_>> = configs
         .iter()
         .filter(|config| config.metadata.kind == LegacyConfigSourceKind::UserConfig)
@@ -321,6 +338,7 @@ fn transform_user_sources(
                 LoadedConfig {
                     metadata: config.metadata,
                     value: deep_difference(base, &config.value),
+                    not_imported: config.not_imported.clone(),
                 }
             })
             .collect();
@@ -355,7 +373,8 @@ fn transform_project_sources(
         .filter(|source| source.project_root.as_deref() == Some(project_root))
         .cloned()
         .collect();
-    let (configs, not_imported) = loaded_configs(&discovered, input.sources);
+    let configs = loaded_configs(&discovered, input.sources);
+    let not_imported = not_imported_diagnostics(configs.iter());
     let merged = merged_configs(&configs.iter().collect::<Vec<_>>());
     document_with_history(
         merged,

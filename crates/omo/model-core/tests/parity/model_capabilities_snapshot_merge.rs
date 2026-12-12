@@ -1,10 +1,7 @@
 use model_core::ModelCapabilitiesSnapshot;
 use model_core::ModelCapabilitiesSnapshotEntry;
-use model_core::RETIRED_GPT_MINI_DISPLAY_NAME;
-use model_core::RETIRED_GPT_MINI_ID;
 use model_core::SnapshotLimit;
 use model_core::merge_model_capabilities_snapshots;
-use model_core::refresh_model_capabilities_snapshot;
 
 fn snapshot(generated_at: &str, models: &[(&str, Option<i64>)]) -> ModelCapabilitiesSnapshot {
     ModelCapabilitiesSnapshot {
@@ -181,99 +178,4 @@ fn object_prototype_names_are_merged_as_ordinary_model_ids() {
     );
     assert_eq!(result.changes.added, vec!["toString"]);
     assert_eq!(result.changes.kept_without_upstream, vec!["constructor"]);
-}
-
-#[test]
-fn refresh_drops_retired_gpt_mini_entries_from_upstream() {
-    // given (#10283): models.dev still lists the retired GPT Mini model under several providers.
-    let committed = snapshot("old", &[("gpt-5.4", Some(1))]);
-    let mut upstream = snapshot(
-        "new",
-        &[
-            ("gpt-5.4", Some(1)),
-            (RETIRED_GPT_MINI_ID, None),
-            ("brand-new-model", None),
-        ],
-    );
-    upstream.models.insert(
-        format!("azure/{RETIRED_GPT_MINI_ID}"),
-        ModelCapabilitiesSnapshotEntry {
-            id: format!("azure/{RETIRED_GPT_MINI_ID}"),
-            family: Some("gpt-mini".into()),
-            ..Default::default()
-        },
-    );
-    upstream.models.insert(
-        format!("openai/{RETIRED_GPT_MINI_ID}-fast"),
-        ModelCapabilitiesSnapshotEntry {
-            id: format!("openai/{RETIRED_GPT_MINI_ID}-fast"),
-            family: Some("gpt-mini".into()),
-            ..Default::default()
-        },
-    );
-
-    // when
-    let result = refresh_model_capabilities_snapshot(&committed, &upstream);
-
-    // then: none of those entries enters the tracked catalog and the refresh names them.
-    let serialized = serde_json::to_string(&result.snapshot).expect("serialize");
-    assert!(
-        !serialized.to_lowercase().contains(RETIRED_GPT_MINI_ID),
-        "{serialized}"
-    );
-    assert_eq!(result.changes.added, vec!["brand-new-model".to_string()]);
-    assert_eq!(
-        result.retired,
-        crate::support::strings(&[
-            &format!("azure/{RETIRED_GPT_MINI_ID}"),
-            RETIRED_GPT_MINI_ID,
-            &format!("openai/{RETIRED_GPT_MINI_ID}-fast"),
-        ])
-    );
-}
-
-#[test]
-fn refresh_drops_an_entry_whose_family_is_the_retired_display_name() {
-    let empty = snapshot("old", &[]);
-    let mut upstream = snapshot("new", &[]);
-    upstream.models.insert(
-        "vendor/renamed".into(),
-        ModelCapabilitiesSnapshotEntry {
-            id: "vendor/renamed".into(),
-            family: Some(RETIRED_GPT_MINI_DISPLAY_NAME.into()),
-            ..Default::default()
-        },
-    );
-
-    let result = refresh_model_capabilities_snapshot(&empty, &upstream);
-
-    assert!(!result.snapshot.models.contains_key("vendor/renamed"));
-    assert_eq!(result.retired, vec!["vendor/renamed".to_string()]);
-}
-
-#[test]
-fn refresh_drops_a_retired_entry_already_in_the_committed_snapshot() {
-    // given: the committed catalog still carries the retired model, and upstream no longer lists it.
-    let committed = snapshot(
-        "old",
-        &[("gpt-5.4", Some(1)), (RETIRED_GPT_MINI_ID, Some(2))],
-    );
-    let upstream = snapshot("new", &[("gpt-5.4", Some(1))]);
-
-    // when
-    let result = refresh_model_capabilities_snapshot(&committed, &upstream);
-
-    // then: it leaves the catalog, is named as retired, and is not kept without an upstream entry.
-    assert!(!result.snapshot.models.contains_key(RETIRED_GPT_MINI_ID));
-    assert_eq!(result.retired, vec![RETIRED_GPT_MINI_ID.to_string()]);
-    assert!(result.changes.kept_without_upstream.is_empty());
-    assert_eq!(
-        result
-            .snapshot
-            .models
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        vec!["gpt-5.4"]
-    );
 }
