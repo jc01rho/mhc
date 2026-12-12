@@ -249,6 +249,17 @@ pub fn stream_anthropic_subscription(
             }
             None => None,
         };
+        // oh-my-openagent#10304: the turn's sent-message digest identifies it across its retries, so they share its
+        // one cold seat. Only the resident lane has a warm seat to protect.
+        let turn_key = resident_lane
+            .then(|| serde_json::to_value(&context).ok())
+            .flatten()
+            .map(|context| {
+                let hashes = crate::session_sync::sent_message_hashes(
+                    &crate::session_sync::sent_messages(&context),
+                );
+                crate::session_sync::sent_hash_prefix_digest(&hashes, hashes.len())
+            });
         if pool_error.is_none()
             && let Some(pool) = pool.as_mut()
             && let Err(error) = recover_auth_blocks(
@@ -277,6 +288,8 @@ pub fn stream_anthropic_subscription(
                     persist_blocks: true,
                     agent_dir: Some(&deps.agent_dir),
                     rechecked_accounts,
+                    warm_account: preferred_account.as_deref(),
+                    turn_key: turn_key.as_deref(),
                 },
             )
         });
@@ -350,6 +363,7 @@ pub fn stream_anthropic_subscription(
                     } else {
                         failover.select((deps.now)() as f64, select)?
                     };
+                    failover.admit(&slot, (deps.now)() as f64)?;
                     selected = Some(slot.clone());
                     pool.refresh_for_attempt(deps.store.as_ref(), &mut slot, (deps.now)() as f64, signal.clone().unwrap_or_else(|| maho_ai::utils::abort::AbortController::new().signal()), deps.refresh.clone()).await?;
                     // The failover verdict compares the token this attempt sent, so it carries the refreshed material.
@@ -522,6 +536,7 @@ pub fn stream_anthropic_subscription(
                 .as_ref()
                 .is_some_and(maho_ai::utils::abort::AbortSignal::aborted)
                 || native_compaction_stopped
+                || error.is::<crate::cold_seat_budget::ColdSeedLimitError>()
             {
                 break Err(error);
             }
@@ -595,6 +610,12 @@ pub fn stream_anthropic_subscription(
                     classification,
                     error,
                 } => (blocked, classification, Some(error)),
+                crate::failover::FailureStep::ColdSeedLimit { error, .. } => {
+                    crate::account_events::emit_provider_accounts_changed(
+                        crate::auth_lane::PROVIDER_ID,
+                    );
+                    break Err(error.into());
+                }
             };
             crate::account_events::emit_provider_accounts_changed(crate::auth_lane::PROVIDER_ID);
             // SAFETY-DIVERGENCE(packages/claude-sdk-oauth/src/stream.ts): upstream rotates across accounts on rate limits without consent; mhc gates automatic rotation behind providerRiskConsent.<provider>:rotation.

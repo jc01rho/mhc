@@ -2,6 +2,7 @@
 use crate::{
     accounts::{AccountSlot, AccountSource},
     affinity::AllAccountsBlockedError,
+    cold_seat_budget::ColdSeedLimitError,
     errors::{SdkErrorClassification, SdkErrorKind},
     model_blocks::{
         ModelBlocks, merge_model_blocks, model_block_key, prune_model_blocks, with_model_block,
@@ -83,6 +84,11 @@ pub struct FailoverOptions<'a> {
     pub persist_blocks: bool,
     pub agent_dir: Option<&'a Path>,
     pub rechecked_accounts: Option<crate::limit_recheck::RecheckedAccounts>,
+    /// The account that holds this session's prompt cache. Every other account is cold: an attempt there re-sends the
+    /// whole conversation uncached, so a turn may try at most one of them (oh-my-openagent#10304).
+    pub warm_account: Option<&'a str>,
+    /// Identifies the turn across the session's own retries of it, so they share its one cold attempt.
+    pub turn_key: Option<&'a str>,
 }
 pub trait FailoverBoundary {
     fn select(&mut self, accounts: &[AccountSlot]) -> anyhow::Result<AccountSlot>;
@@ -566,6 +572,30 @@ pub async fn clear_block_after_success(
     Ok(())
 }
 
+fn due_back_at(
+    accounts: &[AccountSlot],
+    names: &[&str],
+    now: f64,
+    model: Option<&str>,
+) -> Option<f64> {
+    accounts
+        .iter()
+        .filter(|account| names.contains(&account.name.as_str()))
+        .filter_map(|account| {
+            let account_until = account.blocked_until.filter(|until| *until > now);
+            let model_until = crate::model_blocks::active_model_block_until(
+                account.model_blocks.as_ref(),
+                model,
+                now,
+            );
+            match account_until {
+                Some(until) => Some(until.max(model_until.unwrap_or(0.0))),
+                None => model_until,
+            }
+        })
+        .reduce(f64::min)
+}
+
 fn usable(account: &AccountSlot, now: f64, model: Option<&str>) -> bool {
     account.block_reason.is_none()
         && account.blocked_until.is_none_or(|until| until <= now)
@@ -603,6 +633,13 @@ pub enum FailureStep {
         classification: SdkErrorClassification,
         error: ClassifiedSdkError,
     },
+    /// The cold seat failed while the warm seat cannot serve: report the failover, then stop instead of seeding a
+    /// further seat (oh-my-openagent#10304).
+    ColdSeedLimit {
+        blocked: AccountSlot,
+        classification: SdkErrorClassification,
+        error: ColdSeedLimitError,
+    },
 }
 
 pub struct FailoverTurnOptions<'a> {
@@ -616,6 +653,8 @@ pub struct FailoverTurnOptions<'a> {
     pub persist_blocks: bool,
     pub agent_dir: Option<&'a Path>,
     pub rechecked_accounts: Option<crate::limit_recheck::RecheckedAccounts>,
+    pub warm_account: Option<&'a str>,
+    pub turn_key: Option<&'a str>,
 }
 
 /// `runFailover`'s per-turn decisions, shared by [`run_failover`] and the native stream loop: one attempt per
@@ -639,6 +678,13 @@ pub struct FailoverTurn<'a> {
     agent_dir: Option<&'a Path>,
     rechecked_accounts: Option<crate::limit_recheck::RecheckedAccounts>,
     rechecking: bool,
+    /// The warm seat while it is in the pool and account fallback is on; a warm account that left names no seat.
+    warm: Option<String>,
+    /// The one cold seat this turn may use.
+    cold_seat: Option<String>,
+    turn_key: Option<&'a str>,
+    /// Whether the current attempt runs on a cold seat while the warm seat cannot serve.
+    attempt_cold: bool,
 }
 
 impl<'a> FailoverTurn<'a> {
@@ -652,6 +698,20 @@ impl<'a> FailoverTurn<'a> {
         } else {
             accounts.len()
         };
+        let warm = options
+            .warm_account
+            .filter(|warm| {
+                options.account_fallback != Some(false)
+                    && accounts.iter().any(|slot| slot.name == *warm)
+            })
+            .map(str::to_owned);
+        let cold_seat = warm.as_ref().and_then(|_| {
+            crate::cold_seat_budget::spent_cold_seat(
+                options.session_key,
+                options.turn_key,
+                options.now,
+            )
+        });
         Self {
             accounts,
             store: options.store,
@@ -669,7 +729,59 @@ impl<'a> FailoverTurn<'a> {
             agent_dir: options.agent_dir,
             rechecked_accounts: options.rechecked_accounts,
             rechecking: false,
+            warm,
+            cold_seat,
+            turn_key: options.turn_key,
+            attempt_cold: false,
         }
+    }
+    fn warm_usable(&self, now: f64) -> bool {
+        self.warm.as_ref().is_some_and(|warm| {
+            self.accounts
+                .iter()
+                .any(|slot| slot.name == *warm && usable(slot, now, self.model))
+        })
+    }
+    fn cold_seed_limit(&self, cold: &str, now: f64) -> ColdSeedLimitError {
+        let warm = self.warm.clone().unwrap_or_else(|| cold.to_owned());
+        // Goal recovery starts a new turn, which may use an untried seat immediately.
+        let soonest_unblock_at = if self
+            .accounts
+            .iter()
+            .any(|slot| usable(slot, now, self.model))
+        {
+            None
+        } else {
+            due_back_at(&self.accounts, &[warm.as_str(), cold], now, self.model)
+        };
+        ColdSeedLimitError {
+            warm_account: warm,
+            cold_account: cold.to_owned(),
+            soonest_unblock_at,
+        }
+    }
+    /// Admits the attempt's account before dispatch: while the warm seat can still serve, a cold attempt (a pin) spends
+    /// nothing, since a failure there falls through to it. Otherwise the seat that already holds this turn's prefix may
+    /// run it again, and any other cold seat is refused (oh-my-openagent#10304).
+    pub fn admit(&mut self, account: &AccountSlot, now: f64) -> Result<(), ColdSeedLimitError> {
+        self.attempt_cold = false;
+        if self.warm.as_ref().is_none_or(|warm| *warm == account.name) || self.warm_usable(now) {
+            return Ok(());
+        }
+        if let Some(cold_seat) = &self.cold_seat
+            && *cold_seat != account.name
+        {
+            return Err(self.cold_seed_limit(cold_seat, now));
+        }
+        self.cold_seat = Some(account.name.clone());
+        crate::cold_seat_budget::record_cold_seat(
+            self.session_key,
+            self.turn_key,
+            &account.name,
+            now,
+        );
+        self.attempt_cold = true;
+        Ok(())
     }
     pub fn attempts_left(&self) -> bool {
         self.attempt < self.attempt_limit
@@ -853,6 +965,15 @@ impl<'a> FailoverTurn<'a> {
         }
         self.replace(blocked.clone());
         self.attempt += 1;
+        if !visible && self.attempt_cold && !self.warm_usable(now) {
+            // Seeding a further seat would re-send the conversation again.
+            let error = self.cold_seed_limit(&blocked.name, now);
+            return Ok(FailureStep::ColdSeedLimit {
+                blocked,
+                classification,
+                error,
+            });
+        }
         if visible || !self.attempts_left() {
             return Ok(FailureStep::Stop {
                 blocked,
@@ -868,6 +989,9 @@ impl<'a> FailoverTurn<'a> {
     /// A finished turn: the account's session block is dropped and a stale stored limit block cleared. Clearing is
     /// best-effort hygiene, so a store failure is logged and never fails the turn.
     pub async fn on_success(&self, name: &str, started_at: f64) {
+        if self.session_key.is_some() {
+            crate::cold_seat_budget::forget_cold_seat(self.session_key);
+        }
         if !self.persist_blocks {
             return;
         }
@@ -924,6 +1048,8 @@ pub async fn run_failover(
             persist_blocks: options.persist_blocks,
             agent_dir: options.agent_dir,
             rechecked_accounts: options.rechecked_accounts,
+            warm_account: options.warm_account,
+            turn_key: options.turn_key,
         },
     );
     let mut retry: Option<AccountSlot> = None;
@@ -933,6 +1059,7 @@ pub async fn run_failover(
             Some(account) => account,
             None => turn.select((options.now)(), |accounts| boundary.select(accounts))?,
         };
+        turn.admit(&account, (options.now)())?;
         let started_at = (options.now)();
         let mut visible = false;
         let failure = match boundary.run_attempt(account.clone()).await {
@@ -1011,6 +1138,22 @@ pub async fn run_failover(
                 {
                     return Err(turn.selection_error(refusal));
                 }
+                return Err(error.into());
+            }
+            FailureStep::ColdSeedLimit {
+                blocked,
+                classification,
+                error,
+            } => {
+                boundary
+                    .on_failover(FailoverEvent {
+                        account: blocked,
+                        next_account: None,
+                        classification,
+                        attempt: turn.attempt(),
+                        visible_delta_emitted: false,
+                    })
+                    .await?;
                 return Err(error.into());
             }
         }
@@ -1127,6 +1270,8 @@ mod tests {
                     persist_blocks: true,
                     agent_dir: None,
                     rechecked_accounts: None,
+                    warm_account: None,
+                    turn_key: None,
                 },
                 &mut boundary,
             )
@@ -1311,6 +1456,8 @@ mod tests {
                 persist_blocks: true,
                 agent_dir: None,
                 rechecked_accounts: None,
+                warm_account: None,
+                turn_key: None,
             },
         )
     }
@@ -1467,6 +1614,8 @@ mod tests {
                 persist_blocks: true,
                 agent_dir: None,
                 rechecked_accounts: None,
+                warm_account: None,
+                turn_key: None,
             },
         );
         let error = serde_json::json!("rate_limit_error");
@@ -1501,6 +1650,8 @@ mod tests {
                 persist_blocks: false,
                 agent_dir: Some(directory.path()),
                 rechecked_accounts: None,
+                warm_account: None,
+                turn_key: None,
             },
         );
         let failure = json!("authentication_failed: token revoked");
@@ -1568,6 +1719,8 @@ mod tests {
                     persist_blocks: true,
                     agent_dir: None,
                     rechecked_accounts,
+                    warm_account: None,
+                    turn_key: None,
                 },
                 &mut boundary,
             )
@@ -1611,6 +1764,8 @@ mod tests {
                 persist_blocks: true,
                 agent_dir: None,
                 rechecked_accounts: None,
+                warm_account: None,
+                turn_key: None,
             },
             &mut boundary,
         )
@@ -1627,3 +1782,6 @@ mod tests {
         assert!(boundary.failovers[0].next_account.is_none());
     }
 }
+#[cfg(test)]
+#[path = "failover_cold_seat_tests.rs"]
+mod cold_seat_tests;
