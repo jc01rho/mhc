@@ -67,9 +67,8 @@ impl StreamEventContext {
             .collect();
         let mut closed = 0;
         for position in open {
-            if self.apply_stream_event(&serde_json::json!({"type": "content_block_stop", "index": self.indices[position].expect("open block")})).is_some() || true {
-                closed += 1;
-            }
+            self.apply_stream_event(&serde_json::json!({"type": "content_block_stop", "index": self.indices[position].expect("open block")}));
+            closed += 1;
         }
         closed
     }

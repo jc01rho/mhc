@@ -96,7 +96,7 @@ impl SessionRegistry {
             .filter(|(session, entry)| Some(session.as_str()) != settling && entry.evictable())
             .map(|(session, entry)| (entry.last_used_at, session.clone()))
             .collect();
-        idle.sort();
+        idle.sort_by_key(|(last_used_at, _)| *last_used_at);
         let settling_counts = settling
             .and_then(|session| self.entries.get(session))
             .is_some_and(|entry| {
@@ -104,8 +104,15 @@ impl SessionRegistry {
                     || entry.pump.state
                         == crate::session_registry_state::SessionState::TurnResultSeen
             });
-        let excess =
-            (idle.len() + usize::from(settling_counts)).saturating_sub(self.max_idle_entries());
+        let has_turn_entry = self.entries.values().any(|entry| {
+            !entry.evictable()
+                && entry.pump.state != crate::session_registry_state::SessionState::TurnResultSeen
+        });
+        let excess = if has_turn_entry {
+            0
+        } else {
+            (idle.len() + usize::from(settling_counts)).saturating_sub(self.max_idle_entries())
+        };
         for (_, session) in idle.into_iter().take(excess) {
             self.close(&session).await?;
         }
@@ -119,6 +126,45 @@ impl SessionRegistry {
         Ok(())
     }
     pub async fn turn(
+        &mut self,
+        input: ResidentInput<'_>,
+        deliver: impl FnMut(Value),
+    ) -> anyhow::Result<crate::session_registry_pump::TurnResult> {
+        let result = self.turn_inner(input, deliver).await;
+        // senpi#1977: a rejected frames seed is re-run once flat. The seed transcript is deleted, the binding
+        // forgotten, and the same turn is dispatched flat; frames_seed already records that this turn carried one.
+        if let Some((path, error)) = self.frames_seed_rejection.take()
+            && crate::cold_seed_frames::is_frames_seed_rejection(&error)
+        {
+            maho_ext_api::diagnostic(&format!("claude_sdk_oauth_frames_seed_rejected {error}"));
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(path);
+            }
+            self.bindings.forget(input.session);
+            let flat_input = ResidentInput {
+                session: input.session,
+                account: input.account,
+                model: input.model,
+                context: input.context,
+                options: input.options,
+                executable: input.executable,
+                environment: input.environment,
+                auth_lane: input.auth_lane,
+                custom: input.custom,
+                tool_note: input.tool_note,
+                now: input.now,
+                transcript_available: input.transcript_available,
+                signal: input.signal,
+                credential_digest: input.credential_digest,
+                context_window: input.context_window,
+                seed_model: input.seed_model,
+                cold_seed_replay: Some("flat"),
+            };
+            return self.turn_inner(flat_input, deliver).await;
+        }
+        result
+    }
+    async fn turn_inner(
         &mut self,
         input: ResidentInput<'_>,
         deliver: impl FnMut(Value),
@@ -577,49 +623,17 @@ impl SessionRegistry {
                     .map(str::to_owned),
             },
         );
-        // senpi#1977: a rejected frames seed (before anything visible) is re-run once flat: the resident process
-        // is closed, the binding forgotten, the transcript deleted, and the turn dispatched flat. No second fallback.
+        // senpi#1977: record a rejected frames seed for the wrapper's one flat fallback.
         if frames_seed.is_some()
             && result.is_err()
             && result.as_ref().err().is_some_and(|error| {
                 crate::cold_seed_frames::is_frames_seed_rejection(&error.to_string())
             })
         {
-            maho_ext_api::diagnostic(&format!(
-                "claude_sdk_oauth_frames_seed_rejected {}",
-                result.as_ref().expect_err("rejection").to_string()
+            self.frames_seed_rejection = Some((
+                frames_transcript_path.take(),
+                result.as_ref().expect_err("rejection").to_string(),
             ));
-            if let Some(mut entry) = self.entries.remove(input.session) {
-                let _ = entry.close().await;
-            }
-            self.bindings.forget(input.session);
-            if let Some(path) = frames_transcript_path.take() {
-                let _ = std::fs::remove_file(path);
-            }
-            return self
-                .turn(
-                    ResidentInput {
-                        session: input.session,
-                        account: input.account,
-                        model: input.model,
-                        context: input.context,
-                        options: input.options,
-                        executable: input.executable,
-                        environment: input.environment,
-                        auth_lane: input.auth_lane,
-                        custom: input.custom,
-                        tool_note: input.tool_note,
-                        now: input.now,
-                        transcript_available: input.transcript_available,
-                        signal: input.signal,
-                        credential_digest: input.credential_digest,
-                        context_window: input.context_window,
-                        seed_model: input.seed_model,
-                        cold_seed_replay: Some("flat"),
-                    },
-                    deliver,
-                )
-                .await;
         }
         if result.is_err()
             || self.entries.get(input.session).is_some_and(|entry| {
