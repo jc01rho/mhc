@@ -371,7 +371,7 @@ async fn claim_and_unload(
                     effect_id,
                     EffectState::Done,
                     EffectPatch {
-                        detached,
+                        detached: detached.clone(),
                         ..Default::default()
                     },
                 )
