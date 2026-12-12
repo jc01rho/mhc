@@ -22,6 +22,8 @@ const SESSION_ENVIRONMENT_KEYS = [
 	"PI_PROVIDER",
 	"PI_MODEL",
 	"PI_REASONING_LEVEL",
+	"OMO_BROWSER_ENGINE",
+	"SENPI_KERNEL_BASH",
 ];
 
 export function createWorkerCore(transport, options) {
