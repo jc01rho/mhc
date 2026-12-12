@@ -13036,7 +13036,23 @@ impl AgentSession {
         self.state().message_revision += 1;
         Ok(())
     }
-    pub fn admit_sdk_model(&self, resumed: bool) -> Result<(), String> {
+    /// Whether a non-builtin extension owns compaction through `session_before_compact`. Such a session can still
+    /// compact with `compaction.enabled: false`, so resume admission treats it as compaction-capable (senpi#3121).
+    /// The builtin compaction and hooks handlers do not count: they are always registered.
+    pub async fn has_compaction_owner(&self) -> bool {
+        self.extension_runner
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|runner| {
+                runner
+                    .handler_extension_paths(maho_ext_api::EventKind::SessionBeforeCompact)
+                    .iter()
+                    .any(|path| !path.starts_with("<builtin:"))
+            })
+    }
+
+    pub fn admit_sdk_model(&self, resumed: bool, compaction_owner: bool) -> Result<(), String> {
         let model = self.model();
         if model.context_window == 0 {
             return Ok(());
@@ -13055,7 +13071,9 @@ impl AgentSession {
         if budget.required_tokens <= budget.context_window {
             return Ok(());
         }
-        if !resumed || !reducible {
+        // A registered compaction owner drains the recorded requirement on the first prompt even with
+        // `compaction.enabled: false` (senpi#3121).
+        if !resumed || !(reducible || compaction_owner) {
             return Err(format!(
                 "Model \"{}/{}\" cannot {}: context window {} tokens is {} tokens short of the {}-token requirement.",
                 model.provider,

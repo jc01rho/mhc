@@ -760,11 +760,13 @@ pub async fn create_agent_session(
         }
     }
     session.set_system_prompt_sources(options.system_prompt, options.append_system_prompt);
-    if let Err(error) = session.admit_sdk_model(resumed) {
+    let has_extensions =
+        options.loaded_extensions.is_some() || !options.extension_factories.is_empty();
+    if !has_extensions && let Err(error) = session.admit_sdk_model(resumed, false) {
         session.dispose().await;
         return Err(error);
     }
-    if options.loaded_extensions.is_some() || !options.extension_factories.is_empty() {
+    if has_extensions {
         let mut construction = PendingSessionConstruction {
             session: Some(session.clone()),
             runtime: tokio::runtime::Handle::current(),
@@ -794,6 +796,14 @@ pub async fn create_agent_session(
             }
         };
         session.set_extension_runner(runner).await;
+        // Admission reads the loaded runner: a registered compaction owner makes an oversized resume
+        // compaction-capable (senpi#3121).
+        let compaction_owner = session.has_compaction_owner().await;
+        if let Err(error) = session.admit_sdk_model(resumed, compaction_owner) {
+            session.dispose().await;
+            drop(construction.session.take());
+            return Err(error);
+        }
         if !options.defer_extension_start {
             let mut bindings = options
                 .extension_bindings
@@ -1685,6 +1695,94 @@ mod tests {
             maho_ai::utils::text::content_text(blocks, ""),
             crate::messages::BLOCKED_IMAGE_PLACEHOLDER
         );
+    }
+
+    /// senpi test/suite/regressions/3121-resume-compaction-owner.test.ts: about 89K tokens in a 100K window is over
+    /// the resume budget with `compaction.enabled: false`.
+    async fn resume_with_compaction_disabled(
+        dir: &tempfile::TempDir,
+        with_owner: bool,
+    ) -> Result<CreateAgentSessionResult, String> {
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::in_memory(&cwd, None, None);
+        manager.append_message(serde_json::json!({"role":"user",
+            "content":[{"type":"text","text":"restored context ".repeat(21_000)}],"timestamp":1}));
+        manager.append_message(serde_json::json!({"role":"user",
+            "content":[{"type":"text","text":"last request"}],"timestamp":3}));
+        let mut model = test_model();
+        model.context_window = 100_000;
+        model.max_tokens = 4_000;
+        let mut settings = SettingsManager::from_storage(
+            Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        );
+        settings.apply_overrides(&serde_json::Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"enabled": false, "keepRecentTokens": 1}),
+        )]));
+        let mut loaded = maho_ext_host::loader::load_extensions_async(
+            Vec::new(),
+            dir.path(),
+            Default::default(),
+        )
+        .await;
+        if with_owner {
+            let mut owner = maho_ext_api::LoadedExtension::new(
+                "<inline:compaction-owner>",
+                dir.path().into(),
+                Default::default(),
+            );
+            owner.handlers.insert(
+                maho_ext_api::EventKind::SessionBeforeCompact,
+                vec![std::sync::Arc::new(|_, _| {
+                    Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+                })],
+            );
+            loaded.extensions.push(owner);
+        }
+        create_agent_session(CreateAgentSessionOptions {
+            cwd: Some(cwd),
+            agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),
+            model: Some(model),
+            session_manager: Some(manager),
+            settings_manager: Some(settings),
+            tools: Some(Vec::new()),
+            loaded_extensions: Some(loaded),
+            defer_extension_start: true,
+            ..Default::default()
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_oversized_resume_is_admitted_when_an_extension_owns_compaction() {
+        let dir = tempfile::tempdir().expect("directory");
+        let created = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resume_with_compaction_disabled(&dir, true),
+        )
+        .await
+        .expect("bounded resume")
+        .expect("a compaction owner admits the resume");
+        assert!(created.session.has_compaction_owner().await);
+        // The recorded requirement drains through the owner on the first prompt.
+        assert!(created.session.pending_model_switch().is_some());
+        created.session.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn an_oversized_resume_is_refused_when_no_extension_owns_compaction() {
+        let dir = tempfile::tempdir().expect("directory");
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resume_with_compaction_disabled(&dir, false),
+        )
+        .await
+        .expect("bounded resume");
+        let Err(error) = refused else {
+            panic!("an oversized resume without a compaction owner must be refused");
+        };
+        assert!(error.contains("cannot resume"), "{error}");
     }
 
     fn test_model() -> Model {
