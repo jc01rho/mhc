@@ -691,9 +691,10 @@ impl ContainmentWitness {
         // Await the handle itself, not a Notify: bootstrap.wait() above may have returned
         // long after EOF, and a notify fired with no waiter registered is lost — the
         // handle's completion cannot be missed.
-        match tokio::time::timeout(std::time::Duration::from_secs(30), (&mut self.reader)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(error.to_string()),
+        match tokio::time::timeout(std::time::Duration::from_secs(30), &mut self.reader).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(error.to_string()),
+            Ok(Err(join_error)) => Err(format!("containment witness task failed: {join_error}")),
             Err(_) => Err("containment witness EOF timed out".to_string()),
         }
     }
