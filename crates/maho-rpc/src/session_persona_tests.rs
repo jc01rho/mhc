@@ -185,14 +185,22 @@ fn a_persona_record_that_cannot_be_written_is_refused() {
         maho_core::session_manager::SessionManager::open(&path.to_string_lossy(), None, None, None)
             .expect("an open whose file cannot be created")
     });
-    let error = durable_session_persona(
+    let persisted = manager.is_persisted();
+    let outcome = durable_session_persona(
         &mut manager,
         Some(&SessionPersona {
             exclude_tools: names(&["write"]),
             ..Default::default()
         }),
         dir.path().to_string_lossy().as_ref(),
-    )
-    .unwrap_err();
+    );
+    let error = match outcome {
+        Err(error) => error,
+        Ok(recorded) => panic!(
+            "the record was accepted: {recorded:?} (persisted={persisted}, file_exists={}, parent_exists={})",
+            path.exists(),
+            path.parent().is_some_and(std::path::Path::exists)
+        ),
+    };
     assert!(error.starts_with("persona_record_unwritten"), "{error}");
 }
