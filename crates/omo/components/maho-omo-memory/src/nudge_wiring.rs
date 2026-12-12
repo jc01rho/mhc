@@ -46,6 +46,7 @@ impl MemoryNudgeWiring {
         let actions = std::sync::Arc::new(actions);
         for kind in [
             maho_ext_api::EventKind::SessionStart,
+            maho_ext_api::EventKind::SessionShutdown,
             maho_ext_api::EventKind::Input,
             maho_ext_api::EventKind::InputDisposition,
             maho_ext_api::EventKind::ToolCall,
@@ -59,6 +60,7 @@ impl MemoryNudgeWiring {
                 let mut record=None;
                 match event {
                     maho_ext_api::ExtensionEvent::SessionStart(_) if !id.is_empty()=>wiring.session_start(id,&context.session_manager.get_entries_of_kinds(&["custom"]).into_iter().map(|entry|entry.data).collect::<Vec<_>>()),
+                    maho_ext_api::ExtensionEvent::SessionShutdown(_) if !id.is_empty()=>wiring.session_shutdown(id),
                     maho_ext_api::ExtensionEvent::Input(input)=>wiring.input(&serde_json::json!({"type":"input","inputId":input.input_id,"source":if input.source==maho_ext_api::InputSource::Extension{"extension"}else{"interactive"}}),Some(id)),
                     maho_ext_api::ExtensionEvent::InputDisposition{input_id,disposition}=>record=wiring.input_disposition(&serde_json::json!({"type":"input_disposition","inputId":input_id,"disposition":match disposition {maho_ext_api::InputDisposition::Started=>"started",maho_ext_api::InputDisposition::Queued=>"queued",maho_ext_api::InputDisposition::Handled=>"handled",maho_ext_api::InputDisposition::Rejected=>"rejected"}})),
                     maho_ext_api::ExtensionEvent::ToolCall(call)=> {
@@ -81,6 +83,11 @@ impl MemoryNudgeWiring {
                 })
             }));
         }
+    }
+    /// Drops the session's per-session maps once the session ends.
+    pub fn session_shutdown(&mut self, id: &str) {
+        self.sessions.remove(id);
+        self.pending_inputs.retain(|_, owner| owner != id);
     }
     pub fn session_start(&mut self, id: &str, entries: &[Value]) {
         let record = entries
@@ -251,6 +258,19 @@ mod tests {
         );
         assert!(wiring.pending_inputs.is_empty());
         assert_eq!(wiring.provenance("session").unwrap()["userTurns"], 0);
+    }
+    #[test]
+    fn session_shutdown_drops_session_and_pending_inputs() {
+        let mut wiring = MemoryNudgeWiring::default();
+        wiring.session_start("gone", &[]);
+        wiring.session_start("kept", &[]);
+        wiring.input(&input("g1", "interactive"), Some("gone"));
+        wiring.input(&input("k1", "interactive"), Some("kept"));
+        wiring.session_shutdown("gone");
+        assert!(wiring.provenance("gone").is_none());
+        assert!(wiring.provenance("kept").is_some());
+        assert!(!wiring.pending_inputs.contains_key("g1"));
+        assert!(wiring.pending_inputs.contains_key("k1"));
     }
     #[test]
     fn unbound_provenance_is_noop() {

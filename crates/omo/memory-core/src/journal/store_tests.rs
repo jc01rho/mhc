@@ -18,6 +18,28 @@ fn create_journal(dir: &Path) -> TranscriptJournal {
 }
 
 #[test]
+fn release_cache_on_live_journal_drops_rows_and_next_read_reloads_them() {
+    // Given: a live journal whose rows are cached after an append.
+    let temp = tempfile::tempdir().unwrap();
+    let journal = create_journal(temp.path());
+    let entries = vec![crate::journal::entries::TranscriptEntry::Text(
+        crate::journal::entries::TextTranscriptEntry::new(
+            "user",
+            "question",
+            "2026-08-16T00:00:00.000Z",
+            "m:user",
+            "m",
+        ),
+    )];
+    journal.append(&entries).unwrap();
+    assert_eq!(journal.read_entries().unwrap().len(), 1);
+    // When: the cache is released on the still-live journal.
+    journal.release_cache();
+    // Then: the next read reloads from disk unchanged.
+    assert_eq!(journal.read_entries().unwrap(), entries);
+}
+
+#[test]
 fn tolerant_snapshot_skips_torn_rows_without_creating_missing_journal() {
     let temp = tempfile::tempdir().unwrap();
     let journal = create_journal(temp.path().join("absent").as_path());

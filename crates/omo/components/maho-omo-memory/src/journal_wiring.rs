@@ -1,6 +1,7 @@
+use crate::journal_residency::JournalResidency;
 use memory_core::journal::{
     entries::{ProjectedReasoning, ProjectedToolCall, TranscriptProjection},
-    store::{AppendResult, JournalError, TranscriptJournal, TranscriptJournalOptions},
+    store::{AppendResult, JournalError, TranscriptJournal},
 };
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
@@ -132,23 +133,28 @@ pub fn project_session_entries(entries: &[Value]) -> Vec<TranscriptProjection> {
     projections
 }
 pub struct MemoryJournalWiring {
-    transcripts: PathBuf,
-    journals: BTreeMap<String, TranscriptJournal>,
+    residency: JournalResidency,
 }
 pub type JournalWarning = std::sync::Arc<dyn Fn(&str, &JournalError) + Send + Sync>;
 impl MemoryJournalWiring {
     pub fn new(transcripts: PathBuf) -> Self {
         Self {
-            transcripts,
-            journals: BTreeMap::new(),
+            residency: JournalResidency::new(transcripts),
         }
     }
     pub fn journal_for(&mut self, session_id: &str) -> &TranscriptJournal {
-        self.journals.entry(session_id.into()).or_insert_with(|| {
-            TranscriptJournal::new(TranscriptJournalOptions::new(
-                self.transcripts.join(session_id),
-            ))
-        })
+        self.journal_for_at(session_id, memory_core::support::time::now_millis())
+    }
+    pub fn journal_for_at(&mut self, session_id: &str, now: i64) -> &TranscriptJournal {
+        self.residency.journal_for(session_id, now)
+    }
+    /// Drops the session's cached transcript; its journal on disk is kept.
+    pub fn release(&mut self, session_id: &str) {
+        self.residency.release(session_id);
+    }
+    #[cfg(test)]
+    pub(crate) fn is_resident(&self, session_id: &str) -> bool {
+        self.residency.resident.contains_key(session_id)
     }
     /// `reconcileSession(eventCtx, signal)`: an aborted observer never starts or publishes a reconcile.
     /// Cross-lane dependency: memory-core's `TranscriptJournal::reconcile` taking the signal into its
@@ -371,7 +377,9 @@ mod tests {
         // Given: the session's journal lock is held by a live foreign owner past the wait budget.
         let root = tempfile::tempdir().unwrap();
         let mut wiring = MemoryJournalWiring::new(root.path().into());
-        let mut options = TranscriptJournalOptions::new(root.path().join("session-contended"));
+        let mut options = memory_core::journal::store::TranscriptJournalOptions::new(
+            root.path().join("session-contended"),
+        );
         options.lock = Some(std::sync::Arc::new(
             |path: &std::path::Path,
              _: &mut dyn FnMut() -> Result<(), JournalError>,
@@ -381,9 +389,14 @@ mod tests {
                 ))
             },
         ));
-        wiring
-            .journals
-            .insert("session-contended".into(), TranscriptJournal::new(options));
+        wiring.residency.journal_for("session-contended", 0);
+        wiring.residency.resident.insert(
+            "session-contended".to_string(),
+            crate::journal_residency::Resident {
+                journal: TranscriptJournal::new(options),
+                last_used_at: 0,
+            },
+        );
         let mut warnings = Vec::new();
         // When
         let result = wiring
