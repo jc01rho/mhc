@@ -47,6 +47,7 @@ fn status_lists_each_model_block_with_its_local_expiry() {
             until: 1_709_251_199_999,
         }],
         unused: false,
+        signed_out: false,
     };
     assert_eq!(
         account_status(&account),

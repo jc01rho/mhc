@@ -1214,6 +1214,8 @@ pub struct CredentialAccountSummary {
     pub blocked_models: Vec<CredentialAccountBlockedModel>,
     /// A slot of the other kind than the stored credential: kept, never used, cannot be pinned (senpi#3486).
     pub unused: bool,
+    /// A signed-out registration kept for a later sign-in (senpi#5107): no tokens, so it cannot serve.
+    pub signed_out: bool,
 }
 
 /// One live model-scoped block: the model (family) key and the epoch ms when it lifts.

@@ -84,6 +84,7 @@ fn classify_codex_failure(facts: CodexFailureFacts<'_>) -> Option<ProviderDiagno
         })?;
         return sanitize_provider_diagnostic(&ProviderDiagnostic {
             resets_at: facts.resets_at.or(classified.resets_at),
+            account_pool: None,
             ..classified
         });
     }
@@ -109,6 +110,7 @@ fn classify_codex_failure(facts: CodexFailureFacts<'_>) -> Option<ProviderDiagno
             code: Some(code.to_owned()),
             evidence: ProviderDiagnosticEvidence::StructuredCode,
             resets_at: None,
+            account_pool: None,
         });
     }
     by_status
