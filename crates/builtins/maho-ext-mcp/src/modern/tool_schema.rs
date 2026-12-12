@@ -36,7 +36,8 @@ impl McpToolSchemaError {
 
 /// `$schema` URIs (without a trailing `#`) of the supported dialects; an absent `$schema` means 2020-12. One
 /// engine validates all four: it reads both the draft-07 (`dependencies`, array `items`/`additionalItems`) and the
-/// 2019-09/2020-12 (`dependentRequired`, `dependentSchemas`, `prefixItems`) keywords.
+/// 2019-09/2020-12 (`dependentRequired`, `dependentSchemas`, `prefixItems`) keywords, but tuple `items` and
+/// `dependencies` compile only under a draft-07 or draft-06 declaration.
 const DIALECTS: [&str; 4] = [
     "https://json-schema.org/draft/2020-12/schema",
     "https://json-schema.org/draft/2019-09/schema",
@@ -90,7 +91,12 @@ pub fn compile_modern_schema(schema: &Value) -> Result<ModernSchemaValidator, Mc
             "Async schemas are unsupported.",
         ));
     }
-    if !schema.is_boolean() && !schema.is_object() || !well_formed(schema, schema) {
+    let legacy = schema
+        .get("$schema")
+        .and_then(Value::as_str)
+        .map(|declared| declared.strip_suffix('#').unwrap_or(declared))
+        .is_some_and(|declared| DIALECTS[2..].contains(&declared));
+    if !schema.is_boolean() && !schema.is_object() || !well_formed(schema, schema, legacy) {
         return Err(McpToolSchemaError::new(
             SchemaErrorCode::Invalid,
             "Invalid MCP schema or unresolved schema reference.",
@@ -191,7 +197,8 @@ const SCHEMA_VALUES: [&str; 10] = [
 ];
 
 /// Keyword shapes ajv's meta-schema validation rejects at compile time, plus unresolved local references.
-fn well_formed(root: &Value, schema: &Value) -> bool {
+/// `legacy`: the schema declares draft-07 or draft-06, the only dialects with tuple `items` and `dependencies`.
+fn well_formed(root: &Value, schema: &Value, legacy: bool) -> bool {
     let Some(entries) = schema.as_object() else {
         return schema.is_boolean();
     };
@@ -232,7 +239,7 @@ fn well_formed(root: &Value, schema: &Value) -> bool {
             let Some(map) = map.as_object() else {
                 return false;
             };
-            if !map.values().all(|child| well_formed(root, child)) {
+            if !map.values().all(|child| well_formed(root, child, legacy)) {
                 return false;
             }
         }
@@ -242,16 +249,18 @@ fn well_formed(root: &Value, schema: &Value) -> bool {
             let Some(list) = list.as_array().filter(|list| !list.is_empty()) else {
                 return false;
             };
-            if !list.iter().all(|child| well_formed(root, child)) {
+            if !list.iter().all(|child| well_formed(root, child, legacy)) {
                 return false;
             }
         }
     }
-    // draft-07/06 `items` may be a tuple of schemas; 2020-12 `items` is one schema.
+    // draft-07/06 `items` may be a tuple of schemas; in the other dialects `items` is one schema.
     if let Some(items) = entries.get("items") {
         let valid = match items {
-            Value::Array(list) => list.iter().all(|child| well_formed(root, child)),
-            other => well_formed(root, other),
+            Value::Array(list) => {
+                legacy && list.iter().all(|child| well_formed(root, child, legacy))
+            }
+            other => well_formed(root, other, legacy),
         };
         if !valid {
             return false;
@@ -259,12 +268,12 @@ fn well_formed(root: &Value, schema: &Value) -> bool {
     }
     // draft-07/06 `dependencies` maps a property to required names or to a schema.
     if let Some(dependencies) = entries.get("dependencies") {
-        let Some(dependencies) = dependencies.as_object() else {
+        let Some(dependencies) = dependencies.as_object().filter(|_| legacy) else {
             return false;
         };
         if !dependencies.values().all(|dependency| match dependency {
             Value::Array(names) => names.iter().all(Value::is_string),
-            other => well_formed(root, other),
+            other => well_formed(root, other, legacy),
         }) {
             return false;
         }
@@ -272,5 +281,5 @@ fn well_formed(root: &Value, schema: &Value) -> bool {
     SCHEMA_VALUES
         .iter()
         .filter_map(|key| entries.get(*key))
-        .all(|child| well_formed(root, child))
+        .all(|child| well_formed(root, child, legacy))
 }
