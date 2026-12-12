@@ -1,12 +1,31 @@
 use maho_ext_api::ExtensionUi;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::SystemTime};
-pub const FRAME_INTERVAL_MS: u64 = 320;
-pub const ULW_LOOP_FOOTER_FRAMES: [&str; 4] = [
-    "⚡ ultraworking⠀⠀⠀",
-    "⚡ ultraworking.⠀⠀",
-    "⚡ ultraworking..⠀",
-    "⚡ ultraworking...",
-];
+pub const FRAME_INTERVAL_MS: u64 = 90;
+
+/// Shared-profile braille glyphs in epoch-cycle order (omo abb79507f4).
+pub const ULW_LOOP_FOOTER_FRAMES_GLYPHS: [&str; 10] =
+    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Shared-profile footer text (omo abb79507f4): `⚡ {glyph} ultraworking` with
+/// the glyph from the epoch-anchored 90ms phase, replacing the dotted frames.
+pub fn footer_frame(now_ms: i64) -> String {
+    format!("⚡ {} ultraworking", utils::loading_spinner_frame(now_ms))
+}
+
+/// Milliseconds until the next shared frame boundary (omo 53bda65e39).
+pub fn next_repaint_delay_ms(now_ms: i64) -> u64 {
+    utils::delay_to_next_loading_spinner_frame(now_ms)
+}
+
+fn wall_now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(0)
+}
 pub struct FooterRuntime {
     pub ui: Arc<dyn ExtensionUi>,
     pub goal_paths: Vec<PathBuf>,
@@ -89,7 +108,12 @@ fn goal_active_cached(runtime: &FooterRuntime, cache: &mut GoalJsonCache) -> boo
 #[derive(Default)]
 pub struct FooterStatus {
     runtime: Option<FooterRuntime>,
-    frame: usize,
+    now_ms: i64,
+    /// Explicit anchor set via `set_now_ms` (tests driving the epoch clock).
+    /// `sync()` seeds the first frame from this anchor when present and from
+    /// the wall clock otherwise, so the production shared-origin contract
+    /// (omo 53bda65e39) is unchanged for unanchored footers.
+    anchored: bool,
     published: bool,
     active: bool,
     pub running: bool,
@@ -110,21 +134,21 @@ pub fn sync_shared(
     }
     let weak = Arc::downgrade(footer);
     state.timer = Some(tokio::spawn(async move {
-        let mut interval =
-            tokio::time::interval(std::time::Duration::from_millis(FRAME_INTERVAL_MS));
-        interval.tick().await;
         loop {
-            interval.tick().await;
-            let Some(footer) = weak.upgrade() else {
-                break;
+            let delay = {
+                let Some(footer) = weak.upgrade() else {
+                    break;
+                };
+                let mut state = footer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state.running {
+                    break;
+                }
+                state.tick_at(wall_now_ms());
+                next_repaint_delay_ms(state.now_ms)
             };
-            let mut state = footer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.tick();
-            if !state.running {
-                break;
-            }
+            tokio::time::sleep(std::time::Duration::from_millis(delay.max(1))).await;
         }
     }));
 }
@@ -179,10 +203,18 @@ impl FooterStatus {
         if self.running {
             return;
         }
+        if !self.anchored {
+            self.now_ms = wall_now_ms();
+        }
         self.publish();
         self.running = true;
     }
     pub fn tick(&mut self) {
+        self.tick_at(wall_now_ms());
+    }
+    /// Repaint at an explicit wall-clock instant: the glyph is the shared
+    /// epoch phase, so staggered footers align (omo 53bda65e39).
+    pub fn tick_at(&mut self, now_ms: i64) {
         if self
             .runtime
             .as_ref()
@@ -191,8 +223,12 @@ impl FooterStatus {
             self.stop();
             return;
         }
-        self.frame = (self.frame + 1) % ULW_LOOP_FOOTER_FRAMES.len();
+        self.now_ms = now_ms;
         self.publish();
+    }
+    pub fn set_now_ms(&mut self, now_ms: i64) {
+        self.now_ms = now_ms;
+        self.anchored = true;
     }
     /// Number of goal files whose parsed JSON is cached (dispose empties it).
     pub fn cached_goal_count(&self) -> usize {
@@ -206,9 +242,10 @@ impl FooterStatus {
     }
     fn publish(&mut self) {
         if let Some(runtime) = &self.runtime {
-            runtime
-                .ui
-                .set_status("ulw-loop", Some(ULW_LOOP_FOOTER_FRAMES[self.frame]));
+            // `set_status` takes `Option<&str>` and consumes it synchronously;
+            // keep the owned frame alive in a local across the call.
+            let frame = footer_frame(self.now_ms);
+            runtime.ui.set_status("ulw-loop", Some(frame.as_str()));
             self.published = true;
         }
     }
@@ -223,6 +260,7 @@ impl FooterStatus {
             runtime.ui.set_status("ulw-loop", None);
         }
         self.published = false;
-        self.frame = 0;
+        self.now_ms = 0;
+        self.anchored = false;
     }
 }
