@@ -128,6 +128,13 @@ impl EngineTurnRelease {
         if hold.generation() != generation {
             return Ok(());
         }
+        // The peer-resume guard is asked once more before the release completes (senpi#7104): a Stop or pause that
+        // landed meanwhile undoes it (`abandon_release`) while the released holds can still be put back, instead of
+        // letting the held input be delivered under a stale resume.
+        if guard_refused.is_some_and(|refused| refused()) {
+            hold.abandon_release();
+            return Ok(());
+        }
         let mut merged = sources;
         merged.extend(hold.finish());
         if !hold.held()
@@ -150,6 +157,7 @@ mod tests {
         rejected: usize,
         abandoned: usize,
         released: bool,
+        finished: bool,
     }
 
     impl ReleasableHold for Recording {
@@ -183,6 +191,7 @@ mod tests {
             self.abandoned += 1;
         }
         fn finish(&mut self) -> BTreeMap<String, usize> {
+            self.finished = true;
             BTreeMap::new()
         }
     }
@@ -210,6 +219,24 @@ mod tests {
         let hold = resume_undelivered(Some(&|| true)).await;
         assert!(hold.released);
         assert_eq!((hold.abandoned, hold.rejected), (1, 0));
+    }
+
+    /// A guard that only refuses once every wake was delivered still undoes the release before it completes, so the
+    /// released holds are put back (and nothing is finished).
+    #[tokio::test]
+    async fn a_guard_refusing_after_the_wakes_were_delivered_still_abandons_the_release() {
+        let mut hold = Recording::default();
+        EngineTurnRelease::new()
+            .resume(
+                &mut hold,
+                |_, _, _| async { Ok(true) },
+                |_| async { Ok(()) },
+                Some(&|| true),
+            )
+            .await
+            .expect("a refused guard is not an error");
+        assert_eq!((hold.abandoned, hold.rejected), (1, 0));
+        assert!(!hold.finished, "a refused release is not finished");
     }
 
     /// Without a guard, or one that did not refuse, an undelivered wake is rejected input as before.
