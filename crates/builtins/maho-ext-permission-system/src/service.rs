@@ -350,7 +350,7 @@ impl PermissionService {
             .static_ruleset
             .iter()
             .map(|rule| Rule {
-                preset: false,
+                preset: rule.preset,
                 permission: rule.permission.clone(),
                 pattern: rule.pattern.to_lowercase(),
                 action: rule.action,
