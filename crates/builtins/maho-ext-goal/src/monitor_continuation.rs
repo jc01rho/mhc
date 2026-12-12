@@ -28,6 +28,7 @@ pub struct ToolEffectRecord {
     pub new_effect: bool,
 }
 
+#[derive(Default)]
 pub struct MonitorAwareGoalContinuation {
     goal: Option<crate::types::Goal>,
     pub scheduled_cache: Option<crate::cache_warm::GoalCacheWarmScheduleData>,
@@ -419,10 +420,6 @@ impl MonitorAwareGoalContinuation {
     /// The deadline retry is armed independently: losing the primary callback must not lose the wait (senpi#4050).
     pub fn deadline_continuation(&self) -> Option<GoalWaitKind> {
         self.deadline_timer.map(|timer| timer.kind)
-    }
-    /// Unattended replies in a row that made no progress, the count the idle guard reads (#5160).
-    pub fn idle_reply_streak(&self) -> u64 {
-        self.idle_reply_streak
     }
     pub fn scheduled_continuation(&self) -> Option<GoalWaitKind> {
         self.armed_timer.map(|timer| timer.kind)
