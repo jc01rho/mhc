@@ -70,6 +70,8 @@ impl ModelRegistry for SyntheticRegistry {
                     blocked_until: account.blocked_until,
                     pinned: account.pinned,
                     unused: account.unused,
+                    signed_out: account.signed_out,
+                    signed_out: account.signed_out,
                     blocked_models: account
                         .blocked_models
                         .into_iter()
