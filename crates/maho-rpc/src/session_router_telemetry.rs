@@ -535,6 +535,18 @@ mod tests {
         });
         let bound = std::time::Duration::from_millis(TELEMETRY_CONTAINMENT_BOUND_MS);
         assert_eq!(bound, std::time::Duration::from_millis(4_000));
+        // The decline must be pushed and its containment armed before the clock moves, so the notify timer is
+        // scheduled from the start of the advance, not from wherever the task got to.
+        tokio::time::timeout(bound, async {
+            loop {
+                if stand_in.ends.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the revocation was pushed and the end was asked for");
         tokio::time::advance(
             bound - std::time::Duration::from_millis(TELEMETRY_CONTAINMENT_NOTIFY_MS),
         )
