@@ -504,25 +504,27 @@ async fn serialize_exchange(
                             .await
                             .map_err(|error| RefreshError::Store(error.to_string()))?;
                         if let Some(current) = latest.as_ref().and_then(Credential::as_oauth) {
+                            // senpi#3407: never adopt another sign-in on provider identity alone. Runs for
+                            // named slots too, and BEFORE the identity-moved early return below, so a fresh
+                            // credential stored by another sign-in during the wait fails closed here instead
+                            // of being cached and adopted by the retry loop. Compare against the credential
+                            // this refresh would actually spend (the named slot's projection when named).
+                            if let Some(subject) =
+                                refresh_view(latest.as_ref(), slot_name.as_deref())
+                            {
+                                assert_account_continuity(
+                                    &provider_id,
+                                    &stale_owned,
+                                    &subject,
+                                    Some(&|access| oauth.account_identity(access)),
+                                )?;
+                            }
                             let current_identity = refresh_slot_name(current, slot_name.as_deref());
                             if locked_identity != current_identity {
                                 // A flat mirror moved while waiting. Release before locking its new slot.
                                 *retry.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(current_identity);
                                 return Ok(None);
-                            }
-                            // senpi#3407: never adopt another sign-in on provider identity alone. Runs for
-                            // named slots too, before any exchange spends the stored token: compare against
-                            // the credential this refresh would actually spend (the named slot's projection
-                            // for a named refresh), not the flat top level.
-                            let subject = refresh_view(latest.as_ref(), slot_name.as_deref());
-                            if let Some(subject) = &subject {
-                                assert_account_continuity(
-                                    &provider_id,
-                                    &stale_owned,
-                                    subject,
-                                    Some(&|access| oauth.account_identity(access)),
-                                )?;
                             }
                         }
                         exchange_and_store(ExchangeArgs {
@@ -1276,6 +1278,42 @@ mod tests {
         let login_2 = project_oauth_slot(&stored.into(), "login-2").unwrap();
         assert_eq!(login_2.refresh, "other-r");
         assert_eq!(login_2.get_extra_str("clientId"), Some("client-b"));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_other_siwc_registration_already_stored_is_not_adopted_without_an_exchange() {
+        // Gate re-review: the stored credential was already replaced by another sign-in AND is fresh, so
+        // the exchange is skipped as not stale. The continuity check must still refuse it before the
+        // cached value is adopted; `oauth.seen` proves no exchange ran.
+        let store = Arc::new(GateStore::default());
+        let oauth = Arc::new(ControlledOAuth::default());
+        seed(store.as_ref(), serde_json::json!({
+            "type": "oauth", "access": "fresh-other-a", "refresh": "fresh-other-r", "expires": 800.0,
+            "route": "siwc", "issuer": "issuer", "subject": "member", "clientId": "client-b"
+        }))
+        .await;
+        let stale = oauth_with_extra(
+            "stale-a",
+            "stale-r",
+            &[
+                ("route", serde_json::json!("siwc")),
+                ("issuer", serde_json::json!("issuer")),
+                ("subject", serde_json::json!("member")),
+                ("clientId", serde_json::json!("client-a")),
+            ],
+        );
+        let result =
+            refresh_oauth_credential(request(store.clone(), oauth.clone(), stale, None)).await;
+        assert!(matches!(result, Err(RefreshError::AccountChanged(_))));
+        assert!(oauth.seen.lock().unwrap().is_empty(), "no exchange may run");
+        let stored = store
+            .read("p", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_oauth()
+            .unwrap();
+        assert_eq!(stored.refresh, "fresh-other-r");
     }
 
     struct FauxOAuth {
