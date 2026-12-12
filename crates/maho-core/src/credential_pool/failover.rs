@@ -426,7 +426,7 @@ pub async fn run_credential_failover<H: FailoverHost>(
         // when the turn ends, every slot that was listed but never attempted gives its lease back.
         let next_candidate = host
             .select(&candidates)
-            .is_some_and(|next| next.name != slot.name);
+            .is_some_and(|next| next.name != slot.name && !attempted.contains(&next.name));
         if !next_candidate {
             for listed in slots
                 .iter()
