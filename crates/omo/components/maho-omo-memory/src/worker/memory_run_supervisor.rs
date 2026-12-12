@@ -636,7 +636,6 @@ struct ContainmentWitness {
     /// Write end handed to the bootstrap group as fd 5; closed in the supervisor after spawn.
     write: Option<std::os::fd::OwnedFd>,
     reader: tokio::task::JoinHandle<std::io::Result<()>>,
-    eof: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[cfg(unix)]
@@ -654,8 +653,6 @@ fn start_containment_witness() -> Result<ContainmentWitness, String> {
     let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
     #[allow(unsafe_code)]
     let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
-    let eof = std::sync::Arc::new(tokio::sync::Notify::new());
-    let eof_task = eof.clone();
     let reader = tokio::task::spawn_blocking(move || {
         // Await EOF directly on the read end: upstream spawns /bin/cat as the reader and
         // waits for its exit, which is exactly this kernel EOF event (all writers closed).
@@ -670,13 +667,11 @@ fn start_containment_witness() -> Result<ContainmentWitness, String> {
                 Err(error) => return Err(error),
             }
         }
-        eof_task.notify_waiters();
         Ok(())
     });
     Ok(ContainmentWitness {
         write: Some(write),
         reader,
-        eof,
     })
 }
 
@@ -693,17 +688,12 @@ impl ContainmentWitness {
     }
     async fn wait_for_eof(&mut self) -> Result<(), String> {
         // The reader task finishes only at writer EOF (every group holder closed fd 5).
-        let notified = self.eof.notified();
-        tokio::pin!(notified);
-        match tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            notified.await;
-            (&mut self.reader).await
-        })
-        .await
-        {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(error))) => Err(error.to_string()),
-            Ok(Err(error)) => Err(format!("containment witness task failed: {error}")),
+        // Await the handle itself, not a Notify: bootstrap.wait() above may have returned
+        // long after EOF, and a notify fired with no waiter registered is lost — the
+        // handle's completion cannot be missed.
+        match tokio::time::timeout(std::time::Duration::from_secs(30), (&mut self.reader)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error.to_string()),
             Err(_) => Err("containment witness EOF timed out".to_string()),
         }
     }

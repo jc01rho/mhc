@@ -250,19 +250,23 @@ fn plan_tree_kill_args(
     // Upstream contract (windows-process-tree.mjs, 3c7923ff35): pids follow Set insertion order —
     // the root first, then descendants in the order the tree grew. A BTreeSet here sorted by PID
     // value put a small descendant PID (5001) before the root (2147480001); emit root-first instead.
-    // Only the refused PIDs themselves (protected image / self-ancestor) are dropped: a refused
-    // descendant must not silently discard its legitimate siblings, and a missing root must not
-    // discard creation-checked descendants that remain.
-    let refused_set: BTreeSet<u32> = refused.iter().copied().collect();
-    let mut pids: Vec<u32> = Vec::new();
-    if root_exists && !refused_set.contains(&root_pid) {
-        pids.push(root_pid);
+    // Upstream windows-process-tree.mjs (3c7923ff35): when anything in the tree is refused
+    // (protected image or self-ancestor) but the root itself is not, only the root is
+    // signalled — grandchildren of a refused member cannot be proven safe to reach. When
+    // the root itself is refused, nothing is signalled. The missing root is then filtered
+    // out as a kill target (its PID may already be recycled).
+    let mut pids: Vec<u32> = if refused.is_empty() {
+        let mut ordered = vec![root_pid];
+        ordered.extend(tree.iter().copied().filter(|pid| *pid != root_pid));
+        ordered
+    } else if refused.contains(&root_pid) {
+        Vec::new()
+    } else {
+        vec![root_pid]
+    };
+    if !root_exists {
+        pids.retain(|pid| *pid != root_pid);
     }
-    pids.extend(
-        tree.iter()
-            .copied()
-            .filter(|pid| *pid != root_pid && !refused_set.contains(pid)),
-    );
     if pids.is_empty() {
         return Vec::new();
     }
@@ -345,13 +349,15 @@ mod tests {
     }
 
     #[test]
-    fn refused_descendant_is_filtered_but_siblings_and_root_remain() {
-        // 5001 is a protected image, 5003 is a legitimate descendant: only 5001 is dropped.
+    fn refused_descendant_limits_signalling_to_the_root() {
+        // Upstream contract (windows-process-tree.mjs): any refusal in the tree with an
+        // unrefused root signals only the root — descendants past a protected member
+        // cannot be proven safe to reach, so 5003 is not signalled alongside the root.
         let rows = "100 4 200 node.exe\r\n5001 100 300 services.exe\r\n5003 100 400 bash.exe";
         let args = windows_taskkill_args_with(100, false, &Rows(rows), 9999, None).unwrap();
-        assert_eq!(args, vec!["/PID", "100", "/PID", "5003"]);
+        assert_eq!(args, vec!["/PID", "100"]);
         let forced = windows_taskkill_args_with(100, true, &Rows(rows), 9999, None).unwrap();
-        assert_eq!(forced, vec!["/F", "/PID", "100", "/PID", "5003"]);
+        assert_eq!(forced, vec!["/F", "/PID", "100"]);
     }
 
     #[test]
