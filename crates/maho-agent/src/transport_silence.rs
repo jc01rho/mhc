@@ -94,8 +94,9 @@ fn silent_ms(state: &SilenceState) -> u64 {
 /// Timers re-arm lazily when they fire, so a stream of bytes costs no timer churn.
 fn spawn_notice(state: Arc<Mutex<SilenceState>>, delay_ms: u64) {
     let task_state = Arc::clone(&state);
+    let deadline = Instant::now() + Duration::from_millis(delay_ms);
     let handle = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        tokio::time::sleep_until(deadline).await;
         let shown = {
             let mut guard = lock(&task_state);
             if guard.disposed {
@@ -126,8 +127,9 @@ fn spawn_notice(state: Arc<Mutex<SilenceState>>, delay_ms: u64) {
 
 fn spawn_expiry(state: Arc<Mutex<SilenceState>>, bound: u64, delay_ms: u64) {
     let task_state = Arc::clone(&state);
+    let deadline = Instant::now() + Duration::from_millis(delay_ms);
     let handle = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        tokio::time::sleep_until(deadline).await;
         let expire = {
             let guard = lock(&task_state);
             if guard.disposed {

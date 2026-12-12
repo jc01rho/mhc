@@ -1509,8 +1509,9 @@ async fn stream_assistant_response(
                 })
             } else {
                 let transport_silent = matches!(error, AgentStreamError::TransportSilent { .. });
-                let aborted =
-                    !transport_silent && signal.as_ref().is_some_and(AbortSignal::aborted);
+                let aborted = !transport_silent
+                    && signal.as_ref().is_some_and(AbortSignal::aborted)
+                    && !matches!(error, AgentStreamError::TransportSilent { .. });
                 let reason = if aborted {
                     StopReason::Aborted
                 } else {

@@ -568,7 +568,9 @@ async fn abort_releases_a_held_subscriber_without_waiting_for_its_deadline() {
     let prompt_state = agent.clone();
     let prompt_done = tokio::spawn(async move {
         prompt_state.abort(None);
-        prompt.await;
+        prompt
+            .await
+            .expect("the held subscriber's prompt task settles");
     });
     tokio::time::timeout(std::time::Duration::from_millis(500), prompt_done)
         .await
