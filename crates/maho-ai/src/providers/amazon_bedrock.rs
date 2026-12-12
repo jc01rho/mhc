@@ -46,6 +46,7 @@ async fn env_value(
 fn stored(credential: Option<&ApiKeyCredential>, source: &str) -> Option<AuthResult> {
     Some(AuthResult {
         ambient: false,
+        request_time_auth: true,
         auth: ModelAuth::default(),
         env: credential.and_then(|c| c.env.clone()),
         source: Some(source.into()),
@@ -55,6 +56,7 @@ fn stored(credential: Option<&ApiKeyCredential>, source: &str) -> Option<AuthRes
 fn ambient(source: &str) -> Option<AuthResult> {
     Some(AuthResult {
         ambient: true,
+        request_time_auth: true,
         auth: ModelAuth::default(),
         env: None,
         source: Some(source.into()),
@@ -174,6 +176,7 @@ impl ApiKeyAuth for BedrockAuth {
             .is_some()
         {
             return Ok(Some(AuthResult {
+                request_time_auth: true,
                 source: Some("AWS_BEARER_TOKEN_BEDROCK".into()),
                 ..Default::default()
             }));
@@ -188,6 +191,7 @@ impl ApiKeyAuth for BedrockAuth {
         if env_value(ctx, "AWS_PROFILE", signal).await?.is_some() {
             return Ok(Some(AuthResult {
                 ambient: true,
+                request_time_auth: true,
                 env: credential.and_then(|c| c.env.clone()),
                 source: Some("AWS_PROFILE".into()),
                 ..Default::default()

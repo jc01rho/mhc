@@ -131,6 +131,7 @@ impl ModelRegistry for ScopedRegistry {
                 upstream_model_id: Some(format!("upstream-{}", model.id)),
                 service_tier: Some(maho_ai::types::ServiceTierPreference::Flex),
                 env: Some([("FIXTURE".into(), model.id.clone())].into()),
+                request_time_auth: false,
             })
         })
     }

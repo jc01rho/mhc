@@ -1230,6 +1230,7 @@ pub struct CredentialAccountBlockedModel {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedRequestAuth {
     pub ambient: bool,
+    pub request_time_auth: bool,
     pub auth: maho_ai::models::ProviderAuthResult,
     pub extra_body: Option<serde_json::Map<String, JsonValue>>,
     pub upstream_model_id: Option<String>,

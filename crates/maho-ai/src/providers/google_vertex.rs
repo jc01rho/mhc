@@ -236,6 +236,7 @@ impl ApiKeyAuth for VertexAuth {
             };
             return Ok(Some(AuthResult {
                 ambient: credential.is_none(),
+                request_time_auth: true,
                 auth: ModelAuth::default(),
                 env: credential.and_then(|c| c.env.clone()),
                 source: Some(source.into()),

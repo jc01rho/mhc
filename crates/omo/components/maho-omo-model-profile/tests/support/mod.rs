@@ -278,6 +278,7 @@ impl ModelRegistry for TestRegistry {
                     upstream_model_id: None,
                     service_tier: None,
                     env: None,
+                    request_time_auth: false,
                 }),
             }
         })
