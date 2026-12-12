@@ -1155,3 +1155,182 @@ fn releases_a_held_submit_before_a_read_that_is_not_a_crlf_continuation() {
     h.input("next");
     assert_eq!(h.data, ["\r", "n", "e", "x", "t"]);
 }
+
+// ---- Terminal string sequences (#4352): senpi stdin-buffer-terminal-strings.test.ts ----
+
+const APC: &str = "\x1b_Ga=d,d=I,i=1578415760,q=2\x1b\\";
+const APC_8BIT: &str = "\u{009f}Ga=d,d=I,i=1578415760,q=2\u{009c}";
+
+fn typed(h: &H) -> String {
+    h.data
+        .iter()
+        .filter(|s| !s.starts_with('\x1b'))
+        .cloned()
+        .collect()
+}
+
+fn feed(h: &mut H, parts: &[&str], flush_between: bool) {
+    for part in parts {
+        h.input(*part);
+        if flush_between {
+            h.advance(100);
+        }
+    }
+}
+
+fn assert_only_key_after(parts: &[&str], flush_between: bool) {
+    let mut h = H::default_test();
+    feed(&mut h, parts, flush_between);
+    feed(&mut h, &["x"], true);
+    assert_eq!(typed(&h), "x", "split {parts:?} flush={flush_between}");
+    assert!(h.paste.is_empty());
+}
+
+#[test]
+fn apc_in_one_read_or_split_at_every_boundary_reaches_no_prompt_text() {
+    for sequence in [APC, APC_8BIT] {
+        assert_only_key_after(&[sequence], true);
+        // Split at every char boundary (upstream JS strings index UTF-16 units; the two C1
+        // controls here are 2-byte UTF-8, so byte cuts inside them are not boundaries).
+        for cut in 1..sequence.len() {
+            if !sequence.is_char_boundary(cut) {
+                continue;
+            }
+            for flush_between in [false, true] {
+                assert_only_key_after(&[&sequence[..cut], &sequence[cut..]], flush_between);
+            }
+        }
+    }
+}
+
+#[test]
+fn apc_arriving_in_separate_late_reads_reaches_no_prompt_text() {
+    assert_only_key_after(
+        &["\x1b_", "Ga=d,d=I", ",i=1578415760,q=2", "\x1b", "\\"],
+        true,
+    );
+}
+
+#[test]
+fn apc_whose_esc_was_held_past_the_window_reaches_no_prompt_text() {
+    let mut h = H::default_test();
+    h.input("\x1b");
+    h.clock.0.fetch_add(100, Ordering::SeqCst);
+    h.input(&APC[1..]);
+    assert_eq!(typed(&h), "");
+}
+
+#[test]
+fn keeps_single_keystrokes_after_legacy_alt_underscore_or_escape() {
+    let mut alt = H::default_test();
+    feed(&mut alt, &["\x1b_", "x"], true);
+    assert_eq!(alt.data, ["\x1b_", "x"]);
+    let mut escape = H::default_test();
+    feed(&mut escape, &["\x1b", "_"], true);
+    assert_eq!(escape.data, ["\x1b", "_"]);
+}
+
+#[test]
+fn keeps_typing_long_after_released_head_or_unterminated_tail() {
+    let cases: [(&str, Vec<String>); 3] = [
+        (
+            "\x1b",
+            vec![
+                "Please".to_string(),
+                " ".to_string(),
+                "h".to_string(),
+                "e".to_string(),
+                "l".to_string(),
+                "p".to_string(),
+            ],
+        ),
+        (
+            "\x1b_",
+            vec![
+                "\u{3148}\u{3155}".to_string(),
+                "\u{c558}".to_string(),
+                "\u{c138}".to_string(),
+                "\u{3154}".to_string(),
+            ],
+        ),
+        (
+            "\x1b_Ga=d",
+            "hello world"
+                .chars()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>(),
+        ),
+    ];
+    for (head, later) in cases {
+        let mut h = H::default_test();
+        feed(&mut h, &[head], true);
+        h.advance(5_000);
+        for part in &later {
+            feed(&mut h, &[part.as_str()], true);
+        }
+        assert_eq!(typed(&h), later.concat());
+    }
+    let mut h = H::default_test();
+    feed(&mut h, &["\x1b_Ga=d", ",i=1"], true);
+    h.advance(5_000);
+    feed(&mut h, &["h", "e", "l", "l", "o"], true);
+    assert_eq!(typed(&h), "hello");
+}
+
+#[test]
+fn releases_escape_held_before_a_report_shaped_read() {
+    let mut h = H::default_test();
+    h.input("\x1b");
+    h.clock.0.fetch_add(5_000, Ordering::SeqCst);
+    h.input("]10;x");
+    h.input("y");
+    h.advance(100);
+    assert_eq!(h.data[0], "\x1b");
+    assert_eq!(typed(&h), "]10;xy");
+}
+
+#[test]
+fn keeps_a_word_starting_with_p_right_after_escape_and_releases_it_when_stale() {
+    let mut h = H::default_test();
+    feed(&mut h, &["\x1b", "Please", "!"], true);
+    assert_eq!(typed(&h), "Please!");
+    let mut stale = H::default_test();
+    stale.input("\x1b");
+    stale.clock.0.fetch_add(5_000, Ordering::SeqCst);
+    stale.input("Please");
+    stale.input("h");
+    stale.input("i");
+    stale.advance(100);
+    assert_eq!(stale.data[0], "\x1b");
+    assert_eq!(typed(&stale), "Pleasehi");
+}
+
+#[test]
+fn keeps_eight_bit_control_inside_bracketed_paste_split_or_unsplit() {
+    for parts in [
+        vec!["\x1b[200~a\u{009f}b\x1b[201~"] as Vec<&str>,
+        vec!["\x1b[200~a", "\u{009f}b\x1b[201~"],
+    ] {
+        let mut h = H::default_test();
+        feed(&mut h, &parts, true);
+        assert_eq!(h.paste, ["a\u{009f}b"]);
+    }
+    let paste = "\x1b[200~a\u{009f}b\x1b[201~";
+    let closer_at = paste.find("\x1b[201~").expect("closer present");
+    for cut in [
+        1,
+        2,
+        3,
+        4,
+        5,
+        closer_at + 1,
+        closer_at + 2,
+        closer_at + 3,
+        closer_at + 4,
+        closer_at + 5,
+    ] {
+        let mut h = H::default_test();
+        feed(&mut h, &[&paste[..cut], &paste[cut..]], false);
+        assert_eq!(h.paste, ["a\u{009f}b"], "split at {cut}");
+    }
+}

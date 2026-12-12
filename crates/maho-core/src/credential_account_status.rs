@@ -61,22 +61,47 @@ pub fn describe_account_block(blocked: bool, reason: Option<&str>, until: Option
 /// `describeCredentialAccount`: one `/account`-style list row: label, source, health, per-model limits and pin.
 /// Never key material.
 pub fn describe_credential_account(account: &CredentialAccountSummary) -> String {
-    let availability = if account.unused {
-        "unused (other login kind; switch with /login)".to_owned()
-    } else {
-        describe_account_block(
-            account.blocked,
-            account.blocked_reason,
-            account
-                .blocked_until
-                .and_then(|until| i64::try_from(until).ok()),
-        )
-    };
+    // senpi#5107: a signed-out registration's row says so in the health column.
+    describe_credential_account_with_state(account, account.signed_out.then_some("signed out"))
+}
+
+/// One `/account`-style list row with an optional state override (e.g. "signed out") taking the health
+/// column's place; any block or unused detail follows it (senpi#5107).
+pub fn describe_credential_account_with_state(
+    account: &CredentialAccountSummary,
+    state: Option<&str>,
+) -> String {
     let mut states = vec![
         maho_ai::auth::pool::slots::account_label(&account.name, account.display_name.as_deref()),
         account.source.as_str().to_owned(),
-        availability,
     ];
+    if let Some(state) = state {
+        states.push(state.to_owned());
+        if account.blocked {
+            states.push(describe_account_block(
+                account.blocked,
+                account.blocked_reason,
+                account
+                    .blocked_until
+                    .and_then(|until| i64::try_from(until).ok()),
+            ));
+        }
+        if account.unused {
+            states.push("unused (other login kind; switch with /login)".to_owned());
+        }
+    } else {
+        states.push(if account.unused {
+            "unused (other login kind; switch with /login)".to_owned()
+        } else {
+            describe_account_block(
+                account.blocked,
+                account.blocked_reason,
+                account
+                    .blocked_until
+                    .and_then(|until| i64::try_from(until).ok()),
+            )
+        });
+    }
     for block in &account.blocked_models {
         states.push(format!(
             "blocked for {} until {}",
@@ -112,6 +137,7 @@ mod tests {
             pinned: false,
             blocked_models: Vec::new(),
             unused: false,
+            signed_out: false,
         }
     }
 
@@ -197,6 +223,24 @@ mod tests {
         assert_eq!(
             describe_credential_account(&summary(false, None, None)),
             "limited | login | available"
+        );
+    }
+
+    #[test]
+    fn a_signed_out_account_row_says_signed_out_in_the_health_column() {
+        // LOW 3: the signed-out state is wired into the row every account-list caller renders.
+        let mut account = summary(false, None, None);
+        account.signed_out = true;
+        assert_eq!(
+            describe_credential_account(&account),
+            "limited | login | signed out"
+        );
+        let mut blocked_signed_out = summary(true, Some("rate_limit"), Some(UNTIL));
+        blocked_signed_out.signed_out = true;
+        let retry = format_account_retry_time(UNTIL);
+        assert_eq!(
+            describe_credential_account(&blocked_signed_out),
+            format!("limited | login | signed out | rate limited; retry after {retry}")
         );
     }
 }

@@ -22,7 +22,7 @@ pub fn prompt_size_startup_notes(
     sizes_only_startup: bool,
 ) -> PromptSizeStartupNotes {
     PromptSizeStartupNotes {
-        third_party_session_start: InventoryNote { names: paths.iter().map(|p| extension_names.get(p).cloned().unwrap_or_else(|| "extension".into())).collect(), note: "these third-party session_start hooks ran during startup and may have used the network".into(), count: None },
+        third_party_session_start: InventoryNote { names: paths.iter().map(|p| extension_names.get(p).cloned().unwrap_or_else(|| "extension".into())).collect(), note: "these third-party session_start hooks ran during startup and may have used the network; trusted SessionStart command hooks also ran and are not listed".into(), count: None },
         mcp: if sizes_only_startup { configured_servers.map(|mut names| { names.sort(); InventoryNote { count: Some(names.len()), names, note: "not attached; tool sizes exclude them".into() } }) } else { None },
     }
 }

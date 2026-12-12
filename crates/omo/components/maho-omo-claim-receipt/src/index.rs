@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use maho_omo_start_work_continuation::agent_end_eligibility::read_agent_end_outcome;
 
 use crate::r#match::ClaimVerdict;
-use crate::runtime::evaluate_answer;
 use crate::verdict::{
     GATE_FLAGS_TAG, NUDGE_MESSAGE_TYPE, VERDICT_ENTRY_TYPE, VerdictRecord, gate_flags_block,
     nudge_text,
@@ -266,8 +265,12 @@ impl Extension for ClaimReceiptComponent {
                     // Evaluation is synchronous here, so no user message can arrive mid-flight; the
                     // epoch guard below keeps a stale result from contaminating a newer epoch anyway.
                     let epoch = with_state(&sessions, &key, |state| state.epoch);
-                    let Some(evaluated) = evaluate_answer(&branch, answer_index as f64, &content)
-                    else {
+                    let Some(evaluated) = crate::runtime::evaluate_answer_with(
+                        &branch,
+                        answer_index as f64,
+                        &content,
+                        crate::runtime::project_scripts(&ctx.cwd),
+                    ) else {
                         return Ok(EventResult::None);
                     };
                     let flagged = evaluated.flagged;

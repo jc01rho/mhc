@@ -17,6 +17,10 @@ pub mod markdown_emphasis;
 pub mod markdown_golden;
 #[path = "mouse_input_tests.rs"]
 pub mod mouse_input_tests;
+#[path = "regression_3669_tests.rs"]
+pub mod regression_3669_tests;
+#[path = "scrollback_replay_hold_tests.rs"]
+pub mod scrollback_replay_hold_tests;
 #[path = "select_list_tests.rs"]
 pub mod select_list_tests;
 #[cfg(target_os = "linux")]

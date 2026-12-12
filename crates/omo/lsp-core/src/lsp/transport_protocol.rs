@@ -3,35 +3,12 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// TS `ConfigurationItem`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ConfigurationItem {
-    pub section: Option<String>,
-}
-
 /// TS `DiagnosticsParams` (`textDocument/publishDiagnostics`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiagnosticsParams {
     pub uri: String,
     pub diagnostics: Vec<Diagnostic>,
     pub version: Option<f64>,
-}
-
-/// TS `parseConfigurationItems`.
-pub fn parse_configuration_items(params: &Value) -> Vec<ConfigurationItem> {
-    let Some(items) = params.get("items").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter(|item| item.is_object())
-        .map(|item| ConfigurationItem {
-            section: item
-                .get("section")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        })
-        .collect()
 }
 
 /// TS `parseDiagnosticsParams`: drops malformed diagnostics.

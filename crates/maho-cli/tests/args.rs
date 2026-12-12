@@ -390,6 +390,36 @@ fn missing_value_preserves_registered_boolean_extension_flag() {
     assert!(value.diagnostics.iter().any(|diagnostic| diagnostic.error));
 }
 #[test]
+fn boolean_extension_flags_before_the_prompt_leave_the_prompt_intact() {
+    // senpi#3521: `no-` 접두사·`-disabled` 접미사 플래그는 다음 positional을 값으로 삼지 않는다.
+    let value = parse(&[
+        "-p",
+        "--provider",
+        "anthropic",
+        "--no-model-fallback",
+        "Reply with OK.",
+    ]);
+    assert!(value.print);
+    assert_eq!(value.provider.as_deref(), Some("anthropic"));
+    assert_eq!(value.messages, ["Reply with OK."]);
+    assert_eq!(
+        value.unknown_flags.get("no-model-fallback"),
+        Some(&FlagValue::Boolean(true))
+    );
+    let value = parse(&["-p", "--no-ask-user", "Do this."]);
+    assert_eq!(value.messages, ["Do this."]);
+    assert_eq!(
+        value.unknown_flags.get("no-ask-user"),
+        Some(&FlagValue::Boolean(true))
+    );
+    let value = parse(&["-p", "--pi-rules-disabled", "Review code."]);
+    assert_eq!(value.messages, ["Review code."]);
+    assert_eq!(
+        value.unknown_flags.get("pi-rules-disabled"),
+        Some(&FlagValue::Boolean(true))
+    );
+}
+#[test]
 fn unknown_values_preserve_equals_and_boolean_forms() {
     let value = parse(&["--one=value", "--two", "@file", "--three", "string"]);
     assert!(value.unknown_flags.get("one") == Some(&FlagValue::String("value".to_owned())));

@@ -125,6 +125,7 @@ fn category_with_resolved_model_is_qualified() {
         target(StatusTargetInput {
             category: Some("quick"),
             resolved_model: Some(&model),
+            effective_model: None,
             ..StatusTargetInput::default()
         }),
         Some("category:quick(quotio-openai/gpt-5.6-luna-fast:high)".to_string())
@@ -157,6 +158,7 @@ fn agent_type_with_resolved_model_is_qualified_like_category() {
         target(StatusTargetInput {
             agent_type: Some("plan-reviewer"),
             resolved_model: Some(&model),
+            effective_model: None,
             ..StatusTargetInput::default()
         }),
         Some("agent:plan-reviewer(openai/gpt-5.6-sol-fast:high)".to_string())
@@ -221,6 +223,7 @@ fn ultrabrain_target(model: &ResolvedModelRecord) -> Option<String> {
     target(StatusTargetInput {
         category: Some("ultrabrain"),
         resolved_model: Some(model),
+        effective_model: None,
         ..StatusTargetInput::default()
     })
 }
@@ -267,6 +270,7 @@ fn terminal_controls_in_model_metadata_are_normalized() {
         target(StatusTargetInput {
             category: Some("quick"),
             resolved_model: Some(&model),
+            effective_model: None,
             ..StatusTargetInput::default()
         }),
         Some("category:quick(openai/gpt-5.6-sol:xhigh)".to_string())

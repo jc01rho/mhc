@@ -326,6 +326,21 @@ async fn token(deps: &AccountCommandDependencies) -> Result<i32, AccountStoreErr
     }
 }
 
+fn pending_deadline(after: &Credentials) -> serde_json::Value {
+    let deadline = after
+        .refresh_attempt
+        .as_ref()
+        .and_then(|attempt| attempt.get("deadline"))
+        .and_then(serde_json::Value::as_i64);
+    match deadline {
+        Some(deadline) => chrono::DateTime::from_timestamp_millis(deadline).map_or_else(
+            || json!({}),
+            |at| json!({ "deadline": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) }),
+        ),
+        None => json!({}),
+    }
+}
+
 pub(crate) async fn session_failure(
     deps: &AccountCommandDependencies,
     fallback_message: &str,
@@ -335,11 +350,12 @@ pub(crate) async fn session_failure(
     let Some(after) = after else {
         return Ok(deps.signed_out());
     };
+    // A stored renewal journal is not a verdict (desktop#8613): this call may only have waited for
+    // the lock while another process is still inside that renewal. Report it uncertain; only a
+    // recovery verdict above reports `ended`.
     if after.refresh_state.as_deref() == Some("uncertain") {
-        return Ok(deps.reply(
-            &json!({ "ended": { "code": "refresh_recovery_expired" } }),
-            AccountExit::Ended,
-        ));
+        let deadline = pending_deadline(&after);
+        return Ok(deps.reply(&json!({ "uncertain": deadline }), AccountExit::Uncertain));
     }
     Ok(AccountExit::Failed.code())
 }

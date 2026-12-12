@@ -43,7 +43,13 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 fn attributable(d: &SenpiConfigDiagnostic, changed: &[PathBuf], user: &Path) -> bool {
     let (kind, path, _) = parts(d);
-    if path == MERGED_OMO_CONFIG_DIAGNOSTIC_PATH || kind == "model_catalog_cycle" {
+    // A model-reference diagnostic names a config key (`agents.<name>.model`), not a file: it comes from the merged
+    // config, so any changed layer can have introduced it. The baseline still keeps pre-existing ones from rejecting.
+    // A catalog cycle also comes from the merged config whatever path it carries.
+    if path == MERGED_OMO_CONFIG_DIAGNOSTIC_PATH
+        || kind == "model_catalog_cycle"
+        || !Path::new(path).is_absolute()
+    {
         return true;
     }
     let path = normalize_path(Path::new(path));

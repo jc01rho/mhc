@@ -67,15 +67,17 @@ impl ReflectionRunLease {
     }
 
     /// Keeps the slot occupied if the supervisor dies while its gated child survives: the slot's
-    /// record is rewritten to name the child, so liveness proves the child, not the supervisor.
+    /// record is rewritten to name the child and its detached group, so liveness must prove both.
     pub fn retain_for(
         &self,
         pid: u32,
         process_start: Option<&str>,
+        posix_group: Option<u32>,
     ) -> Result<(), ReflectionRunLeaseError> {
         let mut record = self.record.clone();
         record.pid = pid;
         record.process_start = process_start.unwrap_or("unavailable").to_string();
+        record.posix_pgid = posix_group.map(Some);
         let payload = serde_json::to_string(&record)
             .map_err(|error| ReflectionRunLeaseError::Lock(error.to_string()))?;
         let staging = PathBuf::from(format!(
@@ -417,7 +419,9 @@ mod tests {
                 .unwrap();
         let child_pid = std::process::id();
         let child_start = crate::locks::process_identity::get_process_start_identity(child_pid);
-        lease.retain_for(child_pid, child_start.as_deref()).unwrap();
+        lease
+            .retain_for(child_pid, child_start.as_deref(), Some(child_pid))
+            .unwrap();
         let record = parse_lock_record(
             &fs::read_to_string(&reflection_run_lock_path(root.path(), 1).unwrap()).unwrap(),
         )

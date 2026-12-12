@@ -405,7 +405,7 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
 }
 
 static PROVIDER_STREAM_STALL_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new(r"^(?:Idle timeout waiting for provider stream after [0-9]+ms|Provider stream start timed out after [0-9]+ms(?: \([^)]*\))?|WebSocket liveness timeout after [0-9]+ms \([0-9]+ pings unanswered\)|Provider stream stalled after the last output item: response\.completed timed out after [0-9]+ms)$")
+    RegexBuilder::new(r"^(?:Idle timeout waiting for provider stream after [0-9]+ms|Provider stream start timed out after [0-9]+ms(?: \([^)]*\))?|Provider transport went silent and timed out after [0-9]+ms(?: \([^)]*\))?|WebSocket liveness timeout after [0-9]+ms \([0-9]+ pings unanswered\)|Provider stream stalled after the last output item: response\.completed timed out after [0-9]+ms)$")
         .case_insensitive(true)
         .build()
         .unwrap_or_else(|e| panic!("stall pattern: {e}"))
@@ -454,6 +454,11 @@ static PROVIDER_STALL_PHASES: LazyLock<Vec<StallPhase>> = LazyLock::new(|| {
             r"^Idle timeout waiting for provider stream after (\d+)ms",
             "started the response and then went silent",
             Some("retry.provider.timeoutMs"),
+        ),
+        phase(
+            r"^Provider transport went silent and timed out after (\d+)ms",
+            "sent no bytes at all (not even keep-alives)",
+            Some("retry.provider.transportSilenceTimeoutMs"),
         ),
         phase(
             r"^WebSocket liveness timeout after (\d+)ms",

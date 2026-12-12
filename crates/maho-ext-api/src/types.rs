@@ -1214,6 +1214,8 @@ pub struct CredentialAccountSummary {
     pub blocked_models: Vec<CredentialAccountBlockedModel>,
     /// A slot of the other kind than the stored credential: kept, never used, cannot be pinned (senpi#3486).
     pub unused: bool,
+    /// A signed-out registration kept for a later sign-in (senpi#5107): no tokens, so it cannot serve.
+    pub signed_out: bool,
 }
 
 /// One live model-scoped block: the model (family) key and the epoch ms when it lifts.
@@ -1491,6 +1493,19 @@ pub trait SessionManager: ToolSessionManager {
             }
         }
         (len, branch.split_off(start))
+    }
+    /// Visits every entry on the current branch in root-to-leaf order without materializing large
+    /// spilled string payloads. Callers that only inspect types, custom records, roles, timestamps
+    /// or metadata avoid rehydrating giant tool outputs and images.
+    fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&JsonValue)) {
+        for entry in self.get_branch() {
+            visit(&entry.data);
+        }
+    }
+    /// Returns the already-deserialized live context messages held by the host agent when
+    /// available, avoiding a second JSON materialization and deserialization pass at startup.
+    fn get_context_agent_messages(&self) -> Option<Vec<AgentMessage>> {
+        None
     }
     fn get_leaf_id(&self) -> Option<String>;
     fn get_session_name(&self) -> Option<String>;
@@ -1957,6 +1972,7 @@ pub struct TerminalInputResult {
 }
 pub type TerminalInputHandler = Arc<dyn Fn(&str) -> Option<TerminalInputResult> + Send + Sync>;
 pub type UiUnsubscribe = Box<dyn FnOnce() + Send>;
+pub type IdleEscapeHandler = Arc<dyn Fn() -> bool + Send + Sync>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionOption {
     pub label: String,
@@ -2129,6 +2145,11 @@ pub trait ExtensionUiActions: Send + Sync {
         options: QuestionOptions,
     ) -> ExtensionFuture<'_, QuestionResponse>;
     fn on_terminal_input(&self, handler: TerminalInputHandler) -> UiUnsubscribe;
+    /// Handle otherwise-unclaimed Escape at the idle TUI editor. Return true to consume it.
+    /// `None` means this host does not offer the idle-editor surface.
+    fn on_idle_escape(&self, _handler: IdleEscapeHandler) -> Option<UiUnsubscribe> {
+        None
+    }
     fn set_working_message(&self, message: Option<&str>);
     fn set_working_visible(&self, visible: bool);
     fn set_working_indicator(&self, options: Option<WorkingIndicatorOptions>);
@@ -2359,6 +2380,15 @@ pub trait ExtensionUi: Send + Sync {
             .actions()
             .ok_or_else(|| ExtensionFailure::new("Terminal input is not available"))?
             .on_terminal_input(handler))
+    }
+    fn on_idle_escape(
+        &self,
+        handler: IdleEscapeHandler,
+    ) -> Result<Option<UiUnsubscribe>, ExtensionFailure> {
+        match self.actions() {
+            Some(actions) => Ok(actions.on_idle_escape(handler)),
+            None => Ok(None),
+        }
     }
     fn set_working_message(&self, message: Option<&str>) -> Result<(), ExtensionFailure> {
         self.actions()
@@ -7073,6 +7103,11 @@ pub enum AgentSessionEvent {
     },
     ContinuationError {
         error_message: String,
+    },
+    /// The active provider request received no bytes since `silent_since` (epoch ms), or resumed
+    /// (`None`) (senpi#4608).
+    ProviderWait {
+        silent_since: Option<i64>,
     },
     SkillInvocation {
         skills: Vec<SkillInvocation>,

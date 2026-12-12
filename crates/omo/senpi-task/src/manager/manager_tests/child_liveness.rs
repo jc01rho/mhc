@@ -53,12 +53,18 @@ fn an_unresponsive_child_holds_sends_notifies_the_parent_and_drains_on_recovery(
     assert!(matches!(held, SendOutcome::Queued { .. }), "{held:?}");
     assert!(fake.steer_calls().is_empty() && fake.follow_up_calls().is_empty());
 
-    fake.publish_liveness(HostLivenessStatus::TerminalPending { since: 5 });
+    fake.publish_liveness(HostLivenessStatus::TerminalPending {
+        since: 5,
+        escalated: false,
+    });
     assert_eq!(
         *notices.lock().expect("notices"),
         vec![(
             task.task_id.clone(),
-            HostLivenessStatus::TerminalPending { since: 5 }
+            HostLivenessStatus::TerminalPending {
+                since: 5,
+                escalated: false
+            }
         )]
     );
 
@@ -241,8 +247,47 @@ fn terminal_pending_bypasses_the_transient_status_debounce() {
         .publish_liveness(HostLivenessStatus::Unresponsive { since: 0 });
     child
         .fake
-        .publish_liveness(HostLivenessStatus::TerminalPending { since: 0 });
+        .publish_liveness(HostLivenessStatus::TerminalPending {
+            since: 0,
+            escalated: false,
+        });
     assert_eq!(child.notices(), vec!["terminal-pending"]);
     child.advance();
     assert_eq!(child.notices(), vec!["terminal-pending"]);
+}
+
+/// omo #11347: the escalated terminal-pending status keeps the `terminal-pending` state, so a
+/// state-keyed dedupe would swallow it; the rendered-text dedupe delivers it exactly once and
+/// suppresses an identical republication.
+#[test]
+fn an_escalated_terminal_pending_notice_reaches_the_parent_exactly_once() {
+    let child = Observed::new();
+    child
+        .fake
+        .publish_liveness(HostLivenessStatus::TerminalPending {
+            since: 7,
+            escalated: false,
+        });
+    assert_eq!(child.notices(), vec!["terminal-pending"]);
+    child
+        .fake
+        .publish_liveness(HostLivenessStatus::TerminalPending {
+            since: 7,
+            escalated: true,
+        });
+    assert_eq!(
+        child.notices(),
+        vec!["terminal-pending", "terminal-pending"]
+    );
+    child
+        .fake
+        .publish_liveness(HostLivenessStatus::TerminalPending {
+            since: 7,
+            escalated: true,
+        });
+    assert_eq!(
+        child.notices(),
+        vec!["terminal-pending", "terminal-pending"],
+        "an identical escalated republication is not delivered again"
+    );
 }

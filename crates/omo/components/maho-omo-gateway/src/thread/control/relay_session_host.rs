@@ -79,6 +79,7 @@ pub fn listed_thread(row: &RemoteSessionRow, machine: Option<&str>) -> ThreadRes
         turn_id: None,
         waiting_on,
         engine_version,
+        engine_outdated: None,
         backlog: None,
         as_of,
         machine: machine.map(str::to_owned),

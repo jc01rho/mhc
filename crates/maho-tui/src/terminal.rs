@@ -198,15 +198,13 @@ fn default_socket_exists(socket_path: &str) -> bool {
     }
 }
 
-/// \`normalizeWarpWslShiftEnterInput(data, env, platform, socketExists)\`.
-pub fn normalize_warp_wsl_shift_enter_input(
-    data: &str,
+fn is_direct_wsl_interop_session(
     env: &Env,
     platform: &str,
     socket_exists: Option<&dyn Fn(&str) -> bool>,
-) -> String {
-    if data != "\n" || platform != "linux" {
-        return data.to_string();
+) -> bool {
+    if platform != "linux" {
+        return false;
     }
     let non_empty = |name: &str| js_trimmed(env, name).is_some_and(|v| !v.is_empty());
     if is_multiplexer_session_in(env)
@@ -214,18 +212,49 @@ pub fn normalize_warp_wsl_shift_enter_input(
         || non_empty("SSH_CLIENT")
         || non_empty("SSH_TTY")
     {
+        return false;
+    }
+    js_trimmed(env, "WSL_INTEROP").is_some_and(|interop| {
+        WSL_INTEROP_PATTERN.is_match(interop)
+            && match socket_exists {
+                Some(check) => check(interop),
+                None => default_socket_exists(interop),
+            }
+    })
+}
+
+/// senpi `isWarpWslSession(env, platform, socketExists)`.
+pub fn is_warp_wsl_session(
+    env: &Env,
+    platform: &str,
+    socket_exists: Option<&dyn Fn(&str) -> bool>,
+) -> bool {
+    let is_warp = js_trimmed(env, "WARP_SESSION_ID").is_some_and(|v| !v.is_empty())
+        || js_trimmed(env, "WARP_TERMINAL_SESSION_UUID").is_some_and(|v| !v.is_empty());
+    is_warp && is_direct_wsl_interop_session(env, platform, socket_exists)
+}
+
+/// Windows Terminal (`WT_SESSION`) hosting this WSL instance directly (senpi#619).
+pub fn is_windows_terminal_wsl_session(
+    env: &Env,
+    platform: &str,
+    socket_exists: Option<&dyn Fn(&str) -> bool>,
+) -> bool {
+    js_trimmed(env, "WT_SESSION").is_some_and(|v| !v.is_empty())
+        && is_direct_wsl_interop_session(env, platform, socket_exists)
+}
+
+/// senpi `normalizeWarpWslShiftEnterInput(data, env, platform, socketExists)`.
+pub fn normalize_warp_wsl_shift_enter_input(
+    data: &str,
+    env: &Env,
+    platform: &str,
+    socket_exists: Option<&dyn Fn(&str) -> bool>,
+) -> String {
+    if data != "\n" {
         return data.to_string();
     }
-    let is_warp = non_empty("WARP_SESSION_ID") || non_empty("WARP_TERMINAL_SESSION_UUID");
-    let is_wsl = is_warp
-        && js_trimmed(env, "WSL_INTEROP").is_some_and(|interop| {
-            WSL_INTEROP_PATTERN.is_match(interop)
-                && match socket_exists {
-                    Some(check) => check(interop),
-                    None => default_socket_exists(interop),
-                }
-        });
-    if is_warp && is_wsl {
+    if is_warp_wsl_session(env, platform, socket_exists) {
         NATIVE_SHIFT_ENTER_SEQUENCE.to_string()
     } else {
         data.to_string()
@@ -768,6 +797,11 @@ pub trait Terminal {
         &mut self,
         _listener: ExternalWriteListener,
     ) -> Option<Box<dyn FnOnce()>> {
+        None
+    }
+    /// Controlling-tty handle for OSC 52 delivery (senpi's per-call `/dev/tty` open);
+    /// `None` keeps the caller's own output route. Virtual terminals keep `None`.
+    fn open_osc52_tty(&mut self) -> Option<Box<dyn crate::clipboard::ClipboardTty>> {
         None
     }
     fn write(&mut self, data: &str);
@@ -1633,6 +1667,10 @@ impl Terminal for ProcessTerminal {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(existing, _)| *existing != id);
         }))
+    }
+
+    fn open_osc52_tty(&mut self) -> Option<Box<dyn crate::clipboard::ClipboardTty>> {
+        crate::clipboard::open_controlling_tty().ok()
     }
 
     fn write(&mut self, data: &str) {

@@ -20,10 +20,14 @@ use crate::opencode_routing_notice::{
     RoutingNoticePlanOptions, create_open_code_routing_notice_plan,
 };
 
-#[derive(Default)]
+const NOT_IMPORTED_PREFIX: &str = "not imported: ";
+
+#[derive(Debug, Default)]
 pub struct SenpiStartupMigrationResult {
     pub error: Option<String>,
     pub journal_resumed: bool,
+    /// Where each migrated legacy source was backed up, so dropped keys can point somewhere.
+    pub legacy_backup_paths: Vec<String>,
     pub migrated_from: Vec<String>,
     pub results: Vec<MigrationRunResult>,
 }
@@ -165,10 +169,22 @@ pub fn run_senpi_startup_migration_with_options<'a>(
                         .flat_map(|preview| preview.backup_moves.iter().map(|m| m.from.clone()))
                 })
                 .collect();
+            let legacy_backup_paths: BTreeSet<_> = batch
+                .results
+                .iter()
+                .filter(|result| result.status == MigrationStatus::Migrated)
+                .flat_map(|result| {
+                    result
+                        .preview
+                        .iter()
+                        .flat_map(|preview| preview.backup_moves.iter().map(|m| m.to.clone()))
+                })
+                .collect();
             SenpiStartupMigrationResult {
                 error: (batch.status == MigrationBatchStatus::Locked)
                     .then(|| "Configuration migration is already running".into()),
                 journal_resumed: batch.journal_resumed,
+                legacy_backup_paths: legacy_backup_paths.into_iter().collect(),
                 migrated_from: migrated_from.into_iter().collect(),
                 results: batch.results,
             }
@@ -313,16 +329,44 @@ pub fn notification_messages(
             kind: StartupNoticeKind::Info,
         });
     }
-    let migration_diagnostics: Vec<&str> = migration
-        .results
-        .iter()
-        .flat_map(|result| result.diagnostics.iter().map(String::as_str))
-        .collect();
+    // A key both the user and the project legacy config carry is dropped by each transform; name it once.
+    let migration_diagnostics: Vec<&str> = {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut kept: Vec<&str> = Vec::new();
+        for diagnostic in migration
+            .results
+            .iter()
+            .flat_map(|result| result.diagnostics.iter().map(String::as_str))
+        {
+            if diagnostic.starts_with(NOT_IMPORTED_PREFIX) && seen.contains(&diagnostic) {
+                continue;
+            }
+            seen.push(diagnostic);
+            kept.push(diagnostic);
+        }
+        kept
+    };
     if !migration_diagnostics.is_empty() {
+        // The keys the transform dropped still live in the migrated sources' backups; name that place
+        // once so a dropped setting has an address to recover from (#10974).
+        let dropped_keys = migration_diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.starts_with(NOT_IMPORTED_PREFIX));
+        let backups: &[String] = if dropped_keys {
+            &migration.legacy_backup_paths
+        } else {
+            &[]
+        };
+        let backup_suffix = if backups.is_empty() {
+            String::new()
+        } else {
+            format!("; backup: {}", backups.join(", "))
+        };
         messages.push(StartupNotice {
             message: format!(
-                "OmO Native: configuration migration: {}",
-                migration_diagnostics.join("; ")
+                "OmO Native: configuration migration: {}{}",
+                migration_diagnostics.join("; "),
+                backup_suffix
             ),
             kind: StartupNoticeKind::Warning,
         });

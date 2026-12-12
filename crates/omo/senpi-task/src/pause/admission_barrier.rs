@@ -356,10 +356,38 @@ impl AdmissionBarrier {
         true
     }
 
+    /// The credential of a released (open) root restored from persisted state, when the live
+    /// barrier still names this exact pause/resume (d3076fc909): a post-release retry reuses it
+    /// instead of holding a stale in-memory credential that blocks admission forever.
+    pub fn released_credential(
+        &self,
+        id: &str,
+        pause_seq: u64,
+        resume_id: &str,
+    ) -> Option<ResumeCredential> {
+        let root = self.root(id);
+        let barrier = root.lock().unwrap_or_else(PoisonError::into_inner);
+        match (&barrier.state, &barrier.credential) {
+            (AdmissionState::Open, Some(credential))
+                if credential.pause_seq == pause_seq && credential.resume_id == resume_id =>
+            {
+                Some(credential.clone())
+            }
+            _ => None,
+        }
+    }
+
     /// Rebuilds a root from persisted state; a superseded or non-newest sequence stays closed.
     pub fn restore(&self, id: &str, state: AdmissionState, newest_seq: u64, superseded: bool) {
         let root = self.root(id);
         let mut barrier = root.lock().unwrap_or_else(PoisonError::into_inner);
+        // Keep the live released credential when this same in-process root is restored Open
+        // for the pause seq it names, so a post-release retry reuses it (d3076fc909). A root
+        // rebuilt after a restart has none to keep: its queued admissions are dropped by
+        // retry_lost instead of being replayed (5bd45e7024, d3076fc909).
+        let keep = barrier.credential.clone().filter(|credential| {
+            state == AdmissionState::Open && !superseded && credential.pause_seq == newest_seq
+        });
         barrier.credential = None;
         barrier.high_water = newest_seq;
         barrier.state = match &state {
@@ -390,6 +418,9 @@ impl AdmissionBarrier {
                 resume_id: resume_id.clone(),
                 token: Arc::new(()),
             });
+        }
+        if barrier.state == AdmissionState::Open && barrier.credential.is_none() {
+            barrier.credential = keep;
         }
     }
 }

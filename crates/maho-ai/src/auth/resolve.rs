@@ -282,6 +282,10 @@ pub fn oauth_refresh_models_error(error: &RefreshError, provider_id: &str) -> Mo
                 Some(detail),
             ),
         ),
+        RefreshError::AccountChanged(_) => ModelsError::new(
+            "auth",
+            format!("OAuth credential for {provider_id} changed account during refresh"),
+        ),
         RefreshError::Store(detail) | RefreshError::Aborted(detail) => ModelsError::new(
             "auth",
             with_cause_detail(
