@@ -10,7 +10,7 @@ use maho_tui::components::text::Text;
 use maho_tui::tui::{Container, ScrollbackReplayHold, TuiBase};
 
 use crate::common::CountingTerminal;
-use crate::regression_3669_tests::{ScrollBuffer, screen_rows};
+use crate::regression_3669_tests::ScrollBuffer;
 
 /// A streamed table whose column width grows with each row, so every earlier row re-renders wider.
 fn growing_table(rows: usize) -> String {
