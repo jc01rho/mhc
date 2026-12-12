@@ -18095,6 +18095,71 @@ async fn auto_compaction_override_false_reflected_in_compaction_preparation() {
 
 /// senpi 4106-barrier-on-refused-turn.test.ts `interruptedSession`: a restored session whose run was active and
 /// never sealed, so it was interrupted.
+/// senpi test/suite/regressions/7016-idle-reopen-interrupted-hold.test.ts (senpi#7104): the interrupted mode is the
+/// guarded peer resume; without both guards it answers `stale` and releases nothing.
+#[tokio::test]
+async fn an_interrupted_resume_without_both_guards_resumes_nothing() {
+    let session = interrupted_test_session();
+    session.hold_interrupted_open();
+    let seq = session.pause_seq();
+    for request in [
+        json!({"mode":"interrupted","expectedSeq":seq}),
+        json!({"mode":"interrupted","unlessStopped":true}),
+    ] {
+        let answer = session.begin_resume(&request).await.expect("answer");
+        assert_eq!(answer["resumed"], false, "{request}");
+        assert_eq!(answer["reason"], "stale", "{request}");
+    }
+    assert!(
+        session
+            .holds()
+            .iter()
+            .any(|hold| hold.key == crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
+    );
+    assert!(session.requires_human_continuation());
+}
+
+/// senpi#7016/#7104: a peer resume never releases a person's Stop, and keeps the interruption for the person.
+#[tokio::test]
+async fn a_guarded_peer_resume_never_releases_a_persons_stop() {
+    let session = interrupted_test_session();
+    session.hold_interrupted_open();
+    session.stop().await;
+    let answer = session
+        .begin_resume(
+            &json!({"mode":"interrupted","expectedSeq":session.pause_seq(),
+            "unlessStopped":true,"effectId":"r"}),
+        )
+        .await
+        .expect("answer");
+    assert_eq!(answer["resumed"], false);
+    assert_eq!(answer["reason"], "stopped");
+    assert!(session.automatic_input_hold_live());
+    assert!(
+        session
+            .holds()
+            .iter()
+            .any(|hold| hold.key == crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
+    );
+    assert!(session.requires_human_continuation());
+}
+
+/// senpi#7104: `mode: "interrupted"` releases nothing once the interruption is gone, whatever else is held.
+#[tokio::test]
+async fn an_interrupted_resume_without_the_interruption_is_not_paused() {
+    let session = interrupted_test_session();
+    session.hold_automatic_turns();
+    let answer = session
+        .begin_resume(
+            &json!({"mode":"interrupted","expectedSeq":session.pause_seq(),"unlessStopped":true}),
+        )
+        .await
+        .expect("answer");
+    assert_eq!(answer["resumed"], false);
+    assert_eq!(answer["reason"], "not_paused");
+    assert!(session.paused());
+}
+
 fn interrupted_test_session() -> AgentSession {
     let mut manager = SessionManager::in_memory("/tmp", None, None);
     let session_id = manager.session_id().to_owned();

@@ -26,15 +26,26 @@ pub fn validate_pause_command(value: &Value) -> Option<&'static str> {
             return Some("expectedSeq must be a non-negative integer.");
         }
         if value.get("mode").is_some()
-            && !matches!(value["mode"].as_str(), Some("continue" | "release"))
+            && !matches!(
+                value["mode"].as_str(),
+                Some("continue" | "release" | "interrupted")
+            )
         {
-            return Some("mode must be \"continue\" or \"release\".");
+            return Some("mode must be \"continue\", \"release\" or \"interrupted\".");
+        }
+        if value["mode"] == "interrupted"
+            && (value["unlessStopped"] != true || !seq(&value["expectedSeq"]))
+        {
+            return Some("mode \"interrupted\" requires expectedSeq and unlessStopped: true.");
         }
         if value.get("message").is_some() && !value["message"].is_string() {
             return Some("message must be a string.");
         }
         if value.get("effectId").is_some() && !non_empty(&value["effectId"]) {
             return Some("effectId must be 1-256 characters.");
+        }
+        if value.get("unlessStopped").is_some() && !value["unlessStopped"].is_boolean() {
+            return Some("unlessStopped must be a boolean.");
         }
     }
     if kind == "hold_input" {
@@ -93,6 +104,26 @@ mod tests {
             );
         }
         assert!(validate_pause_command(&json!({"type":"abort","background":"keep"})).is_none());
+    }
+    /// senpi#7104: the interrupted mode is refused at the wire unless both guards are named.
+    #[test]
+    fn interrupted_resume_requires_expected_seq_and_unless_stopped() {
+        let request = json!({"type":"resume_session","mode":"interrupted","expectedSeq":3,"unlessStopped":true});
+        assert!(validate_pause_command(&request).is_none());
+        for missing in [
+            json!({"type":"resume_session","mode":"interrupted","expectedSeq":3,"unlessStopped":false}),
+            json!({"type":"resume_session","mode":"interrupted","expectedSeq":3}),
+            json!({"type":"resume_session","mode":"interrupted","unlessStopped":true}),
+        ] {
+            assert_eq!(
+                validate_pause_command(&missing),
+                Some("mode \"interrupted\" requires expectedSeq and unlessStopped: true.")
+            );
+        }
+        assert_eq!(
+            validate_pause_command(&json!({"type":"resume_session","mode":"later"})),
+            Some("mode must be \"continue\", \"release\" or \"interrupted\".")
+        );
     }
     #[test]
     fn validates_run_and_input_sequences() {

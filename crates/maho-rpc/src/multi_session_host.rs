@@ -920,6 +920,7 @@ impl HostCore {
             crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
             SESSION_HELD_CAPABILITY,
             RESUME_SESSION_CAPABILITY,
+            GUARDED_RESUME_CAPABILITY,
             ATTENDED_CAPABILITY,
             // `get_state`/`get_entries` marked `observe` never attach, and history reads page backward too (senpi#4267).
             OBSERVE_READS_CAPABILITY,

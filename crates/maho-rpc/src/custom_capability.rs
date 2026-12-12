@@ -28,6 +28,8 @@ pub const PROMPT_SURFACE_CHAT_CAPABILITY: &str = "prompt_surface_chat";
 pub const SESSION_HELD_CAPABILITY: &str = "session_held";
 /// Host supports explicit held-wake release; its command reply acknowledges admission.
 pub const RESUME_SESSION_CAPABILITY: &str = "resume_session";
+/// Peer resume checks the observed pause and Stop/parent holds through final turn admission (senpi#7104).
+pub const GUARDED_RESUME_CAPABILITY: &str = "resume_session_guarded_admission_v1";
 /// Host honors `open_session.attended:false` instead of silently starting unattended work.
 pub const ATTENDED_CAPABILITY: &str = "attended";
 /// Connection role (senpi#3811): may exercise a person's authority (Stop with intent, release a pause).

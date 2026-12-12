@@ -4455,6 +4455,8 @@ fn upgrade_session_cell(cell: &SessionCell) -> Option<AgentSession> {
 
 /// Claims a released wake once its turn is admitted; `false` leaves the wake in custody.
 type ReleasedWakeAdmit = Box<dyn Fn() -> bool + Send + Sync>;
+/// A peer resume's admission guard (senpi#7104): false once a Stop, a parent's run hold or a newer pause overtook it.
+type ResumeGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// The erased handler a native bus channel carries: a callback over the `Arc<dyn Any>` payload
 /// that each subscriber downcasts to its own concrete snapshot type.
@@ -6789,6 +6791,15 @@ impl AgentSession {
             return Ok(answer);
         }
         let idle = serde_json::json!({"resumed":false,"pauseSeq":seq,"turnStarted":false,"deliveredNotices":0,"deliveredHeldInputs":0});
+        let interrupted_mode = request["mode"] == "interrupted";
+        let unless_stopped = request["unlessStopped"] == true;
+        let expected_seq = request["expectedSeq"].as_u64();
+        // senpi#7104: the interrupted mode is the guarded peer resume; without both guards it resumes nothing.
+        if interrupted_mode && (!unless_stopped || expected_seq.is_none()) {
+            let mut answer = idle;
+            answer["reason"] = "stale".into();
+            return Ok(answer);
+        }
         if !self.paused() {
             let mut answer = idle;
             answer["reason"] = "not_paused".into();
@@ -6815,6 +6826,42 @@ impl AgentSession {
             answer["parentSessionId"] = owner.parent_session_id.clone().into();
             return Ok(answer);
         }
+        // senpi#7016: a resume a peer asks for resumes nothing while a person's Stop or a parent's run hold is live.
+        if unless_stopped && self.automatic_input_hold_live() {
+            let mut answer = idle;
+            answer["reason"] = "stopped".into();
+            return Ok(answer);
+        }
+        if interrupted_mode
+            && !self.holds().iter().any(|hold| {
+                hold.kind == crate::engine_turn_hold::HoldKind::SessionHold
+                    && hold.key == crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY
+            })
+        {
+            let mut answer = idle;
+            answer["reason"] = "not_paused".into();
+            return Ok(answer);
+        }
+        // senpi#7104: the guard is checked again at every admission of the resumed work, so a Stop or a newer pause
+        // that overtakes preparation prevents the turn and leaves the inputs and notices in custody.
+        let refusal: Arc<Mutex<Option<&'static str>>> = Arc::default();
+        let guard: Option<ResumeGuard> = unless_stopped.then(|| {
+            let session = self.clone();
+            let refusal = Arc::clone(&refusal);
+            let expected = expected_seq.unwrap_or(seq);
+            Arc::new(move || {
+                let mut refusal = lock(&refusal);
+                if refusal.is_none() {
+                    // A Stop added and removed during preparation is still newer than this request.
+                    if session.automatic_input_hold_live() {
+                        *refusal = Some("stopped");
+                    } else if !lock(&session.engine_turn_hold).is_current_pause_seq(expected) {
+                        *refusal = Some("stale");
+                    }
+                }
+                refusal.is_none()
+            }) as ResumeGuard
+        });
         if request["mode"] == "release" || inherited.is_some() {
             let mut hold = lock(&self.engine_turn_hold);
             hold.attend();
@@ -6843,7 +6890,17 @@ impl AgentSession {
         }
         let notices = self.paused_notice_count();
         let inputs = self.paused_held_input_count();
-        self.resume_session().await?;
+        self.resume_session_guarded(guard).await?;
+        let refused = *lock(&refusal);
+        if let Some(reason) = refused
+            && self.paused_notice_count() == notices
+            && self.paused_held_input_count() == inputs
+        {
+            let mut answer = idle;
+            answer["reason"] = reason.into();
+            answer["pauseSeq"] = self.pause_seq().into();
+            return Ok(answer);
+        }
         let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":notices>0||inputs>0,"deliveredNotices":notices,"deliveredHeldInputs":inputs});
         if let Some(effect) = request["effectId"].as_str() {
             self.with_session_manager_mut(|manager| {
@@ -6872,7 +6929,12 @@ impl AgentSession {
         }
     }
     pub async fn resume_session(&self) -> Result<(), String> {
+        self.resume_session_guarded(None).await
+    }
+
+    async fn resume_session_guarded(&self, guard: Option<ResumeGuard>) -> Result<(), String> {
         self.human_input_admitted(HumanInputKind::Resume);
+        let send_guard = guard.clone();
         let mut hold =
             crate::engine_turn_hold::SharedEngineTurnHold(Arc::clone(&self.engine_turn_hold));
         let sender = self.clone();
@@ -6882,9 +6944,10 @@ impl AgentSession {
                 &mut hold,
                 move |message, source, notice_ids| {
                     let session = sender.clone();
+                    let guard = send_guard.clone();
                     async move {
                         session
-                            .send_released_wake(message, source, notice_ids)
+                            .send_released_wake(message, source, notice_ids, guard)
                             .await
                     }
                 },
@@ -6893,7 +6956,9 @@ impl AgentSession {
             .await
             .map_err(|error| error.to_string())?;
         self.dispatch_hold_changed("resumed").await;
-        self.deliver_held_inputs().await?;
+        if guard.as_ref().is_none_or(|guard| guard()) {
+            self.deliver_held_inputs().await?;
+        }
         self.refresh_lifecycle();
         Ok(())
     }
@@ -6905,9 +6970,13 @@ impl AgentSession {
         message: Value,
         source: String,
         notice_ids: Vec<String>,
+        guard: Option<ResumeGuard>,
     ) -> Result<bool, String> {
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         self.wait_for_idle().await;
+        if guard.as_ref().is_some_and(|guard| !guard()) {
+            return Ok(false);
+        }
         let custom: maho_agent::harness::messages::CustomMessage =
             serde_json::from_value(message).map_err(|error| error.to_string())?;
         // A released wake never rides the native queues: a busy session keeps custody instead.
@@ -6915,8 +6984,10 @@ impl AgentSession {
             return Ok(false);
         }
         let claimer = self.clone();
+        // The final turn admission re-checks a peer resume's guard before the wake is claimed (senpi#7104).
         let admit: ReleasedWakeAdmit = Box::new(move || {
-            lock(&claimer.engine_turn_hold).consume(&source, Some(notice_ids.as_slice()))
+            guard.as_ref().is_none_or(|guard| guard())
+                && lock(&claimer.engine_turn_hold).consume(&source, Some(notice_ids.as_slice()))
         });
         if !self
             .trigger_custom_message_turn_with(custom, None, generation, Some(admit))

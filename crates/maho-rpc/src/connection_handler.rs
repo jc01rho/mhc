@@ -667,7 +667,7 @@ pub fn build_rpc_session_state_with_dialogs(
         "isBashRunning":session.is_bash_running(),
         "paused":session.paused(),
         "runPaused":session.holds().iter().any(|hold|hold.kind==maho_core::engine_turn_hold::HoldKind::RunFence),
-        "pause":{"pauseSeq":session.pause_seq(),"records":session.holds().iter().map(|hold|{let mut record=serde_json::json!({"kind":hold.kind.as_str(),"key":hold.key});if let Some(data)=&hold.data{for key in ["runRef","parentSessionId"]{if let Some(value)=data.get(key){record[key]=value.clone();}}}record}).collect::<Vec<_>>()},
+        "pause":{"guardedResumeAdmission":1,"pauseSeq":session.pause_seq(),"records":session.holds().iter().map(|hold|{let mut record=serde_json::json!({"kind":hold.kind.as_str(),"key":hold.key});if let Some(data)=&hold.data{for key in ["runRef","parentSessionId"]{if let Some(value)=data.get(key){record[key]=value.clone();}}}record}).collect::<Vec<_>>()},
         "pauseSeq":session.pause_seq(),
         "pausedHeldInputCount":session.paused_held_input_count(),
         "pausedNoticeCount":session.paused_notice_count(),
@@ -740,7 +740,7 @@ pub fn build_rpc_session_state_with_dialogs(
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
-const CLASSIC_CAPABILITIES: [&str; 19] = [
+const CLASSIC_CAPABILITIES: [&str; 20] = [
     "multi_session",
     crate::custom_capability::SNAPSHOT_CURSOR_CAPABILITY,
     crate::custom_capability::UI_ANSWER_LEDGER_CAPABILITY,
@@ -759,6 +759,7 @@ const CLASSIC_CAPABILITIES: [&str; 19] = [
     crate::rpc_types::USER_ACTIVITY_CAPABILITY,
     crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
     crate::custom_capability::RESUME_SESSION_CAPABILITY,
+    crate::custom_capability::GUARDED_RESUME_CAPABILITY,
     crate::custom_capability::ENTRIES_TAIL_CAPABILITY,
 ];
 /// The leading capabilities of the classic `get_protocol_info` list that precede the negotiated ones.
@@ -4001,6 +4002,7 @@ mod new_session_tests {
                 "user_activity",
                 "session_model_scope",
                 "resume_session",
+                "resume_session_guarded_admission_v1",
                 "entries_tail"
             ]
         );
