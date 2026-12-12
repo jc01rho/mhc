@@ -15,6 +15,8 @@ pub const MAX_BACKGROUND_WAITS: usize = 32;
 
 /// Names at most [`MAX_BACKGROUND_WAITS`] background sources in a `waitingOn` object and counts the cut ones in
 /// `backgroundOmitted`, which a count that fits no longer carries (senpi `session-lifecycle.ts` waits builder).
+/// The cut keeps the builders' order: open custody sits in a key-ordered map, so every refresh names the same first
+/// 32 and a record does not churn when nothing changed.
 pub fn cap_background_waits(waits: &mut Value) {
     let Some(object) = waits.as_object_mut() else {
         return;

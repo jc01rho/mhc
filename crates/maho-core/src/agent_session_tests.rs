@@ -7006,20 +7006,24 @@ async fn a_reload_queued_behind_another_skips_the_rebuild_of_a_disposed_session(
     let second = session.reload();
     tokio::pin!(second);
     assert!(futures::poll!(&mut second).is_pending());
-    // The flag `dispose` sets; the in-flight reload is already past its check and finishes on the live session.
-    session.state().disposed = true;
+    // The queued reload waits for the admission; the session is disposed for real before the in-flight one ends.
+    session.dispose().await;
     release.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        // The in-flight reload's own outcome is not under test; it only has to settle.
-        let _ = first.await.expect("first task");
+        // Neither reload may fail or report a veto on the disposed session; both settle without a rebuild.
+        assert!(
+            !first
+                .await
+                .expect("first task")
+                .expect("first reload")
+                .cancelled
+        );
         assert!(!second.await.expect("second reload").cancelled);
     })
     .await
     .expect("bounded reloads");
-    // Only the in-flight reload shut a runner down; the queued one saw the disposed session and rebuilt nothing.
+    // Only the in-flight reload's shutdown ran a handler; the queued one saw the disposed session and rebuilt nothing.
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    session.state().disposed = false;
-    session.dispose().await;
 }
 
 /// A `turn_start` handler that tells `started` when it begins and never settles.
@@ -18083,6 +18087,33 @@ async fn opening_an_interrupted_session_holds_it_for_a_person_before_session_sta
     // A person's input is the continuation: it admits the next run.
     session.human_input_admitted(HumanInputKind::Prompt);
     assert!(!session.requires_human_continuation());
+}
+
+/// senpi test/suite/regressions/5612-lifecycle-record-bounded-background.test.ts: the session's own waits builder names
+/// at most 32 open background sources, always the first 32 in custody key order, and counts the rest, so the snapshot
+/// (and the record written from it) does not grow with the run's queued deliveries.
+#[tokio::test]
+async fn the_lifecycle_waits_builder_names_at_most_32_background_sources() {
+    let session = test_session();
+    let keys: Vec<String> = (0..40).map(|n| format!("wait:{n:02}")).collect();
+    session.with_work_obligations(|registry| {
+        for key in &keys {
+            let _ = registry.open(
+                key,
+                crate::work_custody_record::ObligationKind::Background,
+                None,
+            );
+        }
+    });
+    let waits = session.lifecycle_snapshot()["waitingOn"].clone();
+    let named: Vec<String> = waits["background"]
+        .as_array()
+        .expect("background waits")
+        .iter()
+        .map(|source| source["source"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(named, keys[..32].to_vec());
+    assert_eq!(waits["backgroundOmitted"], 8);
 }
 
 /// senpi test/suite/regressions/4204-interrupted-resume.test.ts (binding restore): consumed custody marks the

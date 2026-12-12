@@ -15059,6 +15059,10 @@ impl AgentSession {
 
     pub async fn reload(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
         let _reload = self.reload_admission.lock().await;
+        // A reload that waited for the admission on a session disposed meanwhile has nothing left to veto or rebuild.
+        if self.state().disposed {
+            return Ok(maho_ext_api::ReloadVetoDecision::default());
+        }
         let veto = self.check_reload_veto().await?;
         if veto.cancelled {
             return Ok(veto);
@@ -15078,7 +15082,9 @@ impl AgentSession {
 
     async fn rebuild_runtime_for_reload(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
         // A rebuild queued behind another must not run on a session disposed while it waited: nothing would ever
-        // retire the runner it installed (senpi#2852 review).
+        // retire the runner it installed (senpi#2852 review). `dispose` can also land at any await below, so the
+        // check repeats after the shutdown event and before the new runner and its control endpoints are installed;
+        // a skipped rebuild answers as senpi's `{ cancelled: false }`.
         if self.state().disposed {
             return Ok(maho_ext_api::ReloadVetoDecision::default());
         }
@@ -15094,6 +15100,9 @@ impl AgentSession {
         let session_flag_values = self.state().flag_values.clone();
         self.emit_session_shutdown(maho_ext_api::SessionReason::Reload)
             .await;
+        if self.state().disposed {
+            return Ok(maho_ext_api::ReloadVetoDecision::default());
+        }
         self.invalidate_extension_runtime().await;
         let mut trust_epoch = self.with_settings_manager_mut(|manager| {
             manager.reload();
@@ -15117,6 +15126,9 @@ impl AgentSession {
         self.refresh_eval_only_tool_names();
         self.rebuild_system_prompt();
         self.publish_eval_only_tool_hints();
+        if self.state().disposed {
+            return Ok(maho_ext_api::ReloadVetoDecision::default());
+        }
         let retiring = self.install_session_control();
         let renewed = self
             .renew_extension_runtime(maho_ext_api::SessionReason::Reload)
