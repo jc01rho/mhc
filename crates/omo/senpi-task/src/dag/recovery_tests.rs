@@ -1483,3 +1483,40 @@ fn given_a_pending_task_still_queued_in_this_host_when_resumed_then_recovery_kee
     assert_eq!(result.nodes[0].exec_attempt, None);
     assert_eq!(result.nodes[0].error, None);
 }
+
+#[test]
+fn claim_never_takes_a_user_stopped_run_unless_the_resume_names_that_stop() {
+    let store = temp_store();
+    let mut record = base_record(&definition(vec![node("only", &[])]), &[]);
+    record.record.pause = Some(crate::dag::types::DagRunPause {
+        reason: "user_stop".to_string(),
+        pause_seq: 7,
+    });
+    store
+        .write_checkpoint(&run_id(), &record)
+        .expect("checkpoint");
+    let harness = make_manager(HarnessOptions::default());
+    let recovery = recovery_for(&store, Arc::new(harness.manager));
+
+    let automatic = claim_paused_run(&recovery.context, &run_id(), PARENT_SESSION_ID, None);
+    assert!(matches!(
+        automatic,
+        ClaimedRun::Skipped(DagRecoverySkipReason::NotPaused, None)
+    ));
+    let other_stop = claim_paused_run(&recovery.context, &run_id(), PARENT_SESSION_ID, Some(6));
+    assert!(matches!(
+        other_stop,
+        ClaimedRun::Skipped(DagRecoverySkipReason::NotPaused, None)
+    ));
+    assert_eq!(
+        store
+            .read_checkpoint::<RecoverableRecord>(&run_id())
+            .expect("read")
+            .expect("record")
+            .lease_holder_pid,
+        None
+    );
+
+    let named_stop = claim_paused_run(&recovery.context, &run_id(), PARENT_SESSION_ID, Some(7));
+    assert!(matches!(named_stop, ClaimedRun::Claimed(_)));
+}
