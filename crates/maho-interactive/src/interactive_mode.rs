@@ -5525,29 +5525,16 @@ impl InteractiveMode {
             ui_context: Some(self.extension_ui.clone()),
             mode: Some(maho_ext_api::ExtensionMode::Tui),
             // senpi#5239/#7861: the TUI extension abort handler routes through
-            // abort_keep_queued so queued input is delivered, never drafted. The handler
-            // is sync (Arc<dyn Fn()>); scheduling uses the captured runtime handle and
-            // falls back to the ambient handle, never silently dropping the abort.
+            // keep-queued abort so queued input is delivered, never drafted. Same path as
+            // ctx.abort(User): the begin and live-run sample happen synchronously here, so a
+            // turn the queue starts later is never the one aborted; only the finish+deliver
+            // tail is spawned (captured handle as fallback), and with no runtime anywhere the
+            // pending is retained for the next async entry.
             abort_handler: Some(Arc::new(move || {
                 let Some(session) = abort_session() else {
                     return;
                 };
-                let runtime = abort_runtime
-                    .clone()
-                    .or_else(|| tokio::runtime::Handle::try_current().ok());
-                match runtime {
-                    Some(runtime) => {
-                        runtime.spawn(async move {
-                            session.abort_keep_queued().await;
-                        });
-                    }
-                    None => {
-                        // No runtime anywhere (gate M3): begin synchronously here so the
-                        // handler never silently drops the abort; the retained pending
-                        // completes with keep-queued delivery at the next async entry.
-                        session.abort_via_handler_sync_begin();
-                    }
-                }
+                session.begin_and_spawn_keep_queued_abort(abort_runtime.clone());
             })),
             ..Default::default()
         };

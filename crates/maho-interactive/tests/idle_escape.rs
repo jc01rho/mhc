@@ -125,8 +125,10 @@ fn empty_wsl_paste_routes_to_paste_image_only_in_a_wsl_terminal_session() {
 }
 
 #[test]
-fn empty_wsl_paste_positive_wt_and_warp_invoke_paste_image() {
-    // Remaining LOW: positive WSL empty-paste case via the process-env seam.
+fn empty_wsl_paste_fires_paste_image_iff_the_session_is_wsl() {
+    // Gate275 confirm LOW: fixed expectations through the editor's WSL-session seam (the
+    // process predicates need a real /run/WSL interop socket; their env/socket matrix is
+    // covered by maho-tui terminal_tests with an injected socket check).
     use maho_interactive::components::custom_editor::{CustomEditor, CustomEditorOptions};
     use maho_interactive::components::extension_editor::editor_theme;
     use maho_interactive::theme::{ColorMode, Theme};
@@ -145,10 +147,7 @@ fn empty_wsl_paste_positive_wt_and_warp_invoke_paste_image() {
         maho_core::keybindings::keybindings().clone(),
         Default::default(),
     ));
-    for (label, wt, warp) in [
-        ("windows-terminal-wsl", Some("0e7c4f3a"), None::<&str>),
-        ("warp-wsl", None, Some("warp-session")),
-    ] {
+    let empty_paste_fires = |wsl_paste_session: fn() -> bool| {
         let pasted = Arc::new(AtomicBool::new(false));
         let seen = pasted.clone();
         let mut editor = CustomEditor::new(
@@ -157,36 +156,19 @@ fn empty_wsl_paste_positive_wt_and_warp_invoke_paste_image() {
             keybindings.clone(),
             CustomEditorOptions::default(),
         );
+        editor.wsl_paste_session = wsl_paste_session;
         editor.on_paste_image = Some(Box::new(move || {
             seen.store(true, Ordering::SeqCst);
         }));
-        let fired = maho_tui::process_env::with_overrides(
-            &[
-                ("WT_SESSION", wt),
-                ("WARP_SESSION_ID", warp),
-                ("SSH_CONNECTION", None),
-                ("TMUX", None),
-            ],
-            || {
-                use maho_tui::tui::Component as _;
-                editor.handle_input("\x1b[200~\x1b[201~");
-                pasted.load(Ordering::SeqCst)
-            },
-        );
-        // Direct-WSL interop socket validation runs against the real fs here; on a
-        // non-WSL CI host the socket check fails closed, so only assert the negative
-        // direction unconditionally and the positive when the seam reports a session.
-        let seam_says_wsl = maho_tui::process_env::with_overrides(
-            &[("WT_SESSION", wt), ("WARP_SESSION_ID", warp)],
-            || {
-                maho_interactive::editor_paste_transfer::is_windows_terminal_wsl_paste_session()
-                    || maho_interactive::editor_paste_transfer::is_warp_wsl_paste_session()
-            },
-        );
-        assert_eq!(
-            fired, seam_says_wsl,
-            "{label}: paste-image fired iff the WSL predicate seam reports a session"
-        );
-        let _ = label;
-    }
+        editor.handle_input("\x1b[200~\x1b[201~");
+        pasted.load(Ordering::SeqCst)
+    };
+    assert!(
+        empty_paste_fires(|| true),
+        "WSL session (WT/Warp): empty bracketed paste invokes paste-image"
+    );
+    assert!(
+        !empty_paste_fires(|| false),
+        "non-WSL session: empty bracketed paste falls through to the editor"
+    );
 }

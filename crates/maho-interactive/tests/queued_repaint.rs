@@ -24,7 +24,18 @@ async fn queued_input_stays_shown_as_queued_after_a_history_repaint() {
         before.contains("queued second"),
         "pending region shows the queue"
     );
+    // Frame scheduler: settle the idle host first so a rebuild below cannot come from an
+    // animation, then the history repaint must schedule the next frame (requestRender).
+    mode.take_frame_rebuild(0.0);
+    assert!(
+        !mode.take_frame_rebuild(16.0),
+        "idle host with only queued input settles"
+    );
     mode.rebuild_history();
+    assert!(
+        mode.take_frame_rebuild(32.0),
+        "history repaint schedules a frame rebuild"
+    );
     let after = mode.render(80).join("\n");
     assert!(
         after.contains("queued second"),

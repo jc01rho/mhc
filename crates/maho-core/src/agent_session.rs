@@ -2337,7 +2337,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 } else {
                     // Single-owner begin (gate HIGH): begin_and_spawn either schedules
                     // the finish tail or retains the pending it created — never redo begin.
-                    session.begin_and_spawn_keep_queued_abort();
+                    session.begin_and_spawn_keep_queued_abort(None);
                 }
             } else if source == Some(maho_ext_api::AbortSource::System) {
                 session.state().abort_source = source;
@@ -8927,9 +8927,11 @@ impl AgentSession {
 
     /// Begins a keep-queued abort now (sampling the live-run decision before any
     /// spawn/settle race) and schedules only the finish+deliver tail on the session
-    /// runtime handle. With no handle anywhere, this begin's pending is retained
-    /// for the next async entry (single-owner; gate HIGH/M1/M2/M8).
-    fn begin_and_spawn_keep_queued_abort(&self) {
+    /// runtime handle (else `fallback`, else the ambient runtime). With no handle anywhere,
+    /// this begin's pending is retained for the next async entry (single-owner; gate
+    /// HIGH/M1/M2/M8). Shared by `ctx.abort(User)` and the TUI abort handler, so a sync
+    /// caller returns only after the abort has begun against the run it observed.
+    pub fn begin_and_spawn_keep_queued_abort(&self, fallback: Option<tokio::runtime::Handle>) {
         let had_run = self.agent_run_active.load(Ordering::SeqCst);
         let Some(pending) = self.begin_user_abort(true) else {
             return;
@@ -8939,16 +8941,12 @@ impl AgentSession {
         // divergence: inline path holds admission+work in the awaiting caller).
         // NOTE: finish tail must not call wait_for_idle itself while holding this —
         // barrier settle would deadlock on its own guard; it polls admission instead.
-        if let Some(runtime) = &self.runtime_handle {
-            let work_guard = self.work_barrier.begin();
-            let session = self.clone();
-            runtime.spawn(async move {
-                let _work_guard = work_guard;
-                session.finish_keep_queued_abort(pending, had_run).await;
-            });
-            return;
-        }
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let runtime = self
+            .runtime_handle
+            .clone()
+            .or(fallback)
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(runtime) = runtime {
             let work_guard = self.work_barrier.begin();
             let session = self.clone();
             runtime.spawn(async move {

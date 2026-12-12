@@ -19271,6 +19271,77 @@ async fn extension_ctx_abort_user_delivers_queued_follow_up_exactly_once() {
 }
 
 #[tokio::test]
+async fn handler_keep_queued_abort_begins_inline_and_never_aborts_the_delivered_turn() {
+    // Gate275 confirm MEDIUM: the TUI abort handler (sync) must begin the abort and sample the
+    // live run before it returns, spawning only the finish+deliver tail. A late begin from a
+    // spawned whole-abort could land on the turn the queue starts next.
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let interrupt = async {
+        starts.recv().await.expect("first request started");
+        session
+            .follow_up(
+                "queued behind handler abort",
+                None,
+                QueuedInputOptions::default(),
+            )
+            .await
+            .expect("follow up");
+        let before = session.user_abort_generation.load(Ordering::SeqCst);
+        // No await between the handler call and the asserts: the spawned tail cannot have
+        // begun anything, so these observe the handler's own synchronous effect.
+        session.begin_and_spawn_keep_queued_abort(Some(tokio::runtime::Handle::current()));
+        assert_eq!(
+            session.user_abort_generation.load(Ordering::SeqCst),
+            before + 1,
+            "abort begun before the handler returned"
+        );
+        assert!(session.state().user_aborted);
+        before
+    };
+    let (_prompted, before) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), interrupt)
+    })
+    .await
+    .expect("bounded handler abort");
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.get_follow_up_messages().is_empty(),
+        "queue delivered"
+    );
+    assert_eq!(
+        session.user_abort_generation.load(Ordering::SeqCst),
+        before + 1,
+        "exactly one abort began; none landed on the delivered turn"
+    );
+    let delivered: Vec<StopReason> = session
+        .messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            AgentMessage::Llm(maho_ai::types::Message::Assistant(assistant))
+                if assistant.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        maho_ai::types::ContentBlock::Text(content)
+                            if content.text == "answered the queued message"
+                    )
+                }) =>
+            {
+                Some(assistant.stop_reason)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        delivered,
+        [StopReason::Stop],
+        "delivered turn ran once to completion"
+    );
+}
+
+#[tokio::test]
 async fn extension_ctx_abort_user_routes_through_bound_handler() {
     // Gate M8: with a bound abort_handler, ctx.abort(User) must invoke it (TUI path).
     let session = keep_queued_session(None);

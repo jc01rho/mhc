@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use maho_ext_api::{ExtensionContext, ExtensionMode, NotificationType, UiUnsubscribe};
+use maho_ext_api::{
+    ExtensionContext, ExtensionFailure, ExtensionMode, NotificationType, UiUnsubscribe,
+};
 
 use crate::monitor_continuation::MonitorAwareGoalContinuation;
 use crate::stale_context::is_stale_extension_context_error;
@@ -51,30 +53,45 @@ pub fn register_goal_wait_interrupt(
             let notify_ctx = handler_ctx.clone();
             let on_user_abort = on_user_abort.clone();
             runtime.spawn(async move {
-                match on_user_abort(abort_ctx).await {
-                    Ok(()) => notify_ctx.ui.notify(
-                        "Goal continuation stopped. Run /goal resume to continue.",
-                        NotificationType::Info,
-                    ),
-                    Err(error) => {
-                        if is_stale_extension_context_error(&error) {
-                            return;
-                        }
-                        notify_ctx.ui.notify(
-                            &format!(
-                                "Could not stop the goal: {}. Try /goal pause.",
-                                error.message
-                            ),
-                            NotificationType::Error,
-                        );
-                    }
-                }
+                let outcome = on_user_abort(abort_ctx).await;
+                report_stop_outcome(&notify_ctx, outcome);
             });
         }
         true
     })) {
         Ok(Some(unsubscribe)) => Some(unsubscribe),
         _ => None,
+    }
+}
+
+/// senpi `.then(notify info).catch(stale -> return; notify error)`: a notify on a stale ctx throws
+/// into the shared catch, which drops stale errors, so once the ctx is no longer live neither
+/// outcome is reported (the success branch included).
+fn report_stop_outcome(ctx: &ExtensionContext, outcome: Result<(), ExtensionFailure>) {
+    if ctx
+        .session_manager
+        .extension_context_actions()
+        .is_some_and(|actions| actions.assert_active().is_err())
+    {
+        return;
+    }
+    match outcome {
+        Ok(()) => ctx.ui.notify(
+            "Goal continuation stopped. Run /goal resume to continue.",
+            NotificationType::Info,
+        ),
+        Err(error) => {
+            if is_stale_extension_context_error(&error) {
+                return;
+            }
+            ctx.ui.notify(
+                &format!(
+                    "Could not stop the goal: {}. Try /goal pause.",
+                    error.message
+                ),
+                NotificationType::Error,
+            );
+        }
     }
 }
 
