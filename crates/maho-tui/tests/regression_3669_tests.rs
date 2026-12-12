@@ -23,7 +23,7 @@ fn row_key(row: &str) -> String {
 /// zero scrollback, and the raw byte stream counts in-place repaints as new rows. Only the
 /// sequences the renderer emits are modeled: CR, LF, CUU/CUD/CHA/CUP, EL 2, ED 2, ED 3,
 /// DECSTBM; SGR, private modes, OSC and APC are skipped.
-struct ScrollBuffer {
+pub struct ScrollBuffer {
     width: usize,
     height: usize,
     lines: Vec<Vec<char>>,
@@ -35,7 +35,7 @@ struct ScrollBuffer {
 }
 
 impl ScrollBuffer {
-    fn new(width: u16, height: u16) -> Self {
+    pub fn new(width: u16, height: u16) -> Self {
         let (width, height) = (width as usize, height as usize);
         Self {
             width,
@@ -129,7 +129,7 @@ impl ScrollBuffer {
         }
     }
 
-    fn write(&mut self, data: &str) {
+    pub fn write(&mut self, data: &str) {
         let mut chars = data.chars().peekable();
         while let Some(ch) = chars.next() {
             match ch {
@@ -176,7 +176,7 @@ impl ScrollBuffer {
     }
 
     /// The visible screen rows (upstream `flushAndGetViewport`).
-    fn viewport(&self) -> Vec<String> {
+    pub fn viewport(&self) -> Vec<String> {
         self.lines[self.ybase..self.ybase + self.height]
             .iter()
             .map(|row| row.iter().collect::<String>().trim_end().to_string())
@@ -191,7 +191,7 @@ fn buffer_rows(terminal: &CountingTerminal) -> Vec<String> {
     buffer.non_blank_rows()
 }
 
-fn screen_rows(terminal: &CountingTerminal) -> Vec<String> {
+pub fn screen_rows(terminal: &CountingTerminal) -> Vec<String> {
     let mut buffer = ScrollBuffer::new(terminal.columns, terminal.rows);
     buffer.write(&terminal.out);
     buffer.viewport()

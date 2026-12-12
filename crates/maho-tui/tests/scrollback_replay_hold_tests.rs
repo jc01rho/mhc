@@ -10,6 +10,7 @@ use maho_tui::components::text::Text;
 use maho_tui::tui::{Container, ScrollbackReplayHold, TuiBase};
 
 use crate::common::CountingTerminal;
+use crate::regression_3669_tests::{ScrollBuffer, screen_rows};
 
 /// A streamed table whose column width grows with each row, so every earlier row re-renders wider.
 fn growing_table(rows: usize) -> String {
@@ -77,9 +78,13 @@ impl Fixture {
 }
 
 fn viewport_text(terminal: &CountingTerminal) -> String {
-    let mut vt = maho_test_support::vterm::VirtualTerminal::new(terminal.columns, terminal.rows);
-    vt.write(&terminal.out);
-    vt.viewport().join("\n")
+    // The ScrollBuffer model (shared with the 3669 tests), not the vt100 double: the unwind
+    // after a full replay scrolls rows above the viewport into scrollback, which the
+    // zero-scrollback vt100 drops, so the streamed and fresh screens diverge only in the
+    // harness, not in the painted stream. Production output is asserted through the model.
+    let mut buffer = ScrollBuffer::new(terminal.columns, terminal.rows);
+    buffer.write(&terminal.out);
+    buffer.viewport().join("\n")
 }
 
 #[test]
@@ -265,7 +270,7 @@ fn non_hold_grow_then_shrink_matches_fresh_render() {
     let mut fresh_terminal = CountingTerminal::new(60, 12);
     let mut fresh = Fixture::new(false, &mut fresh_terminal);
     fresh.stream(1, &mut fresh_terminal);
-    let fresh_screen = viewport_text(&fresh_terminal);
+    let fresh_screen = screen_rows(&fresh_terminal).join("\n");
 
     assert_eq!(
         streamed, fresh_screen,
