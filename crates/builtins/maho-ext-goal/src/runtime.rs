@@ -1528,7 +1528,12 @@ mod tests {
         crate::store::create_goal(&reference, "work", None, 0)
             .await
             .unwrap();
-        let runtime = GoalRuntime::new(Arc::new(move |_| stored.clone()), Arc::new(|| 0.0));
+        let runtime = Arc::new(GoalRuntime::new(
+            Arc::new(move |_| stored.clone()),
+            Arc::new(|| 0.0),
+        ));
+        // Production registration (extension.rs) sets the owner before SessionStart.
+        runtime.set_owner();
         let mut context = crate::test_context::context();
         context.is_idle_fn = Arc::new(|| false);
         runtime
