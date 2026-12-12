@@ -120,12 +120,17 @@ fn spawn_notice(state: Arc<Mutex<SilenceState>>, delay_ms: u64) {
     let handle = tokio::spawn(async move {
         tokio::time::sleep_until(deadline).await;
         #[cfg(test)]
-        if let Some(gate) = lock(&task_state).notice_gate.clone()
-            && gate.armed.load(std::sync::atomic::Ordering::SeqCst)
         {
-            gate.entered.notify_waiters();
-            gate.release.notified().await;
+            // The guard is a temporary of this statement: it is released before any await below.
+            let gate = lock(&task_state).notice_gate.clone();
+            let armed = gate.filter(|gate| gate.armed.load(std::sync::atomic::Ordering::SeqCst));
+            if let Some(gate) = armed {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
         }
+        // Decide and deliver under one lock taken after every await, so delivery keeps transition
+        // order and no std guard is ever held across an await.
         let mut guard = lock(&task_state);
         if guard.disposed {
             return;
@@ -199,16 +204,6 @@ impl TransportSilenceWatch {
         on_expire: impl Fn(StreamTransportSilentError) + Send + Sync + 'static,
         on_status: Option<impl Fn(TransportSilenceStatus) + Send + Sync + 'static>,
     ) -> Self {
-        Self::with_notice_gate(timeout_ms, on_expire, on_status, None)
-    }
-
-    #[cfg(test)]
-    fn with_notice_gate(
-        timeout_ms: Option<u64>,
-        on_expire: impl Fn(StreamTransportSilentError) + Send + Sync + 'static,
-        on_status: Option<impl Fn(TransportSilenceStatus) + Send + Sync + 'static>,
-        notice_gate: Option<Arc<NoticeGate>>,
-    ) -> Self {
         let has_status = on_status.is_some();
         let state = Arc::new(Mutex::new(SilenceState {
             last_activity: Instant::now(),
@@ -220,7 +215,7 @@ impl TransportSilenceWatch {
             on_expire: Arc::new(on_expire),
             on_status: on_status.map(|listener| Arc::new(listener) as TransportSilenceListener),
             #[cfg(test)]
-            notice_gate,
+            notice_gate: None,
         }));
         if has_status {
             spawn_notice(Arc::clone(&state), TRANSPORT_SILENCE_NOTICE_MS);
@@ -229,6 +224,21 @@ impl TransportSilenceWatch {
             spawn_expiry(Arc::clone(&state), bound, bound);
         }
         Self { state }
+    }
+
+    /// Test entry: the same watch with a gate the notice task waits on at its decision point. The
+    /// notice timer sleeps the full notice interval first, so installing the gate right after
+    /// construction is always before the task reads it.
+    #[cfg(test)]
+    fn with_notice_gate(
+        timeout_ms: Option<u64>,
+        on_expire: impl Fn(StreamTransportSilentError) + Send + Sync + 'static,
+        on_status: Option<impl Fn(TransportSilenceStatus) + Send + Sync + 'static>,
+        notice_gate: Arc<NoticeGate>,
+    ) -> Self {
+        let watch = Self::new(timeout_ms, on_expire, on_status);
+        lock(&watch.state).notice_gate = Some(notice_gate);
+        watch
     }
 
     /// Record a received byte: re-arms both timers (lazily) and clears a shown wait. The clear is
@@ -306,14 +316,14 @@ mod tests {
             None,
             |_error: StreamTransportSilentError| {},
             Some(on_status),
-            Some(Arc::clone(&gate)),
+            Arc::clone(&gate),
         );
         tokio::time::advance(Duration::from_millis(TRANSPORT_SILENCE_NOTICE_MS)).await;
         settle_tasks().await;
         gate.entered.notified().await;
         // A byte arrives while the notice task is held at its decision point.
         watch.activity();
-        gate.release.notify_waiters();
+        gate.release.notify_one();
         settle_tasks().await;
         // The notice re-decides under the lock and sees the fresh byte: nothing is shown at all.
         assert_eq!(seen(&statuses), Vec::<bool>::new());
