@@ -432,9 +432,11 @@ type ConfigProvider = std::sync::Arc<dyn Fn() -> ConfigLoadResult + Send + Sync>
 /// senpi `searchableConfig` (`8e1723e7af`, `29e148b912`): a search is a gated action. A config loaded from the
 /// project's own websearch.json runs only while a fresh trust read says trusted; otherwise the search uses the
 /// user's own config, so the project's key never reaches the project's endpoint after trust is gone. This port
-/// has no `refreshProjectTrust` surface, so `is_project_trusted()` is that live read. Like upstream's final form
-/// (`refreshProjectTrust?.() === true`), only a read that says trusted keeps the project's config: the trust is a
-/// required decision here, never assumed.
+/// has no `refreshProjectTrust` surface, so the read is `ctx.is_project_trusted()`: the session's own trust decision
+/// as the settings manager holds it. It is re-read on every search, but it does not re-read trust.json, so a trust
+/// another process withdrew reaches a running session only through a reload (a known gap against upstream). Like
+/// upstream's final form (`refreshProjectTrust?.() === true`), only a read that says trusted keeps the project's
+/// config: the trust is a required decision here, never assumed.
 async fn searchable_config(
     loaded: ConfigProvider,
     cwd: &std::path::Path,
