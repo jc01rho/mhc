@@ -66,7 +66,9 @@ pub struct LiveRunner {
 fn default_holder_kind() -> RunnerHolder {
     RunnerHolder::Runner
 }
-    pub(crate) pid: u32,
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Holder {
     pub(crate) boot_at_ms: u64,
     pub(crate) process_started_at_ms: u64,
 }
