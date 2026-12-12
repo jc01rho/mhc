@@ -29,6 +29,8 @@ pub struct MonitorAwareGoalContinuation {
     /// The independent deadline retry, armed beside the primary wait so losing its callback cannot lose the
     /// deadline (senpi#4050). Mirrors the primary timer's due time while armed.
     pub deadline_timer: Option<ArmedTimer>,
+    /// The parked wait recovered at settle, if any (senpi#4050).
+    pub due_at_settle: Option<ArmedTimer>,
     pub held_timer: Option<HeldTimer>,
     direct_input_holds: BTreeSet<String>,
     pub ended_turn_was_user_initiated: bool,
@@ -438,8 +440,6 @@ impl MonitorAwareGoalContinuation {
             self.arm_timer(held.kind, remaining, held.total_ms, held.drain_fire, now);
         }
     }
-    /// The parked wait recovered at settle, if any (senpi#4050).
-    pub due_at_settle: Option<ArmedTimer>,
     pub fn arm_timer(
         &mut self,
         kind: GoalWaitKind,
