@@ -17,6 +17,9 @@ pub const DEFAULT_RATE_LIMIT_BLOCK_MS: f64 = 60000.0;
 /// Same-account retries per turn for a transient failure (overload, network, server error); it never rotates.
 pub const TRANSIENT_RETRIES_PER_TURN: u32 = 2;
 pub const TRANSIENT_RETRY_DELAY_MS: u64 = 1_000;
+/// A transient same-account retry waits the server's `retry-after` only up to this long; a longer hint falls
+/// back to the doubling delay so a stalled turn fails and session-level retry takes over (senpi#2987).
+pub const TRANSIENT_RETRY_AFTER_CAP_MS: f64 = 30_000.;
 pub const TURN_RETRY_SUPPRESSION_PREFIX: &str = "senpi:no-turn-retry:";
 pub type AttemptFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Value>, Value>> + Send + 'a>>;
@@ -571,6 +574,17 @@ pub async fn clear_block_after_success(
     Ok(())
 }
 
+/// The in-place wait for a transient retry: the server's `retry-after` when present and within the cap,
+/// else the doubling backoff (senpi#2987).
+fn transient_retry_delay_ms(error: &Value, transient_retries_used: u32) -> u64 {
+    if let Some(hinted) = retry_after_ms(error)
+        && hinted <= TRANSIENT_RETRY_AFTER_CAP_MS
+    {
+        return hinted as u64;
+    }
+    TRANSIENT_RETRY_DELAY_MS * 2_u64.pow(transient_retries_used)
+}
+
 fn usable(account: &AccountSlot, now: f64, model: Option<&str>) -> bool {
     account.block_reason.is_none()
         && account.blocked_until.is_none_or(|until| until <= now)
@@ -916,7 +930,9 @@ impl<'a> FailoverTurn<'a> {
             if visible || self.transient_retries_used >= TRANSIENT_RETRIES_PER_TURN {
                 return Err(classified.into());
             }
-            let delay_ms = TRANSIENT_RETRY_DELAY_MS * 2_u64.pow(self.transient_retries_used);
+            // The in-place wait honors the server's `retry-after` when present and within the cap, so a short
+            // server-directed pause is respected instead of the fixed backoff (senpi#2987).
+            let delay_ms = transient_retry_delay_ms(&failure, self.transient_retries_used);
             self.transient_retries_used += 1;
             return Ok(FailureStep::RetrySame {
                 account: account.name.clone(),

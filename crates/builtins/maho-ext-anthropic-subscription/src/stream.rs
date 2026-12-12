@@ -229,10 +229,11 @@ pub fn stream_anthropic_subscription(
             .get("resumeMode")
             .and_then(serde_json::Value::as_str)
             != Some("off");
+        // A summary (or any other non-main request) belongs to the same session: prefer the live session's
+        // account, or a restored binding's, exactly like the resident path does (senpi#2987).
         let preferred_account = match options
             .as_ref()
             .and_then(|options| options.stream.session_id.as_deref())
-            .filter(|_| resident_lane)
         {
             Some(session) => {
                 let registry = deps.registry.lock().await;
