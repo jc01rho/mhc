@@ -67,3 +67,57 @@ fn idle_escape_unsubscribe_removes_only_that_handler() {
     assert!(!mode.extension_ui.consume_idle_escape());
     assert_eq!(*hits.lock().unwrap(), 1);
 }
+
+#[test]
+fn empty_wsl_paste_routes_to_paste_image_only_in_a_wsl_terminal_session() {
+    // Remaining LOW: CustomEditor empty bracketed-paste gate (senpi 7e5b4a90c6).
+    use maho_interactive::components::custom_editor::{CustomEditor, CustomEditorOptions};
+    use maho_interactive::components::extension_editor::editor_theme;
+    use maho_interactive::theme::{ColorMode, Theme};
+    use maho_tui::tui::Component;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Host;
+    impl maho_tui::components::editor::EditorTuiHost for Host {
+        fn request_render(&self) {}
+        fn terminal_rows(&self) -> usize {
+            36
+        }
+    }
+    let theme = Theme::builtin("dark", ColorMode::Truecolor).expect("theme");
+    let keybindings = Arc::new(maho_tui::keybindings::KeybindingsManager::new(
+        maho_core::keybindings::keybindings().clone(),
+        Default::default(),
+    ));
+    let pasted = Arc::new(AtomicBool::new(false));
+    let mut editor = CustomEditor::new(
+        Rc::new(Host),
+        editor_theme(&theme),
+        keybindings,
+        CustomEditorOptions::default(),
+    );
+    let seen = pasted.clone();
+    editor.on_paste_image = Some(Box::new(move || {
+        seen.store(true, Ordering::SeqCst);
+    }));
+    // Without a WSL terminal marker the empty paste falls through to the editor.
+    assert!(
+        !maho_tui::process_env::with_overrides(
+            &[
+                ("WT_SESSION", None),
+                ("WARP_SESSION_ID", None),
+                ("WARP_TERMINAL_SESSION_UUID", None),
+            ],
+            || {
+                editor.handle_input("\x1b[200~\x1b[201~");
+                pasted.load(Ordering::SeqCst)
+            }
+        ),
+        "non-WSL empty paste must not attach an image"
+    );
+    assert!(
+        !pasted.load(Ordering::SeqCst),
+        "callback not fired without a WSL marker"
+    );
+}

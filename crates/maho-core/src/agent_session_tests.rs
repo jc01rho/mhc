@@ -19155,14 +19155,16 @@ async fn abort_keep_queued_keeps_the_queue_waiting_under_a_stop_hold() {
     assert!(session.automatic_input_hold_live());
     session.abort_keep_queued().await;
     assert_eq!(session.get_follow_up_messages(), ["held by stop"]);
+    // Remaining LOW strengthening: the queued text must not appear as a delivered
+    // user message at all while the hold is live (exact, not a loose count bound).
+    let delivered_queued = session
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "user")
+        .any(|message| format!("{message:?}").contains("held by stop"));
     assert!(
-        session
-            .messages()
-            .iter()
-            .filter(|message| message.role() == "user")
-            .count()
-            <= 1,
-        "no queued turn started under the hold"
+        !delivered_queued,
+        "queued text delivered under a live stop hold"
     );
 }
 

@@ -238,6 +238,39 @@ mod tests {
             assert_eq!(mode & 0o777, 0o700);
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_tmpdir_fallback_stays_in_the_owned_root_without_the_tui_level() {
+        // Remaining LOW: resolve-level fallback root (senpi ffefe42a5c/edca995d07).
+        // Drive resolve_tui_socket itself with TMPDIR pointed at a short owned root;
+        // the socket must land directly in senpi-rpc-<8hex>/ with no tui/ segment.
+        let base = tempfile::tempdir().expect("base");
+        let root = base.path().join("r");
+        std::fs::create_dir(&root).expect("root");
+        let agent_dir = root.join("deep-".repeat(40)).to_string_lossy().into_owned();
+        // SAFETY: test-only TMPDIR override, restored immediately below.
+        unsafe {
+            std::env::set_var("TMPDIR", &root);
+        }
+        let socket = resolve_tui_socket(&agent_dir, "instance").expect("resolve");
+        // SAFETY: test-only TMPDIR override cleanup.
+        unsafe {
+            std::env::remove_var("TMPDIR");
+        }
+        let expected_root = fallback_root_for(&root, &agent_dir);
+        assert!(
+            socket.starts_with(&format!("{}/", expected_root.to_string_lossy())),
+            "socket under owned root: {socket} root={expected_root:?}"
+        );
+        assert!(
+            !socket.contains("/tui/"),
+            "no tui/ level in fallback socket: {socket}"
+        );
+        let name = maho_rpc::tui_socket::tui_socket_name("instance");
+        assert!(socket.ends_with(&name), "socket name preserved: {socket}");
+    }
+
     #[cfg(unix)]
     fn fallback_root_for(root: &Path, agent_dir: &str) -> std::path::PathBuf {
         let digest = Sha256::digest(agent_dir.as_bytes())
