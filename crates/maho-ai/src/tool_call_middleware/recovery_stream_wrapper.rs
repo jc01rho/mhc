@@ -11,7 +11,8 @@ use crate::utils::event_stream::AssistantMessageEventStream;
 use super::recovery_content_lifecycle::{RecoveryContentKind, RecoveryContentLifecycle};
 use super::recovery_native_projection::{ProjectNativeStartResult, RecoveryNativeProjection};
 use super::recovery_stream_failure::{
-    RecoveryStreamFailure, TerminateRecoveryStreamOptions, terminate_recovery_stream_for_failure,
+    RecoveryFailureEvent, RecoveryStreamFailure, TerminateRecoveryStreamOptions,
+    terminate_recovery_stream_for_failure,
 };
 use super::recovery_stream_terminal::{
     AbortedOrError, DoneOrLengthOrToolUse, RecoveryStreamTerminal,
@@ -33,6 +34,14 @@ impl Default for InvokeRecoveryOptions {
             create_parser: None,
             protocol: ToolCallFormat::Antml,
         }
+    }
+}
+
+fn kind_name(kind: RecoveryContentKind) -> &'static str {
+    match kind {
+        RecoveryContentKind::Text => "text",
+        RecoveryContentKind::Thinking => "thinking",
+        RecoveryContentKind::ToolCall => "toolCall",
     }
 }
 
@@ -100,6 +109,22 @@ pub fn wrap_stream_with_invoke_recovery(
             }};
         }
 
+        // The refused event with the validator's state: a provider that breaks the sequential protocol (a block
+        // started while another is open, an index that does not grow) is diagnosed from the message, not guessed.
+        macro_rules! refused_event {
+            ($event_type:expr, $source:expr, $content_index:expr) => {{
+                let (active_index, active_kind, last_ended_index) = content_lifecycle.snapshot();
+                RecoveryFailureEvent {
+                    event_type: $event_type.to_owned(),
+                    index: $content_index as i64,
+                    blocks: $source.content.len(),
+                    active_index,
+                    active_kind: active_kind.map(|kind| kind_name(kind).to_owned()),
+                    last_ended_index,
+                }
+            }};
+        }
+
         macro_rules! terminate_for_failure {
             ($source:expr, $failure:expr) => {{
                 if let Err(error) = inner_stream.cancel().await {
@@ -118,6 +143,31 @@ pub fn wrap_stream_with_invoke_recovery(
                         source: $source,
                         failure: $failure,
                         protocol,
+                        event: None,
+                    },
+                );
+                return;
+            }};
+        }
+        macro_rules! terminate_for_failure_with_event {
+            ($source:expr, $failure:expr, $event:expr) => {{
+                if let Err(error) = inner_stream.cancel().await {
+                    let _ = finish_text!();
+                    terminal.iterator_failure(projection.as_mut(), error);
+                    return;
+                }
+                let _ = finish_text!();
+                let Some(current_projection) = &mut projection else {
+                    return;
+                };
+                terminate_recovery_stream_for_failure(
+                    &outer_for_task,
+                    current_projection,
+                    TerminateRecoveryStreamOptions {
+                        source: $source,
+                        failure: $failure,
+                        protocol,
+                        event: Some($event),
                     },
                 );
                 return;
@@ -215,9 +265,10 @@ pub fn wrap_stream_with_invoke_recovery(
                                 )
                                 || !content_lifecycle.can_start(content_index)
                             {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("text_start", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -237,9 +288,10 @@ pub fn wrap_stream_with_invoke_recovery(
                                 },
                             );
                             if !next_text.start(current_projection, current_native, &partial) {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidNativeEventOrder
+                                    RecoveryStreamFailure::InvalidNativeEventOrder,
+                                    refused_event!("text_delta", &partial, content_index)
                                 );
                             }
                             text_projection = Some(next_text);
@@ -253,9 +305,10 @@ pub fn wrap_stream_with_invoke_recovery(
                             if !content_lifecycle
                                 .is_active(content_index, RecoveryContentKind::Text)
                             {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("text_end", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -285,9 +338,10 @@ pub fn wrap_stream_with_invoke_recovery(
                             if !content_lifecycle
                                 .is_active(content_index, RecoveryContentKind::Text)
                             {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("thinking_start", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -307,9 +361,10 @@ pub fn wrap_stream_with_invoke_recovery(
                                 )
                                 || !content_lifecycle.can_start(content_index)
                             {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("thinking_delta", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -326,9 +381,10 @@ pub fn wrap_stream_with_invoke_recovery(
                                 || current_projection.start_thinking(content_index, &partial),
                             );
                             if !current_native.record_projected_block(content_index, outer_index) {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidNativeEventOrder
+                                    RecoveryStreamFailure::InvalidNativeEventOrder,
+                                    refused_event!("thinking_end", &partial, content_index)
                                 );
                             }
                             content_lifecycle.start(content_index, RecoveryContentKind::Thinking);
@@ -341,9 +397,10 @@ pub fn wrap_stream_with_invoke_recovery(
                             if !content_lifecycle
                                 .is_active(content_index, RecoveryContentKind::Thinking)
                             {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("toolcall_start", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -368,9 +425,10 @@ pub fn wrap_stream_with_invoke_recovery(
                             if !content_lifecycle
                                 .is_active(content_index, RecoveryContentKind::Thinking)
                             {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("toolcall_delta", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -399,9 +457,10 @@ pub fn wrap_stream_with_invoke_recovery(
                                 )
                                 || !content_lifecycle.can_start(content_index)
                             {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidNativeEventOrder
+                                    RecoveryStreamFailure::InvalidNativeEventOrder,
+                                    refused_event!("toolcall_end", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -446,9 +505,10 @@ pub fn wrap_stream_with_invoke_recovery(
                             if !content_lifecycle
                                 .is_active(content_index, RecoveryContentKind::ToolCall)
                             {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidNativeEventOrder
+                                    RecoveryStreamFailure::InvalidNativeEventOrder,
+                                    refused_event!("LBL", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -467,9 +527,10 @@ pub fn wrap_stream_with_invoke_recovery(
                                     &delta,
                                 )
                             }) {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidNativeEventOrder
+                                    RecoveryStreamFailure::InvalidNativeEventOrder,
+                                    refused_event!("LBL", &partial, content_index)
                                 );
                             }
                         }
@@ -481,9 +542,10 @@ pub fn wrap_stream_with_invoke_recovery(
                             if !content_lifecycle
                                 .is_active(content_index, RecoveryContentKind::ToolCall)
                             {
-                                terminate_for_failure!(
+                                terminate_for_failure_with_event!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidNativeEventOrder
+                                    RecoveryStreamFailure::InvalidNativeEventOrder,
+                                    refused_event!("LBL", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -648,6 +710,7 @@ fn synchronize_terminal(
                 source,
                 failure: RecoveryStreamFailure::Collision,
                 protocol,
+                event: None,
             },
         );
         false

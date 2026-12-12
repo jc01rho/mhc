@@ -35,6 +35,15 @@ impl RecoveryContentLifecycle {
         self.active = Some(ActiveContent { inner_index, kind });
     }
 
+    /// The validator's state, for the diagnostic of an event it refused.
+    pub fn snapshot(&self) -> (Option<usize>, Option<RecoveryContentKind>, i64) {
+        (
+            self.active.map(|active| active.inner_index),
+            self.active.map(|active| active.kind),
+            self.last_ended_inner_index,
+        )
+    }
+
     pub fn is_active(&self, inner_index: usize, kind: RecoveryContentKind) -> bool {
         self.active
             .is_some_and(|active| active.inner_index == inner_index && active.kind == kind)

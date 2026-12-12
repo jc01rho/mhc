@@ -54,10 +54,22 @@ pub fn is_tool_call_recovery_stream_failure(message: &AssistantMessage) -> bool 
     })
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoveryFailureEvent {
+    pub event_type: String,
+    pub index: i64,
+    pub blocks: usize,
+    pub active_index: Option<usize>,
+    pub active_kind: Option<String>,
+    pub last_ended_index: i64,
+}
+
 pub struct TerminateRecoveryStreamOptions<'a> {
     pub source: &'a AssistantMessage,
     pub failure: RecoveryStreamFailure,
     pub protocol: ToolCallFormat,
+    /// The refused event and the validator's state at that moment.
+    pub event: Option<RecoveryFailureEvent>,
 }
 
 pub fn terminate_recovery_stream_for_failure(
@@ -82,6 +94,19 @@ pub fn terminate_recovery_stream_for_failure(
         "status".to_string(),
         Value::String(details.status.to_string()),
     );
+    if let Some(event) = &options.event {
+        detail_map.insert(
+            "event".to_string(),
+            serde_json::json!({
+                "type": event.event_type,
+                "index": event.index,
+                "blocks": event.blocks,
+                "activeIndex": event.active_index,
+                "activeKind": event.active_kind,
+                "lastEndedIndex": event.last_ended_index,
+            }),
+        );
+    }
     diagnostics.push(crate::types::AssistantMessageDiagnostic {
         kind: details.diagnostic_type.to_string(),
         timestamp: crate::utils::diagnostics::now_ms(),
@@ -160,6 +185,7 @@ mod tests {
                 source: &source,
                 failure: RecoveryStreamFailure::Collision,
                 protocol: ToolCallFormat::Antml,
+                event: None,
             },
         );
 
