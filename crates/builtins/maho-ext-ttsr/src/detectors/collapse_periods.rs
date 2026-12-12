@@ -169,6 +169,17 @@ mod tests {
         None
     }
     #[test]
+    fn decode_finds_the_escape_when_the_unit_starts_inside_it() {
+        // `n\` is the rotation of the escape `\n`; the unrotated form dangles a backslash.
+        let unit: Vec<u16> = "n\\".encode_utf16().collect();
+        assert_eq!(decode_json_escaped_unit(&unit), Some(vec![10]));
+    }
+    #[test]
+    fn decode_refuses_a_unit_with_no_valid_rotation() {
+        let unit: Vec<u16> = "ab\\".encode_utf16().collect();
+        assert_eq!(decode_json_escaped_unit(&unit), None);
+    }
+    #[test]
     fn read_unit_orders_oldest_to_newest_first() {
         // back=0 is the newest entry, so the unit reads oldest-to-newest.
         let mut ring = FixedRing::new(4);

@@ -2445,6 +2445,9 @@ pub trait ExtensionUi: Send + Sync {
     /// The editor dialog with its dialog options (signal, timeout, tool call identity), mirroring senpi
     /// `editor(title, prefill, opts)`; an aborted or timed-out dialog settles with `None`. `editor` delegates here,
     /// so an implementation overriding only `editor` still needs the host to return it from `actions()`.
+    /// senpi's only three-argument caller is its session dialog API (`createSessionDialogApi`), which this port has
+    /// no counterpart of; every host UI (interactive, RPC, lifecycle) implements this method, and an extension calls
+    /// it directly when it needs the signal or timeout.
     fn editor_with_opts<'a>(
         &'a self,
         title: &'a str,

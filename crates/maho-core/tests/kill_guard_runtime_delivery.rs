@@ -5,7 +5,8 @@
 use maho_core::kill_guard::{
     ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardSetting,
     activate_kill_guard_runtime, active_kill_guard_environment, active_kill_guard_environment_for,
-    kill_guard_protected_pids, read_kill_guard_setting, release_kill_guard_runtime,
+    kill_guard_protected_pids, kill_guard_session_environment_for, read_kill_guard_setting,
+    release_kill_guard_runtime,
 };
 use maho_core::sdk::{CreateAgentSessionOptions, create_agent_session};
 use maho_core::session_manager::SessionManager;
@@ -435,6 +436,41 @@ fn kernel_layer_resolves_through_the_owning_agent_dir() {
         env.get("PATH")
             .is_some_and(|path| path.contains(&shim_root(second.path()))),
         "second dir layer: {env:?}"
+    );
+}
+
+#[test]
+fn session_environment_keeps_the_base_when_no_layer_is_active() {
+    let _turn = registry_turn();
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let base = BTreeMap::from([
+        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ("SHELL".to_owned(), "/bin/zsh".to_owned()),
+    ]);
+    let env = kill_guard_session_environment_for(&base, agent_dir.path())
+        .expect("no layer is no refusal");
+    assert_eq!(
+        env, base,
+        "a session without kill-guard keeps its shell environment"
+    );
+}
+
+#[test]
+fn session_environment_layers_the_guard_over_the_base() {
+    let _turn = registry_turn();
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let _guard = HolderGuard::new(agent_dir.path());
+    let base = BTreeMap::from([
+        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ("SHELL".to_owned(), "/bin/zsh".to_owned()),
+    ]);
+    let env = kill_guard_session_environment_for(&base, agent_dir.path())
+        .expect("the session's own layer");
+    assert_eq!(env.get("SHELL").map(String::as_str), Some("/bin/zsh"));
+    let path = env.get("PATH").expect("PATH");
+    assert!(
+        path.contains(&shim_root(agent_dir.path())) && path.contains("/usr/bin"),
+        "the shims come first and the base PATH follows: {path}"
     );
 }
 

@@ -558,13 +558,13 @@ async fn a_typed_message_with_an_image_settles_the_blocking_question_and_reaches
     });
     let mut event_context = context::create(&session, ui.clone());
     event_context.mode = ExtensionMode::Tui;
-    let runner = ExtensionRunner::new(
+    let mut runner = ExtensionRunner::new(
         loaded.extensions,
         loaded.runtime,
         loaded.events,
         event_context,
     );
-    session.set_extension_runner(runner).await;
+    session.set_extension_runner(runner.clone()).await;
     session
         .bind_extensions(ExtensionBindings {
             ui_context: Some(ui.clone() as Arc<dyn ExtensionUi>),
@@ -600,14 +600,25 @@ async fn a_typed_message_with_an_image_settles_the_blocking_question_and_reaches
         .into_iter()
         .next()
         .expect("the pending question");
+    assert!(entry.request.wait_for_answer);
     let image = maho_ai::types::ImageContent {
         data: "aGVsbG8=".into(),
         mime_type: "image/png".into(),
     };
-    // The terminal value the typed answer produces, as the input handler passes it on.
+    // A submitted message reaches the question through the Input event, as every surface sends it.
+    let handled = runner
+        .emit_input(maho_ext_api::InputEvent {
+            input_id: "typed-answer-1".into(),
+            text: "ship it".into(),
+            images: Some(vec![image.clone()]),
+            source: maho_ext_api::InputSource::Interactive,
+            streaming_behavior: None,
+        })
+        .await
+        .expect("the Input handlers run");
     assert!(
-        (entry.answer_with_message)("ship it", Some(vec![image.clone()])),
-        "the typed message settles the question"
+        matches!(handled, maho_ext_api::InputEventResult::Handled),
+        "the typed message is the question's answer, not a new turn: {handled:?}"
     );
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), work)
         .await

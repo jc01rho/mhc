@@ -607,6 +607,19 @@ pub fn active_kill_guard_environment_for(
     })
 }
 
+/// `base` with the kill-guard layer of `agent_dir` applied on top: the full shell environment a kernel child of
+/// that session gets, not the layer's variables alone. With no layer for the session `base` is returned unchanged,
+/// so a session without kill-guard keeps the environment it had; `Err` is the fail-closed refusal of
+/// [`active_kill_guard_environment_for`].
+pub fn kill_guard_session_environment_for(
+    base: &BTreeMap<String, String>,
+    agent_dir: &Path,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut merged = base.clone();
+    merged.extend(active_kill_guard_environment_for(base, agent_dir)?);
+    Ok(merged)
+}
+
 #[cfg(test)]
 pub fn clear_installed_runtime_cache_for_test(agent_dir: &Path) {
     let mut registry = REGISTRY
