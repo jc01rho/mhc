@@ -18517,14 +18517,20 @@ async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty
             };
             assert_eq!(request.reason, "manual");
             assert_eq!(request.native_outcome, "too-small");
-            assert!(!request.branch_entries.is_empty());
+            // As upstream does: the owner keeps from the branch's first entry, so the id is on the current branch.
+            let first_kept = request
+                .branch_entries
+                .first()
+                .expect("branch entries")
+                .id
+                .clone();
             *lock(&flag) = true;
             Box::pin(async move {
                 Ok(maho_ext_api::EventResult::SessionBefore(
                     maho_ext_api::SessionBeforeEventResult {
                         compaction: Some(maho_ext_api::CompactionResult {
                             summary: "owner summary".into(),
-                            first_kept_entry_id: "entry-1".into(),
+                            first_kept_entry_id: first_kept,
                             tokens_before: 0,
                             details: None,
                         }),
