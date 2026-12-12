@@ -17,6 +17,8 @@ pub struct SessionRegistry {
     pub dispatch_shapes: BTreeMap<String, DispatchShape>,
     /// `claude_sdk_oauth_checkpoint_recovered`: the rejected and the recovered boundary of the last recovery.
     pub checkpoint_recoveries: BTreeMap<String, (usize, usize)>,
+    /// The idle resident cap; `None` reads `SENPI_CLAUDE_SDK_OAUTH_MAX_IDLE_SESSIONS` (senpi#5689).
+    pub max_idle_entries: Option<usize>,
     generation: u64,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +61,51 @@ impl SessionRegistry {
         }
         Ok(())
     }
+    fn max_idle_entries(&self) -> usize {
+        self.max_idle_entries.unwrap_or_else(|| {
+            crate::session_registry::resolve_max_idle_entries(
+                std::env::var(crate::session_registry::SESSION_REGISTRY_MAX_IDLE_ENV)
+                    .ok()
+                    .as_deref(),
+            )
+        })
+    }
+    /// Retire the entry's resident process as soon as it is idle: now when it already is, otherwise through the
+    /// generation-fenced reaper right after its in-flight turn goes idle. Never cuts a turn (senpi#5689).
+    pub async fn release_when_idle(&mut self, session: &str, reason: &str) -> anyhow::Result<()> {
+        let Some(entry) = self.entries.get_mut(session) else {
+            return Ok(());
+        };
+        entry.release_on_idle = Some(reason.to_owned());
+        if entry.evictable() {
+            self.close(session).await?;
+        }
+        Ok(())
+    }
+    /// Close least-recently-used idle entries beyond the idle cap; in-use entries are never candidates. `settling` is
+    /// the session whose turn just cleared: it counts as idle here but is never the victim (senpi#5689).
+    pub async fn trim_idle(&mut self, settling: Option<&str>) -> anyhow::Result<()> {
+        let mut idle: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(session, entry)| Some(session.as_str()) != settling && entry.evictable())
+            .map(|(session, entry)| (entry.last_used_at, session.clone()))
+            .collect();
+        idle.sort();
+        let settling_counts = settling
+            .and_then(|session| self.entries.get(session))
+            .is_some_and(|entry| {
+                entry.evictable()
+                    || entry.pump.state
+                        == crate::session_registry_state::SessionState::TurnResultSeen
+            });
+        let excess =
+            (idle.len() + usize::from(settling_counts)).saturating_sub(self.max_idle_entries());
+        for (_, session) in idle.into_iter().take(excess) {
+            self.close(&session).await?;
+        }
+        Ok(())
+    }
     pub async fn close_all(&mut self) -> anyhow::Result<()> {
         let sessions: Vec<_> = self.entries.keys().cloned().collect();
         for session in sessions {
@@ -76,6 +123,10 @@ impl SessionRegistry {
         if let Some(reaper) = self.reapers.remove(input.session) {
             reaper.abort();
             let _ = reaper.await;
+        }
+        // A new turn before a pending release fires keeps the warm process; the run's own settle releases it again.
+        if let Some(entry) = self.entries.get_mut(input.session) {
+            entry.release_on_idle = None;
         }
         let messages = crate::session_sync::sent_messages(input.context);
         let hashes = crate::session_sync::sent_message_hashes(&messages);
@@ -170,6 +221,7 @@ impl SessionRegistry {
         };
         if !matches!(decision, Decision::Delta { .. }) {
             self.close(input.session).await?;
+            self.trim_idle(None).await?;
             if self.entries.len() >= SESSION_REGISTRY_MAX_ENTRIES {
                 let oldest = self
                     .entries
@@ -509,3 +561,6 @@ impl Drop for SessionRegistry {
         }
     }
 }
+#[cfg(all(test, unix))]
+#[path = "session_stream_idle_tests.rs"]
+mod idle_tests;

@@ -443,9 +443,13 @@ pub fn stream_anthropic_subscription(
                 if let Some((rejected_index, recovered_index)) = registry.checkpoint_recoveries.remove(session) {
                     maho_ext_api::diagnostic(&format!("claude_sdk_oauth_checkpoint_recovered {}", json!({"rejectedIndex":rejected_index,"recoveredIndex":recovered_index})));
                 }
-                if let Some(generation) = registry.entries.get(session).filter(|entry| entry.evictable()).map(|entry| entry.pump.generation) {
+                if let Some((generation, idle_ttl_ms)) = registry.entries.get(session).filter(|entry| entry.evictable()).map(|entry| (entry.pump.generation, entry.idle_ttl_ms())) {
                     if let Some(reaper) = registry.reapers.remove(session) { reaper.abort(); }
-                    registry.reapers.insert(session.into(), crate::session_reaper::schedule(&deps.registry, session.into(), generation, deps.now.clone()));
+                    registry.reapers.insert(session.into(), crate::session_reaper::schedule(&deps.registry, session.into(), generation, idle_ttl_ms, deps.now.clone()));
+                }
+                // senpi#5689: a settled turn may push the idle residents past the cap; the settling session is never the victim.
+                if let Err(error) = registry.trim_idle(Some(session)).await {
+                    maho_ext_api::diagnostic(&format!("Anthropic Subscription could not trim idle resident sessions: {error}"));
                 }
                 if let Some(observation) = registry.last_decisions.get(session) {
                     mapper.output.diagnostics.get_or_insert_with(Vec::new).push(maho_ai::utils::diagnostics::AssistantMessageDiagnostic { kind: "claude_sdk_oauth_session_continuity".into(), timestamp: (deps.now)(), error: None, details: Some(serde_json::to_value(observation).expect("observation serialization").as_object().expect("details").clone()) });

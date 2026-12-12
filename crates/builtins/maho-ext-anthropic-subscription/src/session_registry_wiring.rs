@@ -21,6 +21,7 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
         EventKind::SessionExtensionsRemoved,
         EventKind::MessageUpdate,
         EventKind::MessageEnd,
+        EventKind::AgentSettled,
     ] {
         let registry = registry.clone();
         let boundary = boundary.clone();
@@ -67,6 +68,14 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
                         if event.model.provider == "anthropic-subscription" {
                             if !crate::session_entry_annotations::switch_entry_model(registry.entries.get_mut(&session), &event.model.id, &crate::context_window::sdk_model_id_now(&event.model.id, event.model.context_window), now).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))? { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; }
                         } else { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; }
+                    },
+                    // A task/delegate child is done once its run settles, so its resident process must not sit out the
+                    // 30-minute TTL meant for interactive sessions (senpi#5689). Closing keeps the binding, so a revived
+                    // child reattaches with resume instead of flattening.
+                    ExtensionEvent::AgentSettled => {
+                        if ctx.session_manager.session_file().is_some_and(crate::session_registry::is_spawned_child_session) {
+                            registry.release_when_idle(&session, "child_settled").await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+                        }
                     },
                     ExtensionEvent::ThinkingLevelSelect { .. } | ExtensionEvent::SessionShutdown(_) => { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; },
                     ExtensionEvent::SessionExtensionsRemoved { .. } => { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; registry.bindings.forget(&session); registry.bindings.remember_invalidation(&session, Some("extensions_removed")); },

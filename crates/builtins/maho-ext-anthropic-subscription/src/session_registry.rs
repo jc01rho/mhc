@@ -9,6 +9,39 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 pub const SESSION_REGISTRY_IDLE_TTL_MS: u64 = 30 * 60_000;
 pub const SESSION_REGISTRY_MAX_ENTRIES: usize = 32;
+/// Idle resident processes one process keeps; in-use entries never count against it (senpi#5689).
+pub const SESSION_REGISTRY_MAX_IDLE_ENTRIES: usize = 8;
+pub const SESSION_REGISTRY_MAX_IDLE_ENV: &str = "SENPI_CLAUDE_SDK_OAUTH_MAX_IDLE_SESSIONS";
+
+/// A positive integer overrides the idle cap; anything else keeps the default.
+pub fn resolve_max_idle_entries(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .filter(|raw| !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .filter(|entries| *entries >= 1)
+        .unwrap_or(SESSION_REGISTRY_MAX_IDLE_ENTRIES)
+}
+
+/// Whether the session file's header carries `spawnedBy` execution ancestry (a task/delegate child). `parentSession`
+/// fork provenance does not count (senpi#5689).
+pub fn is_spawned_child_session(session_file: &Path) -> bool {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(session_file) else {
+        return false;
+    };
+    let mut header = String::new();
+    if std::io::BufReader::new(file)
+        .read_line(&mut header)
+        .is_err()
+    {
+        return false;
+    }
+    serde_json::from_str::<Value>(&header).is_ok_and(|header| {
+        header
+            .get("spawnedBy")
+            .is_some_and(|spawned| !spawned.is_null())
+    })
+}
 pub struct SessionEntry {
     pub session_id: String,
     pub account_name: String,
@@ -26,6 +59,9 @@ pub struct SessionEntry {
     pub pending_fork_diverged_path: Option<String>,
     pub tainted_reason: Option<String>,
     pub branch_info: Option<crate::session_entry_annotations::SessionBranchInfo>,
+    /// Close cause once the entry is idle, set when its session's run settled and it should not stay resident (a
+    /// finished child, senpi#5689). The entry then has a zero idle TTL instead of 30 minutes.
+    pub release_on_idle: Option<String>,
 }
 pub struct CreateEntry<'a> {
     pub session_id: &'a str,
@@ -95,7 +131,15 @@ impl SessionEntry {
             pending_fork_diverged_path: None,
             tainted_reason: None,
             branch_info: None,
+            release_on_idle: None,
         })
+    }
+    pub fn idle_ttl_ms(&self) -> u64 {
+        if self.release_on_idle.is_none() {
+            SESSION_REGISTRY_IDLE_TTL_MS
+        } else {
+            0
+        }
     }
     pub fn evictable(&self) -> bool {
         matches!(

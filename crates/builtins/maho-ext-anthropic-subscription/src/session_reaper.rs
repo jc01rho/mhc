@@ -3,11 +3,12 @@ pub fn schedule(
     registry: &std::sync::Arc<tokio::sync::Mutex<crate::session_stream::SessionRegistry>>,
     session: String,
     generation: u64,
+    idle_ttl_ms: u64,
     now: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
 ) -> tokio::task::JoinHandle<()> {
     let registry = std::sync::Arc::downgrade(registry);
     tokio::spawn(async move {
-        let mut delay = crate::session_registry::SESSION_REGISTRY_IDLE_TTL_MS;
+        let mut delay = idle_ttl_ms;
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             let Some(registry) = registry.upgrade() else {
@@ -21,7 +22,9 @@ pub fn schedule(
             else {
                 return;
             };
-            delay = crate::session_registry::SESSION_REGISTRY_IDLE_TTL_MS
+            // A released child's entry has a zero idle TTL (senpi#5689).
+            delay = entry
+                .idle_ttl_ms()
                 .saturating_sub(((now)().max(0) as u64).saturating_sub(entry.last_used_at));
             if delay == 0 {
                 registry.reapers.remove(&session);
@@ -45,6 +48,8 @@ pub struct ReapToken {
 pub struct Candidate {
     pub generation: u64,
     pub last_used_at: i64,
+    /// The candidate's own idle TTL, when it has one (senpi#5689).
+    pub idle_ttl_ms: Option<i64>,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReapAction {
@@ -103,7 +108,8 @@ impl ReapScheduler {
         else {
             return ReapAction::Ignore;
         };
-        let remaining = candidate.last_used_at + self.idle_ttl_ms - now;
+        let remaining =
+            candidate.last_used_at + candidate.idle_ttl_ms.unwrap_or(self.idle_ttl_ms) - now;
         if remaining <= 0 {
             ReapAction::Expire
         } else {
@@ -125,7 +131,8 @@ mod tests {
                 old,
                 Some(Candidate {
                     generation: 1,
-                    last_used_at: 0
+                    last_used_at: 0,
+                    idle_ttl_ms: None
                 }),
                 200
             ),
@@ -138,9 +145,28 @@ mod tests {
                 current,
                 Some(Candidate {
                     generation: 2,
-                    last_used_at: 0
+                    last_used_at: 0,
+                    idle_ttl_ms: None
                 }),
                 100
+            ),
+            ReapAction::Expire
+        );
+    }
+    #[test]
+    fn a_candidate_with_a_zero_idle_ttl_expires_on_its_first_fire() {
+        let mut scheduler = ReapScheduler::new(100);
+        let token = scheduler.arm("child", 1, Some(0));
+        assert_eq!(
+            scheduler.fire(
+                "child",
+                token,
+                Some(Candidate {
+                    generation: 1,
+                    last_used_at: 50,
+                    idle_ttl_ms: Some(0),
+                }),
+                50
             ),
             ReapAction::Expire
         );
@@ -155,6 +181,7 @@ mod tests {
             Some(Candidate {
                 generation: 1,
                 last_used_at: 80,
+                idle_ttl_ms: None,
             }),
             100,
         );
@@ -168,7 +195,8 @@ mod tests {
                 next,
                 Some(Candidate {
                     generation: 1,
-                    last_used_at: 80
+                    last_used_at: 80,
+                    idle_ttl_ms: None
                 }),
                 180
             ),
