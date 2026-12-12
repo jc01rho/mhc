@@ -187,11 +187,16 @@ pub struct SessionPendingInputs {
     clears: AtomicU64,
 }
 
+type NativeRecoveryFinish =
+    Box<dyn FnOnce(&[PendingInput]) -> Result<(), SessionPendingInputError> + Send>;
+type EnqueueSlot = Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>>;
+type NativeSlot = Arc<Mutex<Option<Arc<dyn Fn() -> QueuedInputChangeOutcome + Send + Sync>>>>;
+
 /// What an uncertain append still owes its native half after recovery: enqueue an admitted input, or check a
 /// recorded edit/remove against the native queue (senpi#4045).
 struct NativeRecovery {
     client_message_id: String,
-    finish: Box<dyn FnOnce(&[PendingInput]) -> Result<(), SessionPendingInputError> + Send>,
+    finish: NativeRecoveryFinish,
 }
 
 fn recovered_hook(inputs: &Arc<SessionPendingInputs>) -> crate::pending_input_store::RecoveredHook {
