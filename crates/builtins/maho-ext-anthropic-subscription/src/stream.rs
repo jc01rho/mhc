@@ -414,7 +414,7 @@ pub fn stream_anthropic_subscription(
                 // senpi checks `compact_boundary` in the loop both lanes share; the resident turn delivers through a
                 // callback, so the boundary is recorded here and the turn is stopped once the registry returns it.
                 let mut native_compaction = false;
-                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window }, |message| {
+                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window, seed_model: Some(&model), cold_seed_replay: Some(crate::settings::resolve_cold_seed_replay(&deps.settings)) }, |message| {
                     crate::auth_attempt::record_limit_windows(&message, &account);
                     if native_compaction { return; }
                     if senpi_owns_compaction && message["type"] == "system" && message["subtype"] == "compact_boundary" { native_compaction = true; return; }
