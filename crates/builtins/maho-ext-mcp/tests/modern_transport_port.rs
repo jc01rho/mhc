@@ -774,3 +774,70 @@ async fn names_the_http_status_of_a_failed_modern_request() {
         let _ = stop.send(());
     }
 }
+
+/// senpi#7856: a modern POST the server refused before running it (503) is resent, after the server's own
+/// `Retry-After`, and its answer is delivered.
+#[tokio::test]
+async fn a_read_only_request_refused_with_503_is_resent_after_retry_after() {
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = attempts.clone();
+    let (router, mut requests) = recording(move || {
+        if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("Content-Type", "text/plain")
+                .header("Retry-After", "0")
+                .body(Body::from("busy"))
+                .unwrap()
+        } else {
+            json_response(StatusCode::OK, complete_result())
+        }
+    });
+    let (url, stop) = serve(router).await;
+    let client = transport(url, &[], None);
+    let reply = client
+        .send(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            None,
+            &|_| {},
+        )
+        .await
+        .expect("the resend succeeds");
+    assert!(reply.is_some());
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(next(&mut requests).await.body["method"], "tools/list");
+    assert_eq!(next(&mut requests).await.body["method"], "tools/list");
+    let _ = stop.send(());
+}
+
+/// A failed event-stream response never ends on its own, so it is reported by status without being read as text.
+#[tokio::test]
+async fn a_failed_event_stream_response_is_reported_without_reading_its_body() {
+    let (router, _requests) = recording(|| {
+        Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header("Content-Type", "text/event-stream")
+            .body(Body::from_stream(futures::stream::pending::<
+                Result<Bytes, std::io::Error>,
+            >()))
+            .unwrap()
+    });
+    let (url, stop) = serve(router).await;
+    let client = transport(url, &[], None);
+    let failure = tokio::time::timeout(
+        WAIT,
+        client.send(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fixture"}}),
+            None,
+            &|_| {},
+        ),
+    )
+    .await
+    .expect("the failure is reported without waiting for the body")
+    .expect_err("send rejects");
+    let error = as_mcp_mrtr_error(&failure).expect("an MRTR failure");
+    assert_eq!(error.code, McpMrtrErrorCode::TransportFailed);
+    assert_eq!(error.http_status, Some(500));
+    assert_eq!(error.remote_message, None);
+    let _ = stop.send(());
+}

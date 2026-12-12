@@ -490,6 +490,13 @@ impl TranscriptJournal {
         self.locked(cancel, || self.append_unlocked(entries))
     }
 
+    /// Drops the in-memory parsed rows; the journal on disk is untouched and the next read
+    /// reloads it.
+    pub fn release_cache(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.transcript_tail = None;
+    }
+
     /// Read all validated transcript entries from the journal file.
     pub fn read_entries(&self) -> Result<Vec<TranscriptEntry>, JournalError> {
         self.locked(None, || Ok(self.load_transcript_cache_unlocked()?.entries))
