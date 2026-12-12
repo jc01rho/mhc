@@ -10,7 +10,9 @@ use maho_core::schedule::{
     Result as ScheduleResult,
     native_probes::{NativeProbes, NowFn},
     runner::{DEFERRED_RETRY_MS, Delivery, RunDueOptions, ScheduledPromptEvent, run_due_jobs},
-    runner_lease::{DeliveryLock, ProcessProbes, remove_runner_lease, write_runner_lease},
+    runner_lease::{
+        DeliveryLock, ProcessProbes, RunnerHolder, remove_runner_lease, write_runner_lease_as,
+    },
     store::{ensure_dir, schedule_dir},
 };
 use maho_ext_api::{
@@ -88,7 +90,16 @@ fn hold_lease(dir: PathBuf, probes: Arc<NativeProbes>, now: u64) -> ScheduleResu
         *count += 1;
         *count == 1
     };
-    if first && let Err(error) = write_runner_lease(&dir, probes.as_ref(), now, false, None) {
+    if first
+        && let Err(error) = write_runner_lease_as(
+            &dir,
+            probes.as_ref(),
+            now,
+            false,
+            None,
+            RunnerHolder::Session,
+        )
+    {
         let mut holders = lease_holders()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -125,6 +136,12 @@ pub(crate) struct LiveSession {
     release: Mutex<Option<Release>>,
     notify: Arc<dyn Fn(&str) + Send + Sync>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    /// Jobs whose failure the user was told about: a job that keeps failing is reported once, until it stops (senpi#4130).
+    warned: Mutex<std::collections::HashSet<String>>,
+    /// The schedule directory could not be checked and the user was told; cleared by the next pass that can (senpi#4130).
+    check_failed: AtomicBool,
+    /// A watch-triggered pass is queued and has not started: further changes ride on it (senpi#4130).
+    replan_queued: AtomicBool,
     stopped: std::sync::atomic::AtomicBool,
 }
 impl LiveSession {
@@ -205,6 +222,10 @@ async fn pass(inner: &Arc<Inner>, session: &Arc<LiveSession>) {
     if session.stopped() {
         return;
     }
+    // A change seen from here on needs a new pass: this one may already have listed `pending/`.
+    session
+        .replan_queued
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     let delivery = SteerDelivery {
         sender: inner.sender.clone(),
     };
@@ -219,22 +240,44 @@ async fn pass(inner: &Arc<Inner>, session: &Arc<LiveSession>) {
     .await;
     let next_due_at = match result {
         Ok(result) => {
+            session
+                .check_failed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            // A job that failed inside the pass is retried later; the user hears why it was not delivered once, not on
+            // every retry (senpi#4130). The error text can differ per attempt (a temp file name), so the job id is the key.
+            let mut failing = std::collections::HashSet::new();
             for event in &result.events {
-                // A job that failed inside the pass is retried later; the user still hears why it was not delivered.
                 if event["event"] == "error"
                     && let Some(id) = event["id"].as_str()
                 {
-                    (session.notify)(&format!(
-                        "Scheduled prompt {id} could not be delivered: {}",
-                        event["error"].as_str().unwrap_or("")
-                    ));
+                    failing.insert(id.to_owned());
+                    let already = session
+                        .warned
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains(id);
+                    if !already {
+                        (session.notify)(&format!(
+                            "Scheduled prompt {id} could not be delivered: {}",
+                            event["error"].as_str().unwrap_or("")
+                        ));
+                    }
                 }
             }
+            *session
+                .warned
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = failing;
             result.next_due_at
         }
         Err(error) => {
-            // The schedule directory could not be read or written: say so, and try again later rather than drop the jobs.
-            (session.notify)(&format!("Scheduled prompts could not be checked: {error}"));
+            // The schedule directory could not be read or written: say so once, and try again later rather than drop the jobs.
+            if !session
+                .check_failed
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                (session.notify)(&format!("Scheduled prompts could not be checked: {error}"));
+            }
             Some((inner.now)() + DEFERRED_RETRY_MS)
         }
     };
@@ -338,6 +381,9 @@ pub fn register_live_delivery(
                     release: Mutex::new(Some(release)),
                     notify: Arc::new(move |message| ui.notify(message, NotificationType::Warning)),
                     watcher: Mutex::new(None),
+                    warned: Mutex::new(std::collections::HashSet::new()),
+                    check_failed: AtomicBool::new(false),
+                    replan_queued: AtomicBool::new(false),
                     stopped: std::sync::atomic::AtomicBool::new(false),
                 });
                 let handle = tokio::runtime::Handle::current();
@@ -348,6 +394,13 @@ pub fn register_live_delivery(
                         // fs.watch reports content changes only; inotify also reports the pass's own
                         // directory reads as access events, and replanning on those never settles.
                         if matches!(&event, Ok(event) if event.kind.is_access()) {
+                            return;
+                        }
+                        // Coalesce into one queued pass instead of one pass each (senpi#4130).
+                        if watch_session
+                            .replan_queued
+                            .swap(true, std::sync::atomic::Ordering::SeqCst)
+                        {
                             return;
                         }
                         drop(handle.spawn(replan_for(watch_inner.clone(), watch_session.clone())));
