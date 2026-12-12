@@ -3395,12 +3395,17 @@ impl TuiBase {
                 lines.push(raw.clone());
                 continue;
             }
-            let normalized = match state.normalize_memo.get(raw.as_str()) {
-                Some(existing) => existing.clone(),
-                None => {
-                    let normalized = format!("{}{}", normalize_terminal_output(raw), SEGMENT_RESET);
-                    state.normalize_memo.insert(raw.clone(), normalized.clone());
-                    normalized
+            let normalized = if !Self::needs_terminal_normalization(raw) {
+                format!("{raw}{SEGMENT_RESET}")
+            } else {
+                match state.normalize_memo.get(raw.as_str()) {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let normalized =
+                            format!("{}{}", normalize_terminal_output(raw), SEGMENT_RESET);
+                        state.normalize_memo.insert(raw.clone(), normalized.clone());
+                        normalized
+                    }
                 }
             };
             lines.push(normalized);
