@@ -1278,6 +1278,6 @@ mod tests {
         assert!(monitor.record_tool_effect(&turn("b")).progress);
         assert!(!monitor.record_tool_effect(&turn("a")).progress);
         monitor.reset_continuation_state();
-        assert!(!monitor.record_tool_effect(&turn("c")));
+        assert!(!monitor.record_tool_effect(&turn("c")).progress);
     }
 }

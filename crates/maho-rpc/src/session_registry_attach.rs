@@ -249,12 +249,10 @@ mod tests {
     /// repairing one that drifted from the record.
     #[test]
     fn a_resent_attach_reapplies_the_same_surface_and_engine() {
-        let mut entry = RpcSessionEntry {
-            profile: RpcSessionLaunchProfile {
-                prompt_surface: Some("app".into()),
-                browser_engine: Some("webkit".into()),
-                ..Default::default()
-            },
+        let mut entry = open_entry("/s/a.jsonl");
+        entry.profile = RpcSessionLaunchProfile {
+            prompt_surface: Some("app".into()),
+            browser_engine: Some("webkit".into()),
             ..Default::default()
         };
         let requested = RpcSessionLaunchProfile {

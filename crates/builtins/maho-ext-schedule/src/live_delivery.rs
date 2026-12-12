@@ -538,6 +538,9 @@ mod tests {
             release: Mutex::new(None),
             notify: Arc::new(|_| {}),
             watcher: Mutex::new(None),
+            warned: Mutex::new(std::collections::HashSet::new()),
+            check_failed: AtomicBool::new(false),
+            replan_queued: AtomicBool::new(false),
             stopped: std::sync::atomic::AtomicBool::new(false),
         });
         replan_for(inner.clone(), session.clone()).await;

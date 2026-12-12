@@ -337,7 +337,6 @@ async fn generated_compaction_extracts_task_intent_and_structural_metadata() {
         None,
         true,
         false,
-        false,
         None,
         None,
         Some(&runner),
