@@ -52,6 +52,8 @@ pub enum PendingInputError {
     StoreUnavailable { cause: Box<PendingInputError> },
     /// Any other journal failure (an I/O error, a test journal refusing a write).
     Journal(String),
+    /// A client message id was reused for a different payload (the session layer turns it back into its own error).
+    ClientMessageIdConflict { client_message_id: String },
 }
 
 impl PendingInputError {
@@ -64,6 +66,7 @@ impl PendingInputError {
             Self::JournalInvalid { .. } => "pending_input_journal_invalid",
             Self::StoreUnavailable { .. } => "pending_input_store_unavailable",
             Self::Journal(_) => "pending_input_journal_error",
+            Self::ClientMessageIdConflict { .. } => "client_message_id_conflict",
         }
     }
 }
@@ -91,6 +94,9 @@ impl fmt::Display for PendingInputError {
                 "Pending inputs are unavailable after a failed save; reopen the session to recover them.",
             ),
             Self::Journal(message) => f.write_str(message),
+            Self::ClientMessageIdConflict { client_message_id } => {
+                write!(f, "Client message id {client_message_id} was already used for a different message.")
+            }
         }
     }
 }

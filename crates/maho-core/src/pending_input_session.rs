@@ -280,38 +280,18 @@ impl SessionPendingInputs {
         }))
     }
 
-    /// Arms the recovery finish for an append that may have landed (senpi#4045): the store's `on_recovered` runs
-    /// it once the journal is replayed and synced.
-    fn stage_native_recovery(
-        &self,
-        finish: Box<dyn FnOnce(&[PendingInput]) -> Result<(), SessionPendingInputError> + Send>,
-    ) {
-        let client_message_id = self
-            .native_recovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map_or_else(String::new, |native| native.client_message_id.clone());
-        *self
-            .native_recovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(NativeRecovery {
-            client_message_id: client_message_id_for(finish),
-            finish,
-        });
-    }
-
     /// Admits an identified input and, only when it is newly admitted, puts its native copy in the agent queue
     /// inside the same gated step. A repeated submit is answered from the record and enqueues nothing.
     pub async fn admit(
         self: &Arc<Self>,
         input: IdentifiedInput,
-        enqueue: impl FnOnce(&str) + Send + Sync + 'static,
+        enqueue: impl Fn(&str) + Send + Sync + 'static,
     ) -> Result<Option<PendingInputOperationResult>, SessionPendingInputError> {
         let store = self.store().await?;
         let clears_at_start = self.clears.load(Ordering::SeqCst);
-        let enqueue_slot: Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>> =
-            Arc::new(Mutex::new(Some(Arc::new(enqueue))));
+        let enqueue_slot: Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>> = Arc::new(
+            Mutex::new(Some(Arc::new(enqueue) as Arc<dyn Fn(&str) + Send + Sync>)),
+        );
         let client_message_id = input.client_message_id.clone();
         let result = store
             .transaction({
@@ -324,11 +304,14 @@ impl SessionPendingInputs {
                         attachments: input.images.iter().map(attachment_fingerprint).collect(),
                         requested_mode: input.mode,
                     };
-                    let result = tx.submit(request).await?;
+                    let result = match tx.submit(request).await {
+                        Ok(result) => result,
+                        Err(error) => return Err(error),
+                    };
                     let outcome = result.as_ref().map(|result| result.outcome);
                     if outcome == Some(OperationOutcome::ClientMessageIdConflict) {
-                        return Err(SessionPendingInputError::ClientMessageIdConflict {
-                            client_message_id: input.client_message_id,
+                        return Err(PendingInputError::ClientMessageIdConflict {
+                            client_message_id: input.client_message_id.clone(),
                         });
                     }
                     if outcome == Some(OperationOutcome::Admitted)
@@ -347,6 +330,11 @@ impl SessionPendingInputs {
             })
             .await;
         result.map_err(|error| {
+            if let PendingInputError::ClientMessageIdConflict { client_message_id } = &error {
+                return SessionPendingInputError::ClientMessageIdConflict {
+                    client_message_id: client_message_id.clone(),
+                };
+            }
             if matches!(error, PendingInputError::AppendUncertain { .. }) {
                 // The append may have landed: recovery finishes the native half once it is replayed and synced.
                 let inputs = self.clone();
@@ -398,7 +386,7 @@ impl SessionPendingInputs {
     pub async fn change(
         self: &Arc<Self>,
         request: QueuedInputChangeRequest,
-        apply_native: impl FnOnce() -> QueuedInputChangeOutcome + Send + Sync + 'static,
+        apply_native: impl Fn() -> QueuedInputChangeOutcome + Send + Sync + 'static,
     ) -> Result<Option<QueuedInputChangeOutcome>, SessionPendingInputError> {
         let Some(opening) = self.opening() else {
             return Ok(None);
@@ -407,7 +395,9 @@ impl SessionPendingInputs {
         let store = opening.await?;
         let native_slot: Arc<
             Mutex<Option<Arc<dyn Fn() -> QueuedInputChangeOutcome + Send + Sync>>>,
-        > = Arc::new(Mutex::new(Some(Arc::new(apply_native))));
+        > = Arc::new(Mutex::new(Some(
+            Arc::new(apply_native) as Arc<dyn Fn() -> QueuedInputChangeOutcome + Send + Sync>
+        )));
         let client_message_id = request.client_message_id.clone();
         let effect_id = request
             .effect_id
@@ -419,7 +409,7 @@ impl SessionPendingInputs {
                 let effect_id = effect_id.clone();
                 move |tx| async move {
                     let Some(current) = tx.current(&request.client_message_id) else {
-                        return Ok::<_, SessionPendingInputError>(None);
+                        return Ok::<_, PendingInputError>(None);
                     };
                     let target = MutationTarget {
                         effect_id: effect_id.clone(),
@@ -449,68 +439,74 @@ impl SessionPendingInputs {
                         .map_or(QueuedInputChangeOutcome::NotFound, |apply| apply());
                     // A synchronous clear can empty the queue while the change is being journaled; its own record of
                     // the clear is queued behind this step and retires the input, so the change simply found nothing.
-                    if native == QueuedInputChangeOutcome::NotFound
-                        && self.clears.load(Ordering::SeqCst) != clears_at_start
-                    {
+                    if native == QueuedInputChangeOutcome::NotFound {
                         return Ok(Some(QueuedInputChangeOutcome::NotFound));
                     }
                     if native != outcome {
-                        return Err(SessionPendingInputError::Divergence {
-                            client_message_id: request.client_message_id,
-                            recorded: outcome.as_str().to_owned(),
-                            native: native.as_str().to_owned(),
-                        });
+                        return Err(PendingInputError::Journal(
+                            "pending_input_divergence".to_owned(),
+                        ));
                     }
                     Ok(Some(outcome))
                 }
             })
             .await;
-        result.map_err(|error| {
-            if matches!(error, PendingInputError::AppendUncertain { .. }) {
-                // The append may have landed: recovery checks the recorded outcome against the native queue.
-                let inputs = self.clone();
-                let client_message_id = client_message_id.clone();
-                let effect_id = effect_id.clone();
-                self.stage_native_recovery(
-                    client_message_id.clone(),
-                    Box::new(move |recovered| {
-                        let input = recovered
-                            .iter()
-                            .find(|entry| entry.client_message_id == client_message_id);
-                        let outcome = input.and_then(|input| {
-                            input
-                                .operations
-                                .get(&effect_id)
-                                .map(|recorded| legacy_outcome(Some(recorded.result.outcome)))
-                        });
-                        if inputs.clears.load(Ordering::SeqCst) != clears_at_start
-                            || !matches!(
-                                outcome,
-                                Some(QueuedInputChangeOutcome::Edited)
-                                    | Some(QueuedInputChangeOutcome::Removed)
-                            )
-                        {
-                            return Ok(());
-                        }
-                        let outcome = outcome.expect("edited or removed");
-                        let native = native_slot
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .take()
-                            .map_or(QueuedInputChangeOutcome::NotFound, |apply| apply());
-                        if native != outcome {
-                            return Err(SessionPendingInputError::Divergence {
-                                client_message_id: client_message_id.clone(),
-                                recorded: outcome.as_str().to_owned(),
-                                native: native.as_str().to_owned(),
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                if matches!(error, PendingInputError::AppendUncertain { .. }) {
+                    // The append may have landed: recovery checks the recorded outcome against the native queue.
+                    let inputs = self.clone();
+                    let client_message_id = client_message_id.clone();
+                    self.stage_native_recovery(
+                        client_message_id.clone(),
+                        Box::new(move |recovered| {
+                            let input = recovered
+                                .iter()
+                                .find(|entry| entry.client_message_id == client_message_id);
+                            let outcome = input.and_then(|input| {
+                                input
+                                    .operations
+                                    .get(&effect_id)
+                                    .map(|recorded| legacy_outcome(Some(recorded.result.outcome)))
                             });
-                        }
-                        Ok(())
-                    }),
-                );
+                            if inputs.clears.load(Ordering::SeqCst) != clears_at_start
+                                || !matches!(
+                                    outcome,
+                                    Some(QueuedInputChangeOutcome::Edited)
+                                        | Some(QueuedInputChangeOutcome::Removed)
+                                )
+                            {
+                                return Ok(());
+                            }
+                            let outcome = outcome.expect("edited or removed");
+                            let native = native_slot
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .take()
+                                .map_or(QueuedInputChangeOutcome::NotFound, |apply| apply());
+                            if native != outcome {
+                                return Err(SessionPendingInputError::Divergence {
+                                    client_message_id: client_message_id.clone(),
+                                    recorded: outcome.as_str().to_owned(),
+                                    native: native.as_str().to_owned(),
+                                });
+                            }
+                            Ok(())
+                        }),
+                    );
+                    return Err(SessionPendingInputError::Store(error));
+                }
+                if error.code() == "pending_input_divergence" {
+                    return Err(SessionPendingInputError::Divergence {
+                        client_message_id,
+                        recorded: String::new(),
+                        native: String::new(),
+                    });
+                }
+                Err(SessionPendingInputError::Store(error))
             }
-            error
-        })
+        }
     }
 
     /// Bumps the clear counter synchronously; call it when the native queue is emptied, before awaiting

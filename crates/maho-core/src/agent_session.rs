@@ -2567,7 +2567,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 .as_ref()
                 .and_then(|value| value.get("safetyBufferSeconds"))
                 .and_then(Value::as_f64),
-            &maho_ext_api::process_env::vars()(),
+            &maho_ext_api::process_env::vars(),
         )
         .map(|value| value as f64)
     }
@@ -22354,6 +22354,8 @@ impl AgentSession {
             (client_message_id, self.pending_inputs.get())
         {
             let native_text = text.clone();
+            let session = self.clone();
+            let queued_id = queued_id.to_owned();
             let durable = pending
                 .change(
                     crate::pending_input_session::QueuedInputChangeRequest {
@@ -22362,7 +22364,14 @@ impl AgentSession {
                         expected_revision,
                         effect_id,
                     },
-                    || self.change_queued_input_now(queued_id, native_text.as_deref(), None, true),
+                    move || {
+                        session.change_queued_input_now(
+                            &queued_id,
+                            native_text.as_deref(),
+                            None,
+                            true,
+                        )
+                    },
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -22482,15 +22491,15 @@ impl AgentSession {
                     .get()
                     .is_some_and(|pending| pending.has_admitted(client_message_id))
             {
-                // The native queues hold the text mirrors, and the steering/follow-up lists hold their copies too:
-                // a custody check that saw only one side split a copy that is still queued in the other.
+                // The same message can also be waiting as a post-compaction deferred copy: a custody check that saw
+                // only the native queues split a copy that is still queued there.
                 let queued = message.as_ref().is_some_and(|message| {
                     deferred_index.is_some()
                         || self.agent.peek_queued_messages(true).contains(message)
                         || state
-                            .steering_messages
+                            .post_compaction_deferred_steering_messages
                             .iter()
-                            .chain(state.follow_up_messages.iter())
+                            .chain(state.post_compaction_deferred_follow_up_messages.iter())
                             .any(|queued| queued == message)
                 });
                 return if queued {
