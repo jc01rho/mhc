@@ -759,6 +759,8 @@ pub struct SettingsManager {
     trust_epoch: u64,
     global_settings_load_error: Option<String>,
     project_settings_load_error: Option<String>,
+    /// Load diagnostics only (parse errors and misplaced-key warnings per scope); a reload rebuilds them and
+    /// `set_project_trusted` drops the project scope's. Write failures are returned to the caller, never kept here.
     errors: Vec<SettingsError>,
     settings_paths: HashMap<SettingsScope, String>,
     selected_sources: HashMap<SettingsScope, SettingsSourceSelection>,
