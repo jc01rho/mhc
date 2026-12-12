@@ -18488,6 +18488,10 @@ async fn local_bash_records_native_custom_context_and_history() {
 #[tokio::test]
 async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty() {
     let session = test_session();
+    // Upstream prompts once before compacting: the branch the owner is handed is not empty.
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"hi","timestamp":0}))
+    });
     let served = Arc::new(Mutex::new(false));
     let flag = served.clone();
     let mut extension = maho_ext_api::LoadedExtension::new(

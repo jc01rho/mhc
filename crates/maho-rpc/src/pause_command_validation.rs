@@ -108,13 +108,19 @@ mod tests {
         for value in [
             json!({"type":"resume_session","mode":"interrupted","expectedSeq":1}),
             json!({"type":"resume_session","mode":"interrupted","unlessStopped":true}),
-            json!({"type":"resume_session","mode":"interrupted","expectedSeq":-1,"unlessStopped":true}),
         ] {
             assert_eq!(
                 validate_pause_command(&value),
                 Some("mode \"interrupted\" requires expectedSeq and unlessStopped: true.")
             );
         }
+        // The malformed-seq check runs first, as upstream orders it.
+        assert_eq!(
+            validate_pause_command(
+                &json!({"type":"resume_session","mode":"interrupted","expectedSeq":-1,"unlessStopped":true})
+            ),
+            Some("expectedSeq must be a non-negative integer.")
+        );
         assert_eq!(
             validate_pause_command(&json!({"type":"resume_session","mode":"bogus"})),
             Some("mode must be \"continue\", \"release\" or \"interrupted\".")
