@@ -2350,6 +2350,13 @@ impl ExtensionRunner {
                     }
                 }
                 Ok(next) => {
+                    // The first handler that returns a compaction serves the request (senpi#3354).
+                    if kind == EventKind::SessionCompactRequested
+                        && let EventResult::SessionBefore(served) = &next
+                        && served.compaction.is_some()
+                    {
+                        return Ok(next);
+                    }
                     if kind.is_session_before()
                         && let EventResult::SessionBefore(before) = &next
                     {

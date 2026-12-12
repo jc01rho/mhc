@@ -13783,6 +13783,135 @@ async fn a_local_failure_reading_like_a_provider_classifier_never_reaches_it() {
     }
 }
 
+type OwnerCompactionRequests = Vec<(
+    maho_ext_api::CompactionReason,
+    maho_ext_api::CompactionNativeOutcome,
+    Option<String>,
+)>;
+
+/// senpi test/suite/agent-session-compaction.test.ts (senpi#3354): a session too small for the native cut, with a
+/// `session_compact_requested` handler that serves a compaction only when `serve` is set.
+async fn owner_compaction_session(
+    serve: bool,
+) -> (
+    AgentSession,
+    Arc<Mutex<OwnerCompactionRequests>>,
+    Arc<AtomicU64>,
+) {
+    let session = retry_session(Vec::new(), 1);
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            json!({"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":0}),
+        );
+        manager.append_message(
+            serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+                "hello",
+                Default::default(),
+            ))
+            .expect("assistant"),
+        );
+    });
+    session.rebuild_session_context().expect("context");
+    let requested = Arc::new(Mutex::new(Vec::new()));
+    let before_compact_calls = Arc::new(AtomicU64::new(0));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:compaction-owner>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let counted = before_compact_calls.clone();
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    let captured = requested.clone();
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionCompactRequested,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionCompactRequested(event) = event else {
+                panic!("session_compact_requested");
+            };
+            lock(&captured).push((
+                event.reason,
+                event.native_outcome,
+                event.custom_instructions.clone(),
+            ));
+            let compaction = serve.then(|| maho_ext_api::CompactionResult {
+                summary: "owner summary".to_owned(),
+                first_kept_entry_id: event.branch_entries[0].id.clone(),
+                tokens_before: 42,
+                details: None,
+            });
+            Box::pin(async move {
+                Ok(match compaction {
+                    Some(compaction) => maho_ext_api::EventResult::SessionBefore(
+                        maho_ext_api::SessionBeforeEventResult {
+                            compaction: Some(compaction),
+                            ..Default::default()
+                        },
+                    ),
+                    None => maho_ext_api::EventResult::None,
+                })
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    (session, requested, before_compact_calls)
+}
+
+fn compaction_entry_count(session: &AgentSession) -> usize {
+    session
+        .with_session_manager(|manager| manager.entries())
+        .iter()
+        .filter(|entry| entry["type"] == "compaction")
+        .count()
+}
+
+#[tokio::test]
+async fn a_compaction_owner_serves_manual_compact_when_native_preparation_is_empty() {
+    let (session, requested, before_compact_calls) = owner_compaction_session(true).await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.compact(Some("focus")),
+    )
+    .await
+    .expect("bounded compaction")
+    .expect("the owner serves the request");
+    assert_eq!(
+        *lock(&requested),
+        vec![(
+            maho_ext_api::CompactionReason::Manual,
+            maho_ext_api::CompactionNativeOutcome::TooSmall,
+            Some("focus".to_owned()),
+        )]
+    );
+    assert_eq!(before_compact_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(result.summary, "owner summary");
+    assert_eq!(compaction_entry_count(&session), 1);
+}
+
+#[tokio::test]
+async fn the_native_refusal_stands_when_no_owner_serves_the_request() {
+    let (session, requested, _) = owner_compaction_session(false).await;
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(5), session.compact(None))
+        .await
+        .expect("bounded compaction")
+        .expect_err("native refusal");
+    assert!(refused.contains("Nothing to compact (session too small)"));
+    assert_eq!(lock(&requested).len(), 1);
+    assert_eq!(compaction_entry_count(&session), 0);
+}
+
 #[tokio::test]
 async fn zero_token_resource_exhaustion_recovers_on_same_model() {
     let session = retry_session(

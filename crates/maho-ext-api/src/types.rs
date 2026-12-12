@@ -865,6 +865,7 @@ pub enum EventKind {
     SessionBeforeFork,
     SessionBeforeReload,
     SessionBeforeCompact,
+    SessionCompactRequested,
     SessionCompact,
     SessionCompactFailed,
     SessionShutdown,
@@ -908,7 +909,7 @@ pub enum EventKind {
     HeldWakesReleased,
 }
 impl EventKind {
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::ProjectTrust,
         Self::ResourcesDiscover,
         Self::SessionStart,
@@ -919,6 +920,7 @@ impl EventKind {
         Self::SessionBeforeFork,
         Self::SessionBeforeReload,
         Self::SessionBeforeCompact,
+        Self::SessionCompactRequested,
         Self::SessionCompact,
         Self::SessionCompactFailed,
         Self::SessionShutdown,
@@ -973,6 +975,7 @@ impl EventKind {
             Self::SessionBeforeFork => "session_before_fork",
             Self::SessionBeforeReload => "session_before_reload",
             Self::SessionBeforeCompact => "session_before_compact",
+            Self::SessionCompactRequested => "session_compact_requested",
             Self::SessionCompact => "session_compact",
             Self::SessionCompactFailed => "session_compact_failed",
             Self::SessionShutdown => "session_shutdown",
@@ -3139,6 +3142,9 @@ pub type SessionBeforeSwitchResult = SessionBeforeEventResult;
 pub type SessionBeforeForkResult = SessionBeforeEventResult;
 pub type SessionBeforeReloadResult = SessionBeforeEventResult;
 pub type SessionBeforeCompactResult = SessionBeforeEventResult;
+/// Result of a `session_compact_requested` handler: the first handler returning `compaction` serves the request
+/// (senpi#3354). Handlers answer with `EventResult::SessionBefore`.
+pub type SessionCompactRequestedResult = SessionBeforeEventResult;
 pub type SessionBeforeTreeResult = SessionBeforeEventResult;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactionReason {
@@ -3252,6 +3258,23 @@ pub struct ResourcesDiscoverEvent {
     pub reason: SessionReason,
     pub scoped_entries: bool,
 }
+/// Why native preparation is empty: the branch already ends in a compaction, or it is too small.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionNativeOutcome {
+    AlreadyCompacted,
+    TooSmall,
+}
+/// senpi `SessionCompactRequestedEvent`: fired by manual compaction when native preparation finds nothing to
+/// summarize, so `session_before_compact` cannot fire. An extension that owns compaction returns a `compaction` to
+/// serve the request; with no result the native refusal stands (senpi#3354).
+#[derive(Clone, Debug)]
+pub struct SessionCompactRequestedEvent {
+    /// Always `Manual`.
+    pub reason: CompactionReason,
+    pub native_outcome: CompactionNativeOutcome,
+    pub branch_entries: Vec<SessionEntry>,
+    pub custom_instructions: Option<String>,
+}
 #[derive(Clone, Debug)]
 pub struct SessionBeforeCompactEvent {
     pub reason: CompactionReason,
@@ -3309,6 +3332,7 @@ pub enum ExtensionEvent {
     },
     SessionBeforeReload,
     SessionBeforeCompact(SessionBeforeCompactEvent),
+    SessionCompactRequested(SessionCompactRequestedEvent),
     SessionCompact(SessionCompactEvent),
     SessionCompactFailed {
         reason: CompactionReason,
@@ -3489,6 +3513,7 @@ impl ExtensionEvent {
             Self::SessionBeforeFork { .. } => EventKind::SessionBeforeFork,
             Self::SessionBeforeReload => EventKind::SessionBeforeReload,
             Self::SessionBeforeCompact(_) => EventKind::SessionBeforeCompact,
+            Self::SessionCompactRequested(_) => EventKind::SessionCompactRequested,
             Self::SessionCompact(_) => EventKind::SessionCompact,
             Self::SessionCompactFailed { .. } => EventKind::SessionCompactFailed,
             Self::SessionShutdown(_) => EventKind::SessionShutdown,

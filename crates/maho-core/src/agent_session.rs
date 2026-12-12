@@ -9389,15 +9389,32 @@ impl AgentSession {
         );
         let request_id = uuid::Uuid::new_v4().to_string();
         let Some(preparation) = preparation else {
-            let error = if entries
+            let already_compacted = entries
                 .last()
-                .is_some_and(|entry| entry["type"] == "compaction")
+                .is_some_and(|entry| entry["type"] == "compaction");
+            let compact_reason = compaction_reason_from_str(reason);
+            if matches!(reason, "manual" | "extension")
+                && let Some(served) = self
+                    .request_owner_compaction(
+                        &entries,
+                        if already_compacted {
+                            maho_ext_api::CompactionNativeOutcome::AlreadyCompacted
+                        } else {
+                            maho_ext_api::CompactionNativeOutcome::TooSmall
+                        },
+                        instructions,
+                    )
+                    .await?
             {
+                return self
+                    .apply_owner_compaction(served, compact_reason, request_id, will_retry)
+                    .await;
+            }
+            let error = if already_compacted {
                 "Already compacted"
             } else {
                 "Nothing to compact (session too small)"
             };
-            let compact_reason = compaction_reason_from_str(reason);
             self.emit(AgentSessionEvent::CompactionStart {
                 reason: compact_reason,
                 request_id: Some(request_id.clone()),
@@ -9820,6 +9837,128 @@ impl AgentSession {
         result: &crate::compaction::compaction::CompactionResult,
     ) -> Result<Value, String> {
         self.apply_compaction_internal(result, None)
+    }
+
+    /// Manual compaction with an empty native preparation asks a registered compaction owner to serve it
+    /// (`session_compact_requested`, senpi#3354) before the native refusal stands.
+    async fn request_owner_compaction(
+        &self,
+        branch_entries: &[Value],
+        native_outcome: maho_ext_api::CompactionNativeOutcome,
+        instructions: Option<&str>,
+    ) -> Result<Option<maho_ext_api::CompactionResult>, String> {
+        let runner = self.extension_runner.lock().await.clone();
+        let Some(mut runner) = runner else {
+            return Ok(None);
+        };
+        if !runner.has_handlers(maho_ext_api::EventKind::SessionCompactRequested) {
+            return Ok(None);
+        }
+        let served = runner
+            .emit(maho_ext_api::ExtensionEvent::SessionCompactRequested(
+                maho_ext_api::SessionCompactRequestedEvent {
+                    reason: maho_ext_api::CompactionReason::Manual,
+                    native_outcome,
+                    branch_entries: branch_entries
+                        .iter()
+                        .cloned()
+                        .map(session_entry_from_value)
+                        .collect(),
+                    custom_instructions: instructions.map(str::to_owned),
+                },
+            ))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(match served {
+            maho_ext_api::EventResult::SessionBefore(maho_ext_api::SessionBeforeEventResult {
+                compaction: Some(compaction),
+                ..
+            }) => Some(compaction),
+            _ => None,
+        })
+    }
+
+    /// Applies an owner's `session_compact_requested` result like a `session_before_compact` one: the compaction
+    /// entry is marked from the extension and `session_compact` reports `from_extension: true`.
+    async fn apply_owner_compaction(
+        &self,
+        served: maho_ext_api::CompactionResult,
+        compact_reason: maho_ext_api::CompactionReason,
+        request_id: String,
+        will_retry: bool,
+    ) -> Result<crate::compaction::compaction::CompactionResult, String> {
+        self.emit(AgentSessionEvent::CompactionStart {
+            reason: compact_reason,
+            request_id: Some(request_id.clone()),
+        });
+        let mut result = crate::compaction::compaction::CompactionResult {
+            summary: served.summary,
+            first_kept_entry_id: served.first_kept_entry_id,
+            tokens_before: served.tokens_before as i64,
+            details: served.details,
+            usage: None,
+            estimated_tokens_after: None,
+        };
+        match self.apply_compaction_internal(&result, Some(true)) {
+            Ok(entry) => {
+                result.estimated_tokens_after = Some(
+                    self.with_session_manager(|manager| manager.current_context())
+                        .messages
+                        .iter()
+                        .map(crate::compaction::compaction::estimate_tokens)
+                        .sum::<u64>() as i64,
+                );
+                self.state().context_usage_cache = None;
+                self.emit(AgentSessionEvent::CompactionEnd {
+                    reason: compact_reason,
+                    request_id: Some(request_id.clone()),
+                    aborted: false,
+                    result: Some(maho_ext_api::CompactionResult {
+                        summary: result.summary.clone(),
+                        first_kept_entry_id: result.first_kept_entry_id.clone(),
+                        tokens_before: result.tokens_before as u64,
+                        details: result.details.clone(),
+                    }),
+                    rejection_cause: None,
+                    error_message: None,
+                    accepted: Some(true),
+                    will_retry,
+                });
+                self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionCompact(
+                    maho_ext_api::SessionCompactEvent::Accepted {
+                        reason: compact_reason,
+                        request_id,
+                        compaction_entry: session_entry_from_value(entry),
+                        from_extension: true,
+                        will_retry,
+                    },
+                ))
+                .await;
+                Ok(result)
+            }
+            Err(error) => {
+                let error_message = Some(format!("Compaction failed: {error}"));
+                self.emit(AgentSessionEvent::CompactionEnd {
+                    reason: compact_reason,
+                    request_id: Some(request_id),
+                    aborted: false,
+                    result: None,
+                    rejection_cause: None,
+                    error_message: error_message.clone(),
+                    accepted: Some(false),
+                    will_retry: false,
+                });
+                self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionCompactFailed {
+                    reason: compact_reason,
+                    error_message,
+                    aborted: false,
+                    will_retry: false,
+                    from_extension: true,
+                })
+                .await;
+                Err(error)
+            }
+        }
     }
 
     fn apply_compaction_internal(
