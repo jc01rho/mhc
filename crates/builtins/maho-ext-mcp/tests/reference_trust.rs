@@ -26,8 +26,9 @@ fn wire(mut raw: Value) -> ServerConfigWire {
     server
 }
 
-/// `it.each(["remote-skill", "untrusted-skill"])`: a skill server that may not declare references is skipped
-/// with a warning naming the forbidden reference, and is never added to the session config.
+/// `it.each(["remote-skill", "untrusted-skill"])`: a skill server that may not declare references is skipped with a
+/// warning and is never added to the session config. A remote one names the forbidden reference even in a trusted
+/// session; an untrusted project's one is refused outright, before its references are looked at (senpi#8433).
 async fn refused_skill_warning(remote: bool) {
     let root = tempfile::tempdir().expect("skill root");
     let agent = tempfile::tempdir().expect("agent dir");
@@ -56,7 +57,7 @@ async fn refused_skill_warning(remote: bool) {
     let registry = Arc::new(HostMcpRegistry::default());
     let mut service = McpService::new(registry.clone(), 3858);
     service
-        .attach_session(root.path(), agent.path(), &BTreeMap::new(), false, &[])
+        .attach_session(root.path(), agent.path(), &BTreeMap::new(), remote, &[])
         .await
         .expect("empty attach");
     let warnings = service
@@ -64,18 +65,22 @@ async fn refused_skill_warning(remote: bool) {
         .await
         .expect("skill attach");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(
-        warnings[0].contains("Skill 'fixture' MCP server 'fixture' skipped"),
-        "{}",
-        warnings[0]
-    );
-    assert!(
-        warnings[0].contains(
-            "mcpServers.fixture.headers.Authorization: configuration reference forbidden"
-        ),
-        "{}",
-        warnings[0]
-    );
+    if remote {
+        assert!(
+            warnings[0].contains("Skill 'fixture' MCP server 'fixture' skipped"),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains(
+                "mcpServers.fixture.headers.Authorization: configuration reference forbidden"
+            ),
+            "{}",
+            warnings[0]
+        );
+    } else {
+        assert!(warnings[0].contains("not trusted"), "{}", warnings[0]);
+    }
     assert!(
         service
             .config

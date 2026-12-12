@@ -175,6 +175,8 @@ pub fn multi_session_host_capabilities(
         crate::session_move_wire::MOVE_SESSION_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_REVOKE_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_COPY_CAPABILITY,
+        // ...and its release compares the session the caller expects (senpi#6484).
+        crate::session_move_wire::RELEASE_SESSION_EXPECT_ID_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_EXPORT_INLINE_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_IMPORT_FILES_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_IMPORT_SESSION_DIR_CAPABILITY,
@@ -196,6 +198,12 @@ pub fn multi_session_host_capabilities(
         BROWSER_ENGINE_CAPABILITY,
         SESSION_ENV_CAPABILITY,
         RETRY_FALLBACK_PROFILE_CAPABILITY,
+        // A no-tools session's `bash` is refused with `tools_disabled`, not only hidden from its model (senpi#7580).
+        crate::session_persona::SESSION_TOOLS_NONE_ENFORCED_CAPABILITY,
+        // Each session's instructions and tool policy narrow its own runtime, held on its launch profile (senpi#7570).
+        crate::session_persona::SESSION_PERSONA_CAPABILITY,
+        // A persona session's file records its persona, so every open of the file restores it (senpi#7982).
+        crate::session_persona::SESSION_PERSONA_DURABLE_CAPABILITY,
         "permission_preset_accept_edits",
         "permission_preset_auto",
     ] {
@@ -321,6 +329,7 @@ mod tests {
             "attach_session",
             "release_attachment",
             "release_caller_aware",
+            crate::session_move_wire::RELEASE_SESSION_EXPECT_ID_CAPABILITY,
             "reclaim_session",
             "observe_reads",
             "entries_tail",
