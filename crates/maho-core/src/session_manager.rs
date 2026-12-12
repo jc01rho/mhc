@@ -1067,6 +1067,8 @@ pub struct SessionManager {
     tail_may_be_torn: bool,
     /// Why the tail may be torn, for the notice the person gets when it is set aside.
     torn_tail_cause: crate::session_write_recovery::SessionRecoveryCause,
+    /// After a partial adoption of a published header, the first entry not yet on disk (senpi 7f7de58899).
+    unflushed_setup_from: Option<usize>,
     pending_recoveries: Vec<crate::session_write_recovery::SessionRecovery>,
     recovery_listener: Option<RecoveryListener>,
     /// The persisted base of the last load or rewrite, and how many history entries it holds (R3.C1.1).
@@ -1149,6 +1151,7 @@ impl SessionManager {
             last_write_error: None,
             tail_may_be_torn: false,
             torn_tail_cause: crate::session_write_recovery::SessionRecoveryCause::Unknown,
+            unflushed_setup_from: None,
             pending_recoveries: Vec::new(),
             recovery_listener: None,
             transcript_file: crate::session_transcript_file::TranscriptFile::default(),
@@ -1655,6 +1658,7 @@ impl SessionManager {
         };
         self.tail_may_be_torn = false;
         self.torn_tail_cause = crate::session_write_recovery::SessionRecoveryCause::Unknown;
+        self.unflushed_setup_from = None;
         self.session_file = Some(resolved_file);
         self.transcript_file.reset();
         self.mirror_trimmed = false;
@@ -1800,6 +1804,7 @@ impl SessionManager {
         // Capture the previous backing before the id changes: clear() below resolves against the
         // new id, so it would otherwise leak the old session's blob directory on disk.
         let previous_blobs_dir = self.resident_store.resolved_blobs_dir();
+        self.unflushed_setup_from = None;
         self.session_id = options
             .as_ref()
             .and_then(|options| options.id.clone())
@@ -2091,6 +2096,9 @@ impl SessionManager {
                     self.report_recovery(recovery);
                 }
             }
+            if let Some(from) = self.unflushed_setup_from.take() {
+                self.append_entries_from(&session_file, from.min(order), order)?;
+            }
             let persisted_entry = self.materialize_for_write(&self.file_entries[order]);
             let appended = append_line(&session_file, &persisted_entry);
             if let Err(error) = &appended {
@@ -2120,6 +2128,22 @@ impl SessionManager {
                         == Some("assistant")
             });
         if has_assistant {
+            if let Some(header) = published_matching_header(&session_file, &self.session_id)? {
+                // Adopt the header a second manager published for this id; never replace it.
+                self.file_entries[0] = header;
+                self.flushed = true;
+                self.append_entries_from(&session_file, 1, self.file_entries.len())?;
+                if self.captures_transcript_base {
+                    let identity = std::fs::File::open(&session_file).ok().and_then(|file| {
+                        crate::session_file_identity::capture_and_close_file_identity(
+                            file,
+                            &session_file,
+                        )
+                    });
+                    self.capture_written_base(identity);
+                }
+                return Ok(());
+            }
             self.rewrite_file();
             if let Some(error) = self.last_write_error.take() {
                 return Err(std::io::Error::other(error));
@@ -2129,6 +2153,26 @@ impl SessionManager {
             // can still discard it (senpi#3864).
             if !self.file_entries.iter().any(is_conversation_entry) {
                 self.owned_header_file = Some(session_file);
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends `file_entries[from..to]` line by line; a failed line leaves itself and the rest owed to the next append.
+    fn append_entries_from(
+        &mut self,
+        session_file: &str,
+        from: usize,
+        to: usize,
+    ) -> std::io::Result<()> {
+        for index in from..to {
+            let entry = self.materialize_for_write(&self.file_entries[index]);
+            if let Err(error) = append_line(session_file, &entry) {
+                self.unflushed_setup_from = Some(index);
+                self.tail_may_be_torn = true;
+                self.torn_tail_cause =
+                    crate::session_write_recovery::session_recovery_cause(&error);
+                return Err(error);
             }
         }
         Ok(())
@@ -3886,6 +3930,35 @@ pub fn serialize_entry(entry: &Value) -> String {
     serde_json::to_string(entry).unwrap_or_else(|_| "null".to_owned())
 }
 
+/// senpi `openMatchingHeader`: a second manager may have published just the minted header. `None` when the file is
+/// absent; an error, leaving the file alone, when it holds anything but that one header line (never adopt an existing
+/// conversation or another session).
+fn published_matching_header(session_file: &str, id: &str) -> std::io::Result<Option<Value>> {
+    let bytes = match std::fs::read(session_file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let collision = || {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("session file already exists: {session_file}"),
+        )
+    };
+    if bytes.is_empty()
+        || bytes.len() > MAX_SESSION_HEADER_SCAN_BYTES
+        || bytes.iter().position(|byte| *byte == b'\n') != Some(bytes.len() - 1)
+    {
+        return Err(collision());
+    }
+    let header = serde_json::from_slice::<Value>(&bytes[..bytes.len() - 1])
+        .ok()
+        .filter(|header| {
+            entry_type(header) == "session" && header.get("id").and_then(Value::as_str) == Some(id)
+        });
+    header.map(Some).ok_or_else(collision)
+}
+
 fn append_line(session_file: &str, entry: &Value) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -4086,6 +4159,87 @@ mod tests {
         assert!(holder["bootAtMs"].as_u64().is_some_and(|boot| boot > 0));
         drop(manager);
         assert!(!record.exists());
+    }
+
+    /// senpi test/suite/regressions/3904-first-flush-existing-header.test.ts: a second manager opened the minted path
+    /// before the minting manager's first flush, so the file already holds just its header.
+    fn header_written_by_second_manager(dir: &str) -> (SessionManager, String) {
+        let manager = SessionManager::create(dir, Some(dir), None);
+        let path = manager.session_file().expect("minted path").to_owned();
+        SessionManager::open(&path, Some(dir), Some(dir), None).expect("second manager");
+        (manager, path)
+    }
+
+    fn first_conversation(manager: &mut SessionManager, text: &str) {
+        manager.append_message(json!({"role":"user","content":text,"timestamp":1}));
+        manager.append_message(
+            serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+                "reply",
+                Default::default(),
+            ))
+            .expect("assistant"),
+        );
+    }
+
+    #[test]
+    fn first_flush_keeps_the_second_managers_header_and_persists_the_first_conversation() {
+        let dir = tempfile::tempdir().expect("session dir");
+        let dir = dir.path().to_string_lossy();
+        let (mut manager, path) = header_written_by_second_manager(&dir);
+        let original_header = std::fs::read_to_string(&path).expect("published header");
+        let setup = manager.append_model_change("test", "local", None, None);
+        first_conversation(&mut manager, "hello");
+        assert_eq!(manager.last_persistence_error(), None);
+        let transcript = std::fs::read_to_string(&path).expect("transcript");
+        assert!(transcript.starts_with(&original_header));
+        let entries: Vec<Value> = transcript
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("complete line"))
+            .collect();
+        assert_eq!(
+            entries.iter().map(entry_type).collect::<Vec<_>>(),
+            vec!["session", "model_change", "message", "message"]
+        );
+        assert_eq!(entries[0]["id"], manager.session_id());
+        assert_eq!(manager.header(), Some(entries[0].clone()));
+        assert_eq!(entries[1]["id"], setup["id"]);
+        assert_eq!(entries[2]["parentId"], setup["id"]);
+        assert_eq!(
+            entries[2..]
+                .iter()
+                .map(|entry| entry["message"]["role"].clone())
+                .collect::<Vec<_>>(),
+            vec![json!("user"), json!("assistant")]
+        );
+    }
+
+    #[test]
+    fn first_flush_does_not_adopt_a_transcript_that_advanced_beyond_the_header() {
+        let dir = tempfile::tempdir().expect("session dir");
+        let dir = dir.path().to_string_lossy();
+        let (mut manager, path) = header_written_by_second_manager(&dir);
+        let mut existing = SessionManager::open(&path, None, None, None).expect("existing");
+        existing.append_message(json!({"role":"user","content":"already persisted","timestamp":1}));
+        drop(existing);
+        let before = std::fs::read_to_string(&path).expect("existing transcript");
+        first_conversation(&mut manager, "different branch");
+        assert!(manager.last_persistence_error().is_some());
+        assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), before);
+    }
+
+    #[test]
+    fn first_flush_refuses_a_different_header_id_without_changing_the_file() {
+        let dir = tempfile::tempdir().expect("session dir");
+        let dir = dir.path().to_string_lossy();
+        let (mut manager, path) = header_written_by_second_manager(&dir);
+        let mut header: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("header")).expect("json");
+        header["id"] = json!("different-session");
+        let other = format!("{}\n", serde_json::to_string(&header).expect("header line"));
+        std::fs::write(&path, &other).expect("other header");
+        first_conversation(&mut manager, "hello");
+        assert!(manager.last_persistence_error().is_some());
+        assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), other);
     }
 
     #[test]
