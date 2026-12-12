@@ -1222,11 +1222,13 @@ async fn run_web_socket_request(
             WebSocketStreamFailure::DiagnosedTransport {
                 message,
                 diagnostic,
-            } => CodexError::from(super::openai_responses::ResponsesApiError::Provider {
-                message,
-                diagnostic,
-                error_cause: None,
-            }),
+            } => CodexError::from(super::openai_responses::ResponsesApiError::Provider(
+                Box::new(super::openai_responses::ProviderErrorFields {
+                    message,
+                    diagnostic,
+                    error_cause: None,
+                }),
+            )),
             WebSocketStreamFailure::Protocol { message, payload } => {
                 CodexError::Protocol(CodexProtocolError {
                     message,
@@ -2179,23 +2181,25 @@ async fn drive(
         }
         // senpi throws this into the attempt's `catch`, which retries any error but a retry-delay
         // rejection or a usage-limit message while attempts remain.
-        let error = CodexError::from(super::openai_responses::ResponsesApiError::Provider {
-            message: error_message.clone(),
-            diagnostic: provider_diagnostic::codex_http_provider_diagnostic(
-                status,
-                &error_text,
-                now_ms(),
-            ),
-            error_cause: serde_json::from_str::<Value>(&error_text)
-                .ok()
-                .and_then(|payload| {
-                    crate::api::github_copilot_errors::usage_limit_cause(
-                        &model.provider,
-                        Some(status),
-                        &payload,
-                    )
-                }),
-        });
+        let error = CodexError::from(super::openai_responses::ResponsesApiError::Provider(
+            Box::new(super::openai_responses::ProviderErrorFields {
+                message: error_message.clone(),
+                diagnostic: provider_diagnostic::codex_http_provider_diagnostic(
+                    status,
+                    &error_text,
+                    now_ms(),
+                ),
+                error_cause: serde_json::from_str::<Value>(&error_text)
+                    .ok()
+                    .and_then(|payload| {
+                        crate::api::github_copilot_errors::usage_limit_cause(
+                            &model.provider,
+                            Some(status),
+                            &payload,
+                        )
+                    }),
+            }),
+        ));
         last_error = Some(error.clone());
         if attempt < max_retries && !error_message.contains("usage limit") {
             if sleep(BASE_DELAY_MS * 2u64.pow(attempt), signal.as_ref())

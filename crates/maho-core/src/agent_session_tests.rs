@@ -610,6 +610,31 @@ async fn nested_execute_tool_records_real_calls_and_persists_parent_result() {
 }
 
 #[tokio::test]
+async fn nested_ids_stay_unique_after_the_caller_record_is_taken() {
+    let assistant = maho_ai::providers::faux::faux_assistant_message("idle", Default::default());
+    let session = retry_session(vec![assistant], 0);
+    session.register_tool_definition(
+        test_definition("echo"),
+        empty_source_info(),
+        test_tool("echo"),
+    );
+    session.set_active_tools_by_name(vec!["echo".to_owned()]);
+    let signal = maho_ext_api::AbortSignal::default();
+    let first = session
+        .execute_nested_tool_call("call", "echo", serde_json::json!({}), signal.clone())
+        .await
+        .expect("first nested");
+    assert_eq!(first.tool_call.id, "call/1");
+    lock(&session.inner.nested_host_calls).remove("call");
+    let late = session
+        .execute_nested_tool_call("call", "echo", serde_json::json!({}), signal)
+        .await
+        .expect("late nested");
+    assert_eq!(late.tool_call.id, "call/2");
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn native_provider_tool_calls_dispatch_call_and_result_hooks() {
     let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
     assistant.stop_reason = StopReason::ToolUse;
@@ -16986,6 +17011,8 @@ async fn loaded_skills_returns_the_session_snapshot_with_diagnostics() {
         vec![crate::diagnostics::ResourceDiagnostic {
             category: None,
             diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Warning,
+            kind: None,
+            hint: None,
             message: "warn".to_owned(),
             path: Some("/tmp/demo/SKILL.md".to_owned()),
             collision: None,
@@ -17005,6 +17032,8 @@ async fn security_notices_follow_resource_replacement_runtime_removal_and_dispos
     let diagnostic = crate::diagnostics::ResourceDiagnostic {
         category: Some("skill-link-blocked".into()),
         diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Warning,
+        kind: None,
+        hint: None,
         message: "blocked".into(),
         path: Some("/project/skill".into()),
         collision: None,

@@ -252,3 +252,59 @@ async fn a_successful_add_routes_accounts_changed_through_the_core_registry_and_
         "unsubscribe stops delivery"
     );
 }
+
+async fn info_after_add(origin: AccountLoginOrigin) -> Vec<String> {
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("builtin-loose", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    GptAccount {
+        login: Arc::new(move |_| {
+            Box::pin(async move {
+                Ok(Some(AccountLoginReceipt {
+                    provider_id: PROVIDER_ID.into(),
+                    name: "work".into(),
+                    origin,
+                }))
+            })
+        }),
+        open_browser: Arc::new(|_| {}),
+    }
+    .register(&mut api);
+    let handler = api
+        .registered
+        .commands
+        .iter()
+        .find(|command| command.name == "gpt-account")
+        .expect("gpt-account command")
+        .handler
+        .clone();
+    let ui = Arc::new(RecordingUi::default());
+    handler("add", &context(ui.clone())).await.expect("add");
+    ui.0.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(_, kind)| *kind == NotificationType::Info)
+        .map(|(message, _)| message.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_add_reports_added_and_a_re_login_of_a_saved_account_reports_signed_in_again() {
+    // senpi#5107 gpt-account.ts: a new account is never reported as "reauthorized".
+    for origin in [AccountLoginOrigin::Generated, AccountLoginOrigin::Provider] {
+        assert_eq!(
+            info_after_add(origin).await.first().map(String::as_str),
+            Some("ChatGPT Subscription OAuth account added.")
+        );
+    }
+    assert_eq!(
+        info_after_add(AccountLoginOrigin::Replaced)
+            .await
+            .first()
+            .map(String::as_str),
+        Some("ChatGPT Subscription OAuth account 'work' signed in again.")
+    );
+}

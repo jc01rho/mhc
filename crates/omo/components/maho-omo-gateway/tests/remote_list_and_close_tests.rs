@@ -39,7 +39,10 @@ use maho_omo_gateway::thread::remote::ports::{
 };
 use maho_omo_gateway::thread::store::{GatewayStoreOptions, create_gateway_store};
 use maho_omo_gateway::thread::store_api::GatewayStoreApi;
-use maho_omo_gateway::thread::types::{AdmissionLedger, GatewayEndpointKind, Provenance};
+use maho_omo_gateway::thread::types::{
+    AdmissionLedger, EnqueueOutcome, EnqueueRequest, EnvelopeOrigin, GatewayDeliveryMode,
+    GatewayEndpointKind, Provenance, ReceiptRef,
+};
 
 const LOCAL_ID: &str = "0aa00001-0000-4000-8000-000000000001";
 const B_ID: &str = "0bb00001-0000-4000-8000-000000000002";
@@ -1133,4 +1136,126 @@ fn thread_create_fork_on_b_reads_only_bs_capabilities_and_opens_nothing_there() 
     );
     assert_eq!(lock(&remote.sent_endpoint).len(), 3);
     assert!(lock(&remote.sent_commands).is_empty());
+}
+
+#[test]
+fn a_remote_live_read_does_not_consult_the_local_queue_for_the_same_durable_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().join("app");
+    std::fs::create_dir_all(&cwd).expect("mkdir");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+
+    let remote = ScriptedRemote::new(
+        vec![RemoteDevice {
+            device: "b".to_owned(),
+            label: "Laptop".to_owned(),
+            online: true,
+            platform: Some("darwin".to_owned()),
+            kind: Some("laptop".to_owned()),
+            last_seen_ms: Some(1_700_000_000_000),
+        }],
+        vec![RemoteSessionRow {
+            device: "b".to_owned(),
+            session_id: "rk-b".to_owned(),
+            durable_id: Some(B_ID.to_owned()),
+            title: "Remote".to_owned(),
+            project: "/work/b".to_owned(),
+            path: "/work/b".to_owned(),
+            state: "idle".to_owned(),
+            updated_ms: 1_000,
+            ..RemoteSessionRow::default()
+        }],
+    );
+    *lock(&remote.command_replies) = VecDeque::from([RemoteCommandOutcome::Ok {
+        response: json!({
+            "success": true,
+            "data": { "messages": [{ "role": "user", "content": "remote hello" }] }
+        }),
+        local: false,
+        located: None,
+    }]);
+
+    let local = local_session(LOCAL_ID, &cwd_str);
+    let view = ThreadHostView {
+        hosts: vec![AddressBookHost {
+            socket: local.socket.clone(),
+            list_sessions: Some(HostListSessions::ok(vec![local.host_session()])),
+            endpoint_kind: Some(GatewayEndpointKind::RpcHost),
+            alive: Some(true),
+            reason: None,
+            legacy: false,
+        }],
+        sessions: vec![local],
+        disk: Vec::new(),
+    };
+    let component = make_component(&dir, None, view, cwd_str, remote.clone());
+
+    // A local leftover promised follow-up under the remote thread's durable id must not be read as its queue.
+    let local_store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
+        dir.path().to_string_lossy().into_owned(),
+    ))
+    .expect("local store");
+    let enqueued = local_store
+        .enqueue(&EnqueueRequest {
+            provenance: Provenance {
+                workspace: "unclassified".into(),
+                project: "test".into(),
+                lane: None,
+                session: None,
+            },
+            now: local_store.now(),
+            delivery_id: "d-local-leftover".into(),
+            target_durable_id: B_ID.into(),
+            sender_principal: format!("session:{LOCAL_ID}"),
+            rate_principal: None,
+            sender_node: LOCAL_ID.into(),
+            sender_turn: None,
+            cause_delivery_id: None,
+            claimed_root_id: None,
+            origin: EnvelopeOrigin::Session {
+                session: LOCAL_ID.into(),
+            },
+            actor: LOCAL_ID.into(),
+            body: "local leftover".into(),
+            mode: GatewayDeliveryMode::FollowUp,
+            expected_turn_id: None,
+            receipt: ReceiptRef {
+                idempotency_key: "d-local-leftover".into(),
+                args_hash: "d-local-leftover".into(),
+            },
+            endpoint_kind: None,
+            collapse_key: None,
+        })
+        .expect("enqueue local leftover");
+    assert!(
+        matches!(enqueued, EnqueueOutcome::Inserted { .. }),
+        "{enqueued:?}"
+    );
+    let leftover = local_store
+        .list(Some(B_ID), None)
+        .expect("list")
+        .into_iter()
+        .find(|row| row.delivery_id == "d-local-leftover")
+        .expect("leftover row");
+    assert!(leftover.reserved_turn_epoch.is_some(), "{leftover:?}");
+
+    let answer = run(
+        &component,
+        "thread_read",
+        json!({ "thread": format!("b/{B_ID}") }),
+    );
+    assert_eq!(answer["kind"], "ok", "{answer}");
+    assert_eq!(answer["thread"], B_ID, "{answer}");
+    assert_eq!(answer["device"], "b", "{answer}");
+    assert!(
+        answer.get("queued_turns").is_none(),
+        "remote read must not attach local queue: {answer}"
+    );
+    assert!(answer.get("queued_turns_error").is_none(), "{answer}");
+    let sent = lock(&remote.sent_commands);
+    assert!(
+        sent.iter()
+            .any(|(_, _, rpc, _)| rpc["type"] == "get_messages"),
+        "the live remote transcript was read: {sent:?}"
+    );
 }

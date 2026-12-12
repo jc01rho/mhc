@@ -1260,6 +1260,65 @@ fn a_completed_child_whose_session_is_unresponsive_answers_retryable_unresponsiv
     assert_eq!(pending_len(&h.load(&record.task_id)), 0);
 }
 
+/// omo #11347 (0dfd5cd532): a terminal-pending session never returns to running, so a child
+/// whose record is no longer running gets the "closing, revives cold" reply and nothing is sent.
+#[test]
+fn a_completed_child_whose_session_is_closing_answers_that_it_revives_cold() {
+    use crate::state::host_liveness::HostLivenessStatus;
+    let h = harness();
+    let record = h.seed_record();
+    h.to_completed(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+    *lock(&fake.liveness) = Some(HostLivenessStatus::TerminalPending {
+        since: 1,
+        escalated: false,
+    });
+    h.set_live(&record.task_id, fake.clone());
+
+    let outcome = send(&h, SendInput::new(&record.task_id, "second pass"));
+
+    let SendOutcome::Unresponsive {
+        retryable, reason, ..
+    } = outcome
+    else {
+        panic!("expected unresponsive, got {outcome:?}");
+    };
+    assert!(retryable);
+    assert!(reason.contains("never returns to running"), "{reason}");
+    assert!(reason.contains("revives it cold"), "{reason}");
+    assert!(fake.follow_ups().is_empty());
+    assert_eq!(h.load(&record.task_id).status, TaskStatus::Completed);
+    assert_eq!(pending_len(&h.load(&record.task_id)), 0);
+}
+
+/// A running-status child whose session is closing keeps the message queued (nothing is sent),
+/// and the queue is not drained while the session stays terminal-pending.
+#[test]
+fn a_running_child_whose_session_is_closing_queues_and_keeps_the_message() {
+    use crate::state::host_liveness::HostLivenessStatus;
+    let h = harness();
+    let record = h.seed_record();
+    h.to_running(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+    *lock(&fake.liveness) = Some(HostLivenessStatus::TerminalPending {
+        since: 1,
+        escalated: false,
+    });
+    h.set_live(&record.task_id, fake.clone());
+
+    let outcome = send(&h, steer_input(&record.task_id, "queued"));
+
+    assert!(
+        matches!(outcome, SendOutcome::Queued { .. }),
+        "expected queued, got {outcome:?}"
+    );
+    assert!(fake.steers().is_empty());
+    assert_eq!(pending_len(&h.load(&record.task_id)), 1);
+    h.engine.notify_started(&record.task_id).expect("notify");
+    assert!(fake.steers().is_empty());
+    assert_eq!(pending_len(&h.load(&record.task_id)), 1);
+}
+
 fn running_host_session_child(h: &Harness) -> TaskRecord {
     let record = h.seed(|input| {
         input.execution_mode = "process".to_string();

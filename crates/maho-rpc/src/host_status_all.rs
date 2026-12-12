@@ -39,12 +39,13 @@ pub async fn read_all_host_status_with(
     stale_engine: &crate::host_gc::StaleEngineRequest,
 ) -> std::io::Result<Vec<Value>> {
     let endpoints = list_host_endpoints(agent_dir);
-    let mut rows: Vec<_> = stream::iter(endpoints.iter().enumerate())
+    let mut rows: Vec<_> = stream::iter(endpoints)
+        .enumerate()
         .map(|(index, endpoint)| async move {
             (
                 index,
                 endpoint_status(
-                    endpoint,
+                    &endpoint,
                     agent_dir,
                     include_workers,
                     timeout_ms,

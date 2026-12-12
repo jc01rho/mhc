@@ -16,13 +16,35 @@ pub fn collect_assistant_text(content: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 pub fn read_persisted_assistant_texts(entries: &[Value]) -> Vec<String> {
-    let mut texts: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("message"))
-        .filter_map(|entry| entry.get("message"))
-        .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
-        .filter_map(|message| message.get("content").and_then(collect_assistant_text))
-        .collect();
+    let mut texts: Vec<String> = Vec::new();
+    for entry in entries {
+        if entry.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(message) = entry.get("message") else {
+            continue;
+        };
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let stop_reason = message.get("stopReason").and_then(Value::as_str);
+        if stop_reason == Some("aborted") || stop_reason == Some("error") {
+            continue;
+        }
+        let content = message.get("content");
+        let has_tool_call = content.and_then(Value::as_array).is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))
+        });
+        if has_tool_call {
+            texts.clear();
+            continue;
+        }
+        if let Some(text) = content.and_then(collect_assistant_text) {
+            texts.push(text);
+        }
+    }
     if texts.len() > 8 {
         texts.drain(..texts.len() - 8);
     }
@@ -191,6 +213,11 @@ impl RepetitiveTurnsLane {
             let _ = record_turn_text(&mut self.state, text);
         }
     }
+    pub fn note_tool_work(&mut self) {
+        self.state = create_repetitive_turns_state();
+        self.last_completed_turn_grams = None;
+        self.committed = CommittedTurnPrefix::default();
+    }
     pub fn record_completed_turn(&mut self, text: &str) {
         self.last_completed_turn_grams = Some(turn_trigrams(&normalize_turn_text(text)));
         self.committed = CommittedTurnPrefix::default();
@@ -319,6 +346,33 @@ mod tests {
         lane.reset_session();
         let result = lane.observe_text_delta(TEXT, true);
         assert!(!result);
+    }
+    #[test]
+    fn persisted_history_drops_aborted_and_errored_text_but_keeps_earlier_history() {
+        let entries = vec![
+            serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"kept"}]}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"aborted","content":[{"type":"text","text":"cut"}]}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"error","content":[{"type":"text","text":"boom"},{"type":"toolCall","name":"z"}]}}),
+        ];
+        assert_eq!(read_persisted_assistant_texts(&entries), vec!["kept"]);
+    }
+    #[test]
+    fn note_tool_work_clears_the_committed_prefix_and_the_baseline() {
+        let mut lane = RepetitiveTurnsLane::default();
+        lane.record_completed_turn(TEXT);
+        lane.note_tool_work();
+        lane.reset_turn();
+        assert!(!lane.observe_text_delta(TEXT, true));
+    }
+    #[test]
+    fn persisted_history_skips_aborted_replies_and_resets_at_tool_work() {
+        let entries = vec![
+            serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"before"}]}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"aborted","content":[{"type":"toolCall","name":"x"}]}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"y"}]}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"after"}]}}),
+        ];
+        assert_eq!(read_persisted_assistant_texts(&entries), vec!["after"]);
     }
     #[test]
     fn persisted_history_retains_last_eight_assistant_texts() {

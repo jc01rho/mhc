@@ -23,6 +23,7 @@ pub mod domain_types;
 pub mod driver_objective_ack;
 pub mod evidence;
 pub mod evidence_artifacts;
+pub mod evidence_ignore;
 pub mod goal_status;
 pub mod ledger;
 pub mod paths;
