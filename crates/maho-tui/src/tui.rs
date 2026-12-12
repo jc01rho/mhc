@@ -4758,6 +4758,10 @@ impl TuiBase {
         self.state.borrow_mut().full_redraw_count += 1;
         let mut buffer = FRAME_BEGIN.to_string();
         if clear {
+            if clear_scrollback {
+                // A full clear rewrites the scrollback, so no held rows are left stale (#2836).
+                self.state.borrow_mut().scrollback_stale = false;
+            }
             let previous_kitty_ids = self.state.borrow().previous_kitty_image_ids.clone();
             buffer += &Self::delete_kitty_images(previous_kitty_ids);
             buffer += "\x1b[2J\x1b[H";
