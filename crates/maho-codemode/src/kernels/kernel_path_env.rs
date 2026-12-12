@@ -84,6 +84,9 @@ pub fn session_shell_path_for(
 ) -> Option<String> {
     let home = home_dir.to_string_lossy();
     if project_trusted {
+        // Same rule as maho-core's get_settings_directory, which the bash tool reads: the nearest
+        // `.omo` below home, else `<cwd>/.omo`. When cwd is home itself the search stops at once
+        // and `~/.omo/settings.json` serves as the project file, exactly as for the bash tool.
         let dir = nearest_project_settings_dir(cwd, home_dir).unwrap_or_else(|| cwd.join(".omo"));
         if let Some(value) = read_shell_path_in_dir(&dir, windows, &home) {
             return Some(value);
@@ -391,7 +394,7 @@ pub fn kernel_shell_env_with_bun(
             .and_then(|read| read())
             .filter(|value| !value.is_empty())
             .or_else(|| {
-                base.get(GIT_BASH_PATH_ENV)
+                env_value_ci(base, GIT_BASH_PATH_ENV)
                     .cloned()
                     .filter(|value| !value.is_empty())
             });
@@ -480,6 +483,11 @@ fn usable(
 // (omo#10894). The kernel gets the directory of the bash the bash tool runs, so `bash` and
 // `sh` resolve to Git Bash first. Only a Git-style `bin` directory qualifies: a usr\bin with
 // coreutils would shadow System32's find/sort/timeout for every kernel child.
+//
+// Retention policy: promotion only moves the Git bin directory to the front (dropping its
+// later duplicate). Every other inherited entry stays as-is and in order, including relative,
+// UNC and unexpanded `%VAR%` entries: the kernel inherits the PATH the bash tool does, and
+// this step never rewrites or filters what the user's environment chose.
 fn with_bash_dir_first(
     env: &HashMap<String, String>,
     bash: Option<&KernelBash>,
@@ -602,7 +610,15 @@ pub fn comparable(path: &str) -> String {
     } else {
         ("", unified.as_str())
     };
-    let rooted = !prefix.is_empty();
+    // `C:tools` is drive-relative (resolved against C:'s current directory), not `C:\tools`:
+    // only a drive followed by a separator is rooted, as in Node's win32.normalize.
+    let drive = prefix.len() == 2 && prefix.as_bytes().get(1) == Some(&b':');
+    let drive_rooted = drive && rest.starts_with('\\');
+    let rooted = if drive {
+        drive_rooted
+    } else {
+        !prefix.is_empty()
+    };
     let mut parts: Vec<&str> = Vec::new();
     for part in rest.split('\\') {
         match part {
@@ -619,7 +635,6 @@ pub fn comparable(path: &str) -> String {
     }
     let joined = parts.join("\\");
     let mut out = prefix.to_lowercase();
-    let drive_rooted = prefix.len() == 2 && prefix.as_bytes().get(1) == Some(&b':');
     if drive_rooted {
         out.push('\\');
     }

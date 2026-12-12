@@ -23,7 +23,9 @@ import { scanDrainText } from "./process-drain-scan.js";
 import { reviveFrameValues } from "./frame-values.js";
 
 // The CJS object: an ESM import here would fix Bun's worker_threads namespace before cell ownership patches it (senpi#4527).
-const { Worker } = process.getBuiltinModule("node:worker_threads");
+// A runtime without process.getBuiltinModule gets the same CJS object through require.
+const { Worker } =
+	process.getBuiltinModule?.("node:worker_threads") ?? createRequire(import.meta.url)("node:worker_threads");
 
 // Captured before any cell runs, so a cell that later replaces these never sees a frame being built.
 const stringify = JSON.stringify;

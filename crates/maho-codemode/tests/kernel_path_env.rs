@@ -856,3 +856,86 @@ fn unterminated_jsonc_block_comment_falls_back_to_settings_json() {
         Some(r"C:\json\bash.exe")
     );
 }
+
+// LOW: SENPI_GIT_BASH_PATH is read case-insensitively, like PATH and ProgramFiles.
+#[test]
+fn reads_a_lowercase_senpi_git_bash_path_key() {
+    let override_bin = r"D:\OverrideGit\bin";
+    let override_bash = r"D:\OverrideGit\bin\bash.exe";
+    let is_file = windows_disk(&[override_bash, r"D:\OverrideGit\bin\sh.exe"]);
+    let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+    let entry = entry_for(
+        &windows_env(&[("senpi_git_bash_path", override_bash)]),
+        None,
+        probe,
+    );
+    assert_eq!(
+        entry.get(KERNEL_BASH_ENV).map(String::as_str),
+        Some(override_bash)
+    );
+    assert_eq!(
+        entry.get("Path").map(String::as_str),
+        Some(format!("{override_bin};{SYSTEM32};{GIT_CMD}").as_str())
+    );
+}
+
+// LOW: a drive-relative path is not folded into the rooted path of the same drive.
+#[test]
+fn comparable_keeps_drive_relative_paths_distinct_from_rooted_ones() {
+    assert_eq!(comparable("C:tools"), "c:tools");
+    assert_eq!(comparable(r"C:\tools"), r"c:\tools");
+    assert_ne!(comparable("C:tools"), comparable(r"C:\tools"));
+    assert_eq!(comparable(r"C:..\tools"), r"c:..\tools");
+}
+
+// LOW: when cwd is home, `~/.omo/settings.json` is the project file, as for the bash tool.
+#[test]
+fn session_shell_path_reads_home_dot_omo_as_the_project_file_when_cwd_is_home() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = root.path().join("home");
+    let agent = root.path().join("agent");
+    std::fs::create_dir_all(home.join(".omo")).expect("home config dir");
+    std::fs::create_dir_all(&agent).expect("agent dir");
+    std::fs::write(
+        home.join(".omo").join("settings.json"),
+        r#"{"shellPath":"C:\\home\\bash.exe"}"#,
+    )
+    .expect("home settings");
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"shellPath":"C:\\global\\bash.exe"}"#,
+    )
+    .expect("agent settings");
+    assert_eq!(
+        session_shell_path(&home, &agent, &home, true).as_deref(),
+        Some(r"C:\home\bash.exe")
+    );
+    assert_eq!(
+        session_shell_path(&home, &agent, &home, false).as_deref(),
+        Some(r"C:\global\bash.exe")
+    );
+}
+
+// LOW: promotion keeps relative, UNC and unexpanded `%VAR%` entries in place and in order.
+#[test]
+fn promotion_retains_relative_unc_and_unexpanded_path_entries_in_order() {
+    let inherited = [
+        ".",
+        r"\\server\share\bin",
+        r"%SystemRoot%\system32",
+        SYSTEM32,
+        GIT_CMD,
+    ]
+    .join(";");
+    let is_file = windows_disk(&[GIT_BASH, SH_EXE]);
+    let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+    let entry = entry_for(
+        &windows_env(&[("Path", &inherited), ("ProgramFiles", r"C:\Program Files")]),
+        None,
+        probe,
+    );
+    assert_eq!(
+        entry.get("Path").map(String::as_str),
+        Some(format!("{GIT_BIN};{inherited}").as_str())
+    );
+}

@@ -99,7 +99,7 @@
       "change": "bridge error.data, shell-wait and memory reporting; process-mode footprint reporting; webview-connect/webview-port bridge with installKernelWebView; SESSION_ENVIRONMENT_KEYS also carries OMO_BROWSER_ENGINE and SENPI_KERNEL_BASH so an unset kernel bash is deleted from the worker env instead of leaking the inherited value (senpi#3989)",
       "sha256": "697a78cea3654ea5ce16a13bdcb6cbbd253f4bef1a4513d6a50f0e3eb6bf9a5c",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
-      "divergence": "port gap predating this release range (unchanged upstream between f2354d970 and 59d58cee5): upstream's cell release lifecycle (cell-ownership.js, runInCell/releaseCell: 5d68b2faf9, 14d8a35324, ae45b67537, a81a155bee), unhandled-rejection reports (rejection-reports.js, eae861282a; in mhc an unhandled rejection still ends the worker), session cwd patching (worker-cwd.js, 65b03c7410; mhc runs each kernel in its own bun relay process started in the session cwd), kernelTools.enabled=false (92eb8db6ac) and OMO_BROWSER_ENGINE (e8136d4435) are not ported; the package resolver is installed by the local-module-loader prelude instead (25d8d2d20e); mhc adds process-mode footprint memory and error.data bridging. Later upstream changes (42e0e2707c, b4e76ace01) are after the senpi pin 59d58cee5 (v2026.10.27-2)"
+      "divergence": "port gap predating this release range (unchanged upstream between f2354d970 and 59d58cee5): upstream's cell release lifecycle (cell-ownership.js, runInCell/releaseCell: 5d68b2faf9, 14d8a35324, ae45b67537, a81a155bee), unhandled-rejection reports (rejection-reports.js, eae861282a; in mhc an unhandled rejection still ends the worker), session cwd patching (worker-cwd.js, 65b03c7410; mhc runs each kernel in its own bun relay process started in the session cwd), kernelTools.enabled=false (92eb8db6ac) is not ported; of OMO_BROWSER_ENGINE (e8136d4435) only the SESSION_ENVIRONMENT_KEYS entry is ported, the engine-switch logic is not; the package resolver is installed by the local-module-loader prelude instead (25d8d2d20e); mhc adds process-mode footprint memory and error.data bridging. Later upstream changes (42e0e2707c, b4e76ace01) are after the senpi pin 59d58cee5 (v2026.10.27-2)"
     },
     {
       "path": "kernels/js/worker-entry.js",
@@ -263,8 +263,8 @@
       "path": "kernels/js/process-entry.js",
       "status": "patched",
       "upstreamCommit": "903b83367545bea516f35fc7f7c7cb692847988d",
-      "change": "Bun-only direct process entry; marks process mode for the WebView bridge (native views on the child main thread); imports power-throttling-startup.js first (senpi#6131, b666f291d); Worker comes from the CJS object (process.getBuiltinModule) so Bun does not fix the worker_threads ESM namespace before cell ownership patches it (senpi#4527, 9b1eecee7c)",
-      "sha256": "1cc41414b3982bd40dca64414f6dd8e5eb4328cbb115b909a322414d36565dd9"
+      "change": "Bun-only direct process entry; marks process mode for the WebView bridge (native views on the child main thread); imports power-throttling-startup.js first (senpi#6131, b666f291d); Worker comes from the CJS object (process.getBuiltinModule, else createRequire of the same module) so Bun does not fix the worker_threads ESM namespace before cell ownership patches it (senpi#4527, 9b1eecee7c)",
+      "sha256": "291d95f91a92c642f4fe7fe324decd8fe65321d3487cefcbb3d4e73f40594812"
     },
     {
       "path": "kernels/js/power-throttling.js",
