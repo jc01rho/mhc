@@ -339,9 +339,11 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
     )
     .expect("fixture shell path");
     maho_ext_api::process_env::set(KERNEL_BASH_ENV, &expected);
-    std::fs::create_dir_all(root.path().join(".omo")).expect("codemode config dir");
+    // load_codemode_settings reads <cwd>/.omo/codemode.json (config/settings.rs:144) and the
+    // session cwd is `project`; isolation js:process selects process-entry.js
+    // (worker_startup.rs:57 -> process_worker.rs:17), whose Worker comes from the CJS object.
     std::fs::write(
-        root.path().join(".omo/codemode.json"),
+        project.join(".omo/codemode.json"),
         r#"{"languages":{"js":true},"isolation":{"js":"process"}}"#,
     )
     .expect("codemode settings file");
@@ -361,9 +363,7 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
             image_sdk: Arc::new(Images),
             complete: Arc::new(|_, _| Box::pin(async { panic!("unexpected completion") })),
             home_dir: root.path().into(),
-            environment: [("SENPI_CODEMODE_JS_ISOLATION".into(), "process".into())]
-                .into_iter()
-                .collect(),
+            environment: Default::default(),
             js_runtime: maho_codemode::tool::types::EvalRuntimeInfo {
                 name: "bun".into(),
                 version: "1.4.0".into(),
@@ -475,10 +475,14 @@ async fn untrusted_project_shell_path_falls_back_to_the_agent_dir_setting_in_a_l
 async fn cell_worker_patch_is_observed_through_import() {
     let seen = session_start_cell(
         false,
-        "JSON.stringify(await (async () => { const live = process.getBuiltinModule('node:worker_threads'); const original = live.Worker; live.Worker = function PatchedWorker() {}; const ns = await import('node:worker_threads'); const observed = ns.Worker === live.Worker && ns.Worker.name === 'PatchedWorker'; live.Worker = original; return observed; })())",
+        "JSON.stringify(await (async () => { const entry = process.argv[1] ?? null; const live = process.getBuiltinModule('node:worker_threads'); const original = live.Worker; live.Worker = function PatchedWorker() {}; const ns = await import('node:worker_threads'); const observed = ns.Worker === live.Worker && ns.Worker.name === 'PatchedWorker'; live.Worker = original; return { entry, observed }; })())",
     )
     .await;
-    assert_eq!(seen, json!(true), "{seen:?}");
+    // The patch is only observable from process-entry.js; worker-entry.js imports the
+    // namespace as ESM first (worker-entry.js:2), which fixes it under Bun.
+    let entry = seen["entry"].as_str().expect("cell entry path");
+    assert!(entry.ends_with("process-entry.js"), "{seen:?}");
+    assert_eq!(seen["observed"], json!(true), "{seen:?}");
 }
 
 /// senpi#4527 baseline: without any patch, import() and the CJS object agree.
