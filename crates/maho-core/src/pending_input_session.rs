@@ -289,9 +289,9 @@ impl SessionPendingInputs {
     ) -> Result<Option<PendingInputOperationResult>, SessionPendingInputError> {
         let store = self.store().await?;
         let clears_at_start = self.clears.load(Ordering::SeqCst);
-        let enqueue_slot: Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>> = Arc::new(
-            Mutex::new(Some(Arc::new(enqueue) as Arc<dyn Fn(&str) + Send + Sync>)),
-        );
+        let enqueue_slot: EnqueueSlot = Arc::new(Mutex::new(Some(
+            Arc::new(enqueue) as Arc<dyn Fn(&str) + Send + Sync>
+        )));
         let client_message_id = input.client_message_id.clone();
         let result: Result<
             Result<Option<PendingInputOperationResult>, PendingInputError>,
@@ -374,11 +374,7 @@ impl SessionPendingInputs {
 
     /// Arms the recovery finish for an append that may have landed (senpi#4045): the store's `on_recovered` runs
     /// it once the journal is replayed and synced.
-    fn stage_native_recovery(
-        &self,
-        client_message_id: String,
-        finish: Box<dyn FnOnce(&[PendingInput]) -> Result<(), SessionPendingInputError> + Send>,
-    ) {
+    fn stage_native_recovery(&self, client_message_id: String, finish: NativeRecoveryFinish) {
         *self
             .native_recovery
             .lock()
@@ -401,9 +397,7 @@ impl SessionPendingInputs {
         };
         let clears_at_start = self.clears.load(Ordering::SeqCst);
         let store = opening.await?;
-        let native_slot: Arc<
-            Mutex<Option<Arc<dyn Fn() -> QueuedInputChangeOutcome + Send + Sync>>>,
-        > = Arc::new(Mutex::new(Some(
+        let native_slot: NativeSlot = Arc::new(Mutex::new(Some(
             Arc::new(apply_native) as Arc<dyn Fn() -> QueuedInputChangeOutcome + Send + Sync>
         )));
         let client_message_id = request.client_message_id.clone();
@@ -463,7 +457,6 @@ impl SessionPendingInputs {
         match result {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
-                let error = error;
                 if matches!(error, PendingInputError::AppendUncertain { .. }) {
                     // The append may have landed: recovery checks the recorded outcome against the native queue.
                     let inputs = self.clone();

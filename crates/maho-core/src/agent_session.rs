@@ -22402,7 +22402,7 @@ impl AgentSession {
                 return Ok(outcome);
             }
             return Ok(self.change_queued_input_now(
-                &queued_id,
+                queued_id,
                 native_text.as_deref(),
                 expected_revision,
                 false,
