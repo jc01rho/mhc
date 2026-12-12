@@ -47,6 +47,11 @@ fn is_utf8_locale(locale: &str) -> bool {
 /// The terminal's locale when it is not UTF-8: the first of `LC_ALL`, `LC_CTYPE` and `LANG` that is
 /// set (`""` for none, the C locale), or `None` for a UTF-8 locale. `env` is the environment the PTY
 /// shell starts with: the process's own, overlaid by the session's caller env.
+///
+/// The verdict is by the locale's name, as upstream does (senpi#5373, senpi#8117): the codeset the PTY shell
+/// actually ends up with is not observable from this process, and a UTF-8 locale that is named but not installed
+/// makes the shell fall back to the C locale. That residual gap is accepted rather than probed, because
+/// `locale -a` differs per platform and would make the verdict depend on the environment.
 fn non_utf8_locale(env: &BTreeMap<String, String>) -> Option<String> {
     let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
         .iter()
