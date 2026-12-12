@@ -1056,9 +1056,9 @@ pub fn describe_store_error(error: &StoreError) -> String {
 
 fn sanitize_record_error_paths(message: &str) -> String {
     // Basename every absolute-looking path so no host directory leaks into a spawn failure.
-    // Words are split on whitespace first so separators are preserved verbatim, then each
-    // fragment is treated on its own: a `key=/abs/path` or `(/abs/path)` token must not hide
-    // its path behind the fragment's prefix.
+    // Each whitespace-delimited word is treated on its own: a `key=/abs/path` or `(/abs/path)`
+    // token must not hide its path behind the fragment's prefix, so fragments are split at
+    // separator characters and each one goes through the same basename rule.
     message
         .split_inclusive(|c: char| c.is_whitespace())
         .map(|word| {
@@ -1066,12 +1066,16 @@ fn sanitize_record_error_paths(message: &str) -> String {
             let tail = &word[body.len()..];
             let mut out = String::new();
             let mut fragment = body;
-            for (index, ch) in body.char_indices() {
-                if matches!(ch, '=' | '(' | '[' | ',' | ';') {
-                    out.push_str(&basename_fragment(fragment));
-                    out.push(ch);
-                    fragment = &body[index + ch.len_utf8()..];
-                }
+            let mut rest = body;
+            while let Some((index, ch)) = rest
+                .char_indices()
+                .find(|(_, ch)| matches!(ch, '=' | '(' | '[' | ',' | ';'))
+            {
+                let (head, from_sep) = rest.split_at(index);
+                out.push_str(&basename_fragment(head));
+                out.push(ch);
+                fragment = &from_sep[ch.len_utf8()..];
+                rest = fragment;
             }
             out.push_str(&basename_fragment(fragment));
             out.push_str(tail);
