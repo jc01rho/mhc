@@ -25,6 +25,10 @@ fn open(dir: &tempfile::TempDir) -> Arc<SqliteGatewayStore> {
 }
 
 fn send(delivery_id: &str, now: i64) -> EnqueueRequest {
+    send_keyed(delivery_id, delivery_id, now)
+}
+
+fn send_keyed(delivery_id: &str, idempotency_key: &str, now: i64) -> EnqueueRequest {
     EnqueueRequest {
         provenance: Provenance {
             workspace: "w".into(),
@@ -49,8 +53,9 @@ fn send(delivery_id: &str, now: i64) -> EnqueueRequest {
         mode: GatewayDeliveryMode::FollowUp,
         expected_turn_id: None,
         receipt: ReceiptRef {
-            idempotency_key: delivery_id.into(),
-            args_hash: delivery_id.into(),
+            idempotency_key: idempotency_key.into(),
+            // The args hash names the send, not the delivery row, so a retry under the key keeps the same hash.
+            args_hash: idempotency_key.into(),
         },
         endpoint_kind: None,
         collapse_key: None,
@@ -127,6 +132,42 @@ fn a_target_nobody_runs_frees_a_backlog_slot_as_its_oldest_queued_row_expires() 
     assert_eq!(oldest.state, DeliveryState::Refused);
     assert_eq!(oldest.reason.as_deref(), Some("expired"));
     assert!(!oldest_wake.exists(), "the expired row's wake is gone");
+}
+
+#[test]
+fn an_abandoned_receipt_refuses_its_retry_instead_of_sending_twice() {
+    // The engine settles an undispatched refusal by abandoning its prepared receipt (#15004) instead of completing
+    // it. The abandon marks that receipt `uncertain`; on a retry under the same key and delivery id,
+    // `classify_receipt` finds the uncertain receipt and refusing it is the only outcome that cannot send the
+    // earlier queued row twice. (The engine's abandon branch has no producing path today; see the engine settle
+    // note.)
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = open(&dir);
+    let first = store
+        .enqueue(&send_keyed("d-1", "retry-key", 1_000))
+        .expect("first enqueue");
+    assert!(
+        matches!(first, EnqueueOutcome::Inserted { .. }),
+        "{first:?}"
+    );
+    assert!(
+        store
+            .abandon_receipt(1_001, "session:notifier", "retry-key", "undispatched")
+            .expect("abandon"),
+        "the prepared receipt was abandoned"
+    );
+    match store
+        .enqueue(&send_keyed("d-1", "retry-key", 1_002))
+        .expect("retry enqueue")
+    {
+        EnqueueOutcome::Refused { code, .. } => {
+            assert_eq!(code.as_str(), "idempotency_uncertain");
+        }
+        other => panic!("expected the retry refused uncertain, got {other:?}"),
+    }
+    let rows = store.list(Some("lead"), None).expect("list");
+    assert_eq!(rows.len(), 1, "no second delivery row: {rows:?}");
+    assert_eq!(rows[0].delivery_id.as_str(), "d-1");
 }
 
 fn keyed(delivery_id: &str, now: i64, collapse_key: &str) -> EnqueueRequest {
@@ -444,6 +485,7 @@ fn a_row_taken_in_from_another_device_settles_and_is_continued_by_its_ledger_key
                 emitted: vec!["device:b/d-written".into()],
             },
             session_path: None,
+            turn_epoch: None,
         })
         .expect("reconcile");
     assert!(reconciled.queued.is_empty(), "{:?}", reconciled.queued);

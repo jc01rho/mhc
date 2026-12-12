@@ -99,6 +99,40 @@ fn directory_changes_and_sibling_deletion_attributed() -> Result<(), std::io::Er
     Ok(())
 }
 #[test]
+fn a_reload_introducing_a_bare_agent_model_is_rejected() -> Result<(), std::io::Error> {
+    // given: an agent model written with its provider.
+    let root = tempfile::tempdir()?;
+    let project = root.path().join("project");
+    let config = project.join(".omo/omo.jsonc");
+    std::fs::create_dir_all(config.parent().expect("parent"))?;
+    std::fs::write(
+        &config,
+        r#"{"agents":{"oracle":{"model":"anthropic/claude-opus-5-5"}}}"#,
+    )?;
+    let env = std::collections::BTreeMap::from([(
+        "HOME".into(),
+        root.path().to_string_lossy().into_owned(),
+    )]);
+    let mut validator = OmoConfigValidator::new(project.to_string_lossy().into_owned(), env);
+
+    // when: the edit drops the provider.
+    std::fs::write(
+        &config,
+        r#"{"agents":{"oracle":{"model":"claude-opus-5-5"}}}"#,
+    )?;
+    let ConfigWatchValidation::Rejected { errors } = validator.validate(&[config]) else {
+        panic!("expected the bare-model diagnostic to reject");
+    };
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("agents.oracle.model")),
+        "{errors:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn catalog_cycle_and_unreadable_file_rejected() -> Result<(), std::io::Error> {
     let root = tempfile::tempdir()?;
     let project = root.path().join("project");
@@ -281,4 +315,43 @@ fn deprecated_key_notices_never_reject_a_reload() -> Result<(), std::io::Error> 
     };
     assert_eq!(errors, vec!["Invalid omo config".to_string()]);
     Ok(())
+}
+
+#[test]
+fn a_new_catalog_cycle_rejects_even_when_its_path_is_another_file() {
+    use std::sync::{Arc, Mutex};
+    let diagnostics: Arc<Mutex<Vec<maho_omo_config_resolution::SenpiConfigDiagnostic>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let current = diagnostics.clone();
+    let env = std::collections::BTreeMap::from([("HOME".into(), "/home/test".into())]);
+    let mut validator = OmoConfigValidator::with_loader(
+        "/home/test/project".into(),
+        env,
+        Box::new(move |_, _| {
+            current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }),
+    );
+    // given: a cycle diagnostic that carries an absolute path outside the changed layer.
+    *diagnostics
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        vec![maho_omo_config_resolution::SenpiConfigDiagnostic::Model(
+            omo_config_core::ModelReferenceDiagnostic {
+                kind: "model_catalog_cycle",
+                message: "Model catalog entry \"loop\" references itself".into(),
+                path: "/elsewhere/.omo/omo.jsonc".into(),
+            },
+        )];
+
+    // when / then: the merged-config cycle is attributed to the reload and rejects it.
+    let changed = [std::path::PathBuf::from(
+        "/home/test/project/.omo/omo.jsonc",
+    )];
+    assert!(matches!(
+        validator.validate(&changed),
+        ConfigWatchValidation::Rejected { .. }
+    ));
 }

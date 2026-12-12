@@ -485,6 +485,10 @@ mod unix_shims {
             Some(f.shims.join("bash_env.sh").to_string_lossy().as_ref())
         );
         assert_eq!(
+            entries.get("SENPI_KILL_GUARD_BASH_ENV").map(String::as_str),
+            Some(f.shims.join("bash_env.sh").to_string_lossy().as_ref())
+        );
+        assert_eq!(
             entries
                 .get("SENPI_KILL_GUARD_USER_BASH_ENV")
                 .map(String::as_str),
@@ -569,6 +573,43 @@ mod unix_shims {
         let nested_out = kill_guard_environment(&user_out, &f.runtime());
         assert_eq!(
             nested_out
+                .get("SENPI_KILL_GUARD_USER_BASH_ENV")
+                .map(String::as_str),
+            Some("/home/u/.bash_env")
+        );
+
+        // senpi#5437: the inherited chain key remains set when the user replaces BASH_ENV.
+        let mut inner = f.runtime();
+        inner.dir = f.root.join("inner-agent");
+        inner.bash_env = inner.dir.join("bash_env.sh");
+        let mut replaced = user_out.clone();
+        replaced.insert("BASH_ENV".into(), "/home/u/rc/bash_env.sh".into());
+        let overridden = kill_guard_environment(&replaced, &inner);
+        assert_eq!(
+            overridden
+                .get("SENPI_KILL_GUARD_USER_BASH_ENV")
+                .map(String::as_str),
+            Some("/home/u/rc/bash_env.sh")
+        );
+        assert_eq!(
+            overridden.get("BASH_ENV").map(String::as_str),
+            Some(inner.bash_env.to_string_lossy().as_ref())
+        );
+        let mut older = user_out.clone();
+        older.remove("SENPI_KILL_GUARD_BASH_ENV");
+        assert_eq!(
+            kill_guard_environment(&older, &inner)
+                .get("SENPI_KILL_GUARD_USER_BASH_ENV")
+                .map(String::as_str),
+            Some("/home/u/.bash_env")
+        );
+
+        // An older environment has no path marker; its hook may be followed by what an interactive shell adds.
+        let mut composed = older.clone();
+        let hook = composed["PROMPT_COMMAND"].clone();
+        composed.insert("PROMPT_COMMAND".into(), format!("{hook}; history -a"));
+        assert_eq!(
+            kill_guard_environment(&composed, &inner)
                 .get("SENPI_KILL_GUARD_USER_BASH_ENV")
                 .map(String::as_str),
             Some("/home/u/.bash_env")

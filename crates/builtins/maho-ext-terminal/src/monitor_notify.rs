@@ -847,14 +847,18 @@ impl MonitorDeliveryQueue {
                 }
             })
             .collect::<Vec<_>>();
-        let content = build_wake_message(
+        let built = build_wake_message(
             &selected,
             &notices,
             &pace_notice,
             settings.max_chars_per_injection as usize,
         );
-        let details =
+        let content = built.content;
+        let mut details =
             serde_json::json!({"monitors":monitor_details(&selected,&injected,&self.overflow)});
+        if let Some(full) = built.full_wake_text {
+            details["fullWakeText"] = serde_json::json!(full);
+        }
         self.streak.record(now, completion);
         let mut taken = vec![];
         let mut deleted_overflow = vec![];
@@ -1530,6 +1534,7 @@ mod tests {
                 "",
                 settings.max_chars_per_injection as usize
             )
+            .content
         );
         assert_eq!(queue.streak.count(), 0);
     }
@@ -1546,7 +1551,7 @@ mod tests {
         queue.notify(line("l0"), 0.0, &settings);
         assert_eq!(
             queue.flush(0.0, &settings).unwrap().content,
-            build_wake_message(&[line("l0")], &[], "", max_chars)
+            build_wake_message(&[line("l0")], &[], "", max_chars).content
         );
         // The wake reaching the budget still goes at the base rate and names the doubled gap.
         queue.notify(line("l1"), base, &settings);
@@ -1572,7 +1577,7 @@ mod tests {
         assert_eq!(queue.next_delay(base * 4.0, &settings), Some(1.0));
         assert_eq!(
             queue.flush(base * 4.0, &settings).unwrap().content,
-            build_wake_message(&[line("l3")], &[], "", max_chars)
+            build_wake_message(&[line("l3")], &[], "", max_chars).content
         );
     }
     #[test]

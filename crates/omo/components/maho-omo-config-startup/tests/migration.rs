@@ -135,3 +135,44 @@ fn conflicting_legacy_model_keeps_target_and_records_diagnostic()
     assert_eq!(loaded.config["agents"]["finder"]["model"], "provider/kept");
     Ok(())
 }
+
+#[test]
+fn migrated_legacy_source_reports_its_backup_path() -> Result<(), Box<dyn std::error::Error>> {
+    // given: a legacy opencode config with a dropped key (`lsp` has no current equivalent).
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let project = home.join("project");
+    std::fs::create_dir_all(&project)?;
+    std::fs::create_dir_all(home.join(".config/opencode"))?;
+    std::fs::create_dir_all(home.join(".omo"))?;
+    std::fs::write(
+        home.join(".config/opencode/oh-my-openagent.jsonc"),
+        r#"{"lsp":{"typescript":{}},"disabled_hooks":["comment-checker"]}"#,
+    )?;
+    let home_str = home.to_string_lossy().into_owned();
+    let env = std::collections::BTreeMap::from([
+        ("HOME".into(), home_str.clone()),
+        ("USERPROFILE".into(), home_str),
+    ]);
+
+    // when: the real startup migration runs.
+    let result =
+        run_senpi_startup_migration(&project.to_string_lossy(), &env, &home.to_string_lossy());
+
+    // then: the outcome names the backup the legacy source was moved to.
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(!result.migrated_from.is_empty());
+    assert!(
+        !result.legacy_backup_paths.is_empty(),
+        "no backup path reported: {result:#?}"
+    );
+    assert!(
+        result
+            .legacy_backup_paths
+            .iter()
+            .all(|path| path.contains("migration-backup")),
+        "{:?}",
+        result.legacy_backup_paths
+    );
+    Ok(())
+}

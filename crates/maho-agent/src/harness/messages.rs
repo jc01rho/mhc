@@ -70,6 +70,9 @@ pub struct CompactionSummaryMessage {
     pub tokens_before: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    /// The non-Latin language of the user's own messages before the compaction (omo#11527).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_language: Option<String>,
     pub timestamp: i64,
 }
 
@@ -135,6 +138,7 @@ pub fn create_compaction_summary_message(
         summary: summary.into(),
         tokens_before,
         details: None,
+        user_language: None,
         timestamp: timestamp.into().to_millis(),
     }
 }
@@ -264,12 +268,29 @@ impl BranchSummaryMessage {
     }
 }
 
+/// senpi `replyLanguageNote` (omo#11527): the note naming the user's reply language after a long
+/// stretch of harness text. maho-core's reply-language insertion uses this same text.
+pub fn reply_language_note(language: &str) -> String {
+    format!(
+        "Reply language: the language of the user's messages ({language}). The text since the user's last message is tool output, files, notices or a summary; keep writing to the user in {language}."
+    )
+}
+
 impl CompactionSummaryMessage {
+    /// The summary as a user turn; one that carries `userLanguage` (set from the session's
+    /// projection) ends with the reply-language note after the closing tag, as senpi's does.
     pub fn to_llm(&self) -> Message {
+        let suffix = match &self.user_language {
+            Some(language) => format!(
+                "{COMPACTION_SUMMARY_SUFFIX}\n\n{}",
+                reply_language_note(language)
+            ),
+            None => COMPACTION_SUMMARY_SUFFIX.to_owned(),
+        };
         summary_to_llm(
             &self.summary,
             COMPACTION_SUMMARY_PREFIX,
-            COMPACTION_SUMMARY_SUFFIX,
+            &suffix,
             self.timestamp,
         )
     }

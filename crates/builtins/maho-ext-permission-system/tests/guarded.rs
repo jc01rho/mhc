@@ -124,10 +124,16 @@ fn headless_external_access_is_rejected_with_actionable_message() {
     )
     .expect("emit");
     assert_eq!(
-        outcome.message.as_deref(),
+        outcome.refusal.as_deref(),
         Some(
-            "Permission required to access /etc/passwd outside the working directory. Allow it with --permission external_directory=allow, set permissionPreset to \"full-access\", or add a permission rule."
+            format!("Permission required to access /etc/passwd outside the working directory. Allow it with --permission external_directory=allow, set permissionPreset to \"full-access\", or add a permission rule. {DENIAL_IS_FINAL}").as_str()
         )
+    );
+    // The refusal still tells the model not to reach the refused result another way.
+    assert!(
+        outcome
+            .refusal
+            .is_some_and(|refusal| refusal.contains(NO_OTHER_ROUTE))
     );
 }
 

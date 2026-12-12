@@ -85,10 +85,19 @@ where
     } else {
         let mut content = event.content.clone();
         content.extend(result.blocks.into_iter().map(|b| {
-            ToolContent::text(format!(
-                "\n\nLSP errors detected in {}, please fix:\n{}",
-                b.file_path, b.diagnostics
-            ))
+            // A freshness timeout is a note about diagnostics availability, not a defect in the
+            // edit: report it without asking the model to fix the edited file (#9271).
+            if b.blocking {
+                ToolContent::text(format!(
+                    "\n\nLSP errors detected in {}, please fix:\n{}",
+                    b.file_path, b.diagnostics
+                ))
+            } else {
+                ToolContent::text(format!(
+                    "\n\nLSP note for {}:\n{}",
+                    b.file_path, b.diagnostics
+                ))
+            }
         }));
         Some(content)
     };
@@ -129,6 +138,25 @@ mod tests {
         .unwrap();
         assert_eq!(r.content.unwrap().len(), 2);
         assert!(r.widget_lines.is_none());
+    }
+    #[tokio::test]
+    async fn freshness_timeout_is_reported_without_asking_to_fix() {
+        // given (#9271): the daemon answered with a freshness timeout.
+        let e = event("write", json!({"path":"src/file.ts"}), false);
+        let message = "The server has not published diagnostics for this edit.";
+        let r = append_post_edit_diagnostics(
+            &e,
+            |_| async { Ok(PostEditDiagnosticsOutcome::FreshnessTimeout(message.into())) },
+            None,
+        )
+        .await
+        .unwrap();
+        let feedback = match r.content.unwrap().last().expect("feedback") {
+            ToolContent::Text { text, .. } => text.clone(),
+            ToolContent::Image { .. } => panic!("expected text feedback"),
+        };
+        assert!(feedback.contains(message), "{feedback}");
+        assert!(!feedback.contains("please fix"), "{feedback}");
     }
     #[tokio::test]
     async fn clean_no_injection() {

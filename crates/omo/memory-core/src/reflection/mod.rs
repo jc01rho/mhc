@@ -9,6 +9,7 @@ pub mod completion_validation;
 pub mod description_preflight;
 pub mod host_sweep;
 pub mod identity_orphan_sweep;
+pub mod launcher_host;
 pub mod link_removals;
 pub mod link_rewrite;
 pub mod machine;
@@ -55,6 +56,10 @@ pub use host_sweep::{
 };
 pub use identity_orphan_sweep::{
     IdentityOrphanSweepOptions, IdentityOrphanSweepReport, sweep_identity_orphan_worktrees,
+};
+pub use launcher_host::{
+    LauncherHostOwnership, LauncherHostProbe, create_launcher_machine_id_reader,
+    current_launcher_machine_id, launcher_host_ownership, launcher_machine_hash,
 };
 pub use machine::{
     CapturedConversation, CompleteOptions, CompleteTransition, DreamOrigin, EvaluationAction,

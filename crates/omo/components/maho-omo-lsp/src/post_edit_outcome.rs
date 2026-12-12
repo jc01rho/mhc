@@ -16,6 +16,15 @@ pub fn post_edit_outcome_from_daemon_result(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    if result
+        .details
+        .as_ref()
+        .and_then(|details| details.get("errorKind"))
+        .and_then(serde_json::Value::as_str)
+        == Some("freshness_timeout")
+    {
+        return PostEditDiagnosticsOutcome::FreshnessTimeout(text);
+    }
     let Some(availability) = result
         .details
         .as_ref()
@@ -71,6 +80,22 @@ mod tests {
     use lsp_core::post_edit::{PostEditFileLocationOptions, classify_post_edit_file_location};
     use maho_ext_api::{ToolContent, ToolResultEvent};
     use serde_json::json;
+
+    #[test]
+    fn a_freshness_timeout_error_kind_maps_to_freshness_guidance() {
+        let result = ToolExecutionResult {
+            content: vec![json!({"type": "text", "text": "diagnostics still settling"})],
+            is_error: false,
+            details: Some(json!({
+                "errorKind": "freshness_timeout",
+                "availability": {"kind": "not_configured", "extension": ".rs"},
+            })),
+        };
+        assert_eq!(
+            post_edit_outcome_from_daemon_result(&result),
+            PostEditDiagnosticsOutcome::FreshnessTimeout("diagnostics still settling".into())
+        );
+    }
 
     async fn append(
         root: &std::path::Path,

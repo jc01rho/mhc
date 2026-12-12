@@ -9,17 +9,48 @@ use maho_ai::types::{
     ProviderDiagnosticEvidence as Evidence, sanitize_provider_diagnostic,
 };
 
-fn structured(
+fn structured_with_pool(
     category: Category,
     code: &str,
     resets_at: Option<i64>,
+    accounts: Option<&[crate::affinity::BlockedAccountState]>,
+    pool_resets_at: Option<i64>,
 ) -> Option<ProviderDiagnostic> {
+    // senpi#8286: the pool detail names every account; a failed login is listed with no deadline.
+    let account_pool = accounts.and_then(|accounts| {
+        let listed: Vec<maho_ai::provider_diagnostic_account_pool::AccountPoolBlockedAccount> =
+            accounts
+                .iter()
+                .map(|account| {
+                    maho_ai::provider_diagnostic_account_pool::AccountPoolBlockedAccount {
+                        name: account.name.clone(),
+                        reason: account.reason.clone(),
+                        blocked_until: if account.reason == "auth_error" {
+                            None
+                        } else {
+                            account.until.map(|until| until as i64)
+                        },
+                    }
+                })
+                .collect();
+        let next_step = maho_ai::provider_diagnostic_account_pool::account_pool_next_step(
+            &listed,
+            pool_resets_at,
+        )?;
+        Some(
+            maho_ai::provider_diagnostic_account_pool::AccountPoolDiagnostic {
+                accounts: listed,
+                next_step,
+            },
+        )
+    });
     sanitize_provider_diagnostic(&ProviderDiagnostic {
         category,
         http_status: None,
         code: Some(code.to_owned()),
         evidence: Evidence::StructuredCode,
         resets_at,
+        account_pool,
     })
 }
 
@@ -40,13 +71,35 @@ pub fn pool_refusal_diagnostic(error: &anyhow::Error) -> Option<ProviderDiagnost
         return None;
     }
     if pool.block_reason == Some("auth_error") {
-        return structured(Category::Auth, "account_pool_auth_blocked", None);
+        return structured_with_pool(
+            Category::Auth,
+            "account_pool_auth_blocked",
+            None,
+            Some(&pool.accounts),
+            None,
+        );
     }
-    let resets_at = pool.rate_limited_until?;
-    structured(
+    if pool.rate_limited_until.is_none() {
+        // senpi#8286: nothing brings this pool back on its own; name the accounts and the one to
+        // unblock under `unknown`, never a limit, so a goal still does not park on it.
+        if pool.accounts.is_empty() {
+            return None;
+        }
+        return structured_with_pool(
+            Category::Unknown,
+            "account_pool_unavailable",
+            None,
+            Some(&pool.accounts),
+            None,
+        );
+    }
+    let resets_at = pool.rate_limited_until.map(|until| until as i64);
+    structured_with_pool(
         Category::RateLimit,
         "account_pool_blocked",
-        Some(resets_at as i64),
+        resets_at,
+        Some(&pool.accounts),
+        resets_at,
     )
 }
 
@@ -67,7 +120,95 @@ mod tests {
             unavailable_account: None,
             limited_model: None,
             rate_limited_until,
+            accounts: Box::default(),
         }
+    }
+
+    /// 2026-12-08T10:00:00Z, the clock senpi's 8286 regression pins.
+    const NOW: f64 = 1_796_724_000_000.0;
+    /// A billing block's re-probe time: a deadline, never a reset.
+    const BILLING_PROBE: f64 = 1_796_724_300_000.0;
+    /// A failed login is stored with a far deadline; it still lasts until a new login.
+    const LOGIN_HOLD: f64 = 1_796_896_800_000.0;
+
+    fn blocked(name: &str, reason: &str, until: f64) -> crate::accounts::AccountSlot {
+        crate::accounts::AccountSlot {
+            name: name.into(),
+            blocked_until: Some(until),
+            block_reason: Some(reason.into()),
+            ..Default::default()
+        }
+    }
+
+    fn refusal_of(accounts: &[crate::accounts::AccountSlot]) -> anyhow::Error {
+        anyhow::Error::new(
+            crate::affinity::select_account(
+                accounts,
+                &crate::affinity::AffinityOptions::default(),
+                NOW,
+            )
+            .expect_err("every account is blocked"),
+        )
+    }
+
+    #[test]
+    fn a_pool_of_failed_logins_asks_to_sign_in_again_naming_every_account() {
+        // Gate M4 (senpi#8286 "asks for a new login"): select_account -> diagnostic -> sanitize.
+        let diagnostic = pool_refusal_diagnostic(&refusal_of(&[
+            blocked("work", "auth_error", LOGIN_HOLD),
+            blocked("home", "auth_error", LOGIN_HOLD),
+        ]))
+        .expect("auth diagnostic");
+        assert_eq!(diagnostic.category, Category::Auth);
+        assert_eq!(
+            diagnostic.code.as_deref(),
+            Some("account_pool_auth_blocked")
+        );
+        let pool = diagnostic.account_pool.expect("pool detail");
+        // A failed login's stored deadline is not when it comes back, so it is listed without one.
+        assert_eq!(
+            pool.accounts
+                .iter()
+                .map(|a| (a.name.as_str(), a.reason.as_str(), a.blocked_until))
+                .collect::<Vec<_>>(),
+            vec![("work", "auth_error", None), ("home", "auth_error", None)]
+        );
+        assert_eq!(
+            pool.next_step,
+            maho_ai::provider_diagnostic_account_pool::AccountPoolNextStep::Relogin {
+                accounts: vec!["work".into(), "home".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn a_pool_nothing_brings_back_names_the_account_to_unblock_without_parking() {
+        // Gate M4 (senpi#8286 "names the account to unblock"): billing + failed login, no rate limit.
+        let diagnostic = pool_refusal_diagnostic(&refusal_of(&[
+            blocked("work", "billing", BILLING_PROBE),
+            blocked("home", "auth_error", LOGIN_HOLD),
+        ]))
+        .expect("unavailable diagnostic");
+        assert_eq!(diagnostic.category, Category::Unknown);
+        assert_eq!(diagnostic.code.as_deref(), Some("account_pool_unavailable"));
+        assert_eq!(diagnostic.resets_at, None);
+        let pool = diagnostic.account_pool.expect("pool detail");
+        assert_eq!(
+            pool.accounts
+                .iter()
+                .map(|a| (a.name.as_str(), a.reason.as_str(), a.blocked_until))
+                .collect::<Vec<_>>(),
+            vec![
+                ("work", "billing", Some(BILLING_PROBE as i64)),
+                ("home", "auth_error", None)
+            ]
+        );
+        assert_eq!(
+            pool.next_step,
+            maho_ai::provider_diagnostic_account_pool::AccountPoolNextStep::Unblock {
+                account: "work".into()
+            }
+        );
     }
 
     #[test]

@@ -218,7 +218,7 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                                 "github-copilot",
                                 "opencode",
                             ],
-                            "gpt-5-nano",
+                            "gpt-6-luna",
                             None,
                         ),
                     ],
@@ -293,19 +293,8 @@ pub static AGENT_MODEL_REQUIREMENTS: LazyLock<IndexMap<&'static str, ModelRequir
                             Some("xhigh"),
                         ),
                         entry(
-                            &["openai", "chatgpt-subscription"],
-                            "gpt-6-astra",
-                            Some("xhigh"),
-                        ),
-                        entry(&["github-copilot"], "gpt-6-astra", Some("high")),
-                        entry(
                             &["openai", "chatgpt-subscription", "opencode"],
                             "gpt-6.2-astra",
-                            Some("high"),
-                        ),
-                        entry(
-                            &["openai", "chatgpt-subscription", "opencode"],
-                            "gpt-6-astra",
                             Some("high"),
                         ),
                         entry(
@@ -400,25 +389,66 @@ mod tests {
 
     #[test]
     fn argon_high_precedes_previous_pro_without_copilot() {
-        for (agent, index) in [("oracle", 2), ("momus", 6)] {
+        // oracle keeps its fixed positions; momus lost its three GPT-6 Astra rungs
+        // (omo a081fe1547), so its argon rung is found by position search instead of a
+        // fixed index, and no momus rung may name gpt-6-astra any more.
+        let oracle = &AGENT_MODEL_REQUIREMENTS["oracle"].fallback_chain;
+        assert_eq!(
+            oracle[2],
+            entry(
+                &["google", "google-vertex", "opencode"],
+                "gemini-4-argon",
+                Some("high")
+            )
+        );
+        assert_eq!(
+            oracle[3],
+            entry(
+                &["google", "github-copilot", "opencode"],
+                "gemini-3.1-pro",
+                Some("high")
+            )
+        );
+        for agent in ["oracle", "momus"] {
             let chain = &AGENT_MODEL_REQUIREMENTS[agent].fallback_chain;
+            let argon_at = chain
+                .iter()
+                .position(|rung| rung.model == "gemini-4-argon")
+                .expect("argon rung");
+            let pro_at = chain
+                .iter()
+                .position(|rung| rung.model == "gemini-3.1-pro")
+                .expect("previous pro rung");
+            assert!(
+                argon_at < pro_at,
+                "{agent}: argon must precede previous pro"
+            );
             assert_eq!(
-                chain[index],
+                chain[argon_at],
                 entry(
                     &["google", "google-vertex", "opencode"],
                     "gemini-4-argon",
                     Some("high")
-                )
+                ),
+                "{agent}"
             );
             assert_eq!(
-                chain[index + 1],
+                chain[pro_at],
                 entry(
                     &["google", "github-copilot", "opencode"],
                     "gemini-3.1-pro",
                     Some("high")
-                )
+                ),
+                "{agent}"
             );
         }
+        assert!(
+            AGENT_MODEL_REQUIREMENTS["momus"]
+                .fallback_chain
+                .iter()
+                .all(|rung| rung.model != "gpt-6-astra"),
+            "momus carries no GPT-6 Astra rung (omo a081fe1547)"
+        );
         let argon: Vec<_> = AGENT_MODEL_REQUIREMENTS
             .values()
             .flat_map(|requirement| &requirement.fallback_chain)

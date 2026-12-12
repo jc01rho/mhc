@@ -257,8 +257,8 @@ mod tests {
 
         let base = tempfile::tempdir().expect("tempdir");
         let directory = host_lock_directory(base.path(), current_uid());
-        let fifo = std::path::PathBuf::from(directory.clone());
-        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("c path");
+        let c_path =
+            std::ffi::CString::new(directory.as_os_str().as_encoded_bytes()).expect("c path");
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0); // SAFETY: c_path is a live CString.
         let refused = prepare_host_lock_directory_in(base.path()).expect_err("refused");
         assert!(refused.to_string().starts_with(HOST_LOCK_DIR_UNSAFE));
@@ -277,7 +277,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_lock_directory_follows_the_effective_uid() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::MetadataExt;
         assert_eq!(current_uid(), rustix::process::geteuid().as_raw());
         let base = tempfile::tempdir().expect("tempdir");
         let effective = rustix::process::geteuid().as_raw();

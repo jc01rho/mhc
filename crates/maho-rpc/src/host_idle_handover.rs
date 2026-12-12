@@ -110,6 +110,8 @@ pub struct HostIdleHandoverOptions {
 }
 
 pub type HandoverLog = Box<dyn Fn(&str) + Send + Sync>;
+/// Whether the runtime this host runs is still on disk, read anew for each request (senpi#7086).
+pub type InstallPresence = Box<dyn Fn() -> Option<bool> + Send + Sync>;
 
 /// Commands that would start, extend or queue model work. Everything else stays admitted.
 pub const NEW_WORK_COMMANDS: [&str; 12] = [
@@ -138,6 +140,7 @@ struct Inner {
     options: HostIdleHandoverOptions,
     operation: Mutex<Option<Operation>>,
     timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    install_present: Mutex<Option<InstallPresence>>,
 }
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -156,8 +159,19 @@ impl HostIdleHandover {
                 options,
                 operation: Mutex::new(None),
                 timer: Mutex::new(None),
+                install_present: Mutex::new(None),
             }),
         }
+    }
+    /// How this host reads whether its own install is still on disk: a request for its own build replaces it only when
+    /// not (senpi#7086). Without one the install counts as present.
+    pub fn set_install_presence(&self, presence: InstallPresence) {
+        *lock(&self.inner.install_present) = Some(presence);
+    }
+    fn install_present(&self) -> Option<bool> {
+        lock(&self.inner.install_present)
+            .as_ref()
+            .and_then(|presence| presence())
     }
     /// The operation this host holds, for `get_protocol_info` and therefore `host status`.
     pub fn view(&self) -> Option<HandoverView> {
@@ -215,7 +229,9 @@ impl HostIdleHandover {
                     )),
                 };
             }
-            if this.runtime_build_id.as_deref() == Some(request.target_runtime_build_id.as_str()) {
+            if this.runtime_build_id.as_deref() == Some(request.target_runtime_build_id.as_str())
+                && !crate::host_install::install_gone_replaces(self.install_present())
+            {
                 return HandoverAnswer::Refused {
                     reason: "already_current",
                     detail: this.runtime_build_id,
@@ -600,5 +616,39 @@ mod tests {
         assert!(host.admits("prompt") && host.admits("wake"));
         assert!(!performed.load(Ordering::SeqCst));
         host.dispose();
+    }
+
+    // senpi#7086: a request for this host's own build is refused already_current while the serving install is present,
+    // and hands over (at the idle point) once that install is gone.
+    #[tokio::test]
+    async fn the_same_build_replaces_this_host_only_once_its_install_is_gone() {
+        let present = handover(Arc::new(AtomicBool::new(true)), Ok(successor()));
+        present.set_install_presence(Box::new(|| Some(true)));
+        assert!(matches!(
+            present.begin(request("op", "old")).await,
+            HandoverAnswer::Refused {
+                reason: "already_current",
+                ..
+            }
+        ));
+        assert!(present.admits("prompt"));
+
+        let gone = handover(Arc::new(AtomicBool::new(true)), Ok(successor()));
+        gone.set_install_presence(Box::new(|| Some(false)));
+        let HandoverAnswer::Operation(view) = gone.begin(request("op", "old")).await else {
+            panic!("a gone install was not replaced")
+        };
+        assert_eq!(view.state, HandoverState::Completed);
+
+        let failed = handover(
+            Arc::new(AtomicBool::new(true)),
+            Err("successor_unavailable: exited".into()),
+        );
+        failed.set_install_presence(Box::new(|| Some(false)));
+        let HandoverAnswer::Operation(view) = failed.begin(request("op", "old")).await else {
+            panic!("refused")
+        };
+        assert_eq!(view.state, HandoverState::Blocked);
+        assert!(failed.admits("prompt"));
     }
 }

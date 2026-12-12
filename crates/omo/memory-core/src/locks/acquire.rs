@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use super::candidate_sweep::{CandidateSweepOptions, sweep_stale_lock_candidates};
 use super::lock_record::{LockRecord, parse_lock_record};
 use super::process_identity::{
-    ProcessLiveness, get_pid_liveness, get_process_start_identity, start_identities_conflict,
+    ProcessLiveness, get_pid_liveness, get_process_group_liveness, get_process_start_identity,
+    start_identities_conflict,
 };
 
 /// Error raised when an exclusive lock is currently held by another owner.
@@ -203,18 +204,30 @@ fn is_proven_dead(owner: &LockRecord) -> bool {
         return false;
     }
     let liveness = get_pid_liveness(owner.pid);
-    if liveness == ProcessLiveness::Dead {
-        return true;
-    }
     if liveness == ProcessLiveness::Unknown {
         return false;
     }
-    let actual_start = get_process_start_identity(owner.pid);
-    match actual_start {
-        Some(actual) if owner.process_start != "unavailable" => {
-            start_identities_conflict(&owner.process_start, &actual)
+    if liveness == ProcessLiveness::Alive {
+        let actual_start = get_process_start_identity(owner.pid);
+        if actual_start.is_none()
+            || owner.process_start == "unavailable"
+            || !start_identities_conflict(
+                &owner.process_start,
+                actual_start.as_deref().unwrap_or(""),
+            )
+        {
+            return false;
         }
-        _ => false,
+    }
+    // A retained reflection handoff names the detached group: the slot is reclaimable only once
+    // the whole group is proven gone (ESRCH on signal 0). A recycled group number, EPERM, an
+    // invalid record, or a platform without groups keeps the slot (upstream `isLockOwnerProvenDead`).
+    match owner.posix_pgid {
+        None => true,
+        Some(Some(pgid)) if cfg!(unix) && (2..=0x7fff_ffff).contains(&pgid) => {
+            get_process_group_liveness(pgid) == ProcessLiveness::Dead
+        }
+        Some(_) => false,
     }
 }
 
@@ -328,6 +341,7 @@ fn recover_dead_owner(
         created_at: crate::support::time::now_iso(),
         purpose: format!("{}:recovery", contender.purpose),
         run_id: contender.run_id.clone(),
+        posix_pgid: contender.posix_pgid,
         git_activity_lock: contender.git_activity_lock,
     };
 
