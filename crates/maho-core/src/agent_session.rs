@@ -13489,7 +13489,15 @@ impl AgentSession {
             state.loaded_context_files = None;
             state.resolved_system_prompt = None;
         }
-        self.with_settings_manager_mut(|manager| manager.rebind_cwd(&cwd));
+        let agent_dir = self.agent_dir();
+        self.with_settings_manager_mut(|manager| {
+            manager.rebind_cwd(&cwd);
+            // senpi `createServices` opens the target cwd's trust folder too: what the store holds for it now, right
+            // after its trust was decided, is the basis its later looks compare with.
+            manager.set_project_trust_folder(
+                crate::project_trust_folder::ProjectTrustFolder::open(&cwd, &agent_dir),
+            );
+        });
         let weak = self.weak_accessor();
         let context: maho_tools::tool_definition_wrapper::ContextFactory = Arc::new(move |_, _| {
             let session = weak().expect("Session retained during tool execution");
