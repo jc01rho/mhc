@@ -8236,22 +8236,23 @@ impl AgentSession {
         {
             let model = self.model();
             let resolved = self.get_compaction_settings(Some(&model))?;
-            if self
-                .get_context_usage()
-                .and_then(|usage| usage.tokens)
-                .is_some_and(|tokens| {
-                    tokens.saturating_add(text.len().div_ceil(4) as u64)
-                        > model
-                            .context_window
-                            .saturating_sub(if resolved.reserve_scaling_enabled {
-                                crate::compaction::compaction::resolve_reserve_tokens(
-                                    model.context_window as f64,
-                                    resolved.reserve_tokens as f64,
-                                ) as u64
-                            } else {
-                                resolved.reserve_tokens as u64
-                            })
-                })
+            // senpi#3159: admission measures the context without trusted usage plus the request prefix,
+            // so a large system prompt or tool schema set cannot slip past the provider window. An
+            // undeclared window is unknown and admits the turn, as senpi's pre-prompt check does.
+            if model.context_window > 0
+                && self
+                    .estimate_pre_prompt_context_tokens()?
+                    .saturating_add(text.len().div_ceil(4) as u64)
+                    > model
+                        .context_window
+                        .saturating_sub(if resolved.reserve_scaling_enabled {
+                            crate::compaction::compaction::resolve_reserve_tokens(
+                                model.context_window as f64,
+                                resolved.reserve_tokens as f64,
+                            ) as u64
+                        } else {
+                            resolved.reserve_tokens as u64
+                        })
             {
                 let Some(result) = race_prep_abort(
                     &prep_signal,
@@ -8675,7 +8676,7 @@ impl AgentSession {
                     .latest_current_branch_entry_id("compaction", None)
                     .is_some()
             });
-            let tokens = if compacted {
+            let mut tokens = if compacted {
                 messages
                     .iter()
                     .map(crate::compaction::estimate_tokens)
@@ -8683,6 +8684,11 @@ impl AgentSession {
             } else {
                 estimate.tokens
             };
+            // senpi#3159: without trusted provider usage the request prefix (system prompt and tool
+            // schemas) is counted exactly once; trusted usage already measured it.
+            if !self.prefix_included_in_usage(&messages) {
+                tokens = tokens.saturating_add(self.request_prefix().estimate_tokens());
+            }
             // The token comparison below is byte-for-byte the old verdict (it saturates where
             // `should_compact` subtracts in f64, which matters on a window smaller than the
             // reserve). The second term is the media safety bound from the compaction policy,
@@ -10759,6 +10765,104 @@ impl AgentSession {
             model.context_window as f64,
             &settings,
         ))
+    }
+
+    /// The system prompt and tool schemas the next provider request carries ahead of the transcript
+    /// (senpi#3159).
+    pub fn request_prefix(&self) -> crate::compaction::RequestPrefix {
+        crate::compaction::RequestPrefix {
+            system_prompt: self.system_prompt(),
+            tools: self
+                .agent
+                .state()
+                .tools()
+                .iter()
+                .map(|tool| tool.tool.clone())
+                .collect(),
+        }
+    }
+
+    /// Whether the newest trusted provider usage in `messages` still measures the request prefix
+    /// (senpi#3159): the usage exists and no later compaction or context edit invalidated it.
+    /// Trusted usage already includes the prefix, so it must not be counted a second time.
+    fn prefix_included_in_usage(&self, messages: &[Value]) -> bool {
+        let Some(usage_message) = crate::compaction::estimate_context_tokens(messages)
+            .last_usage_index
+            .and_then(|index| messages.get(index))
+        else {
+            return false;
+        };
+        let Some((_, usage_order)) =
+            self.with_session_manager(|manager| manager.message_entry_position(usage_message))
+        else {
+            return false;
+        };
+        !self.with_session_manager(|manager| {
+            ["compaction", "context_edit"].iter().any(|kind| {
+                manager
+                    .latest_current_branch_entry_id(kind, None)
+                    .and_then(|id| manager.entry_order(&id))
+                    .is_some_and(|order| order > usage_order)
+            })
+        })
+    }
+
+    /// senpi `_estimatePrePromptContextTokens`: the context size admission measures before a request,
+    /// without projecting trusted usage on every request.
+    ///
+    /// Without trusted usage the request prefix is counted exactly once (senpi#3159): the current
+    /// system prompt and tool schemas replace any persisted system snapshot. Trusted usage already
+    /// includes the prefix, so the projection does not add it there.
+    fn estimate_pre_prompt_context_tokens(&self) -> Result<u64, String> {
+        let messages = self.context_message_values()?;
+        let estimate = crate::compaction::estimate_context_tokens(&messages);
+        if estimate.last_usage_index.is_some() && self.prefix_included_in_usage(&messages) {
+            return Ok(estimate.tokens);
+        }
+        let prefix = self.request_prefix();
+        let Some(usage_message) = estimate
+            .last_usage_index
+            .and_then(|index| messages.get(index))
+        else {
+            // No trusted usage at all: the transcript plus the request prefix, counted once.
+            return Ok(
+                crate::compaction::estimate_projected_context_tokens_with_prefix(
+                    &self.with_session_manager(|manager| manager.current_branch()),
+                    Some(&prefix),
+                )
+                .tokens,
+            );
+        };
+        // A later compaction or context edit invalidated the usage: project the branch and count the
+        // request prefix exactly once in place of the persisted system snapshot.
+        let invalidated = self.with_session_manager(|manager| {
+            manager
+                .message_entry_position(usage_message)
+                .map(|(_, order)| order)
+                .is_none_or(|usage_order| {
+                    manager
+                        .current_branch()
+                        .iter()
+                        .enumerate()
+                        .any(|(order, entry)| {
+                            order > usage_order
+                                && matches!(
+                                    entry.get("type").and_then(Value::as_str),
+                                    Some("compaction" | "context_edit")
+                                )
+                        })
+                })
+        });
+        if !invalidated {
+            return Ok(estimate.tokens);
+        }
+        Ok(
+            crate::compaction::estimate_projected_context_tokens_with_prefix(
+                &self.with_session_manager(|manager| manager.current_branch()),
+                Some(&prefix),
+            )
+            .tokens,
+        )
     }
 
     fn threshold_compaction_settings(
@@ -22466,7 +22570,8 @@ impl AgentSession {
     }
 
     /// senpi `_flushModelSwitchMarkers`: writes the fallback switch notes before a request starts, so
-    /// the answering model reads which model it is.
+    /// the answering model reads which model it is. A note that cannot be appended is dropped loudly
+    /// rather than silently, like any other failed custom-message write.
     pub fn flush_model_switch_markers(&self) {
         let mut pending = {
             let mut state = self.state();
@@ -22476,10 +22581,18 @@ impl AgentSession {
             return;
         }
         let session = self.clone();
+        let errors: Arc<Mutex<Vec<String>>> = Arc::default();
+        let recorded = errors.clone();
         pending.flush(move |message| {
-            // `append_extension_custom_message` is synchronous and emits incrementally.
-            let _ = session.append_extension_custom_message(message);
+            if let Err(error) = session.append_extension_custom_message(message) {
+                lock(&recorded).push(error);
+            }
         });
+        for error in lock(&errors).iter() {
+            crate::output_guard::maho_write_stderr(&format!(
+                "model switch note was not written: {error}\n"
+            ));
+        }
     }
 
     fn append_extension_custom_message(

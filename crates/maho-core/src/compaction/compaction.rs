@@ -325,9 +325,42 @@ pub fn estimate_context_tokens(messages: &[Value]) -> ContextUsageEstimate {
     }
 }
 
+/// What the next provider request carries ahead of the transcript: the current system prompt and
+/// tool schemas (senpi#3159).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RequestPrefix {
+    pub system_prompt: String,
+    pub tools: Vec<maho_ai::types::Tool>,
+}
+
+impl RequestPrefix {
+    /// The prefix's own token estimate, counted exactly as the provider request carries it.
+    pub fn estimate_tokens(&self) -> u64 {
+        maho_ai::utils::estimate::estimate_context_tokens(&Context {
+            active_tool_names: None,
+            system_prompt: (!self.system_prompt.is_empty()).then(|| self.system_prompt.clone()),
+            messages: Vec::new(),
+            tools: (!self.tools.is_empty()).then(|| self.tools.clone()),
+        })
+        .tokens
+    }
+}
+
 /// senpi estimateProjectedContextTokens: estimate the projected context without trusting usage
-/// captured before a later compaction (maho-core has no `context_edit` entries).
+/// captured before a later compaction or context edit.
+///
+/// Without trusted usage the request prefix is counted exactly once (senpi#3159): the current
+/// system prompt and tool schemas replace any persisted system snapshot, which describes an earlier
+/// request. Trusted usage already measured the prefix, so it is not counted again.
 pub fn estimate_projected_context_tokens(path_entries: &[Value]) -> ContextUsageEstimate {
+    estimate_projected_context_tokens_with_prefix(path_entries, None)
+}
+
+/// The prefix-aware form of [`estimate_projected_context_tokens`].
+pub fn estimate_projected_context_tokens_with_prefix(
+    path_entries: &[Value],
+    request_prefix: Option<&RequestPrefix>,
+) -> ContextUsageEstimate {
     let context = build_session_context(path_entries, None);
     let messages = filter_context_excluded_messages(context.messages);
     let estimate = estimate_context_tokens(&messages);
@@ -340,22 +373,27 @@ pub fn estimate_projected_context_tokens(path_entries: &[Value]) -> ContextUsage
                     .iter()
                     .position(|entry| entry_id(entry).as_deref() == Some(usage_entry_id.as_str()))
             });
-        let latest_compaction_index = path_entries
+        // A later compaction or context edit invalidates the usage: it measured the context before
+        // that edit, so it no longer describes the request (senpi#3159).
+        let latest_invalidating_index = path_entries
             .iter()
-            .rposition(|entry| entry_type(entry) == Some("compaction"));
+            .rposition(|entry| matches!(entry_type(entry), Some("compaction" | "context_edit")));
         if usage_entry_index
-            .is_some_and(|usage| latest_compaction_index.is_none_or(|latest| usage > latest))
+            .is_some_and(|usage| latest_invalidating_index.is_none_or(|latest| usage > latest))
         {
             return estimate;
         }
     }
     let counted = counted_message_mask(&messages);
-    let tokens = messages
+    let mut tokens: u64 = messages
         .iter()
         .zip(counted)
         .filter(|(_, counted)| *counted)
         .map(|(message, _)| estimate_tokens(message))
         .sum();
+    if let Some(request_prefix) = request_prefix {
+        tokens = tokens.saturating_add(request_prefix.estimate_tokens());
+    }
     ContextUsageEstimate {
         tokens,
         usage_tokens: 0,
