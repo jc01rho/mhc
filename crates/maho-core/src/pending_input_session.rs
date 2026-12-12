@@ -330,11 +330,6 @@ impl SessionPendingInputs {
             })
             .await;
         result.map_err(|error| {
-            if let PendingInputError::ClientMessageIdConflict { client_message_id } = &error {
-                return SessionPendingInputError::ClientMessageIdConflict {
-                    client_message_id: client_message_id.clone(),
-                };
-            }
             if matches!(error, PendingInputError::AppendUncertain { .. }) {
                 // The append may have landed: recovery finishes the native half once it is replayed and synced.
                 let inputs = self.clone();
@@ -457,7 +452,7 @@ impl SessionPendingInputs {
             })
             .await;
         match result {
-            Ok(outcome) => outcome,
+            Ok(outcome) => Ok(outcome),
             Err(error) => {
                 if matches!(error, PendingInputError::AppendUncertain { .. }) {
                     // The append may have landed: recovery checks the recorded outcome against the native queue.
