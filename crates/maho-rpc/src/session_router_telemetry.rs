@@ -513,6 +513,7 @@ mod tests {
                 _session_id: &str,
                 _reason: &'static str,
             ) -> BoxFuture<'static, bool> {
+                self.0.ends.fetch_add(1, Ordering::SeqCst);
                 Box::pin(std::future::pending())
             }
             fn broadcast_containment(&self, session_id: &str) {
@@ -539,10 +540,10 @@ mod tests {
         });
         let bound = std::time::Duration::from_millis(TELEMETRY_CONTAINMENT_BOUND_MS);
         assert_eq!(bound, std::time::Duration::from_millis(4_000));
-        // The decline must be pushed and its containment armed before the clock moves, so the notify timer is
-        // scheduled from the start of the advance, not from wherever the task got to.
-        // `ends` counts every ender, and the timeout below is armed from the PAUSED clock, so it cannot bound a
-        // wait that only the clock moving releases: wait for the deliver and the end on the same pass instead.
+        // The decline must be pushed before the clock moves. A timeout over these flags would be armed from the
+        // PAUSED clock, which never passes on its own, so wait for them on one pass without a time bound:
+        // `StandIn::deliver` records the verdict, and `NeverStops::end_worker` counts the end before it stays
+        // pending, so both land before `advance` puts the notify timer due.
         loop {
             if stand_in.ends.load(Ordering::SeqCst) == 1 && !stand_in.verdicts().is_empty() {
                 break;
