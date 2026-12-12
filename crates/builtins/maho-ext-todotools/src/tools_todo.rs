@@ -257,9 +257,9 @@ pub fn create_todo_tool(
 pub fn parameters() -> serde_json::Value {
     serde_json::json!({"type":"object","properties":{
         "op":{"anyOf":[{"const":"init","type":"string"},{"const":"start","type":"string"},{"const":"done","type":"string"},{"const":"rm","type":"string"},{"const":"drop","type":"string"},{"const":"append","type":"string"},{"const":"view","type":"string"}],"description":"Operation to perform. Required — always pass it explicitly."},
-        "list":{"type":"array","description":"Phased task list for init","items":{"type":"object","properties":{"phase":{"type":"string","description":"Phase name"},"items":{"type":"array","items":{"type":"string","description":"Task content"},"description":"Tasks for this phase","minItems":1}},"required":["phase","items"]}},
+        "list":{"type":"array","description":"Phased task list for init","items":{"type":"object","properties":{"phase":{"type":"string","description":"Phase name, in the language the user writes in"},"items":{"type":"array","items":{"type":"string","description":"Task content, in the language the user writes in"},"description":"Tasks for this phase","minItems":1}},"required":["phase","items"]}},
         "task":{"type":"string","description":"Exact task text copied from the previous todo result"},"phase":{"type":"string","description":"Exact phase name copied from the previous todo result"},
-        "items":{"type":"array","items":{"type":"string","description":"Task content"},"description":"Task texts to append"}
+        "items":{"type":"array","items":{"type":"string","description":"Task content, in the language the user writes in"},"description":"Task texts to append"}
     }})
 }
 pub fn phase_roman_numeral(mut index: usize) -> String {

@@ -85,13 +85,18 @@ pub async fn omo_devices(remote: Option<&RemoteThreadSurface>) -> DevicesOk {
     let here_id = ready.here.as_deref();
     // With no account id for this device, its roster entry is the one named as this device; either way it is the
     // local entry, never also a remote one.
+    // The name fallback dedupes only when exactly one roster entry carries this device's name: two devices
+    // sharing a label must not let the first of them be mistaken for this one and drop out of the list.
     let own = roster
         .iter()
         .find(|device| Some(device.device.as_str()) == here_id)
         .or_else(|| {
-            here_name
-                .as_deref()
-                .and_then(|name| roster.iter().find(|device| device.label == name))
+            let name = here_name.as_deref()?;
+            let mut named = roster.iter().filter(|device| device.label == name);
+            match (named.next(), named.next()) {
+                (Some(only), None) => Some(only),
+                _ => None,
+            }
         });
     let own_id = own.map(|device| device.device.as_str());
     let here_label = own
@@ -301,6 +306,30 @@ mod body_tests {
         assert_eq!(answer.devices[0].name, "this mac");
         assert!(answer.devices[0].local);
         assert_eq!(answer.devices[1].name, "studio");
+    }
+
+    #[test]
+    fn omo_devices_without_a_here_id_keeps_both_devices_when_a_label_is_shared() {
+        // Two roster entries share this device's name and no id says which is ours: neither may be dropped as
+        // "this device"; the local entry stands alone and both named devices stay listed.
+        let surface = surface(
+            "connected",
+            None,
+            Some("this mac"),
+            vec![
+                device("dev-a", "this mac", true),
+                device("dev-b", "this mac", false),
+                device("dev-studio", "studio", true),
+            ],
+        );
+        let answer = futures::executor::block_on(omo_devices(Some(&surface)));
+        assert_eq!(answer.devices.len(), 4, "{:?}", answer.devices);
+        assert!(answer.devices[0].local);
+        assert_eq!(answer.devices[0].name, "this mac");
+        assert_eq!(answer.devices[1].name, "this mac");
+        assert_eq!(answer.devices[2].name, "this mac");
+        assert_eq!(answer.devices[3].name, "studio");
+        assert!(!answer.devices[1].local && !answer.devices[2].local);
     }
 
     #[test]
