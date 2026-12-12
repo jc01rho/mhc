@@ -15,8 +15,9 @@ pub const MAX_BACKGROUND_WAITS: usize = 32;
 
 /// Names at most [`MAX_BACKGROUND_WAITS`] background sources in a `waitingOn` object and counts the cut ones in
 /// `backgroundOmitted`, which a count that fits no longer carries (senpi `session-lifecycle.ts` waits builder).
-/// The cut keeps the builders' order: open custody sits in a key-ordered map, so every refresh names the same first
-/// 32 and a record does not churn when nothing changed.
+/// Open custody is keyed by a random record id, so the builders' order is not stable between refreshes: a list that
+/// needs the cut is ordered by source (then by its JSON) first, so every refresh names the same 32 and a record does
+/// not churn when nothing changed. A list that fits keeps the order it was built in.
 pub fn cap_background_waits(waits: &mut Value) {
     let Some(object) = waits.as_object_mut() else {
         return;
@@ -27,6 +28,9 @@ pub fn cap_background_waits(waits: &mut Value) {
     };
     let omitted = background.len().saturating_sub(MAX_BACKGROUND_WAITS);
     if omitted > 0 {
+        background.sort_by_cached_key(|wait| {
+            (wait["source"].as_str().map(str::to_owned), wait.to_string())
+        });
         background.truncate(MAX_BACKGROUND_WAITS);
         object.insert("backgroundOmitted".into(), json!(omitted));
     }
@@ -250,7 +254,12 @@ mod tests {
         let named = waits["background"].as_array().expect("background");
         assert_eq!(named.len(), MAX_BACKGROUND_WAITS);
         assert_eq!(waits["backgroundOmitted"], 168);
-        assert_eq!(named[0]["source"], "followUp-0");
+        // The cut names the same sources whatever order the builder listed them in.
+        let mut shuffled = background_sources(200);
+        shuffled.as_array_mut().expect("array").reverse();
+        let mut reversed = json!({"children": 0, "background": shuffled, "human": []});
+        cap_background_waits(&mut reversed);
+        assert_eq!(reversed["background"], waits["background"]);
 
         // A count that fits carries no omitted count, even when the previous snapshot had one.
         waits["background"] = background_sources(MAX_BACKGROUND_WAITS);
