@@ -1227,6 +1227,21 @@ pub fn repair_managed_sentinel_slots(
     Some(repaired)
 }
 
+/// The slot a desynced flat projection is assumed to mirror (senpi#3407): the primary (first) slot, but only
+/// while no other slot is pinned. A pinned non-first slot owns the projection (`project_flat_fields`), so the
+/// first slot's tokens must never be written over it.
+fn primary_flat_fallback<'a>(
+    current: &PooledCredential,
+    accounts: &'a [CredentialSlot],
+) -> Option<&'a CredentialSlot> {
+    let first = accounts.first()?;
+    current
+        .pinned
+        .as_deref()
+        .is_none_or(|pinned| pinned == first.name)
+        .then_some(first)
+}
+
 pub fn merge_refreshed_slot(
     current: &PooledCredential,
     name: &str,
@@ -1247,11 +1262,10 @@ pub fn merge_refreshed_slot(
     let Some(target) = accounts.iter().find(|slot| slot.name == name).cloned() else {
         return current.clone();
     };
-    // senpi#3407: the primary slot mirrors the flat projection even when an external write desynced its tokens.
+    // senpi#3407: the primary slot mirrors the flat projection even when an external write desynced its tokens,
+    // unless another (pinned) slot owns the projection.
     let mirrors_flat = slot_mirrors_flat(current, &target)
-        || accounts
-            .first()
-            .is_some_and(|first| first.name == target.name);
+        || primary_flat_fallback(current, accounts).is_some_and(|first| first.name == target.name);
     let mut rotation = slot_from_flat_credential_named(refreshed, name);
     rotation.extra.remove("loginId");
     let rotated_accounts: Vec<CredentialSlot> = accounts
@@ -1309,7 +1323,7 @@ pub fn merge_refreshed(current: &PooledCredential, refreshed: &Credential) -> Po
     let target = accounts
         .iter()
         .find(|slot| slot_mirrors_flat(current, slot))
-        .or_else(|| accounts.first())
+        .or_else(|| primary_flat_fallback(current, accounts))
         .cloned();
     let mut rotation = slot_from_flat_credential_named(refreshed, DEFAULT_SLOT_NAME);
     rotation.extra.remove("loginId");
@@ -1570,6 +1584,57 @@ mod tests {
         let accounts = merged.accounts.expect("accounts");
         assert_eq!(accounts[0].access.as_deref(), Some("fresh-access"));
         assert_eq!(accounts[1].access.as_deref(), Some("sec-access"));
+    }
+
+    #[test]
+    fn rotating_the_first_slot_never_overwrites_a_pinned_secondary_flat_projection() {
+        // Gate M1: the pinned secondary owns the flat projection, so rotating the first slot by name
+        // rotates that slot only and the flat tokens keep serving the pinned account.
+        let mut current = oauth_pool(
+            "sec-access",
+            "sec-refresh",
+            vec![
+                slot("default", "first-access", "first-refresh"),
+                slot("secondary", "sec-access", "sec-refresh"),
+            ],
+        );
+        current.pinned = Some("secondary".into());
+        let refreshed =
+            Credential::OAuth(OAuthCredential::new("fresh-first", "fresh-first-r", 200.0));
+        let merged = merge_refreshed_slot(&current, "default", &refreshed);
+        assert_eq!(merged.access.as_deref(), Some("sec-access"));
+        assert_eq!(merged.refresh.as_deref(), Some("sec-refresh"));
+        let accounts = merged.accounts.expect("accounts");
+        assert_eq!(accounts[0].access.as_deref(), Some("fresh-first"));
+        assert_eq!(accounts[1].access.as_deref(), Some("sec-access"));
+    }
+
+    #[test]
+    fn a_desynced_flat_refresh_with_a_pinned_secondary_never_rotates_the_first_slot() {
+        // Gate M1 (desync case): no slot mirrors the flat tokens and a non-first slot is pinned, so the
+        // first-slot fallback does not apply; only the flat fields rotate.
+        let mut current = oauth_pool(
+            "desynced-access",
+            "desynced-refresh",
+            vec![
+                slot("default", "first-access", "first-refresh"),
+                slot("secondary", "sec-access", "sec-refresh"),
+            ],
+        );
+        current.pinned = Some("secondary".into());
+        let refreshed = Credential::OAuth(OAuthCredential::new("fresh", "fresh-r", 200.0));
+        let merged = merge_refreshed(&current, &refreshed);
+        assert_eq!(merged.access.as_deref(), Some("fresh"));
+        let accounts = merged.accounts.expect("accounts");
+        assert_eq!(accounts[0].access.as_deref(), Some("first-access"));
+        assert_eq!(accounts[1].access.as_deref(), Some("sec-access"));
+        // A pin on the first slot keeps the senpi#3407 fallback.
+        current.pinned = Some("default".into());
+        let merged = merge_refreshed(&current, &refreshed);
+        assert_eq!(
+            merged.accounts.expect("accounts")[0].access.as_deref(),
+            Some("fresh")
+        );
     }
 
     #[test]
