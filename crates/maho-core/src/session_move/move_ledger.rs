@@ -225,6 +225,7 @@ fn parse_record(value: &Value) -> Option<MoveRecord> {
 }
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+type SameTarget = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 fn system_now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -236,7 +237,7 @@ pub struct MoveLedger {
     locks: MoveRecordLocks,
     /// Two spellings of one landing target are one target: the record keeps the first, a retry may spell it
     /// otherwise (senpi#4016).
-    same_target: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
+    same_target: SameTarget,
 }
 
 impl MoveLedger {
@@ -369,7 +370,6 @@ impl MoveLedger {
             let record = self.current(move_id)?;
             let landing = self.landing(move_id)?;
             let receiving = lands_at(record.as_ref(), &landing, target, self.same_target.as_ref());
-            let received_at = landing.target.clone().unwrap_or_else(|| target.to_owned());
             if (matches!(record, Some(MoveRecord::Ready { .. })) || receiving)
                 && let Some(stored_cwd) = landing.cwd.as_deref()
                 && cwd.as_deref() != Some(stored_cwd)

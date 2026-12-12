@@ -6848,7 +6848,6 @@ impl AgentSession {
         }
         // senpi#7104: a peer's guarded resume is admitted only while no newer Stop or pause seq landed and no
         // held slash command (which runs before the turn and cannot be rolled back) is waiting.
-        let mut refusal: Option<&str> = None;
         let mut guarded: Option<Box<dyn FnMut() + Send>> = None;
         if unless_stopped {
             if let Some(reason) = self.guarded_resume_refusal(request) {
@@ -8884,6 +8883,7 @@ impl AgentSession {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn queue_expanded_input(
         &self,
         text: String,

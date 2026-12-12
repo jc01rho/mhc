@@ -82,27 +82,6 @@ pub fn find_handoff_blocks(message: &AssistantMessage) -> Vec<MessageHandoffBloc
     blocks
 }
 
-use std::sync::LazyLock;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HandoffSegment {
-    pub block: String,
-    pub ask: Option<String>,
-    pub wanted: Option<String>,
-    pub for_you: Option<String>,
-    pub outcome: Option<String>,
-    pub you_need: Option<String>,
-    pub answer: Option<String>,
-    pub now: Option<String>,
-    pub next: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AssistantTextSegment {
-    Text(String),
-    Handoff(HandoffSegment),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffSegment {
     /// The block exactly as written, shown when the fold is open; one trimmed paragraph.
@@ -230,36 +209,6 @@ fn parse_handoff(paragraph: &str) -> Option<HandoffSegment> {
 /// sentence followed by exactly `You need:` `Now:` `Next:`; a paragraph inside a code fence never
 /// counts. Text with no block comes back as one text segment. A block still streaming stays text
 /// until its `Next:` arrives, then folds.
-/// The finished handoff blocks of an assistant message's visible text parts, in order; empty when it has none.
-/// Model-only text never holds one a reader sees, so it is skipped (senpi#4077).
-pub fn find_handoff_blocks(message: &maho_ai::types::AssistantMessage) -> Vec<MessageHandoffBlock> {
-    let mut blocks = Vec::new();
-    for (content_index, part) in message.content.iter().enumerate() {
-        let maho_ai::types::ContentBlock::Text(text) = part else {
-            continue;
-        };
-        if text.audience == Some(maho_ai::types::TextAudience::Model) {
-            continue;
-        }
-        for segment in split_handoff_blocks(text.text.trim()) {
-            if let AssistantTextSegment::Handoff(segment) = segment {
-                blocks.push(MessageHandoffBlock {
-                    segment,
-                    content_index,
-                });
-            }
-        }
-    }
-    blocks
-}
-
-/// A block found in an assistant message, with the index of the text part that holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MessageHandoffBlock {
-    pub segment: HandoffSegment,
-    pub content_index: usize,
-}
-
 pub fn split_handoff_blocks(text: &str) -> Vec<AssistantTextSegment> {
     let mut segments = Vec::new();
     let mut prose: Vec<&str> = Vec::new();

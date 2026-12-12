@@ -106,6 +106,7 @@ pub trait PendingInputJournal: Send + Sync {
 pub type DispatchHook = Arc<dyn Fn(&DeliveryToken, &PendingInput) + Send + Sync>;
 pub type RestoreToDraftHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub type ListenerErrorHook = Arc<dyn Fn(String) + Send + Sync>;
+pub type RecoveredHook = Arc<dyn Fn(&[PendingInput]) + Send + Sync>;
 /// Called after each committed transition with its projections and the journal cursor it was written at.
 /// An `Err` is a failing observer: it never undoes the commit.
 pub type PendingInputListener =
@@ -119,7 +120,7 @@ pub struct PendingInputStoreOptions {
     pub dispatch: Option<DispatchHook>,
     pub restore_to_draft: Option<RestoreToDraftHook>,
     /// Reconciles native custody after an uncertain append has been replayed and synced, under the gate (senpi#4045).
-    pub on_recovered: Option<Arc<dyn Fn(&[PendingInput]) + Send + Sync>>,
+    pub on_recovered: Option<RecoveredHook>,
     /// Passed to every reopen rebind; see the `Rebind` event (senpi#3549).
     pub uncommitted_attempts_are_unsent: bool,
     /// Receives a listener's failure. Without it the failure is written to stderr so it is never silently lost.
@@ -496,7 +497,7 @@ impl PendingInputStore {
                                 input
                                     .attempt
                                     .as_ref()
-                                    .is_some_and(|attempt| &attempt.attempt_id == &token.attempt_id)
+                                    .is_some_and(|attempt| attempt.attempt_id == token.attempt_id)
                             }) && let Some(dispatch) = &self.options.dispatch
                             {
                                 dispatch(token, recovered.as_ref().expect("recovered"));
