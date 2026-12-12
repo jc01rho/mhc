@@ -1051,6 +1051,27 @@ async fn prompt_admission_receipt_precedes_provider_completion() {
     assert_eq!(admitted, [PromptDisposition::Started]);
 }
 
+/// A session-control delivery message carrying a freshly opened custody ticket, as the queue path stamps it.
+fn ticketed_delivery(
+    session: &AgentSession,
+    input: &serde_json::Value,
+    key: &str,
+) -> (maho_agent::types::AgentMessage, String) {
+    let ticket = session
+        .with_work_obligations(|registry| {
+            let token = registry.open(
+                key,
+                crate::work_custody_record::ObligationKind::Background,
+                None,
+            );
+            token.ticket(registry)
+        })
+        .expect("ticket");
+    let mut value = crate::external_admission::delivery_message(input);
+    value["details"]["ticketId"] = json!(ticket);
+    (serde_json::from_value(value).expect("message"), ticket)
+}
+
 #[tokio::test]
 async fn a_handled_session_control_delivery_is_settled_out_of_the_queue() {
     let session = retry_session(Vec::new(), 0);
@@ -1097,9 +1118,7 @@ async fn a_handled_session_control_delivery_is_settled_out_of_the_queue() {
     let lane = crate::external_admission::ledger_lane_for_kind(
         admitted["kind"].as_str().unwrap_or_default(),
     );
-    let message: maho_agent::types::AgentMessage =
-        serde_json::from_value(crate::external_admission::delivery_message(&input))
-            .expect("message");
+    let (message, ticket) = ticketed_delivery(&session, &input, "delivery:ctl-1");
     session.agent.steer(message.clone());
     session.agent_run_active.store(true, Ordering::SeqCst);
     session.offer_delivery_as_input(message, lane).await;
@@ -1112,6 +1131,10 @@ async fn a_handled_session_control_delivery_is_settled_out_of_the_queue() {
             "answer it".to_owned()
         )]
     );
+    assert!(matches!(
+        session.with_work_obligations(|registry| registry.admission(&ticket)),
+        crate::work_obligations::TicketAdmission::Closed
+    ));
     assert!(!session.external_admission.holds_queued("ctl-1"));
     assert_eq!(
         session.external_admission.list()["emitted"],
@@ -1158,13 +1181,15 @@ async fn an_unhandled_session_control_delivery_is_restored_to_its_lane() {
         admitted["kind"].as_str().unwrap_or_default(),
     );
     assert_eq!(lane, "steer");
-    let message: maho_agent::types::AgentMessage =
-        serde_json::from_value(crate::external_admission::delivery_message(&input))
-            .expect("message");
+    let (message, ticket) = ticketed_delivery(&session, &input, "delivery:ctl-2");
     session.agent.steer(message.clone());
     session.agent_run_active.store(true, Ordering::SeqCst);
     session.offer_delivery_as_input(message.clone(), lane).await;
     session.agent_run_active.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        session.with_work_obligations(|registry| registry.admission(&ticket)),
+        crate::work_obligations::TicketAdmission::Admitted
+    ));
     assert!(session.external_admission.holds_queued("ctl-2"));
     assert!(
         session
