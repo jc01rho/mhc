@@ -260,7 +260,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn guard_finished_exits_cleanly_and_eof_contains_the_group() {
-        use std::io::{BufReader, Cursor, Write as _};
+        use std::io::Cursor;
         fn spawn_leader() -> std::process::Child {
             let mut command = std::process::Command::new("/bin/sh");
             command

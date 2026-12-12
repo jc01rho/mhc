@@ -1115,7 +1115,7 @@ mod tests {
     /// #11277: a foreign-abort retry runs under its OWN signal even when a third caller's flight
     /// also aborts underneath it: owner aborts flight 1, the claimer (joined) claims flight 2
     /// and aborts too, and the late joiner must still complete its own pass.
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn foreign_abort_retry_survives_a_third_callers_abort_under_its_own_signal() {
         use crate::worker::run_liveness::OBSERVATION_ABORTED;
         let root = tempfile::tempdir().unwrap();
@@ -1152,10 +1152,6 @@ mod tests {
         };
         let (gate1_tx, gate1_rx) = tokio::sync::oneshot::channel();
         *recovery.release.lock().unwrap() = Some(gate1_rx);
-        let (gate2_tx, gate2_rx) = tokio::sync::oneshot::channel();
-        let gate2_pending = std::sync::Arc::new(std::sync::Mutex::new(Some(gate2_rx)));
-        let now = || 200_i64;
-        let launch = |_: &memory_core::reflection::ReservedRun| {};
         let owner = maho_ext_api::AbortSignal::default();
         let claimer = maho_ext_api::AbortSignal::default();
         let late = maho_ext_api::AbortSignal::default();
@@ -1246,10 +1242,11 @@ mod tests {
         // sleep): flight 1 parks on gate1, the claimer's retry parks on gate2.
         let runtime = std::sync::Arc::new(runtime);
         let port = std::sync::Arc::new(port);
+        let set = tokio::task::LocalSet::new();
         let first = {
             let runtime = runtime.clone();
             let port = port.clone();
-            tokio::spawn(async move {
+            set.spawn_local(async move {
                 let now = || 200_i64;
                 let launch = |_: &memory_core::reflection::ReservedRun| {};
                 runtime
@@ -1260,7 +1257,7 @@ mod tests {
         let second = {
             let runtime = runtime.clone();
             let port = port.clone();
-            tokio::spawn(async move {
+            set.spawn_local(async move {
                 let now = || 200_i64;
                 let launch = |_: &memory_core::reflection::ReservedRun| {};
                 runtime
@@ -1271,7 +1268,7 @@ mod tests {
         let third = {
             let runtime = runtime.clone();
             let port = port.clone();
-            tokio::spawn(async move {
+            set.spawn_local(async move {
                 let now = || 200_i64;
                 let launch = |_: &memory_core::reflection::ReservedRun| {};
                 runtime
@@ -1291,15 +1288,20 @@ mod tests {
             .await
             .map_err(|_| format!("timed out waiting for {at_least} gated waits"))
         }
-        wait_waits(port.as_ref(), 1).await.expect("flight 1 parked");
-        owner.abort();
-        let _sent = gate1_tx.send(Ok(()));
-        wait_waits(port.as_ref(), 2).await.expect("flight 2 parked");
-        claimer.abort();
-        let _sent = gate2_tx.send(Ok(()));
-        let first = first.await.expect("owner task");
-        let second = second.await.expect("claimer task");
-        let third = third.await.expect("late task");
+        let (first, second, third) = set
+            .run_until(async {
+                wait_waits(port.as_ref(), 1).await.expect("flight 1 parked");
+                owner.abort();
+                let _sent = gate1_tx.send(Ok(()));
+                wait_waits(port.as_ref(), 2).await.expect("flight 2 parked");
+                claimer.abort();
+                let _sent = gate2_tx.send(Ok(()));
+                let first = first.await.expect("owner task");
+                let second = second.await.expect("claimer task");
+                let third = third.await.expect("late task");
+                (first, second, third)
+            })
+            .await;
         assert_eq!(first, Err(OBSERVATION_ABORTED.to_owned()), "owner");
         assert_eq!(second, Err(OBSERVATION_ABORTED.to_owned()), "claimer");
         assert!(

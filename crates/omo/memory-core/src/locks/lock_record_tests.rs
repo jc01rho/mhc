@@ -161,13 +161,14 @@ fn posix_pgid_absent_is_legacy_invalid_is_present_but_unreadable_valid_round_tri
         serde_json::json!("4321"),
         serde_json::Value::Null,
     ] {
+        let label = invalid.to_string();
         value["posix_pgid"] = invalid;
         assert_eq!(
             parse_lock_record(&value.to_string())
                 .expect("record")
                 .posix_pgid,
             Some(None),
-            "posix_pgid {invalid} must read as present-but-unreadable"
+            "posix_pgid {label} must read as present-but-unreadable"
         );
     }
 }

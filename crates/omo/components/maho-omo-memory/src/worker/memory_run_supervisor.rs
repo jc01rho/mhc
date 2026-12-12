@@ -987,8 +987,9 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
         });
         // Idempotent second arm must not double-fire.
+        let counter2 = counter.clone();
         GraceKill::arm(&slot, 20.0, move || {
-            counter.fetch_add(100, Ordering::SeqCst);
+            counter2.fetch_add(100, Ordering::SeqCst);
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while fired.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
