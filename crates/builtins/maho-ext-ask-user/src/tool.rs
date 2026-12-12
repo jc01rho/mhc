@@ -132,7 +132,6 @@ fn publish(
             }),
             expand_prompt_templates: false,
             ahead: true,
-            ..Default::default()
         };
         // Release held wakes once, before delivery, so the answer is admitted as attended input.
         if matches!(
