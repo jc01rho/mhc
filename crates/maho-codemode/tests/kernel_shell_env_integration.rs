@@ -320,13 +320,10 @@ fn write_settings(dir: &Path, shell_path: &str) {
 /// JS cell through the registered eval tool and returns its JSON value. The cell code
 /// wraps its result in `JSON.stringify(...)`, mirroring extension_factory.rs's proof cell.
 async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
-    // The win32 shell entry (senpi#3989) is computed here with the win32 gate forced, exactly
-    // as lib.rs computes it via session_environment_from_extension_context on win32, so both
-    // trusted and untrusted settings reach the live cell on any CI host. The entry is seeded
-    // into the process-env overlay BEFORE SessionStart boots the kernel, because kernel
-    // children inherit the overlay at spawn and the init frame carries sessionEnv into the
-    // worker (worker-core applySessionEnvironment); lib.rs's own computation is inert on
-    // Linux (windows gate), so the fixture supplies the entry the same way win32 would.
+    // The entry is seeded BEFORE SessionStart boots the kernel: kernel children inherit the
+    // process-env overlay at spawn, and lib.rs's own computation (windows: None) is inert on
+    // Linux, so the fixture supplies the entry the same way win32 would. The init frame then
+    // carries sessionEnv into the worker (worker-core applySessionEnvironment).
     let root = tempfile::tempdir().expect("tempdir");
     let project = root.path().join("project");
     let agent = root.path().join("agent");
@@ -350,9 +347,8 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
         is_file: Some(&|_| true),
         windows: Some(true),
     });
-    let mut session_env: HashMap<String, String> = HashMap::new();
-    session_env.extend(shell_entry);
-    if let Some(v) = session_env.get(KERNEL_BASH_ENV) {
+    let trusted_value = shell_entry.get(KERNEL_BASH_ENV).cloned();
+    if let Some(v) = &trusted_value {
         maho_ext_api::process_env::set(KERNEL_BASH_ENV, v);
     }
     std::fs::create_dir_all(root.path().join(".omo")).expect("codemode config dir");
