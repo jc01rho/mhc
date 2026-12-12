@@ -182,6 +182,8 @@ pub fn multi_session_host_capabilities(
         crate::session_move_wire::MOVE_SESSION_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_REVOKE_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_COPY_CAPABILITY,
+        // ...and its release compares the session the caller expects (senpi#6484).
+        crate::session_move_wire::RELEASE_SESSION_EXPECT_ID_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_EXPORT_INLINE_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_IMPORT_FILES_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_IMPORT_SESSION_DIR_CAPABILITY,
@@ -329,6 +331,7 @@ mod tests {
             "session_replaced_origin",
             "release_attachment",
             "release_caller_aware",
+            crate::session_move_wire::RELEASE_SESSION_EXPECT_ID_CAPABILITY,
             "reclaim_session",
             "observe_reads",
             "entries_tail",
