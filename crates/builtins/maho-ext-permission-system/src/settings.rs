@@ -104,6 +104,24 @@ fn honoured_project_rules(project_trusted: bool, rules: Ruleset) -> (Ruleset, Op
         )),
     )
 }
+/// A project scope's parsed setting under the session's trust decision (senpi#8324): an untrusted project's file is
+/// read so its deny rules can narrow, so a value in it that does not parse is ignored and named in the notice rather
+/// than failing the session; a trusted project's still fails resolution.
+fn honoured_project_parse<T: Default>(
+    project_trusted: bool,
+    parsed: Result<T, SettingsError>,
+) -> Result<(T, Option<String>), SettingsError> {
+    match parsed {
+        Ok(value) => Ok((value, None)),
+        Err(error) if !project_trusted => Ok((
+            T::default(),
+            Some(format!(
+                "Project permission setting ignored because the project is not trusted: {error}"
+            )),
+        )),
+        Err(error) => Err(error),
+    }
+}
 /// The session's effective permission configuration: the merged rules (default preset, global, project,
 /// CLI preset, CLI rules, in that order) and the preset that is in force (CLI, else project, else global, else default).
 #[derive(Clone, Debug)]
@@ -149,19 +167,26 @@ pub fn resolve_permission_config_for(
 ) -> Result<ResolvedPermissionConfig, SettingsError> {
     let global_preset = scope_preset(manager.get_global(), "global")?;
     let global_rules = scope_config_rules(manager.get_global(), home)?;
-    let (project_preset, preset_notice) = honoured_project_preset(
+    let (parsed_preset, preset_parse_notice) = honoured_project_parse(
         project_trusted,
-        scope_preset(manager.get_project(), "project")?,
-        global_preset,
-    );
-    let (project_rules, rules_notice) = honoured_project_rules(
+        scope_preset(manager.get_project(), "project"),
+    )?;
+    let (project_preset, preset_notice) =
+        honoured_project_preset(project_trusted, parsed_preset, global_preset);
+    let (parsed_rules, rules_parse_notice) = honoured_project_parse(
         project_trusted,
-        scope_config_rules(manager.get_project(), home)?,
-    );
-    let notices = [preset_notice, rules_notice]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+        scope_config_rules(manager.get_project(), home),
+    )?;
+    let (project_rules, rules_notice) = honoured_project_rules(project_trusted, parsed_rules);
+    let notices = [
+        preset_parse_notice,
+        preset_notice,
+        rules_parse_notice,
+        rules_notice,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     let notice = (!notices.is_empty()).then(|| notices.join(" "));
     let mut rules = rules_for_preset(DEFAULT_PERMISSION_PRESET);
     if let Some(global_preset) = global_preset {

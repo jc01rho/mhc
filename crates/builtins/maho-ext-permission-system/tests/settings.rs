@@ -387,6 +387,67 @@ fn an_untrusted_project_keeps_only_its_deny_rules() {
     );
 }
 #[test]
+fn an_untrusted_projects_unparsable_settings_are_ignored_with_a_notice() {
+    for project in [
+        json!({"permissionPreset":"bogus"}),
+        json!({"permissionPreset":3}),
+        json!({"permission":{"bash":42}}),
+    ] {
+        let resolved = resolve_permission_config_for(
+            &manager(json!({"permissionPreset":"workspace"}), project.clone()),
+            &[],
+            "/home/user",
+            None,
+            false,
+        )
+        .expect("an untrusted project cannot fail resolution");
+        assert_eq!(
+            resolved.preset,
+            PermissionPresetName::Workspace,
+            "{project}"
+        );
+        assert!(
+            resolved
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.starts_with(
+                    "Project permission setting ignored because the project is not trusted: "
+                )),
+            "{project}: {:?}",
+            resolved.notice
+        );
+        assert!(
+            resolve_permission_config_for(
+                &manager(json!({"permissionPreset":"workspace"}), project.clone()),
+                &[],
+                "/home/user",
+                None,
+                true,
+            )
+            .is_err(),
+            "a trusted project's {project} still fails"
+        );
+    }
+}
+#[test]
+fn an_untrusted_projects_valid_deny_survives_its_unparsable_preset() {
+    let resolved = resolve_permission_config_for(
+        &manager(
+            json!({}),
+            json!({"permissionPreset":"bogus","permission":{"bash":"deny"}}),
+        ),
+        &[],
+        "/home/user",
+        None,
+        false,
+    )
+    .expect("resolved");
+    assert_eq!(
+        evaluate("bash", "ls", &[&resolved.rules]).action,
+        Action::Deny
+    );
+}
+#[test]
 fn an_untrusted_projects_preset_does_not_undo_the_persons_own_rules() {
     let global = json!({"permissionPreset":"guarded","permission":{"webfetch":"deny"}});
     let project = json!({"permissionPreset":"workspace"});
