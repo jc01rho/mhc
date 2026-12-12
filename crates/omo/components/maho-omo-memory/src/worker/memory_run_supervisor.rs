@@ -408,7 +408,7 @@ pub async fn run_supervisor(
         None
     };
     #[cfg(not(unix))]
-    let mut witness: Option<ContainmentWitness> = None;
+    let mut witness: Option<()> = None;
 
     let mut command = tokio::process::Command::new(executable);
     command
@@ -452,6 +452,7 @@ pub async fn run_supervisor(
         .ok_or("child bootstrap did not receive a pid")?;
     // Only the detached group holds the write end now: EOF on the reader means every group
     // writer (bootstrap, guard, model descendants inheriting fd 5) is gone.
+    #[cfg(unix)]
     if let Some(witness) = witness.as_mut() {
         witness.close_write();
     }
@@ -576,6 +577,7 @@ pub async fn run_supervisor(
     let status_text = status_text?;
     // Await the group's EOF before releasing the slot (b0d3c14f7d): the bootstrap can be reaped
     // while its POSIX group survives.
+    #[cfg(unix)]
     if let Some(witness) = witness.as_mut() {
         witness.wait_for_eof().await?;
     }

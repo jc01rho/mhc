@@ -432,11 +432,16 @@ fn posix_group_absent_allows_pid_only_proof() {
 #[cfg(unix)]
 #[test]
 fn posix_group_alive_keeps_slot_even_when_owner_dead() {
-    // Our own process group is alive, so a record naming it cannot be reclaimed on PID proof.
+    // The test process's own group (getpgid(0)) is alive by construction — unlike our pid,
+    // which is a group leader only under setsid. A record naming it cannot be reclaimed on
+    // PID proof alone.
+    #[allow(unsafe_code)]
+    let pgid = unsafe { libc::getpgid(0) };
+    assert!(pgid > 1, "test process group id must be valid: {pgid}");
     let mut owner =
         create_lock_record("reflection-run", CreateLockRecordOptions::default()).unwrap();
     owner.pid = 2_000_000_000;
-    owner.posix_pgid = Some(Some(std::process::id()));
+    owner.posix_pgid = Some(Some(pgid as u32));
     assert!(!is_lock_owner_proven_dead(&owner));
 }
 

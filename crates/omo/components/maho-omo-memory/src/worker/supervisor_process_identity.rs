@@ -308,9 +308,19 @@ pub async fn terminate_supervisor_win32_tree(
     };
     let command = test_command(env, "OMO_MEMORY_SUPERVISOR_TASKKILL_COMMAND")?
         .unwrap_or_else(|| vec!["taskkill".into()]);
+    // Planning failure is a failed kill, not a propagated error: kill_model_tree's contract
+    // is "false when the tree kill did not cleanly run" so the caller can record nothing and
+    // let its own forced tree kill at the grace deadline take over (upstream killModelTree).
+    let planned = match planned_taskkill_args(pid, true, env) {
+        Ok(args) => args,
+        Err(error) => {
+            maho_ext_api::diagnostic(&format!("taskkill planning for pid {pid} failed: {error}"));
+            return Ok(false);
+        }
+    };
     let outcome = tokio::process::Command::new(&command[0])
         .args(&command[1..])
-        .args(&planned_taskkill_args(pid, true, env)?)
+        .args(&planned)
         .envs(env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
