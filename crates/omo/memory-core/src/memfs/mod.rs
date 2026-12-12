@@ -40,7 +40,7 @@ pub use hooks::{
 };
 pub use hooks_commit_msg::{COMMIT_MSG_HOOK_SCRIPT, MemoryHookChecker, with_memory_hook_checker};
 pub use hooks_scripts::{
-    HOOK_SECRET_PATTERNS, HookSecretPattern, POST_COMMIT_HOOK_SCRIPT, PRE_COMMIT_HOOK_SCRIPT,
+    HookSecretPattern, POST_COMMIT_HOOK_SCRIPT, PRE_COMMIT_HOOK_SCRIPT, hook_secret_patterns,
 };
 pub use lookalike_text::look_alike_skeleton;
 pub use memory_hook::{
