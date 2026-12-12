@@ -578,8 +578,8 @@ mod tests {
         assert_eq!(
             RetirementAdmission::admit(Some(&agent_dir), Some(&path), None, false)
                 .await
-                .unwrap_err(),
-            RetirementFault::Retired(marker.clone())
+                .err(),
+            Some(RetirementFault::Retired(marker.clone()))
         );
         // A failed explicit open rolls the marker back.
         let failed = RetirementAdmission::admit(Some(&agent_dir), Some(&path), None, true)
