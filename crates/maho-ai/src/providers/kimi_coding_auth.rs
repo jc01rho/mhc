@@ -119,6 +119,7 @@ impl ApiKeyAuth for KimiCodeApiKeyAuth {
 
         Ok(Some(AuthResult {
             ambient: false,
+            request_time_auth: false,
             auth: ModelAuth {
                 api_key: Some(key),
                 headers: None,

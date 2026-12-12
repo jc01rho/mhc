@@ -46,6 +46,7 @@ async fn env_value(
 fn stored(credential: Option<&ApiKeyCredential>, source: &str) -> Option<AuthResult> {
     Some(AuthResult {
         ambient: false,
+        request_time_auth: true,
         auth: ModelAuth::default(),
         env: credential.and_then(|c| c.env.clone()),
         source: Some(source.into()),
@@ -55,6 +56,7 @@ fn stored(credential: Option<&ApiKeyCredential>, source: &str) -> Option<AuthRes
 fn ambient(source: &str) -> Option<AuthResult> {
     Some(AuthResult {
         ambient: true,
+        request_time_auth: true,
         auth: ModelAuth::default(),
         env: None,
         source: Some(source.into()),
@@ -161,6 +163,7 @@ impl ApiKeyAuth for BedrockAuth {
         {
             return Ok(Some(AuthResult {
                 ambient: false,
+                request_time_auth: false,
                 auth: ModelAuth {
                     api_key: Some(key.clone()),
                     ..Default::default()
@@ -174,6 +177,7 @@ impl ApiKeyAuth for BedrockAuth {
             .is_some()
         {
             return Ok(Some(AuthResult {
+                request_time_auth: true,
                 source: Some("AWS_BEARER_TOKEN_BEDROCK".into()),
                 ..Default::default()
             }));
@@ -188,6 +192,7 @@ impl ApiKeyAuth for BedrockAuth {
         if env_value(ctx, "AWS_PROFILE", signal).await?.is_some() {
             return Ok(Some(AuthResult {
                 ambient: true,
+                request_time_auth: true,
                 env: credential.and_then(|c| c.env.clone()),
                 source: Some("AWS_PROFILE".into()),
                 ..Default::default()
@@ -273,6 +278,8 @@ mod tests {
             .expect("configured");
         assert_eq!(result.source.as_deref(), Some("stored credential"));
         assert!(!result.ambient);
+        // senpi#3840: a profile stored by /login is request-time auth the AWS SDK applies, not ambient.
+        assert!(result.request_time_auth);
         assert_eq!(
             result
                 .env
@@ -317,7 +324,21 @@ mod tests {
                 .expect("configured");
             assert_eq!(result.ambient, ambient, "{:?}", result.source);
             assert!(result.auth.api_key.is_none());
+            // senpi#3840: every keyless resolution is marked request-time auth, ambient or not.
+            assert!(result.request_time_auth, "{:?}", result.source);
         }
+        let stored_key = ApiKeyCredential {
+            key: Some("stored".into()),
+            ..Default::default()
+        };
+        assert!(
+            !BedrockAuth
+                .resolve(&Env(HashMap::new()), Some(&stored_key), &signal)
+                .await
+                .expect("resolve")
+                .expect("stored key")
+                .request_time_auth
+        );
     }
 
     #[tokio::test]

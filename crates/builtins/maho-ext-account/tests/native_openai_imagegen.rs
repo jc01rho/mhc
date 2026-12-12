@@ -32,6 +32,7 @@ impl ModelRegistry for Registry {
         Box::pin(async {
             Ok(Some(maho_ai::models::AuthResolution {
                 ambient: false,
+                request_time_auth: false,
                 auth: maho_ai::models::ProviderAuthResult {
                     api_key: Some("fixture-secret".into()),
                     ..Default::default()

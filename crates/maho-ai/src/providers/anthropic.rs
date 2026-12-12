@@ -90,6 +90,7 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
         {
             return Ok(Some(AuthResult {
                 ambient: false,
+                request_time_auth: false,
                 auth: ModelAuth {
                     api_key: Some(key.clone()),
                     ..Default::default()
@@ -108,6 +109,7 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
             headers.insert("Authorization".into(), Some(format!("Bearer {auth_token}")));
             return Ok(Some(AuthResult {
                 ambient: false,
+                request_time_auth: false,
                 auth: ModelAuth {
                     headers: Some(headers),
                     ..Default::default()
@@ -125,6 +127,7 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
             if let Some(api_key) = api_key.filter(|key| !key.is_empty()) {
                 return Ok(Some(AuthResult {
                     ambient: false,
+                    request_time_auth: false,
                     auth: ModelAuth {
                         api_key: Some(api_key),
                         ..Default::default()

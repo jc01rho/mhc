@@ -156,6 +156,7 @@ impl AnthropicSubscriptionOAuth {
         }
         Ok(Some(AuthResult {
             ambient: false,
+            request_time_auth: false,
             auth: ModelAuth {
                 api_key: Some(SENTINEL_TOKEN.into()),
                 ..Default::default()

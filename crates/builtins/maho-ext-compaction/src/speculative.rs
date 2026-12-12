@@ -173,7 +173,8 @@ pub fn summary_request_failure(
     }
 }
 
-/// senpi `authenticated`: a resolved key, a credential request header, or ambient request-time auth.
+/// senpi `authenticated`: a resolved key, a credential request header, or auth the provider's client applies at
+/// request time (a stored or ambient AWS profile, ADC, a bearer token env; senpi#3840).
 fn is_authenticated(
     api_key: Option<&str>,
     ambient: bool,
@@ -291,7 +292,7 @@ pub async fn run_extension_compaction_for_context(
         auth.as_ref().is_ok_and(|auth| {
             is_authenticated(
                 auth.auth.api_key.as_deref(),
-                auth.ambient,
+                auth.ambient || auth.request_time_auth,
                 auth.auth.headers.as_ref(),
             )
         })
@@ -355,7 +356,7 @@ pub async fn run_extension_compaction_for_context(
     run_extension_compaction_with_body(
         &request_snapshot,
         auth.auth.api_key,
-        auth.ambient,
+        auth.ambient || auth.request_time_auth,
         headers,
         auth.extra_body,
         // senpi `SpeculativeCompactionContext.cwd`: the absolute session directory rides every summary

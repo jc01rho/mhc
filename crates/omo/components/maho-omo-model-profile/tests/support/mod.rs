@@ -273,6 +273,7 @@ impl ModelRegistry for TestRegistry {
                 Some(error) => Err(error),
                 None => Ok(ResolvedRequestAuth {
                     ambient: false,
+                    request_time_auth: false,
                     auth: maho_ai::models::ProviderAuthResult::default(),
                     extra_body: None,
                     upstream_model_id: None,

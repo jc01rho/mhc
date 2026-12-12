@@ -15,6 +15,8 @@ pub struct ModelRegistry {
 pub enum ResolvedRequestAuth {
     Resolved {
         ambient: bool,
+        /// Same as `AuthResult::request_time_auth` (senpi#3840).
+        request_time_auth: bool,
         auth: maho_ai::models::ProviderAuthResult,
         compatibility: crate::provider_composer::CompatibilityRequestConfig,
         env: Option<maho_ai::types::ProviderEnv>,
@@ -244,6 +246,9 @@ impl ModelRegistry {
         }
         ResolvedRequestAuth::Resolved {
             ambient: resolution.as_ref().is_some_and(|result| result.ambient),
+            request_time_auth: resolution
+                .as_ref()
+                .is_some_and(|result| result.request_time_auth),
             auth,
             compatibility,
             env,
@@ -553,6 +558,41 @@ mod consent_tests {
             matches!(auth, ResolvedRequestAuth::Resolved { .. }),
             "{auth:?}"
         );
+    }
+
+    /// senpi#3840 (2441-bedrock-ambient-compaction): a profile stored by `/login` is a Bedrock credential the AWS
+    /// SDK applies at request time. It is not ambient, and compaction's credential pre-check must accept it.
+    #[tokio::test]
+    async fn a_stored_bedrock_profile_resolves_as_request_time_auth() {
+        let dir = tempfile::tempdir().expect("dir");
+        let storage = AuthStorage::create(&dir.path().join("auth.json").to_string_lossy());
+        storage
+            .set(
+                "amazon-bedrock",
+                Some(serde_json::json!({"type":"api_key",
+                    "env":{"AWS_PROFILE":"stored-profile","AWS_REGION":"us-west-2"}})),
+            )
+            .expect("credential");
+        let registry = ModelRegistry::create(Arc::new(storage), dir.path().join("models.json"))
+            .expect("registry");
+        let model = registry
+            .get_all()
+            .into_iter()
+            .find(|model| model.provider == "amazon-bedrock")
+            .expect("bedrock model");
+        match registry.get_api_key_and_headers(&model).await {
+            ResolvedRequestAuth::Resolved {
+                ambient,
+                request_time_auth,
+                auth,
+                ..
+            } => {
+                assert!(!ambient);
+                assert!(request_time_auth);
+                assert!(auth.api_key.is_none());
+            }
+            other => panic!("expected a resolved request auth, got {other:?}"),
+        }
     }
 
     #[tokio::test]

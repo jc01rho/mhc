@@ -102,6 +102,7 @@ fn models_error(error: resolve::ModelsError) -> ModelsError {
 fn auth_resolution(result: AuthResult) -> AuthResolution {
     AuthResolution {
         ambient: result.ambient,
+        request_time_auth: result.request_time_auth,
         auth: ProviderAuthResult {
             api_key: result.auth.api_key,
             headers: result.auth.headers,

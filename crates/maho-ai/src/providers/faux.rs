@@ -1503,6 +1503,7 @@ impl crate::auth::types::ApiKeyAuth for FauxApiKeyAuth {
     ) -> anyhow::Result<Option<crate::auth::types::AuthResult>> {
         Ok(Some(crate::auth::types::AuthResult {
             ambient: false,
+            request_time_auth: false,
             auth: Default::default(),
             env: None,
             source: None,

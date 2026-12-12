@@ -75,6 +75,7 @@ impl ApiKeyAuth for EnvApiKeyAuth {
         {
             return Ok(Some(AuthResult {
                 ambient: false,
+                request_time_auth: false,
                 auth: ModelAuth {
                     api_key: Some(key.clone()),
                     ..Default::default()
@@ -93,6 +94,7 @@ impl ApiKeyAuth for EnvApiKeyAuth {
             {
                 return Ok(Some(AuthResult {
                     ambient: false,
+                    request_time_auth: false,
                     auth: ModelAuth {
                         api_key: Some(value),
                         ..Default::default()

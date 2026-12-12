@@ -154,6 +154,7 @@ impl ApiKeyAuth for CloudflareWorkersAIAuth {
         };
         Ok(Some(AuthResult {
             ambient: false,
+            request_time_auth: false,
             auth: ModelAuth {
                 api_key: Some(resolved.api_key),
                 headers: None,
@@ -243,6 +244,7 @@ impl ApiKeyAuth for CloudflareAIGatewayAuth {
         headers.insert("x-api-key".to_string(), None);
         Ok(Some(AuthResult {
             ambient: false,
+            request_time_auth: false,
             auth: ModelAuth {
                 api_key: None,
                 headers: Some(headers),

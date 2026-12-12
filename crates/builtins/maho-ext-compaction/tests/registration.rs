@@ -1721,6 +1721,7 @@ async fn run_idle_retry_prompt_scenario(prompt_arrives: bool) {
         model,
         auth: ResolvedRequestAuth {
             ambient: false,
+            request_time_auth: false,
             auth: maho_ai::models::ProviderAuthResult {
                 api_key: Some("faux".into()),
                 headers: None,
@@ -1859,6 +1860,7 @@ async fn run_fallback_event_capture() {
             } else {
                 Ok(ResolvedRequestAuth {
                     ambient: false,
+                    request_time_auth: false,
                     auth: maho_ai::models::ProviderAuthResult {
                         api_key: if reason == "missing-openai-auth" {
                             None
@@ -2031,6 +2033,7 @@ async fn run_model_auth_capture(sse: bool) {
         model,
         auth: ResolvedRequestAuth {
             ambient: false,
+            request_time_auth: false,
             auth: maho_ai::models::ProviderAuthResult {
                 api_key: Some("refreshed-key".into()),
                 headers: Some(std::collections::BTreeMap::from([(
@@ -2646,6 +2649,7 @@ impl ModelRegistry for CwdCaptureRegistry {
         Box::pin(async {
             Ok(ResolvedRequestAuth {
                 ambient: false,
+                request_time_auth: false,
                 auth: maho_ai::models::ProviderAuthResult {
                     api_key: Some("faux".into()),
                     headers: None,

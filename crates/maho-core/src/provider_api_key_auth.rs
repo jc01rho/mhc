@@ -461,6 +461,7 @@ impl AmbientOnlyAuth {
                 .map_err(|error| anyhow::anyhow!(error))?;
         Ok(Some(AuthResult {
             ambient: result.ambient,
+            request_time_auth: result.request_time_auth,
             auth: result_to_model_auth(auth),
             env: result.env,
             source: result.source.or_else(|| self.header_source.clone()),
@@ -523,6 +524,7 @@ impl ComposedApiKeyAuth {
                 Some(inherited) => inherited.resolve(ctx, Some(credential), signal).await,
                 None => Ok(Some(AuthResult {
                     ambient: false,
+                    request_time_auth: false,
                     auth: maho_ai::auth::types::ModelAuth {
                         api_key: Some(key.clone()),
                         ..Default::default()
@@ -558,6 +560,7 @@ impl ComposedApiKeyAuth {
             }
             None => Ok(Some(AuthResult {
                 ambient: false,
+                request_time_auth: false,
                 auth: maho_ai::auth::types::ModelAuth {
                     api_key: Some(key),
                     ..Default::default()
@@ -724,9 +727,15 @@ impl ApiKeyAuth for ComposedApiKeyAuth {
         if result.is_none() && !has_credential_headers(headers.as_ref()) {
             return Ok(None);
         }
-        let (auth, mut env, source, ambient) = match result {
-            Some(result) => (result.auth, result.env, result.source, result.ambient),
-            None => (Default::default(), None, None, false),
+        let (auth, mut env, source, ambient, request_time_auth) = match result {
+            Some(result) => (
+                result.auth,
+                result.env,
+                result.source,
+                result.ambient,
+                result.request_time_auth,
+            ),
+            None => (Default::default(), None, None, false, false),
         };
         // Stored-then-env (senpi#4324 `ambientApiKeyAuth`): the provider's own stored env wins over the env an
         // ambient resolver returned.
@@ -738,6 +747,7 @@ impl ApiKeyAuth for ComposedApiKeyAuth {
             .map_err(|error| anyhow::anyhow!(error))?;
         Ok(Some(AuthResult {
             ambient,
+            request_time_auth,
             auth: result_to_model_auth(auth),
             env,
             source: source.or_else(|| self.header_source.clone()),

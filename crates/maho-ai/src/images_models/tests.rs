@@ -162,6 +162,7 @@ impl ApiKeyAuth for FixedAuth {
             env: Some(env),
             source: None,
             ambient: false,
+            request_time_auth: false,
         }))
     }
 }

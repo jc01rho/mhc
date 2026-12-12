@@ -535,6 +535,7 @@ impl ModelsAuth for RuntimeAuth {
             .map_err(models_error)?;
             Ok(result.map(|result| AuthResolution {
                 ambient: result.ambient,
+                request_time_auth: result.request_time_auth,
                 auth: crate::provider_api_key_auth::model_auth_to_result(result.auth),
                 env: result.env,
             }))
@@ -4459,6 +4460,7 @@ mod tests {
         ) -> anyhow::Result<Option<maho_ai::auth::types::AuthResult>> {
             Ok(Some(maho_ai::auth::types::AuthResult {
                 ambient: true,
+                request_time_auth: false,
                 auth: Default::default(),
                 env: None,
                 source: Some("cloud chain".into()),
@@ -4525,6 +4527,7 @@ mod tests {
             };
             Ok(Some(maho_ai::auth::types::AuthResult {
                 ambient: true,
+                request_time_auth: false,
                 auth: Default::default(),
                 env: Some(maho_ai::types::ProviderEnv::from([
                     ("GOOGLE_CLOUD_PROJECT".to_owned(), project),
@@ -4621,6 +4624,7 @@ mod tests {
         ) -> anyhow::Result<Option<maho_ai::auth::types::AuthResult>> {
             Ok(Some(maho_ai::auth::types::AuthResult {
                 ambient: false,
+                request_time_auth: false,
                 auth: maho_ai::auth::types::ModelAuth {
                     api_key: Some("ambient-token".into()),
                     ..Default::default()

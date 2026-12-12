@@ -26,6 +26,7 @@ impl ModelRegistry for Registry {
             }
             Ok(ResolvedRequestAuth {
                 ambient: false,
+                request_time_auth: false,
                 auth: maho_ai::models::ProviderAuthResult {
                     api_key: None,
                     headers: Some(

@@ -104,6 +104,7 @@ mod tests {
         ) -> anyhow::Result<Option<AuthResult>> {
             Ok(ctx.env("KEY").await.map(|value| AuthResult {
                 ambient: false,
+                request_time_auth: false,
                 auth: ModelAuth {
                     api_key: Some(value),
                     ..Default::default()

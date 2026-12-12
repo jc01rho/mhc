@@ -1630,11 +1630,13 @@ impl maho_ext_api::ModelRegistry for ExtensionModelRegistryView {
             {
                 crate::model_registry::ResolvedRequestAuth::Resolved {
                     ambient,
+                    request_time_auth,
                     auth,
                     compatibility,
                     env,
                 } => Ok(maho_ext_api::ResolvedRequestAuth {
                     ambient,
+                    request_time_auth,
                     auth,
                     extra_body: compatibility.extra_body,
                     upstream_model_id: compatibility.upstream_model_id,

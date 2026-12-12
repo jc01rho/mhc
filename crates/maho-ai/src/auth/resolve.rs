@@ -407,6 +407,7 @@ pub async fn resolve_stored_oauth(
     })?;
     Ok(Some(AuthResult {
         ambient: false,
+        request_time_auth: false,
         auth,
         env: effective_env,
         source: Some("OAuth".into()),
@@ -490,6 +491,7 @@ mod tests {
             {
                 return Ok(Some(AuthResult {
                     ambient: false,
+                    request_time_auth: false,
                     auth: ModelAuth {
                         api_key: Some(key.clone()),
                         ..Default::default()
@@ -501,6 +503,7 @@ mod tests {
             match ctx.env(&self.env_var).await {
                 Some(value) => Ok(Some(AuthResult {
                     ambient: false,
+                    request_time_auth: false,
                     auth: ModelAuth {
                         api_key: Some(value),
                         ..Default::default()

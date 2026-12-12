@@ -189,6 +189,7 @@ impl ApiKeyAuth for VertexAuth {
             };
             return Ok(Some(AuthResult {
                 ambient: false,
+                request_time_auth: false,
                 auth: ModelAuth {
                     api_key: Some(key),
                     ..Default::default()
@@ -236,6 +237,7 @@ impl ApiKeyAuth for VertexAuth {
             };
             return Ok(Some(AuthResult {
                 ambient: credential.is_none(),
+                request_time_auth: true,
                 auth: ModelAuth::default(),
                 env: credential.and_then(|c| c.env.clone()),
                 source: Some(source.into()),
@@ -312,6 +314,8 @@ mod tests {
             .expect("configured");
         assert_eq!(result.source.as_deref(), Some("stored credential"));
         assert!(!result.ambient);
+        // senpi#3840: a stored ADC choice is request-time auth.
+        assert!(result.request_time_auth);
         assert_eq!(result.env, Some(env));
     }
 
@@ -332,6 +336,7 @@ mod tests {
             .expect("resolve")
             .expect("ADC");
         assert!(result.ambient);
+        assert!(result.request_time_auth);
         let credential = ApiKeyCredential::default();
         let result = VertexAuth
             .resolve(&ctx, Some(&credential), &signal)
@@ -343,14 +348,13 @@ mod tests {
             values: [("GOOGLE_CLOUD_API_KEY".into(), "key".into())].into(),
             files: vec![],
         };
-        assert!(
-            !VertexAuth
-                .resolve(&key_ctx, None, &signal)
-                .await
-                .expect("resolve")
-                .expect("key")
-                .ambient
-        );
+        let keyed = VertexAuth
+            .resolve(&key_ctx, None, &signal)
+            .await
+            .expect("resolve")
+            .expect("key");
+        assert!(!keyed.ambient);
+        assert!(!keyed.request_time_auth);
     }
 
     #[tokio::test]
