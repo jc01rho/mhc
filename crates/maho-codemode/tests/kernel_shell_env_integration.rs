@@ -318,27 +318,45 @@ fn write_settings(dir: &Path, shell_path: &str) {
 /// JS cell through the registered eval tool and returns its JSON value. The cell code
 /// wraps its result in `JSON.stringify(...)`, mirroring extension_factory.rs's proof cell.
 async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
+    session_start_cell_with(
+        Fixture {
+            trusted,
+            windows: true,
+            with_settings: true,
+        },
+        code,
+    )
+    .await
+}
+
+/// How a session is set up: project trust, the forced win32 gate, and whether any
+/// `shellPath` setting exists.
+struct Fixture {
+    trusted: bool,
+    windows: bool,
+    with_settings: bool,
+}
+
+async fn session_start_cell_with(fixture: Fixture, code: &str) -> JsonValue {
+    let Fixture {
+        trusted,
+        windows,
+        with_settings,
+    } = fixture;
     // lib.rs computes the sessionEnv frame at SessionStart from
     // session_environment_from_extension_context_opts(context, options.kernel_shell_windows, ..).
-    // With kernel_shell_windows = Some(true) the win32 entry reaches the frame on any CI host;
-    // the overlay seed below covers the child process env, which inherits it at spawn.
+    // With kernel_shell_windows = Some(true) the win32 entry reaches the frame on any CI host.
+    // The fixture does not seed SENPI_KERNEL_BASH on the host: the resolver never reads it
+    // (kernel_path_env.rs consults only SENPI_GIT_BASH_PATH), so the only way a cell can see
+    // the resolved value is the init frame applied by worker-core applySessionEnvironment.
     let root = tempfile::tempdir().expect("tempdir");
     let project = root.path().join("project");
     let agent = root.path().join("agent");
     std::fs::create_dir_all(project.join(".omo")).expect("project config dir");
-    write_settings(&agent, r"C:\global\bash.exe");
-    write_settings(&project.join(".omo"), r"C:\project\bash.exe");
-    // Seed the child-process env with the same trusted value lib.rs will put in the frame,
-    // so inherited-state replacement is observable in the worker (applySessionEnvironment
-    // deletes session keys absent from the frame).
-    let expected = maho_codemode::kernels::kernel_path_env::session_shell_path(
-        &project,
-        &agent,
-        root.path(),
-        trusted,
-    )
-    .expect("fixture shell path");
-    maho_ext_api::process_env::set(KERNEL_BASH_ENV, &expected);
+    if with_settings {
+        write_settings(&agent, r"C:\global\bash.exe");
+        write_settings(&project.join(".omo"), r"C:\project\bash.exe");
+    }
     // load_codemode_settings reads <cwd>/.omo/codemode.json (config/settings.rs:144) and the
     // session cwd is `project`; isolation js:process selects process-entry.js
     // (worker_startup.rs:57 -> process_worker.rs:17), whose Worker comes from the CJS object.
@@ -371,7 +389,7 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
                 isolation: None,
             },
             env_passthrough: None,
-            kernel_shell_windows: Some(true),
+            kernel_shell_windows: Some(windows),
             kernel_shell_is_file: Some(Arc::new(|_| true)),
         },
     )
@@ -434,14 +452,26 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
     serde_json::from_str(&output).expect("cell output value")
 }
 
-/// The inherited `SENPI_KERNEL_BASH` is set on the host process, so the kernel child (and
-/// its worker-core env application) must replace it with the session's resolved value.
-#[tokio::test]
-async fn trusted_project_shell_path_reaches_a_live_cell_through_session_start() {
+/// A value only the host process holds: the kernel child inherits it at spawn, so a cell can
+/// see it only if the sessionEnv frame failed to replace it.
+const HOST_ONLY_KERNEL_BASH: &str = r"C:\host-only\bash.exe";
+
+/// Runs one cell under a host whose `SENPI_KERNEL_BASH` is the host-only sentinel, then
+/// restores the host overlay. Returns what the cell saw.
+async fn kernel_bash_seen_with_host_sentinel(trusted: bool) -> JsonValue {
+    kernel_bash_seen_under(Fixture {
+        trusted,
+        windows: true,
+        with_settings: true,
+    })
+    .await
+}
+
+async fn kernel_bash_seen_under(fixture: Fixture) -> JsonValue {
     let previous = maho_ext_api::process_env::var(KERNEL_BASH_ENV);
-    maho_ext_api::process_env::set(KERNEL_BASH_ENV, r"C:\inherited\bash.exe");
-    let seen = session_start_cell(
-        true,
+    maho_ext_api::process_env::set(KERNEL_BASH_ENV, HOST_ONLY_KERNEL_BASH);
+    let seen = session_start_cell_with(
+        fixture,
         "JSON.stringify(process.env.SENPI_KERNEL_BASH ?? null)",
     )
     .await;
@@ -449,23 +479,51 @@ async fn trusted_project_shell_path_reaches_a_live_cell_through_session_start() 
         Some(value) => maho_ext_api::process_env::set(KERNEL_BASH_ENV, &value),
         None => maho_ext_api::process_env::delete(KERNEL_BASH_ENV),
     }
+    seen
+}
+
+/// The host holds only the sentinel; the project value can reach the cell solely through the
+/// SessionStart frame, which must replace the inherited host value.
+#[tokio::test]
+async fn trusted_project_shell_path_reaches_a_live_cell_through_session_start() {
+    let seen = kernel_bash_seen_with_host_sentinel(true).await;
+    assert_ne!(seen, json!(HOST_ONLY_KERNEL_BASH), "{seen:?}");
     assert_eq!(seen, json!(r"C:\project\bash.exe"), "{seen:?}");
 }
 
 #[tokio::test]
 async fn untrusted_project_shell_path_falls_back_to_the_agent_dir_setting_in_a_live_cell() {
-    let previous = maho_ext_api::process_env::var(KERNEL_BASH_ENV);
-    maho_ext_api::process_env::set(KERNEL_BASH_ENV, r"C:\inherited\bash.exe");
-    let seen = session_start_cell(
-        false,
-        "JSON.stringify(process.env.SENPI_KERNEL_BASH ?? null)",
-    )
-    .await;
-    match previous {
-        Some(value) => maho_ext_api::process_env::set(KERNEL_BASH_ENV, &value),
-        None => maho_ext_api::process_env::delete(KERNEL_BASH_ENV),
-    }
+    let seen = kernel_bash_seen_with_host_sentinel(false).await;
+    assert_ne!(seen, json!(HOST_ONLY_KERNEL_BASH), "{seen:?}");
     assert_eq!(seen, json!(r"C:\global\bash.exe"), "{seen:?}");
+}
+
+/// win32 with no bash configured anywhere: the frame carries `SENPI_KERNEL_BASH=""` (the
+/// 0d7528f955 contract: always set on win32, empty when there is no bash), which replaces the
+/// stale value the kernel child inherited from the host.
+#[tokio::test]
+async fn win32_without_a_bash_hands_the_cell_an_empty_name_not_the_inherited_one() {
+    let seen = kernel_bash_seen_under(Fixture {
+        trusted: true,
+        windows: true,
+        with_settings: false,
+    })
+    .await;
+    assert_ne!(seen, json!(HOST_ONLY_KERNEL_BASH), "{seen:?}");
+    assert_eq!(seen, json!(""), "{seen:?}");
+}
+
+/// Off win32 the frame omits `SENPI_KERNEL_BASH`; worker-core's applySessionEnvironment
+/// deletes a session key the frame does not provide, so the inherited value is unset.
+#[tokio::test]
+async fn off_win32_the_inherited_kernel_bash_is_deleted_before_the_cell_runs() {
+    let seen = kernel_bash_seen_under(Fixture {
+        trusted: true,
+        windows: false,
+        with_settings: true,
+    })
+    .await;
+    assert_eq!(seen, json!(null), "{seen:?}");
 }
 
 /// senpi#4527 patch scenario: a cell-ownership patch to the CJS object's `Worker` must be

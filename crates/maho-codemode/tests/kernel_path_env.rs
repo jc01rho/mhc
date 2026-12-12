@@ -600,8 +600,14 @@ fn normalize_shell_path_value_expands_tilde_and_strips_file_urls() {
         normalize_shell_path_value(r"~\Tools\bash.exe", true, home),
         format!(r"{home}\Tools\bash.exe")
     );
+    // win32: a file URL becomes the drive path the local-drive gate accepts. Off win32 the URL
+    // path is kept as maho-core's normalizePath keeps it.
     assert_eq!(
         normalize_shell_path_value("file:///C:/Tools/bash.exe", true, home),
+        r"C:\Tools\bash.exe"
+    );
+    assert_eq!(
+        normalize_shell_path_value("file:///C:/Tools/bash.exe", false, home),
         "/C:/Tools/bash.exe"
     );
 }
@@ -665,5 +671,188 @@ fn session_shell_path_stops_the_project_search_at_the_home_dir() {
     assert_eq!(
         session_shell_path(&project, &agent, &home, true).as_deref(),
         Some(r"C:\global\bash.exe")
+    );
+}
+
+// M-a: a file-URL shellPath read from a settings FILE reaches the local-drive gate as a
+// drive path, so it is named instead of blocking the install/PATH fallback.
+
+fn agent_dir_with(file: &str, content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let root = tempfile::tempdir().expect("tempdir");
+    let agent = root.path().join("agent");
+    std::fs::create_dir_all(&agent).expect("agent dir");
+    std::fs::write(agent.join(file), content).expect("settings file");
+    (root, agent)
+}
+
+fn settings_shell_path(file: &str, content: &str, windows: bool, home: &str) -> Option<String> {
+    let (root, agent) = agent_dir_with(file, content);
+    session_shell_path_for(
+        &root.path().join("project"),
+        &agent,
+        std::path::Path::new(home),
+        false,
+        windows,
+    )
+}
+
+#[test]
+fn settings_file_url_shell_paths_normalize_to_drive_paths_on_win32() {
+    let home = r"C:\Users\me";
+    for (setting, expected) in [
+        (
+            "file:///D:/PortableGit/bin/bash.exe",
+            r"D:\PortableGit\bin\bash.exe",
+        ),
+        (
+            "file://D:/PortableGit/bin/bash.exe",
+            r"D:\PortableGit\bin\bash.exe",
+        ),
+        (
+            "file:///mnt/d/PortableGit/bin/bash.exe",
+            r"D:\PortableGit\bin\bash.exe",
+        ),
+    ] {
+        let content = format!(r#"{{"shellPath":{setting:?}}}"#);
+        assert_eq!(
+            settings_shell_path("settings.json", &content, true, home).as_deref(),
+            Some(expected),
+            "{setting}"
+        );
+    }
+}
+
+#[test]
+fn settings_file_url_shell_path_is_named_and_promoted_through_the_gate() {
+    let (root, agent) = agent_dir_with(
+        "settings.json",
+        r#"{"shellPath":"file:///D:/PortableGit/bin/bash.exe"}"#,
+    );
+    let is_file = windows_disk(&[r"D:\PortableGit\bin\bash.exe", r"D:\PortableGit\bin\sh.exe"]);
+    let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+    let read = || {
+        session_shell_path_for(
+            &root.path().join("project"),
+            &agent,
+            std::path::Path::new(r"C:\Users\me"),
+            false,
+            true,
+        )
+    };
+    let entry = entry_for(&windows_env(&[]), Some(&read), probe);
+    assert_eq!(
+        entry.get(KERNEL_BASH_ENV).map(String::as_str),
+        Some(r"D:\PortableGit\bin\bash.exe")
+    );
+    assert_eq!(
+        entry.get("Path").map(String::as_str),
+        Some(format!(r"D:\PortableGit\bin;{SYSTEM32};{GIT_CMD}").as_str())
+    );
+}
+
+// M-b: Git Bash exports HOME=/c/Users/<user>; win32 resolves home from USERPROFILE, and an
+// MSYS HOME is converted, so `~` expands to a drive path the gate accepts.
+
+fn env_getter(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+    let map: HashMap<String, String> = env(pairs);
+    move |key: &str| map.get(key).cloned()
+}
+
+#[test]
+fn resolve_home_dir_prefers_userprofile_and_converts_an_msys_home_on_win32() {
+    assert_eq!(
+        resolve_home_dir(
+            env_getter(&[("USERPROFILE", r"C:\Users\me"), ("HOME", "/c/Users/me")]),
+            true
+        ),
+        r"C:\Users\me"
+    );
+    assert_eq!(
+        resolve_home_dir(env_getter(&[("HOME", "/c/Users/me")]), true),
+        r"C:\Users\me"
+    );
+    assert_eq!(
+        resolve_home_dir(
+            env_getter(&[("HOME", "/home/me"), ("USERPROFILE", "x")]),
+            false
+        ),
+        "/home/me"
+    );
+    assert_eq!(resolve_home_dir(env_getter(&[]), true), ".");
+}
+
+#[test]
+fn tilde_shell_path_under_an_msys_home_expands_to_a_drive_path() {
+    let home = resolve_home_dir(env_getter(&[("HOME", "/c/Users/me")]), true);
+    assert_eq!(
+        settings_shell_path(
+            "settings.json",
+            r#"{"shellPath":"~/bin/bash.exe"}"#,
+            true,
+            &home
+        )
+        .as_deref(),
+        Some(r"C:\Users\me\bin\bash.exe")
+    );
+}
+
+// M-c: a stale context is untrusted instead of a panic, and the trust query is never made.
+
+#[test]
+fn trusted_if_active_treats_a_stale_context_as_untrusted_without_asking() {
+    assert!(!trusted_if_active(Err("stale"), || panic!(
+        "trust must not be read on a stale context"
+    )));
+    assert!(trusted_if_active(Ok::<(), &str>(()), || true));
+    assert!(!trusted_if_active(Ok::<(), &str>(()), || false));
+}
+
+// M-e: settings.jsonc parsing through session_shell_path.
+
+#[test]
+fn jsonc_settings_accept_comments_trailing_commas_and_comment_markers_in_strings() {
+    let content =
+        "// leading comment\n{\n  /* block */ \"shellPath\": \"C:\\\\a//b\\\\bash.exe\",\n}\n";
+    assert_eq!(
+        settings_shell_path("settings.jsonc", content, false, "/home/me").as_deref(),
+        Some(r"C:\a//b\bash.exe")
+    );
+}
+
+#[test]
+fn jsonc_settings_keep_escaped_quotes_and_strip_a_bom() {
+    let escaped = r#"{"note":"say \"hi\" // not a comment","shellPath":"C:\\q\\bash.exe"}"#;
+    assert_eq!(
+        settings_shell_path("settings.jsonc", escaped, false, "/home/me").as_deref(),
+        Some(r"C:\q\bash.exe")
+    );
+    let bom = format!("\u{feff}{}", r#"{"shellPath":"C:\\bom\\bash.exe"}"#);
+    assert_eq!(
+        settings_shell_path("settings.jsonc", &bom, false, "/home/me").as_deref(),
+        Some(r"C:\bom\bash.exe")
+    );
+}
+
+#[test]
+fn unterminated_jsonc_block_comment_falls_back_to_settings_json() {
+    let (root, agent) = agent_dir_with(
+        "settings.jsonc",
+        r#"{"shellPath":"C:\\bad\\bash.exe" /* never closed"#,
+    );
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"shellPath":"C:\\json\\bash.exe"}"#,
+    )
+    .expect("settings.json");
+    assert_eq!(
+        session_shell_path_for(
+            &root.path().join("project"),
+            &agent,
+            std::path::Path::new("/home/me"),
+            false,
+            false,
+        )
+        .as_deref(),
+        Some(r"C:\json\bash.exe")
     );
 }

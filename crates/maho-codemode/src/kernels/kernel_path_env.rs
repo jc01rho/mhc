@@ -39,16 +39,23 @@ pub struct KernelShellEnvOptions<'a> {
 }
 
 /// The `shellPath` this session's bash tool reads, from `ctx` (upstream `sessionShellPath`:
-/// agent dir, plus project settings only when the project is trusted). Called from the
-/// SessionStart handler in `lib.rs`, where the context is live and its trust answer is the
-/// session's own; `is_project_trusted` asserts activity and would panic on a stale context.
+/// agent dir, plus project settings only when the project is trusted). A stale context (its
+/// session already gone) never panics here: it counts as untrusted, so the result is the
+/// agent-dir setting alone.
 pub fn session_shell_path_from_context(ctx: &maho_ext_api::ExtensionContext) -> Option<String> {
-    session_shell_path(
-        &ctx.cwd,
-        &ctx.agent_dir,
-        &home_dir_path(),
-        ctx.is_project_trusted(),
-    )
+    let trusted = match ctx.session_manager.extension_context_actions() {
+        Some(actions) => {
+            trusted_if_active(actions.assert_active(), || actions.is_project_trusted())
+        }
+        None => (ctx.is_project_trusted_fn)(),
+    };
+    session_shell_path(&ctx.cwd, &ctx.agent_dir, &home_dir_path(), trusted)
+}
+
+/// Project trust for a context whose liveness check returned `active`: a stale context is
+/// untrusted rather than a panic, so shell-path resolution falls back to the agent dir.
+pub fn trusted_if_active<E>(active: Result<(), E>, trusted: impl FnOnce() -> bool) -> bool {
+    active.is_ok() && trusted()
 }
 
 fn home_dir_path() -> PathBuf {
@@ -63,16 +70,29 @@ pub fn session_shell_path(
     home_dir: &Path,
     project_trusted: bool,
 ) -> Option<String> {
+    session_shell_path_for(cwd, agent_dir, home_dir, project_trusted, cfg!(windows))
+}
+
+/// [`session_shell_path`] with the win32 value normalization selectable, so settings-file
+/// cases (MSYS drives, `~`, file URLs) are testable on any host.
+pub fn session_shell_path_for(
+    cwd: &Path,
+    agent_dir: &Path,
+    home_dir: &Path,
+    project_trusted: bool,
+    windows: bool,
+) -> Option<String> {
+    let home = home_dir.to_string_lossy();
     if project_trusted {
         let dir = nearest_project_settings_dir(cwd, home_dir).unwrap_or_else(|| cwd.join(".omo"));
-        if let Some(value) = read_shell_path_in_dir(&dir) {
+        if let Some(value) = read_shell_path_in_dir(&dir, windows, &home) {
             return Some(value);
         }
     }
-    read_shell_path_in_dir(agent_dir)
+    read_shell_path_in_dir(agent_dir, windows, &home)
 }
 
-fn read_shell_path_in_dir(dir: &Path) -> Option<String> {
+fn read_shell_path_in_dir(dir: &Path, windows: bool, home_dir: &str) -> Option<String> {
     for name in ["settings.jsonc", "settings.json"] {
         let path = dir.join(name);
         if !path.is_file() {
@@ -87,7 +107,7 @@ fn read_shell_path_in_dir(dir: &Path) -> Option<String> {
                     .and_then(|v| v.as_str().map(str::to_owned))
             });
         if let Some(value) = value {
-            return Some(normalize_shell_path_value_host(&value));
+            return Some(normalize_shell_path_value(&value, windows, home_dir));
         }
     }
     None
@@ -215,8 +235,8 @@ fn parse_settings_object(raw: &str) -> Option<serde_json::Map<String, serde_json
 ///
 /// Exposed for tests so the win32 string logic can be exercised on any host: `windows`
 /// selects the win32 conversion (and the drive-form `~\` join) as if the host were win32,
-/// and `home_dir` replaces the process home. Production passes `cfg!(windows)` and the real
-/// home (see [`normalize_shell_path_value_host`]).
+/// and `home_dir` replaces the process home. Production passes `cfg!(windows)` and the
+/// resolved home (see [`session_shell_path`] and [`resolve_home_dir`]).
 pub fn normalize_shell_path_value(value: &str, windows: bool, home_dir: &str) -> String {
     let normalized = if windows {
         normalize_windows_shell_path(value)
@@ -241,13 +261,16 @@ pub fn normalize_shell_path_value(value: &str, windows: bool, home_dir: &str) ->
         return join_with_home(home_dir, rest);
     }
     if let Some(rest) = normalized.strip_prefix("file://") {
-        return rest.to_owned();
+        // win32: a file URL names a drive path (`file:///D:/x`, `file://D:/x`) or an MSYS one
+        // (`file:///mnt/d/x`); the configured-path conversion turns each into `D:\x` so the
+        // local-drive gate in resolve_kernel_bash accepts it. Off win32 the URL path is kept.
+        return if windows {
+            normalize_configured_bash_path(&normalized)
+        } else {
+            rest.to_owned()
+        };
     }
     normalized
-}
-
-fn normalize_shell_path_value_host(value: &str) -> String {
-    normalize_shell_path_value(value, cfg!(windows), &home_dir_string())
 }
 
 fn join_with_home(home_dir: &str, rest: &str) -> String {
@@ -261,11 +284,22 @@ fn join_with_home(home_dir: &str, rest: &str) -> String {
 }
 
 fn home_dir_string() -> String {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| ".".to_owned())
+    resolve_home_dir(maho_ext_api::process_env::var, cfg!(windows))
+}
+
+/// The home `~` expands to. On win32 it is `USERPROFILE` (Node's `os.homedir()`), falling
+/// back to `HOME` converted from its MSYS form: Git Bash exports `HOME=/c/Users/<user>`,
+/// which would otherwise expand `~/x` to `/c/...` and fail the local-drive gate. Off win32
+/// it is `HOME`, then `USERPROFILE`.
+pub fn resolve_home_dir(get: impl Fn(&str) -> Option<String>, windows: bool) -> String {
+    let non_empty = |key: &str| get(key).filter(|value| !value.is_empty());
+    let home = if windows {
+        non_empty("USERPROFILE")
+            .or_else(|| non_empty("HOME").map(|home| normalize_windows_shell_path(&home)))
+    } else {
+        non_empty("HOME").or_else(|| non_empty("USERPROFILE"))
+    };
+    home.unwrap_or_else(|| ".".to_owned())
 }
 
 /// `normalizeWindowsShellPath`: convert Git Bash/MSYS/Cygwin/WSL drive paths.
@@ -299,8 +333,15 @@ fn normalize_windows_shell_path(file_path: &str) -> String {
 /// The nearest ancestor project config dir (`.omo`), stopping at the home dir, mirroring
 /// maho-core's `findNearestParentConfigDir` over the fork's `.omo` config dir.
 fn nearest_project_settings_dir(cwd: &Path, home_dir: &Path) -> Option<PathBuf> {
+    let home = home_dir.to_string_lossy();
     for dir in cwd.ancestors().take(MAX_PARENT_CONFIG_SEARCH_DEPTH + 1) {
-        if dir == home_dir {
+        // win32 paths compare case-insensitively and across separator styles.
+        let at_home = if cfg!(windows) {
+            same_dir(&dir.to_string_lossy(), &home)
+        } else {
+            dir == home_dir
+        };
+        if at_home {
             return None;
         }
         let candidate = dir.join(".omo");
