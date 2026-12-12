@@ -203,11 +203,11 @@ async fn monotonic_schedule_ignores_wall_clock_steps() {
     // The repaint grid is anchored on the start offset, so every inter-frame
     // gap after grace is one full shared frame (90ms), never shortened
     // toward a live wall-clock boundary.
-    let mut previous = 120;
-    for expected_ms in [210, 300, 390] {
-        indicator.advance(now + Duration::from_millis(expected_ms - 1));
+    let mut previous: usize = 120;
+    for expected_ms in [210usize, 300, 390] {
+        indicator.advance(now + Duration::from_millis(u64::try_from(expected_ms - 1).expect("ms")));
         assert_eq!(writes.lock().unwrap().len(), (previous - 120) / 90 + 1);
-        indicator.advance(now + Duration::from_millis(expected_ms));
+        indicator.advance(now + Duration::from_millis(u64::try_from(expected_ms).expect("ms")));
         assert_eq!(writes.lock().unwrap().len(), (expected_ms - 120) / 90 + 1);
         previous = expected_ms;
     }

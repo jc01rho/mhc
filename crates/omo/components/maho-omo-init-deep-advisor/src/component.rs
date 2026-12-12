@@ -2,6 +2,7 @@ use crate::{
     git_helpers::{git_is_repo, run},
     runtime::AdvisorPreflight,
 };
+use std::sync::Arc;
 use std::{path::Path, sync::OnceLock};
 static PROCESS_START_TIME: OnceLock<f64> = OnceLock::new();
 pub fn process_start_time() -> f64 {
