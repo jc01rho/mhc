@@ -384,6 +384,8 @@ pub async fn read_thread(
     // FAP (#15931): a read reports the preset a live thread on this device runs in, read from the engine's own
     // `get_state`; a read never fails for it — a leg that cannot say, or a state read that fails, leaves it out.
     let permission_preset = control.get_permission_preset().await.unwrap_or_default();
+    // Captured before `device` moves into the result below: only a local control consults this store.
+    let is_remote = device.is_some();
     let result = ok_json(&ThreadReadOk {
         link: thread_link(&thread_id, control.title()),
         thread: thread_id,
@@ -398,6 +400,11 @@ pub async fn read_thread(
         queued_turns: None,
         queued_turns_error: None,
     });
+    // A live thread on another device waits in that device's queue, which this device's store must not be
+    // consulted for under the same durable id (a local leftover row would be the wrong queue, as in retract).
+    if is_remote {
+        return Ok(result);
+    }
     Ok(crate::thread::queued_turns::with_queued_turns(
         store, result,
     ))
