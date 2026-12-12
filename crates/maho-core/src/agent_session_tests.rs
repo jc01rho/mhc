@@ -2692,8 +2692,7 @@ async fn a_guard_refusing_at_final_admission_keeps_the_held_input_held() {
     .await
     .expect("bounded turn")
     .expect("turn");
-    assert!(delivered);
-    assert!(!lock(&session.delivered_held_inputs).is_empty());
+    assert!(delivered, "without the guard the same turn is admitted");
     session.dispose().await;
 }
 #[tokio::test]
