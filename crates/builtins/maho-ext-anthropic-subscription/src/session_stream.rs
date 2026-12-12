@@ -329,6 +329,7 @@ impl SessionRegistry {
                             seat: Some(seat.clone()),
                             seat_changed,
                             diverged_path: None,
+                            ..Default::default()
                         },
                     );
                     return Err(error);
@@ -401,6 +402,7 @@ impl SessionRegistry {
                     seat: Some(seat.clone()),
                     seat_changed,
                     diverged_path: None,
+                    ..Default::default()
                 },
             );
             return Err(overflow.into());
@@ -432,6 +434,15 @@ impl SessionRegistry {
         let diverged_path = (result.is_ok() && kind != "delta" && reason == "assistant_rewritten")
             .then_some(pending_diverged_path)
             .flatten();
+        // senpi#1976: a flatten the session asked for is labelled, and the turn's cache bill rides on the observation.
+        let expected_rebuild = (result.is_ok()
+            && kind == "flatten"
+            && crate::session_observability::is_expected_rebuild(reason))
+        .then_some(true);
+        let cost = result
+            .as_ref()
+            .map(|turn| crate::continuity_turn_cost::continuity_turn_cost(&turn.messages))
+            .unwrap_or_default();
         self.last_decisions.insert(
             input.session.into(),
             crate::session_observability::Observation {
@@ -451,6 +462,8 @@ impl SessionRegistry {
                 seat: Some(seat.clone()),
                 seat_changed,
                 diverged_path,
+                expected_rebuild,
+                cost,
             },
         );
         if result.is_err()
