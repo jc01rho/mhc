@@ -84,6 +84,7 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
         // extension/delivery turns never consume the one attempt.
         let attempted: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let attempted_before_agent_start = Arc::clone(&attempted);
         let session_kind = profile.session_kind;
         api.on_with_options(
             EventKind::BeforeAgentStart,
@@ -99,7 +100,7 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                     session_id.clone()
                 };
                 let already_attempted = is_first_real_prompt && {
-                    let seen = attempted
+                    let seen = attempted_before_agent_start
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     seen.contains(&session_key)
@@ -114,7 +115,7 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
                     let state_dir = state_dir.clone();
                     let skills = skills.clone();
                     let marker = std::sync::Arc::clone(&marker);
-                    let attempted = Arc::clone(&attempted);
+                    let attempted = Arc::clone(&attempted_before_agent_start);
                     let run = move || {
                         let preflight = advisor_preflight(
                             ctx.has_ui,

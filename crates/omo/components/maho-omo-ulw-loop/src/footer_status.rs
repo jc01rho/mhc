@@ -2,6 +2,10 @@ use maho_ext_api::ExtensionUi;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::SystemTime};
 pub const FRAME_INTERVAL_MS: u64 = 90;
 
+/// Shared-profile braille glyphs in epoch-cycle order (omo abb79507f4).
+pub const ULW_LOOP_FOOTER_FRAMES_GLYPHS: [&str; 10] =
+    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
 /// Shared-profile footer text (omo abb79507f4): `⚡ {glyph} ultraworking` with
 /// the glyph from the epoch-anchored 90ms phase, replacing the dotted frames.
 pub fn footer_frame(now_ms: i64) -> String {
