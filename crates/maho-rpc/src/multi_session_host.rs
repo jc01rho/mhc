@@ -8716,6 +8716,16 @@ impl HostListener {
         Ok(std::mem::replace(&mut self.server, next))
     }
 }
+/// The next connection on the host's own endpoint or on any listener the hop guard re-bound (senpi#7452).
+async fn accept_any(
+    primary: &mut HostListener,
+    rebound: &mut [HostListener],
+) -> std::io::Result<HostStream> {
+    let accepts = std::iter::once(primary)
+        .chain(rebound.iter_mut())
+        .map(|listener| Box::pin(listener.accept()));
+    futures::future::select_all(accepts).await.0
+}
 /// The process signals that end a socket host: SIGTERM/SIGHUP on unix (exit codes 143/129), the console
 /// break/close/shutdown events on Windows, where senpi registers SIGTERM only (exit code 143).
 #[cfg(unix)]
@@ -9061,6 +9071,7 @@ async fn run_socket_host(
                     >
             });
             let log = |message: String| eprintln!("senpi rpc host: {message}");
+            let rebound_path = path.clone();
             let bound_rebound = bound_identity.clone();
             guard.start(
                 bind,
@@ -9068,10 +9079,7 @@ async fn run_socket_host(
                     *bound_rebound
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = identity;
-                    log(format!(
-                        "internal hop {} was gone; re-bound it",
-                        path.clone()
-                    ));
+                    log(format!("internal hop {rebound_path} was gone; re-bound it"));
                 }),
                 std::sync::Arc::new(move |reason| {
                     log(format!(
@@ -9152,12 +9160,16 @@ async fn run_socket_host(
     // through the loop so a loss while serving drains the host, and stops at the same places the watchdog does.
     #[cfg(unix)]
     let stop_hop_guard = hop_guard.as_ref().map(|(stop, _)| stop.clone());
-    let listeners = rebound_listeners
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut rebound: std::collections::VecDeque<HostListener> = std::mem::take(&mut *listeners);
-    drop(listeners);
+    // Listeners the hop guard re-bound (senpi#7452) are adopted at the top of every pass, which the tick brings round
+    // often enough that one bound meanwhile is served within a tick; they close with the others when the loop ends.
+    let mut rebound: Vec<HostListener> = Vec::new();
     loop {
+        rebound.extend(
+            rebound_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..),
+        );
         tokio::select! {
             biased;
             changed=reason_rx.changed()=>{if changed.is_err()||reason_rx.borrow().is_some(){break;}},
@@ -9178,29 +9190,7 @@ async fn run_socket_host(
                 }
             },
             code=shutdown_signal.recv()=>{if let Some(cleanup)=SIGNAL_CLEANUP.get(){cleanup();}signal_code=Some(code);break;},
-            accepted=listener.accept(), if !listeners.is_empty() => {
-                let listener = listeners.front_mut().expect("a listener");
-                let socket=accepted.inspect_err(|error|crate::host_listener_log::log_listener_loss(&path,Some(error),false))?;
-                if draining{drop(socket);continue;}
-                // The sealed hop authenticates before the host registers a connection: one that reached the listener
-                // before the drain began still gets the announcement, then a clean close (senpi `deliverLate`).
-                let arrived_before_drain=true;
-                next+=1;let connection=format!("socket-{next}");
-                connections.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
-                empty_since=None;
-                let core=core.clone();let counter=connections.clone();let transport=transport.clone();let handoff=handoff.clone();let draining_flag=draining_flag.clone();
-                tokio::spawn(async move{
-                    if let Some(stream)=transport.admit(socket).await{
-                        if draining_flag.load(std::sync::atomic::Ordering::SeqCst){
-                            let _=handoff.deliver_late(stream,arrived_before_drain);
-                        }else{
-                            serve_socket_connection(core,connection,stream).await;
-                        }
-                    }
-                    counter.fetch_sub(1,std::sync::atomic::Ordering::SeqCst);
-                });
-            }
-            accepted=listener.accept()=>{
+            accepted=accept_any(&mut listener, &mut rebound)=>{
                 // The listener ends with this loop: a failed accept is a listener lost outside shutdown (senpi#7354).
                 let socket=accepted.inspect_err(|error|crate::host_listener_log::log_listener_loss(&path,Some(error),false))?;
                 if draining{drop(socket);continue;}
