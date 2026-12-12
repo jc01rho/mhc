@@ -523,6 +523,10 @@ mod tests {
             assert!(Path::new("agent").is_dir());
             ensure_agent_dir("a/b").expect("relative nested");
             assert!(Path::new("a/b").is_dir());
+            // 자식이 실제로 이 본문을 탔다는 증거를 남긴다(0개 테스트 실행 시 침묵 통과 방지).
+            std::fs::write(Path::new("agent").join("child-marker"), "ran")
+                .expect("write child marker");
+            println!("relative-agent-dir-child-ran");
             std::process::exit(0);
         }
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -530,9 +534,9 @@ mod tests {
         let test_exe = std::env::current_exe().expect("test binary");
         let output = std::process::Command::new(test_exe)
             .env(CHILD_ENV, "1")
-            // 테스트 하네스가 아니라 이 테스트 이름만 직접 호출해야 부모로 재귀하지 않는다.
+            // --exact는 전체 경로가 필요하므로 모듈 경로를 붙인다. fn 이름만으론 0개가 실행된다.
             .args([
-                "ensure_agent_dir_accepts_relative_paths_without_creating_the_empty_ancestor",
+                "config::tests::ensure_agent_dir_accepts_relative_paths_without_creating_the_empty_ancestor",
                 "--exact",
                 "--nocapture",
             ])
@@ -541,9 +545,17 @@ mod tests {
             .expect("run relative agent dir child");
         assert!(
             output.status.success(),
-            "child: {}",
+            "child: {} {}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        // 자식이 실제로 본문을 탔는지(마커·stdout) 먼저 고정한다.
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("relative-agent-dir-child-ran"),
+            "child did not run the body: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(root.join("agent").join("child-marker").is_file());
         assert!(root.join("agent").is_dir());
         assert!(root.join("a/b").is_dir());
     }
