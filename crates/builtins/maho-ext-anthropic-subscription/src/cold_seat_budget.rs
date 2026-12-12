@@ -59,7 +59,7 @@ pub fn record_cold_seat(session_key: Option<&str>, turn_key: Option<&str>, seat:
     if records.len() > MAX_TRACKED_SESSIONS
         && let Some(oldest_session) = records
             .iter()
-            .min_by_key(|(_, record)| record.recorded_at)
+            .min_by(|(_, a), (_, b)| a.recorded_at.total_cmp(&b.recorded_at))
             .map(|(session, _)| session.clone())
     {
         records.remove(&oldest_session);

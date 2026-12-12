@@ -766,10 +766,11 @@ impl<'a> FailoverTurn<'a> {
         if let Some(spent) = self.cold_seat.clone().or_else(|| {
             crate::cold_seat_budget::spent_cold_seat(self.session_key, self.turn_key, now)
         }) {
+            let due_back = self.cold_due_back(&spent, now);
             return Err(crate::cold_seat_budget::ColdSeedLimitError::new(
                 warm.clone(),
                 spent,
-                self.cold_due_back(&spent, now),
+                due_back,
             )
             .into());
         }
