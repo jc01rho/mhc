@@ -739,6 +739,8 @@ pub struct GatewayStoreStats {
 
 #[cfg(test)]
 mod delivery_kind_serde_tests {
+    use serde_json::Value;
+
     use super::{GatewayDeliveryDelivery, GatewayDeliveryResult};
     use serde_json::json;
 
