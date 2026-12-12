@@ -125,12 +125,12 @@ async fn authorize_tool_call(
         let mut request = types::Request::new(
             format!("permission-{}", counter.fetch_add(1, Ordering::Relaxed) + 1),
             ctx.session_manager.session_id().into(),
-            parsed.permission,
-            parsed.patterns,
-            parsed.always,
+            parsed.permission.clone(),
+            parsed.patterns.clone(),
+            parsed.always.clone(),
             metadata,
         );
-        request.original_paths = parsed.original_paths;
+        request.original_paths = parsed.original_paths.clone();
         request.wider_always = parsed.wider_always.map(|scope| types::WiderAlways {
             label: scope.label,
             patterns: scope.patterns,
@@ -153,7 +153,7 @@ async fn authorize_tool_call(
             };
             let ask = service::AskOptions {
                 auto_approve_ask: parsed.auto_approve_ask,
-                rule_aliases: parsed.rule_aliases,
+                rule_aliases: parsed.rule_aliases.clone(),
                 preset_bound: policy.preset_bound,
                 approve_blanket_ask,
             };
