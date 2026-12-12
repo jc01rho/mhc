@@ -92,6 +92,7 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
                 ambient: false,
                 auth: ModelAuth {
                     api_key: Some(key.clone()),
+                    request_time_auth: false,
                     ..Default::default()
                 },
                 env: credential.env.clone(),
@@ -110,6 +111,7 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
                 ambient: false,
                 auth: ModelAuth {
                     headers: Some(headers),
+                    request_time_auth: false,
                     ..Default::default()
                 },
                 env: None,
@@ -127,6 +129,7 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
                     ambient: false,
                     auth: ModelAuth {
                         api_key: Some(api_key),
+                        request_time_auth: false,
                         ..Default::default()
                     },
                     env: None,

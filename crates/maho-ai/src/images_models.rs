@@ -422,6 +422,7 @@ mod auth_integration_tests {
         let result = AuthResult {
             ambient: true,
             env: Some([("profile".into(), "shared".into())].into_iter().collect()),
+            request_time_auth: false,
             ..Default::default()
         };
         // When the image collection projects resolved authentication.

@@ -77,6 +77,7 @@ impl ApiKeyAuth for EnvApiKeyAuth {
                 ambient: false,
                 auth: ModelAuth {
                     api_key: Some(key.clone()),
+                    request_time_auth: false,
                     ..Default::default()
                 },
                 env: credential.env.clone(),
@@ -95,6 +96,7 @@ impl ApiKeyAuth for EnvApiKeyAuth {
                     ambient: false,
                     auth: ModelAuth {
                         api_key: Some(value),
+                        request_time_auth: false,
                         ..Default::default()
                     },
                     env: None,

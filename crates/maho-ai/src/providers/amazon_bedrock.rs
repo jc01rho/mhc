@@ -165,6 +165,7 @@ impl ApiKeyAuth for BedrockAuth {
                 ambient: false,
                 auth: ModelAuth {
                     api_key: Some(key.clone()),
+                    request_time_auth: false,
                     ..Default::default()
                 },
                 env: credential.env.clone(),

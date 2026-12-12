@@ -938,6 +938,7 @@ fn keyed_auth(key: &'static str) -> Arc<dyn ModelsAuth> {
                     ambient: false,
                     auth: ProviderAuthResult {
                         api_key: Some(explicit.unwrap_or_else(|| key.to_owned())),
+                        request_time_auth: false,
                         ..Default::default()
                     },
                     env: None,
@@ -1635,6 +1636,7 @@ async fn passes_caller_signals_to_provider_auth_callbacks() {
                     ambient: false,
                     auth: ProviderAuthResult {
                         api_key: Some("resolved".into()),
+                        request_time_auth: false,
                         ..Default::default()
                     },
                     env: None,
@@ -1690,6 +1692,7 @@ async fn stops_waiting_for_non_cooperative_auth_callbacks() {
                     ambient: false,
                     auth: ProviderAuthResult {
                         api_key: Some("key".into()),
+                        request_time_auth: false,
                         ..Default::default()
                     },
                     env: None,
@@ -1774,6 +1777,7 @@ async fn uses_explicit_request_api_key_and_env_during_provider_auth_resolution()
                     auth: ProviderAuthResult {
                         api_key: Some(key),
                         base_url: Some(format!("https://example.test/{account}")),
+                        request_time_auth: false,
                         ..Default::default()
                     },
                     env: Some(env),
@@ -2017,6 +2021,7 @@ async fn adds_model_headers_only_for_model_auth_and_transforms_assembled_headers
                     ambient: false,
                     auth: ProviderAuthResult {
                         api_key: Some(key),
+                        request_time_auth: false,
                         ..Default::default()
                     },
                     env: None,

@@ -106,6 +106,7 @@ mod tests {
                 ambient: false,
                 auth: ModelAuth {
                     api_key: Some(value),
+                    request_time_auth: false,
                     ..Default::default()
                 },
                 env: None,

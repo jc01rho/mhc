@@ -56,6 +56,7 @@ impl ModelsAuth for PausedLogout {
                 ambient: false,
                 auth: ProviderAuthResult {
                     api_key: Some("synthetic-session".into()),
+                    request_time_auth: false,
                     ..Default::default()
                 },
                 env: None,
