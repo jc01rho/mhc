@@ -4471,6 +4471,7 @@ mod tests {
                 auth: Default::default(),
                 env: None,
                 source: Some("cloud chain".into()),
+                request_time_auth: false,
             }))
         }
     }
@@ -4543,6 +4544,7 @@ mod tests {
                     ),
                 ])),
                 source: Some("adc".into()),
+                request_time_auth: false,
             }))
         }
     }
@@ -4636,6 +4638,7 @@ mod tests {
                 },
                 env: None,
                 source: Some("ambient CLI".into()),
+                request_time_auth: false,
             }))
         }
     }

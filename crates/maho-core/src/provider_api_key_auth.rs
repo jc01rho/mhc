@@ -464,6 +464,7 @@ impl AmbientOnlyAuth {
             auth: result_to_model_auth(auth),
             env: result.env,
             source: result.source.or_else(|| self.header_source.clone()),
+            request_time_auth: false,
         }))
     }
 }
@@ -529,6 +530,7 @@ impl ComposedApiKeyAuth {
                     },
                     env: credential.env.clone(),
                     source: Some("stored credential".into()),
+                    request_time_auth: false,
                 })),
             };
         }
@@ -564,6 +566,7 @@ impl ComposedApiKeyAuth {
                 },
                 env: None,
                 source: Some("configured API key".into()),
+                request_time_auth: false,
             })),
         }
     }
@@ -741,6 +744,7 @@ impl ApiKeyAuth for ComposedApiKeyAuth {
             auth: result_to_model_auth(auth),
             env,
             source: source.or_else(|| self.header_source.clone()),
+            request_time_auth: false,
         }))
     }
 }

@@ -162,6 +162,7 @@ impl AnthropicSubscriptionOAuth {
             },
             env: (!environment.is_empty()).then_some(environment),
             source: Some("Anthropic Subscription".into()),
+            request_time_auth: false,
         }))
     }
 }
