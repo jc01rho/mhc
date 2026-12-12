@@ -1045,7 +1045,9 @@ fn is_terminal_report(data: &str) -> bool {
     let Some(rest) = data.strip_prefix("\x1b[") else {
         return false;
     };
-    rest.ends_with('t')
+    // Window/cell-size reports (`ESC[<n>;<n>t`) and cursor position reports
+    // (`ESC[<row>;<col>R`, optionally paged `ESC[<row>;<col>;<page>R`).
+    (rest.ends_with('t') || rest.ends_with('R'))
         && rest[..rest.len() - 1]
             .split(';')
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))

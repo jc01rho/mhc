@@ -217,6 +217,7 @@ fn does_not_catch_up_on_terminal_reports() {
         "\x1b[?997;1n",
         "\x1b[6;20;10t",
         "\x1b]11;rgb:0000/0000/0000\x07",
+        "\x1b[12;40R",
     ] {
         fixture.base.handle_terminal_input(report, false);
         fixture.base.do_render(&mut terminal);
