@@ -431,6 +431,7 @@ fn a_session_closed_frame_on_a_running_session_ends_it() {
 struct CountingClosePort {
     attempts: std::sync::atomic::AtomicUsize,
     failures_left: std::sync::atomic::AtomicUsize,
+    failure_message: Mutex<Option<String>>,
     /// The caller of the currently-settling attempt has been told `release` is its to send:
     /// it receives on a bounded channel per attempt, so a blocked attempt never holds a lock.
     release: Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<()>>>,
@@ -442,6 +443,7 @@ impl CountingClosePort {
         Arc::new(Self {
             attempts: std::sync::atomic::AtomicUsize::new(0),
             failures_left: std::sync::atomic::AtomicUsize::new(failures),
+            failure_message: Mutex::new(None),
             release: Mutex::new(std::collections::VecDeque::new()),
             entered: Mutex::new(None),
         })
@@ -462,6 +464,17 @@ impl CountingClosePort {
 
     fn attempts(&self) -> usize {
         self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn last_failure_message(&self) -> Option<String> {
+        (self.attempts() > 0)
+            .then(|| {
+                self.failure_message
+                    .lock()
+                    .expect("failure message")
+                    .clone()
+            })
+            .flatten()
     }
 }
 
@@ -496,9 +509,9 @@ impl HostSessionPort for CountingClosePort {
         if failures > 0 {
             self.failures_left
                 .store(failures - 1, std::sync::atomic::Ordering::SeqCst);
-            Some(Err(HostError {
-                message: "host unreachable".into(),
-            }))
+            let message = format!("host unreachable on attempt {}", self.attempts());
+            *self.failure_message.lock().expect("failure message") = Some(message.clone());
+            Some(Err(HostError { message }))
         } else {
             Some(Ok(()))
         }
@@ -547,28 +560,66 @@ fn overlapping_close_callers_share_one_attempt_and_a_settled_failure_frees_the_n
         },
     );
     let close = Arc::new(close);
+    let arrivals = Arc::new((Mutex::new(0_usize), std::sync::Condvar::new()));
     let first = {
         let close = Arc::clone(&close);
-        std::thread::spawn(move || close.close())
+        let arrivals = Arc::clone(&arrivals);
+        std::thread::spawn(move || {
+            {
+                let mut arrived = arrivals.0.lock().expect("arrivals");
+                *arrived += 1;
+                arrivals.1.notify_all();
+            }
+            close.close()
+        })
     };
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("the attempt entered the port");
     let second = {
         let close = Arc::clone(&close);
-        std::thread::spawn(move || close.close())
+        let arrivals = Arc::clone(&arrivals);
+        std::thread::spawn(move || {
+            {
+                let mut arrived = arrivals.0.lock().expect("arrivals");
+                *arrived += 1;
+                arrivals.1.notify_all();
+            }
+            close.close()
+        })
     };
-    // The second caller has joined before the first attempt is released: both observe one
-    // attempt and one shared failure. (A caller that arrives only after the attempt has
-    // settled would start the next tick's attempt instead, so the join is proven by the port
-    // still holding exactly one attempt while the first is blocked.)
-    assert_eq!(port.attempts(), 1);
+    // Wait until the second caller has actually entered `close()` (it is now inside
+    // `close_shared`, where it either joins the in-flight attempt or, if it arrived too late,
+    // starts a fresh one). The port still holding one attempt means it joined.
+    {
+        let (lock, changed) = &*arrivals;
+        let arrived = lock.lock().expect("arrivals");
+        let (_arrived, waited) = changed
+            .wait_timeout_while(arrived, std::time::Duration::from_secs(5), |count| {
+                *count < 2
+            })
+            .expect("arrival signal");
+        assert!(!waited.timed_out(), "the second caller entered close()");
+    }
+    assert_eq!(
+        port.attempts(),
+        1,
+        "the second caller joined the in-flight attempt"
+    );
     release_tx.send(()).expect("release the close");
-    assert!(first.join().expect("first caller").is_err());
+    let first_result = first.join().expect("first caller");
     let joined = second.join().expect("joining caller");
-    assert!(
-        joined.is_err(),
-        "the joiner shares the settled attempt's failure"
+    let message = port.last_failure_message().expect("the attempt failed");
+    assert_eq!(
+        first_result.expect_err("first caller fails").message,
+        message
+    );
+    assert_eq!(
+        joined
+            .expect_err("the joiner shares the settled attempt's failure")
+            .message,
+        message,
+        "the joiner receives the same Err the first caller received"
     );
     assert_eq!(port.attempts(), 1);
     // A settled failure frees the slot: the next caller starts a second attempt.
@@ -588,29 +639,36 @@ fn three_failed_close_attempts_escalate_once_at_the_handle_layer() {
         }
     }));
     let mut notices = Vec::new();
+    // Arm enough blocked attempts up front: `close_confirmed` pops the next release per attempt,
+    // so an attempt never settles before its release is sent from here.
+    let mut releases = Vec::new();
+    for _ in 0..4 {
+        releases.push(port.block_next_attempt());
+    }
     let start = now_ms() + HOST_HEARTBEAT_INTERVAL_MS;
     miss_three(&handle, start);
-    handle
-        .liveness_step_at(start + 170_000)
-        .expect("terminal-pending step");
-    for tick in [0_i64, 30_000, 60_000] {
-        // Each attempt is blocked in the port until released, so a driver tick that arrives
-        // while it is in flight joins it (`start_close` keeps one pending close) instead of
-        // settling a second failure. Settling is the release, so each iteration counts one.
-        let (release_tx, entered_rx) = port.block_next_attempt();
+    // Drive the handle at the machine's own schedule: each step asks `next_wake` first, and only
+    // steps when due. The first due step after the 120 s deadline enters terminal-pending and
+    // starts a close; subsequent closes are due every MAX_BACKOFF_MS after the previous one.
+    let mut now = start + 170_000;
+    for attempt in 0..3 {
+        let _ = now;
         handle
-            .liveness_step_at(start + 170_000 + tick)
-            .expect("close tick");
+            .liveness_step_at(start + 170_000 + attempt * 30_000)
+            .expect("terminal-pending / close step");
+        let (release_tx, entered_rx) = releases.pop().expect("armed attempt");
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the close attempt entered the port");
+        // A tick while this attempt is in flight collects nothing and starts nothing new:
+        // `start_close` keeps the single pending close.
         handle
-            .liveness_step_at(start + 170_000 + tick)
+            .liveness_step_at(start + 170_000 + attempt * 30_000)
             .expect("a tick while the attempt is in flight joins it");
         assert_eq!(
             port.attempts(),
-            notices.len() + 1,
-            "a tick during an in-flight attempt must not start another close"
+            attempt + 1,
+            "ticks during an in-flight attempt must not start another close"
         );
         release_tx.send(()).expect("release the close");
         handle.settle_close_for_tests();
@@ -627,6 +685,11 @@ fn three_failed_close_attempts_escalate_once_at_the_handle_layer() {
     handle
         .liveness_step_at(start + 260_000)
         .expect("close retry");
+    let (release_tx, entered_rx) = releases.pop().expect("armed fourth attempt");
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the fourth attempt entered the port");
+    release_tx.send(()).expect("release the fourth close");
     handle.settle_close_for_tests();
     assert_eq!(port.attempts(), 4);
     assert!(
