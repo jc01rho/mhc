@@ -147,6 +147,7 @@ impl GoalDelivery {
             current_signature: Some(&signature),
             consecutive_length_recoveries: lengths,
             recent_normalized_output_hashes: &hashes,
+            idle_reply_streak: 0,
             toolless_continuation_streak: streak,
             continuation_pending: self.pending.load(Ordering::Acquire),
             last_turn_stuck_on_context_overflow:
@@ -269,6 +270,15 @@ impl GoalDelivery {
                             crate::monitor_continuation::publish_monitor_resume(
                                 &owner.api, &due, &sources,
                             )?;
+                            if due.path == crate::continuation::GoalContinuationPath::MonitorDelayed
+                            {
+                                owner
+                                    .runtime
+                                    .monitor
+                                    .lock()
+                                    .map_err(failure)?
+                                    .note_monitor_wake_admitted();
+                            }
                             owner.queue(&ctx, &due.goal, due.path).await?;
                             owner.wait.lock().await.stop().await?;
                         }
@@ -646,13 +656,13 @@ impl GoalDelivery {
                     if user {
                         let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
                         monitor.ended_turn_was_user_initiated = false;
-                        monitor.arm_timer(
-                            crate::wait_progress::GoalWaitKind::UserGrace,
-                            10000.0,
-                            10000.0,
-                            false,
-                            (self.now)(),
-                        );
+                        // A user turn ending with a live wake source parks on it instead of arming the grace (senpi#5160).
+                        let kind = if monitor.has_active_wake_sources() {
+                            crate::wait_progress::GoalWaitKind::Monitor
+                        } else {
+                            crate::wait_progress::GoalWaitKind::UserGrace
+                        };
+                        monitor.arm_timer(kind, 10000.0, 10000.0, false, (self.now)());
                     } else if sources {
                         self.backstop(ctx, goal, None).await?;
                     } else {

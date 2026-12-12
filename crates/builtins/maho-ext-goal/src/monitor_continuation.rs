@@ -20,6 +20,14 @@ pub struct ArmedTimer {
     pub drain_fire: bool,
 }
 #[derive(Default)]
+/// What a tool-effect fingerprint proved: `progress` for the no-progress guard (a first sighting only
+/// seeds it), `new_effect` for the idle-reply streak (a first real action is new).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolEffectRecord {
+    pub progress: bool,
+    pub new_effect: bool,
+}
+
 pub struct MonitorAwareGoalContinuation {
     goal: Option<crate::types::Goal>,
     pub scheduled_cache: Option<crate::cache_warm::GoalCacheWarmScheduleData>,
@@ -37,6 +45,10 @@ pub struct MonitorAwareGoalContinuation {
     pub ask_user_deadline_at_ms: Option<f64>,
     pub recent_normalized_output_hashes: Vec<String>,
     pub toolless_continuation_streak: u64,
+    /// Unattended replies in a row that made no progress (#5160).
+    pub idle_reply_streak: u64,
+    /// The next turn answers an admitted monitor-delayed continuation (a backstop or drain fire).
+    pub awaiting_monitor_wake_reply: bool,
     recent_tool_effects: Vec<String>,
     /// Progress facts of the last clean agent_end (`afterAgentEnd`): a new tool effect, and a
     /// human-input monitor delivery. Todo progress needs the continuation signature, so the
@@ -296,6 +308,11 @@ impl MonitorAwareGoalContinuation {
         if goal.status != crate::types::GoalStatus::Active || !idle || pending_messages {
             return None;
         }
+        // A wake source armed during the grace owns the resumption; park on it instead of re-prompting (#5160).
+        if timer.kind == GoalWaitKind::UserGrace && self.has_active_wake_sources() {
+            self.arm_timer(GoalWaitKind::Monitor, 1_000., 1_000., true, now);
+            return None;
+        }
         if timer.kind == GoalWaitKind::Monitor
             && !self.has_active_wake_sources()
             && !timer.drain_fire
@@ -322,6 +339,16 @@ impl MonitorAwareGoalContinuation {
     pub fn sync_goal(&mut self, goal: Option<&crate::types::Goal>) {
         if goal.map(|goal| goal.id.as_str()) != self.goal.as_ref().map(|goal| goal.id.as_str()) {
             self.reset_continuation_state();
+        }
+        // Only a resume (`/goal resume`, an accepted message) clears a stop, so the resumed goal starts a fresh
+        // idle count (senpi#5160).
+        if self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.continuation_stopped_at.is_some())
+            && goal.is_some_and(|goal| goal.continuation_stopped_at.is_none())
+        {
+            self.idle_reply_streak = 0;
         }
         self.goal = goal.cloned();
         if !goal.is_some_and(|goal| goal.status == crate::types::GoalStatus::Active) {
@@ -393,8 +420,25 @@ impl MonitorAwareGoalContinuation {
     pub fn deadline_continuation(&self) -> Option<GoalWaitKind> {
         self.deadline_timer.map(|timer| timer.kind)
     }
+    /// Unattended replies in a row that made no progress, the count the idle guard reads (#5160).
+    pub fn idle_reply_streak(&self) -> u64 {
+        self.idle_reply_streak
+    }
     pub fn scheduled_continuation(&self) -> Option<GoalWaitKind> {
         self.armed_timer.map(|timer| timer.kind)
+    }
+    /// Marks that the next turn answers an admitted monitor-delayed continuation (senpi#5160).
+    pub fn note_monitor_wake_admitted(&mut self) {
+        self.awaiting_monitor_wake_reply = true;
+    }
+    /// A wake-source drain resets the idle count (senpi#5160).
+    pub fn note_wake_drain(&mut self) {
+        self.idle_reply_streak = 0;
+    }
+    /// A wake-source drain also clears any armed monitor wait (senpi#5160 drain reset).
+    pub fn note_wake_drained(&mut self) {
+        self.idle_reply_streak = 0;
+        self.awaiting_monitor_wake_reply = false;
     }
     pub fn has_staged_recovery(&self) -> bool {
         self.pending_system_recovery.is_some() || self.pending_provider_recovery.is_some()
@@ -565,22 +609,61 @@ impl MonitorAwareGoalContinuation {
         self.recent_tool_effects.clear();
         self.last_turn_progress = (false, false);
         self.toolless_continuation_streak = 0;
+        self.idle_reply_streak = 0;
+        self.awaiting_monitor_wake_reply = false;
         self.toolless_streak_goal_id = None;
     }
     /// `#recordToolEffect`: a tool turn is progress only when its calls and outcomes differ from
     /// every recent tool turn. With no history (first turn, or after a reload or input reset) there
     /// is nothing to prove change against, so it only seeds.
-    pub fn record_tool_effect(&mut self, messages: &[maho_agent::types::AgentMessage]) -> bool {
+    pub fn record_tool_effect(
+        &mut self,
+        messages: &[maho_agent::types::AgentMessage],
+    ) -> ToolEffectRecord {
         let Some(fingerprint) = crate::continuation::tool_effect_fingerprint(messages) else {
-            return false;
+            return ToolEffectRecord {
+                progress: false,
+                new_effect: false,
+            };
         };
-        let repeated =
-            self.recent_tool_effects.is_empty() || self.recent_tool_effects.contains(&fingerprint);
+        let seen = self.recent_tool_effects.contains(&fingerprint);
+        let seeding = self.recent_tool_effects.is_empty();
         self.recent_tool_effects.push(fingerprint);
         if self.recent_tool_effects.len() > crate::continuation::GOAL_TOOL_EFFECT_WINDOW {
             self.recent_tool_effects.remove(0);
         }
-        !repeated
+        ToolEffectRecord {
+            progress: !seen && !seeding,
+            new_effect: !seen,
+        }
+    }
+    /// Counts unattended replies that made no progress (#5160): a tool-less reply adds one; a new tool effect
+    /// (the first one included), human input or todo progress resets; a tool turn repeating a recent effect or
+    /// a truncated reply holds the count. Monitor-wake replies are paced by their backstop, not counted.
+    pub fn record_idle_reply(
+        &mut self,
+        messages: &[maho_agent::types::AgentMessage],
+        turn_used_tools: bool,
+        progressed: bool,
+        answered_monitor_wake: bool,
+    ) {
+        if self.ended_turn_was_user_initiated || progressed {
+            self.idle_reply_streak = 0;
+            return;
+        }
+        if answered_monitor_wake || turn_used_tools {
+            return;
+        }
+        if crate::last_assistant_message::last_assistant_message(messages)
+            .is_some_and(|message| message.stop_reason == maho_ai::types::StopReason::Length)
+        {
+            return;
+        }
+        self.idle_reply_streak += 1;
+    }
+    /// Unattended replies in a row that made no progress, the count the idle guard reads (#5160).
+    pub fn idle_reply_streak(&self) -> u64 {
+        self.idle_reply_streak
     }
     pub fn ask_user_wait_ms(&self, now: f64, idle_timeout_ms: f64) -> Option<f64> {
         if self.wake_sources.get("ask-user").copied().unwrap_or(0.0) <= 0.0 {
@@ -1187,9 +1270,15 @@ mod tests {
             )]
         };
         let mut monitor = MonitorAwareGoalContinuation::default();
-        assert!(!monitor.record_tool_effect(&turn("a")));
-        assert!(monitor.record_tool_effect(&turn("b")));
-        assert!(!monitor.record_tool_effect(&turn("a")));
+        assert_eq!(
+            monitor.record_tool_effect(&turn("a")),
+            ToolEffectRecord {
+                progress: false,
+                new_effect: true
+            }
+        );
+        assert!(monitor.record_tool_effect(&turn("b")).progress);
+        assert!(!monitor.record_tool_effect(&turn("a")).progress);
         monitor.reset_continuation_state();
         assert!(!monitor.record_tool_effect(&turn("c")));
     }

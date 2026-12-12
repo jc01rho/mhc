@@ -380,7 +380,18 @@ impl GoalRuntime {
                         );
                         monitor.record_settled_continuation_turn(&goal.id, messages, used_tools);
                         let tool_effect = monitor.record_tool_effect(messages);
-                        monitor.last_turn_progress = (tool_effect, human_input);
+                        monitor.last_turn_progress = (tool_effect.progress, human_input);
+                        let answered_monitor_wake = monitor.awaiting_monitor_wake_reply
+                            || messages
+                                .iter()
+                                .any(crate::continuation::is_monitor_notification);
+                        monitor.awaiting_monitor_wake_reply = false;
+                        monitor.record_idle_reply(
+                            messages,
+                            used_tools,
+                            tool_effect.new_effect || human_input,
+                            answered_monitor_wake,
+                        );
                     }
                 }
                 if route == crate::agent_end_continuation::GoalAgentEndRoute::ProviderFailure {
