@@ -551,7 +551,11 @@ fn accumulate_line(accumulator: &mut SummaryAccumulator, line: &str) -> bool {
             accumulator.repository_identity = data;
         }
         FastLineRecord::SessionInfo(info_name) => {
-            accumulator.name = info_name;
+            // A nameless or blank session_info decodes as None; it must not erase a name an
+            // earlier line set, matching the fallback path's session_info_name(..) check.
+            if info_name.is_some() {
+                accumulator.name = info_name;
+            }
         }
         FastLineRecord::Message { visible } => {
             accumulator.message_count += 1;
@@ -784,5 +788,20 @@ mod tests {
             repository_identity: expected.repository_identity,
         };
         assert_eq!(actual, expected_summary);
+    }
+
+    /// A blank session_info last must not erase the name earlier lines set (the streaming decoder
+    /// yields SessionInfo(None) for it; the reference fold only assigns on Some).
+    #[test]
+    fn a_blank_session_info_does_not_erase_the_name() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let content = [
+            json!({ "type": "session", "id": "s2", "cwd": "/w" }).to_string(),
+            r#"{"type":"session_info","name":"Keep Me"}"#.to_owned(),
+            r#"{"type":"session_info","name":"   "}"#.to_owned(),
+        ]
+        .join("\n");
+        let summary = read_session_summary(&write(tmp.path(), &content)).expect("summary");
+        assert_eq!(summary.name, Some("Keep Me".to_owned()));
     }
 }
