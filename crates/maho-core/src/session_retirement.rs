@@ -437,11 +437,14 @@ impl RetirementAdmission {
                 return Err(fault);
             }
         };
-        if recorded.is_some() && !explicit {
-            let fault = RetirementFault::Retired(recorded.unwrap());
-            let _released = lock.release();
-            return Err(fault);
-        }
+        let recorded = match (recorded, explicit) {
+            (Some(retired), false) => {
+                let fault = RetirementFault::Retired(retired);
+                let _released = lock.release();
+                return Err(fault);
+            }
+            (recorded, _) => recorded,
+        };
         Ok(Some(Self {
             lock: Some(lock),
             recorded,

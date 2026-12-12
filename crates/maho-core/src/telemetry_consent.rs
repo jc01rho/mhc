@@ -143,9 +143,7 @@ impl SessionTelemetryCallers {
             events: answers
                 .iter()
                 .all(|consent| *consent == TelemetryConsent::Granted),
-            attribution: !answers
-                .iter()
-                .any(|consent| *consent == TelemetryConsent::Declined),
+            attribution: !answers.contains(&TelemetryConsent::Declined),
         }
     }
 }

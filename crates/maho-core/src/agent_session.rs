@@ -686,12 +686,13 @@ pub fn provider_retry_watchdog_abort_message(
 pub type ExtensionCommandGate =
     Arc<dyn Fn(&str, &str, &maho_ext_api::SourceInfo) -> Option<String> + Send + Sync>;
 
-// Staged for slices S2..S8: each field is populated by construction and consumed by the slice that
-// owns the corresponding TS member; the attribute is dropped once every slice lands.
-#[allow(dead_code)]
 const fn host_only_telemetry() -> crate::telemetry_consent::TelemetryCallersVerdict {
     crate::telemetry_consent::HOST_ONLY_VERDICT
 }
+
+// Staged for slices S2..S8: each field is populated by construction and consumed by the slice that
+// owns the corresponding TS member; the attribute is dropped once every slice lands.
+#[allow(dead_code)]
 struct AgentSessionState {
     scoped_models: Vec<SessionModelEntry>,
     favorite_models: Vec<SessionModelEntry>,
