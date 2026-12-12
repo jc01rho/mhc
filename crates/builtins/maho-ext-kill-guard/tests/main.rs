@@ -541,9 +541,11 @@ fn non_ascii_bash_input_is_refused_under_a_non_utf8_locale() {
     }
 }
 
+type LocaleVariables<'a> = Vec<(&'a str, &'a str)>;
+
 #[test]
 fn non_ascii_bash_input_is_judged_as_typed_under_a_utf8_locale_and_ascii_is_never_refused() {
-    let utf8_cases: [(&str, Vec<(&str, &str)>, Option<Vec<(&str, &str)>>); 5] = [
+    let utf8_cases: [(&str, LocaleVariables, Option<LocaleVariables>); 5] = [
         ("LANG=en_US.UTF-8", vec![("LANG", "en_US.UTF-8")], None),
         ("LANG=UTF-8", vec![("LANG", "UTF-8")], None),
         ("LC_ALL=en_US.utf8", vec![("LC_ALL", "en_US.utf8")], None),

@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn a_gated_commands_go_line_echo_never_reaches_its_output_however_the_pty_splits_the_bytes() {
         let echo_and_output = format!("{GO_LINE}\r\nOUT\r\n");
-        let split_tail = format!("go-0123456789abcdef\r");
+        let split_tail = "go-0123456789abcdef\r".to_owned();
         let bare_newline = format!("{GO_LINE}\nOUT");
         let no_echo_tail = format!("{GO_LINE}\r\n");
         let no_echo_expected = format!("OUT\r\n{GO_LINE}\r\n");

@@ -21,12 +21,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The runtime registry is process-wide: tests that hold runtimes take turns.
-static REGISTRY_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REGISTRY_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn registry_turn() -> std::sync::MutexGuard<'static, ()> {
-    REGISTRY_TURN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn registry_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    REGISTRY_TURN.blocking_lock()
 }
 
 struct HolderGuard(KillGuardHolder);
@@ -194,7 +192,7 @@ fn settings_read_respects_only_user_settings_not_project_settings() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn runtime_delivery_holder_stack_and_user_vs_agent_bash() {
-    let _turn = registry_turn();
+    let _turn = REGISTRY_TURN.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let first = dir.path().join("agent-first");
     let second = dir.path().join("agent-second");

@@ -467,6 +467,7 @@ impl RuntimeAuth {
             env: (!env.is_empty()).then_some(env),
             min_oauth_validity_ms: overrides.min_oauth_validity_ms,
             slot_name: None,
+            env_slot_name: None,
             signal: overrides.signal.clone(),
         }))
     }
@@ -2318,7 +2319,7 @@ impl ModelRuntime {
             let request = crate::subscription_limits::limit_store::with_limit_capture(
                 request,
                 &model.provider,
-                &crate::subscription_limits::limit_store::limit_account_of(None, None),
+                &crate::subscription_limits::limit_store::limit_account_of(None, None, None),
             );
             semaphores
                 .bracket(&model.provider, signal.as_ref(), || {
@@ -2785,6 +2786,7 @@ async fn prepare_slot_request(
             .then(|| slot.env_key.clone())
             .flatten(),
         slot_name: (slot.lane == RotationLane::Stored).then(|| slot.slot.name.clone()),
+        env_slot_name: (slot.lane == RotationLane::Env).then(|| slot.slot.name.clone()),
         env: request.env.clone(),
         signal: request.signal.clone(),
         ..Default::default()
@@ -2817,6 +2819,7 @@ async fn prepare_slot_request(
     // senpi `attemptWithTokenRecovery`: the slot's account names the windows its response reports.
     let account = crate::subscription_limits::limit_store::limit_account_of(
         overrides.slot_name.as_deref(),
+        overrides.env_slot_name.as_deref(),
         overrides.api_key.as_deref(),
     );
     request.api_key = overrides.api_key.or(resolution.auth.api_key);

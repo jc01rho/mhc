@@ -11,7 +11,7 @@ const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "
 type Efforts = (Vec<String>, Option<String>, Vec<String>);
 type ModelEfforts = (String, Vec<String>, Option<String>, Vec<String>);
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct DiscoveryReport {
     pub provider: String,
     pub url: String,
