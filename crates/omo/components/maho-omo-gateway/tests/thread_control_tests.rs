@@ -1111,16 +1111,17 @@ fn thread_retract_withdraws_the_promised_follow_up_through_the_tool_surface() {
     assert_eq!(answer["retracted"], true, "{answer}");
     assert_eq!(answer["reason"], "retracted", "{answer}");
     assert_eq!(answer["status"], "canceled", "{answer}");
-    // A second retract of the same turn finds the row already refused-retracted: it answers too_late naming
-    // the canceled status, and withdraws nothing more.
+    // A second retract of the same turn: `refuse_queued` refuses only a row still queued, so it answers from the
+    // latest row, which is refused-retracted -- `retracted: true` again (upstream `retractQueuedTurn` classifies
+    // identically), and withdraws nothing more.
     let again = run(
         &component,
         "thread_retract",
         json!({ "thread": REVIEWER, "turn_id": promised.to_string() }),
     );
     assert_eq!(again["kind"], "ok", "{again}");
-    assert_eq!(again["retracted"], false, "{again}");
-    assert_eq!(again["reason"], "too_late", "{again}");
+    assert_eq!(again["retracted"], true, "{again}");
+    assert_eq!(again["reason"], "retracted", "{again}");
     assert_eq!(again["status"], "canceled", "{again}");
 }
 
