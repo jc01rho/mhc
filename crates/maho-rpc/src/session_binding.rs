@@ -743,6 +743,9 @@ pub async fn create_rpc_session_binding(
     }
 }
 impl RpcSessionBinding {
+    pub fn set_answerer_presence(&self, present: bool) {
+        self.handler.set_answerer_presence(present);
+    }
     /// senpi#7572: the host's answerer registry and attachment view this binding gates answers by.
     pub fn with_answerers(
         self,

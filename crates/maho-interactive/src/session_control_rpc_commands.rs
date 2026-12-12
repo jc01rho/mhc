@@ -344,7 +344,7 @@ async fn abort(
             let kept = keep_person.then(|| session.keep_person_queued_through_stop());
             session.stop().await;
             if let Some(kept) = kept {
-                kept.release();
+                (kept.release)();
             }
         } else {
             session.abort().await;

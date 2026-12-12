@@ -164,7 +164,8 @@ pub struct HostCoreOptions {
 pub struct HostCore {
     pub registry: tokio::sync::Mutex<crate::session_registry::RpcSessionRegistry>,
     pub default_writer: std::sync::Arc<crate::session_event_writer::SessionWriterActor>,
-    pub attachments: std::sync::Mutex<crate::session_command_router::ConnectionAttachments>,
+    pub attachments:
+        std::sync::Arc<std::sync::Mutex<crate::session_command_router::ConnectionAttachments>>,
     /// Per-connection delivery: attachment sets, capabilities, late-joiner snapshots.
     pub fanout: std::sync::Arc<std::sync::Mutex<crate::session_event_fanout::SessionEventFanout>>,
     /// Loop time the stall watchdog recorded; socket sinks extend their drain deadline by it.
@@ -1809,6 +1810,11 @@ impl HostCore {
         connection: Option<&str>,
         line: &str,
     ) -> Result<(), String> {
+        let parsed = serde_json::from_str::<serde_json::Value>(line).ok();
+        let _answer_watch = self.answered.watch(
+            connection,
+            parsed.as_ref().and_then(|value| value["id"].as_str()),
+        );
         match self.handle_line(connection, line).await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -1826,6 +1832,31 @@ impl HostCore {
                 Ok(())
             }
         }
+    }
+    fn answer_line_failure(&self, connection: Option<&str>, line: &str, detail: &str) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        let Some(id) = value["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if self.answered.was_answered(connection, id) {
+            return;
+        }
+        self.respond(
+            connection,
+            &crate::rpc_types::RpcResponse {
+                id: Some(id.to_owned()),
+                record_type: crate::rpc_types::ResponseRecordType::Response,
+                command: value["type"].as_str().unwrap_or_default().to_owned(),
+                session_id: value["sessionId"].as_str().map(str::to_owned),
+                result: crate::rpc_types::RpcResponseResult::Error {
+                    error: "internal_error".to_owned(),
+                    error_code: Some("internal_error".to_owned()),
+                    error_data: Some(serde_json::json!({ "detail": detail })),
+                },
+            },
+        );
     }
     async fn handle_line(
         self: &std::sync::Arc<Self>,
@@ -2065,9 +2096,6 @@ impl HostCore {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             SessionlessGuard(&self.sessionless_requests)
         });
-        // senpi#6545 `answerLine`: the watch runs to the end of this line; an answer taken under the request's id
-        // while it ran keeps a later handler failure from answering it a second time.
-        let _answer_watch = self.answered.watch(connection, command.id.as_deref());
         // senpi router `handle`: every routed request counts against its session until it answers, so a
         // release can tell other work from itself.
         let _request = self.begin_request(command.session_id.as_deref());
@@ -2921,7 +2949,7 @@ impl HostCore {
                             CURRENT_CONNECTION.scope(
                                 connection.map(str::to_owned),
                                 CURRENT_PERSON_INPUT.scope(
-                                    person_input_for(&self, connection, &value),
+                                    self.person_input_for(connection, &value),
                                     binding.handle(&value),
                                 ),
                             ),
@@ -3735,7 +3763,6 @@ impl HostCore {
                             .as_ref()
                             .and_then(serde_json::Value::as_str)
                             .map(str::to_owned),
-                        designated_answerer: *designated_answerer,
                         browser_engine: browser_engine
                             .as_ref()
                             .and_then(serde_json::Value::as_str)
@@ -3829,6 +3856,7 @@ impl HostCore {
                 .open_worker_session(&workers, connection, profile, retain, overlay, attach_only)
                 .await;
         }
+        let designated_answerer = profile.designated_answerer;
         // senpi `attachToOpenSession`: a path still opening is waited on (bounded, this waiter only) with no
         // registry lock held, then admitted again so the reopen attaches to the session it opened.
         let admitted = loop {
@@ -5271,7 +5299,8 @@ impl HostCore {
             self.connection_attached_to(connection, session_id),
         );
         self.sync_answerer_presence(session_id);
-        let mut fields = serde_json::json!({ "answerer": answerer }).into_object();
+        let mut fields = serde_json::Map::new();
+        fields.insert("answerer".into(), answerer.into());
         if let Some(unavailable) = self.answerers.unavailable(session_id) {
             fields.insert("answererUnavailable".into(), unavailable.as_str().into());
         }
@@ -6076,8 +6105,8 @@ fn open_child_session_count(rows: &[serde_json::Value], durable_session_id: &str
         .count()
 }
 tokio::task_local! {pub(crate) static CURRENT_CONNECTION:Option<String>;}
-/// Whether the connection dispatching this command declared `interactive_user` or `person_inputs` and so its
-/// queued input is a person's (senpi#7985).
+// Whether the connection dispatching this command declared `interactive_user` or `person_inputs` and so its
+// queued input is a person's (senpi#7985).
 tokio::task_local! {pub(crate) static CURRENT_PERSON_INPUT: bool;}
 /// The presenter control endpoint's view of this host's writer (senpi `SessionEventWriter` presenter getters).
 #[cfg(unix)]
@@ -6197,6 +6226,7 @@ impl AnsweredRequests {
             })
     }
     /// Told by the writer of each value it took into a queue for `connection`; a value refused is never told.
+    #[cfg(test)]
     fn answered(&self, watch: &AnsweredWatch<'_>) -> bool {
         lock(&self.watching)
             .iter()

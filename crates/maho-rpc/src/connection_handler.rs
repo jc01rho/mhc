@@ -1468,7 +1468,7 @@ async fn handle_session_command_with_sink(
             }else{None};
             let stop_fut=async{
                 if is_stop{session.stop().await;}else{session.abort().await;}
-                if let Some(kept)=kept{kept.release();}
+                if let Some(kept)=kept{(kept.release)();}
             };
             let mut abort=Box::pin(stop_fut);
             let completed=std::future::poll_fn(|context|std::task::Poll::Ready(abort.as_mut().poll(context).is_ready())).await;
@@ -1611,7 +1611,7 @@ async fn handle_session_command_with_sink(
             let kept_ids=kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|input|input.client_message_ids.clone()).unwrap_or_default();
             let mut value=serde_json::to_value(outcome).map_err(|error|error.to_string());
             if let Ok(value)=&mut value&&is_stop{value["keptClientMessageIds"]=kept_ids.clone().into();}
-            if let Some(input)=kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(){input.release();}
+            if let Some(input)=kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(){(input.release)();}
             ("interrupt",value.map(Some))
         },
         // senpi: without `options.retryFallbackCommand` (this binding has no such launch option, and it does not
@@ -2053,6 +2053,22 @@ impl RpcExtensionUi {
         >,
         capabilities: Vec<String>,
     ) -> Self {
+        let answerer_presence = std::sync::Arc::new(
+            crate::answerer_presence::AnswererPresence::new(std::sync::Arc::new({
+                let pending = pending.clone();
+                let questions = questions.clone();
+                move || {
+                    pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cancel_all();
+                    questions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cancel_all(0);
+                }
+            })),
+        );
         Self {
             out,
             pending,
@@ -2061,7 +2077,7 @@ impl RpcExtensionUi {
             client_width: std::sync::atomic::AtomicUsize::new(80),
             live_renderers: Default::default(),
             retained_renderer_factories: Default::default(),
-            answerer_presence: Default::default(),
+            answerer_presence,
         }
     }
     /// Live select/confirm/input/editor request frames in insertion order.
@@ -2262,10 +2278,6 @@ impl RpcExtensionUi {
 impl maho_ext_api::ExtensionUi for RpcExtensionUi {
     fn answerer(&self) -> Option<&'static str> {
         self.answerer_presence.answerer()
-    }
-    /// senpi#7572: whether one of the run's designated answerers is attached.
-    pub fn set_answerer_presence(&self, present: bool) {
-        self.answerer_presence.set(present);
     }
     fn question<'a>(
         &'a self,
@@ -2640,31 +2652,12 @@ impl RpcConnectionHandler {
         let extension_events = capabilities
             .iter()
             .any(|capability| capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY);
-        let answerer_presence = std::sync::Arc::new(
-            crate::answerer_presence::AnswererPresence::new(std::sync::Arc::new({
-                let pending = pending.clone();
-                let questions = questions.clone();
-                move || {
-                    pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .cancel_all();
-                    questions
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .cancel_all(0);
-                }
-            })),
-        );
-        let ui = std::sync::Arc::new(
-            RpcExtensionUi::new(
-                out.clone(),
-                pending.clone(),
-                questions.clone(),
-                capabilities,
-            )
-            .with_answerer_presence(answerer_presence.clone()),
-        );
+        let ui = std::sync::Arc::new(RpcExtensionUi::new(
+            out.clone(),
+            pending.clone(),
+            questions.clone(),
+            capabilities,
+        ));
         let shutdown_requested: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
         let account_out = out.clone();
         let provider_account_unsubscribe = maho_core::subscribe_provider_account_events(

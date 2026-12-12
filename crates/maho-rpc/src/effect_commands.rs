@@ -259,7 +259,7 @@ pub async fn run_abort_dispatched(
     };
     let decided = dispatched.map(|decided| decided());
     if !quiesced {
-        let mut data = match (&status, &decided) {
+        let data = match (&status, &decided) {
             (Some(status), Some(decided)) => {
                 let mut data = object(effect_answer(status, ctx.session_id.as_deref(), false));
                 data.extend(object(decided.clone()));

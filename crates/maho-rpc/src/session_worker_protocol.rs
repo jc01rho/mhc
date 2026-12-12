@@ -495,6 +495,9 @@ pub fn profile_to_wire(
     if profile.attended == Some(false) {
         value["attended"] = false.into();
     }
+    if let Some(designated) = profile.designated_answerer {
+        value["designatedAnswerer"] = designated.into();
+    }
     if let Some(surface) = &profile.prompt_surface {
         value["promptSurface"] = surface.clone().into();
     }
@@ -572,6 +575,9 @@ pub fn profile_from_wire(
             .get("attended")
             .and_then(serde_json::Value::as_bool)
             .filter(|attended| !attended),
+        designated_answerer: value
+            .get("designatedAnswerer")
+            .and_then(serde_json::Value::as_bool),
         prompt_surface: text("promptSurface"),
         browser_engine: text("browserEngine"),
         retry_fallback: value.get("retryFallback").cloned(),
@@ -862,6 +868,7 @@ mod tests {
             session_kind: Some(maho_ext_api::SessionKind::Worker),
             session_context: Some(std::collections::BTreeMap::from([("k".into(), "v".into())])),
             attended: Some(false),
+            designated_answerer: Some(true),
             prompt_surface: Some("app".into()),
             browser_engine: Some("builtin".into()),
             retry_fallback: Some(
