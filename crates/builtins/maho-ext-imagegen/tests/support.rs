@@ -6,7 +6,7 @@ use maho_ai::types::{
 };
 use maho_ext_api::*;
 use maho_ext_imagegen::auth::ImageGenAuthRegistry;
-use maho_ext_imagegen::state::{set_image_gen_registry_override, set_native_bypass};
+use maho_ext_imagegen::state::{clear_native_bypass, set_image_gen_registry_override};
 use std::{
     collections::VecDeque,
     path::Path,
@@ -26,7 +26,7 @@ impl GlobalStateGuard {
     pub async fn acquire(registry: Option<Arc<dyn ImageGenAuthRegistry>>) -> Self {
         let guard = GLOBAL_STATE_LOCK.lock().await;
         set_image_gen_registry_override(registry);
-        set_native_bypass(false);
+        clear_native_bypass();
         Self { _guard: guard }
     }
 }
@@ -34,7 +34,7 @@ impl GlobalStateGuard {
 impl Drop for GlobalStateGuard {
     fn drop(&mut self) {
         set_image_gen_registry_override(None);
-        set_native_bypass(false);
+        clear_native_bypass();
     }
 }
 
