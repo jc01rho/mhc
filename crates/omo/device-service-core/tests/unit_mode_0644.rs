@@ -430,3 +430,52 @@ fn an_npm_launcher_finds_its_runtime_on_the_unit_path() {
     let launch = SessionHostLaunch::session_host(&options).expect("launch");
     assert_eq!(launch.argv()[0], dir.path().join("node").to_string_lossy());
 }
+
+#[test]
+fn a_relative_path_entry_is_skipped_for_an_absolute_runtime() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("bin")).expect("bin dir");
+    let node = dir.path().join("bin").join("node");
+    std::fs::write(&node, "").expect("node stub");
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    // A real decoy under a RELATIVE PATH entry: if cwd-relative resolution were used, this bun
+    // would win over the absolute node (cwd-hijack regression guard). The decoy directory is an
+    // RAII temp dir inside the cwd, so it is removed even when the test panics.
+    let relative = tempfile::tempdir_in(".").expect("relative decoy dir");
+    let relative_entry = relative
+        .path()
+        .file_name()
+        .expect("temp dir name")
+        .to_string_lossy()
+        .into_owned();
+    let decoy = relative.path().join("bun");
+    std::fs::write(&decoy, "").expect("decoy bun");
+    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).expect("decoy mode");
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        path: Some(format!(
+            "{relative_entry}:{}",
+            dir.path().join("bin").display()
+        )),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&options).expect("launch via absolute PATH entry");
+    assert_eq!(launch.argv()[0], node.to_string_lossy());
+}
+
+#[test]
+fn an_uppercase_exe_exec_path_matches_case_insensitively() {
+    for exec_path in ["/opt/BUN.EXE", "/opt/Bun.Exe", "/opt/NODE.EXE"] {
+        let options = UnitLaunchOptions {
+            mhc_bin: "/npm/bin/omo.js".into(),
+            agent_dir: "/home/me/.omo/agent".into(),
+            exec_path: exec_path.into(),
+            ..UnitLaunchOptions::default()
+        };
+        let launch = SessionHostLaunch::session_host(&options)
+            .unwrap_or_else(|error| panic!("{exec_path} must be accepted: {error}"));
+        assert_eq!(launch.argv()[0], exec_path);
+    }
+}

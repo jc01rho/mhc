@@ -11,8 +11,8 @@ use super::creator_handoff::{
 };
 use super::darwin_backend::{
     DarwinBackend, DarwinBackendOptions, KeychainError, KeychainHelperOptions, ROW_9B_DEFAULT,
-    Row9bChoice, Secrets, create_darwin_backend, dedicated_helper_missing,
-    guard_helperless_read_with_found, helper_access, owner_marker_probe,
+    Row9bChoice, Secrets, create_darwin_backend, dedicated_helper_missing, helper_access,
+    helperless_read_outcome, owner_marker_probe,
 };
 use super::darwin_read::Row8bChoice;
 use super::darwin_store::{DarwinSection, WriteError, WriteIntent};
@@ -218,7 +218,17 @@ impl HelperBinding {
         if let Some(known) = known {
             return Ok(Some(known));
         }
-        let access = self.cached_access();
+        // Resolve fresh at backend creation. The cache only ever holds Ready (the invariant
+        // `cached_access` relies on): a fresh Ready is stored, anything else clears the cache so
+        // a stale Ready is dropped and the next `cached_access` re-resolves instead of trusting
+        // a helper since replaced on disk. `create_darwin_backend` still re-checks the signature
+        // before every spawn regardless.
+        let access = (self.access)();
+        *self
+            .access_verdict
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            matches!(access, HelperAccess::Ready { .. }).then(|| access.clone());
         if !matches!(access, HelperAccess::Ready { .. }) {
             if dedicated {
                 return Err(dedicated_helper_missing());
@@ -258,7 +268,8 @@ impl HelperBinding {
         let resolved = (self.access)();
         // Only a Ready verdict is cached for the binding's life: a helper installed or replaced
         // after a Missing/Invalid resolution is picked up on the next call instead of staying
-        // invisible until the process ends.
+        // invisible until the process ends. `backend()` resolves fresh too: a Ready replaces
+        // this cache and anything else clears it, so a replaced helper cannot hide behind it.
         if matches!(resolved, HelperAccess::Ready { .. }) {
             *self
                 .access_verdict
@@ -308,21 +319,19 @@ impl HelperBinding {
                 "{HANDOFF_NO_DIALOG}{PENDING_SUFFIX}"
             )));
         }
+        if self.row9b == Row9bChoice::Dialog {
+            return Ok(());
+        }
         let probe = self.owner_marker.clone().unwrap_or_else(owner_marker_probe);
-        // Lazy: only a helper-owned item needs the found-kind distinction, so resolve here and
-        // only after the probe confirms ownership. `guard_helperless_read_with_found` re-checks
-        // the probe, so delegating the verdict to it keeps one ownership decision.
-        let found_invalid = probe(&self.key_service, &self.key_name)
-            == super::owner_marker::MarkerVerdict::HelperOwned
-            && matches!(self.cached_access(), HelperAccess::Invalid { .. });
-        guard_helperless_read_with_found(
-            &self.key_service,
-            &self.key_name,
-            self.row9b,
-            &probe,
-            found_invalid,
-        )
-        .map_err(|refusal| KeychainError::Store(refusal.to_string()))
+        // One probe, one resolution: only a helper-owned item needs the found-kind distinction,
+        // so resolve lazily after the probe confirms ownership, and decide from that verdict.
+        let verdict = probe(&self.key_service, &self.key_name);
+        if verdict != super::owner_marker::MarkerVerdict::HelperOwned {
+            return Ok(());
+        }
+        let found_invalid = matches!(self.cached_access(), HelperAccess::Invalid { .. });
+        helperless_read_outcome(verdict, found_invalid, self.row9b)
+            .map_err(|refusal| KeychainError::Store(refusal.to_string()))
     }
 }
 
