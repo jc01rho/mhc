@@ -32,11 +32,17 @@ pub fn is_blank_jsonc(content: &str) -> bool {
             ('/', Some('*')) => {
                 chars.next();
                 let mut previous = ' ';
+                let mut closed = false;
                 for rest in chars.by_ref() {
                     if previous == '*' && rest == '/' {
+                        closed = true;
                         break;
                     }
                     previous = rest;
+                }
+                // An unterminated block comment is a broken file, not a blank one.
+                if !closed {
+                    return false;
                 }
             }
             _ => return false,
@@ -194,6 +200,12 @@ mod tests {
         }
         assert!(
             ModelConfig::parse("{", "/tmp/models.json")
+                .get_error()
+                .is_some_and(|error| error.contains("/tmp/models.json"))
+        );
+        // An unterminated block comment is a broken file, not a blank one.
+        assert!(
+            ModelConfig::parse("/* never closed", "/tmp/models.json")
                 .get_error()
                 .is_some_and(|error| error.contains("/tmp/models.json"))
         );

@@ -18,6 +18,10 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
     let chars: Vec<char> = command.chars().collect();
     let mut out = String::with_capacity(command.len());
     let mut quote: Option<char> = None;
+    // Arithmetic contexts (`$((a > nul))`, `((a > nul))`, `[[ a > nul ]]`) compare with `>`, they do not
+    // redirect: track nesting depth so those `>` are left alone.
+    let mut arithmetic_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
@@ -52,6 +56,54 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
                 .map_or(chars.len(), |offset| i + offset);
             out.extend(&chars[i..end]);
             i = end;
+            continue;
+        }
+        // Track arithmetic contexts before redirect handling.
+        if (ch == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'('))
+            || (ch == '(' && chars.get(i + 1) == Some(&'('))
+        {
+            arithmetic_depth += 1;
+            out.extend(&chars[i..i + 2]);
+            i += 2;
+            continue;
+        }
+        if ch == '[' && chars.get(i + 1) == Some(&'[') {
+            bracket_depth += 1;
+            out.extend(&chars[i..i + 2]);
+            i += 2;
+            continue;
+        }
+        if arithmetic_depth > 0 {
+            if ch == '(' {
+                arithmetic_depth += 1;
+            } else if ch == ')' {
+                arithmetic_depth -= 1;
+                if chars.get(i + 1) == Some(&')') && arithmetic_depth > 0 {
+                    arithmetic_depth -= 1;
+                    out.extend(&chars[i..i + 2]);
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 {
+            if ch == '[' && chars.get(i + 1) == Some(&'[') {
+                bracket_depth += 1;
+                out.extend(&chars[i..i + 2]);
+                i += 2;
+                continue;
+            }
+            if ch == ']' && chars.get(i + 1) == Some(&']') {
+                bracket_depth -= 1;
+                out.extend(&chars[i..i + 2]);
+                i += 2;
+                continue;
+            }
+            out.push(ch);
+            i += 1;
             continue;
         }
         if ch != '>' {
@@ -122,6 +174,10 @@ mod tests {
             "echo nul",
             "cmd # 2>nul",
             "cat <<EOF\n2>nul\nEOF",
+            // Arithmetic and conditional contexts compare with `>`, they do not redirect.
+            "echo $((a > nul))",
+            "((a > nul)) && echo yes",
+            "[[ $a > nul ]] && echo yes",
         ] {
             assert_eq!(map_windows_nul_redirects(command), command, "{command:?}");
         }

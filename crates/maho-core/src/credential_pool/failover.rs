@@ -386,10 +386,6 @@ pub async fn run_credential_failover<H: FailoverHost>(
             });
         };
 
-        for listed in slots.iter().filter(|listed| listed.name != slot.name) {
-            host.release_slot(listed).await;
-        }
-
         let mut committed_output = false;
         let mut terminal_event: Option<H::Event> = None;
         let failure = match host.run_attempt(&slot).await {
@@ -425,6 +421,18 @@ pub async fn run_credential_failover<H: FailoverHost>(
                 failure
             }
         };
+        // senpi#5894, deferred: release only now that this attempt's outcome is settled, and only slots
+        // the request never tried. Releasing every listed slot up front freed the next candidate's probe
+        // lease before a failover to it, letting another request take the same slot.
+        let attempted_now = failure.is_some();
+        if attempted_now {
+            for listed in slots
+                .iter()
+                .filter(|listed| listed.name != slot.name && !attempted.contains(&listed.name))
+            {
+                host.release_slot(listed).await;
+            }
+        }
         let Some(failure) = failure else {
             if host.is_cancelled() {
                 return Ok(());
@@ -1084,6 +1092,28 @@ mod tests {
         run_credential_failover(&mut host).await.expect("served");
         assert_eq!(host.attempted_slots, vec!["a"]);
         assert_eq!(host.released, vec!["b", "c"]);
+    }
+
+    /// A failed first attempt must not release the next candidate's lease before the failover reaches it:
+    /// release happens after the attempt outcome settles, and only for slots never tried.
+    #[tokio::test]
+    async fn a_failed_first_attempt_keeps_the_next_candidates_lease_until_the_failover() {
+        let mut host = FakeHost {
+            slots: vec![slot("a"), slot("b"), slot("c")],
+            attempts: vec![
+                vec![failed(
+                    json!({ "status": 401, "message": "invalid api key" }),
+                )],
+                vec![ok(vec!["start", "delta"])],
+            ],
+            ..FakeHost::default()
+        };
+        run_credential_failover(&mut host)
+            .await
+            .expect("second candidate serves");
+        assert_eq!(host.attempted_slots, vec!["a", "b"]);
+        // "c" was released only after b was attempted; "b" itself was never released before its attempt.
+        assert_eq!(host.released, vec!["c"]);
     }
 
     #[tokio::test]

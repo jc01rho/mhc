@@ -454,7 +454,10 @@ async fn a_failed_copy_leaves_no_delivered_marker() {
     let probe = pending.dir.join("probe/state.json");
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).expect("chmod");
     if std::fs::read(&probe).is_ok() {
-        // Permissions do not bind this process (root): the copy cannot be made to fail.
+        // Permissions do not bind this process (root): the copy cannot be made to fail. Skip
+        // explicitly instead of passing vacuously.
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o644)).expect("restore");
+        eprintln!("SKIP: session-move copy-failure path needs a non-root process");
         return;
     }
     let failed = extension_state::restore_moved_state(&imported, |_| async move { Ok(true) }).await;

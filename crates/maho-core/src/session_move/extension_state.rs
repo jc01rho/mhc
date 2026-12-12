@@ -114,26 +114,31 @@ pub struct MovedStateDelivery {
 }
 /// With nothing pending, every delivery folder of this session is dead: a handler that outlived its attempt may have
 /// recreated a copy there after the state was restored. Only this session's folders go; `.move-state` is shared by
-/// every session in the directory (senpi#3987).
+/// every session in the directory (senpi#3987). Cleanup is best-effort: a corrupt or unreadable residue never
+/// blocks the session from opening, and a folder is removed only when its name is `<stem>.<moveId>` — the exact
+/// shape `moved_state_dir` mints — never a sibling session whose stem merely shares this prefix.
 async fn remove_dead_deliveries(file: &Path) -> Result<(), String> {
     let root = file
         .parent()
         .unwrap_or(Path::new("."))
         .join(".move-state/delivery");
-    if !super::path_exists(&root).await {
+    let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
         return Ok(());
-    }
-    let prefix = format!(
-        "{}.",
-        file.file_stem().unwrap_or_default().to_string_lossy()
-    );
-    let mut entries = tokio::fs::read_dir(&root)
-        .await
-        .map_err(|e| e.to_string())?;
-    while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            super::remove(&entry.path()).await?;
+    };
+    let stem = file
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(move_id) = name.strip_prefix(&format!("{stem}.")) else {
+            continue;
+        };
+        if move_id.is_empty() || move_id.contains('/') || move_id.contains('\\') {
+            continue;
         }
+        let _ = super::remove(&entry.path()).await;
     }
     Ok(())
 }

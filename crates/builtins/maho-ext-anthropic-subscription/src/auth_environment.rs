@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 
 fn is_claude_oauth_token_name(name: &str) -> bool {
-    name == "CLAUDE_CODE_OAUTH_TOKEN"
+    // Windows environment names are case-insensitive, so every named comparison below folds ASCII case.
+    name.eq_ignore_ascii_case("CLAUDE_CODE_OAUTH_TOKEN")
         || name
-            .strip_prefix("CLAUDE_CODE_OAUTH_TOKEN_")
-            .is_some_and(|suffix| {
-                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-            })
+            .get(.."CLAUDE_CODE_OAUTH_TOKEN_".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CLAUDE_CODE_OAUTH_TOKEN_"))
+            && name["CLAUDE_CODE_OAUTH_TOKEN_".len()..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+            && name.len() > "CLAUDE_CODE_OAUTH_TOKEN_".len()
 }
 
 pub fn has_request_oauth_token(request: Option<&BTreeMap<String, String>>) -> bool {
@@ -58,14 +61,17 @@ pub fn strip_ambient_auth_environment(
     parent
         .iter()
         .filter(|(name, _)| {
-            !name.starts_with("SENPI_")
-                && !matches!(
-                    name.as_str(),
-                    "ANTHROPIC_API_KEY"
-                        | "ANTHROPIC_AUTH_TOKEN"
-                        | "ANTHROPIC_BASE_URL"
-                        | "ANTHROPIC_CUSTOM_HEADERS"
-                )
+            !name
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SENPI_"))
+                && ![
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "ANTHROPIC_BASE_URL",
+                    "ANTHROPIC_CUSTOM_HEADERS",
+                ]
+                .iter()
+                .any(|stripped| name.eq_ignore_ascii_case(stripped))
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
@@ -81,13 +87,14 @@ pub fn strip_managed_auth_environment(
             .into_iter()
             .filter(|(name, _)| {
                 !is_claude_oauth_token_name(name)
-                    && !matches!(
-                        name.as_str(),
-                        "CLAUDE_CODE_USE_BEDROCK"
-                            | "CLAUDE_CODE_USE_FOUNDRY"
-                            | "CLAUDE_CODE_USE_GATEWAY"
-                            | "CLAUDE_CODE_USE_VERTEX"
-                    )
+                    && ![
+                        "CLAUDE_CODE_USE_BEDROCK",
+                        "CLAUDE_CODE_USE_FOUNDRY",
+                        "CLAUDE_CODE_USE_GATEWAY",
+                        "CLAUDE_CODE_USE_VERTEX",
+                    ]
+                    .iter()
+                    .any(|stripped| name.eq_ignore_ascii_case(stripped))
             })
             .collect(),
     )
@@ -215,6 +222,27 @@ mod tests {
             0
         );
         assert!(!strip_managed_auth_environment(&parent).contains_key("CLAUDE_CODE_Simple"));
+    }
+    /// Windows environment names are case-insensitive: lowercase spellings of the host key and gateway
+    /// auth must not survive into the ambient child environment.
+    #[test]
+    fn ambient_strip_catches_lowercase_spellings_of_host_auth() {
+        let parent = environment(&[
+            ("anthropic_api_key", "host"),
+            ("Anthropic_Base_Url", "https://gateway"),
+            ("senpi_token", "marker"),
+            ("claude_code_oauth_token", "login"),
+            ("PATH", "/usr/bin"),
+        ]);
+        assert_eq!(
+            strip_ambient_auth_environment(&parent),
+            environment(&[("claude_code_oauth_token", "login"), ("PATH", "/usr/bin")])
+        );
+        assert!(
+            strip_managed_auth_environment(&parent).is_empty()
+                || !strip_managed_auth_environment(&parent).contains_key("PATH") == false
+        );
+        assert!(!strip_managed_auth_environment(&parent).contains_key("claude_code_oauth_token"));
     }
     #[test]
     fn managed_lane_strips_all_auth_and_senpi_markers() {

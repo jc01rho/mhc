@@ -111,8 +111,13 @@ pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(&temp)?
-        .write_all(uuid::Uuid::new_v4().to_string().as_bytes())?;
+    let written = opts
+        .open(&temp)
+        .and_then(|mut file| file.write_all(uuid::Uuid::new_v4().to_string().as_bytes()));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error.into());
+    }
     let published = if path.exists() {
         std::fs::rename(&temp, &path)
     } else {

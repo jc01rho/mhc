@@ -1450,7 +1450,10 @@ mod tests {
         std::fs::set_permissions(&auth_dir, std::fs::Permissions::from_mode(0o555))
             .expect("read-only");
         if std::fs::File::create(auth_dir.join("probe")).is_ok() {
-            // Permissions do not bind this process (root): the write cannot be made to fail.
+            // Permissions do not bind this process (root): the write cannot be made to fail, so the
+            // failure path cannot be exercised here. Skip explicitly instead of passing vacuously.
+            std::fs::remove_file(auth_dir.join("probe")).ok();
+            eprintln!("SKIP: credential reset write-failure path needs a non-root process");
             return;
         }
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

@@ -66,8 +66,8 @@ impl Extension for BashTimeout {
                             ..Default::default()
                         }));
                     }
-                    // A session with no `bash` tool has nothing this policy can describe. A host that exposes only the
-                    // handler surface (no tool list) keeps the policy, as the terminal section does.
+                    // A session with no `bash` tool has nothing this policy can describe. A host that exposes
+                    // only the handler surface (no tool list) keeps the policy, as the terminal section does.
                     let tools = live
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -76,9 +76,6 @@ impl Extension for BashTimeout {
                     let bash = tools
                         .as_ref()
                         .and_then(|tools| tools.iter().find(|tool| tool.name == "bash"));
-                    if tools.is_some() && bash.is_none() {
-                        return Ok(EventResult::None);
-                    }
                     // Core bash has no foreground window: its commands run to the applied deadline.
                     let core_bash = bash.is_some_and(|tool| {
                         tool.parameters == maho_tools::bash::core_bash_parameters()
@@ -88,16 +85,19 @@ impl Extension for BashTimeout {
                         .and_then(|value| value.parse::<f64>().ok())
                         .filter(|value| value.is_finite() && *value > 0.0)
                         .unwrap_or(60.0);
+                    let kind = match (&tools, bash, core_bash) {
+                        (Some(_), None, _) => BashToolKind::Missing,
+                        (None, _, _) => BashToolKind::Unknown,
+                        (_, _, true) => BashToolKind::Core,
+                        _ => BashToolKind::Other {
+                            foreground_window_seconds: window,
+                        },
+                    };
+                    let Some(section) = bash_timeout_policy(kind, defaults, eval_only) else {
+                        return Ok(EventResult::None);
+                    };
                     Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
-                        system_prompt: Some(format!(
-                            "{}{}",
-                            event.system_prompt,
-                            build_bash_timeout_prompt(
-                                defaults,
-                                (!core_bash).then_some(window),
-                                eval_only
-                            )
-                        )),
+                        system_prompt: Some(format!("{}{}", event.system_prompt, section)),
                         ..Default::default()
                     }))
                 })

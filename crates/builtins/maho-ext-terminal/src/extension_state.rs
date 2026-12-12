@@ -214,11 +214,12 @@ pub fn monitor_wake_state(snapshot: &[MonitorSnapshotEntry], durable: bool) -> V
     json!({"source":"terminal-monitors","activeCount":snapshot.len(),"restorableCount":restorable,"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()})
 }
 
-/// Persistent watches survive an unload only while a manifest writer is bound and its writes succeed. Without a
-/// writer they sit in memory only (a foreign lease holder, a failed acquire, the lazy window before the first bind).
+/// Persistent watches survive an unload only while a manifest writer is bound, holds the lease, and its writes
+/// succeed. Without an owning writer they sit in memory only (a foreign lease holder, a failed acquire, the lazy
+/// window before the first bind).
 pub fn writer_is_durable(slot: &Option<crate::terminal_state::TerminalStateLifecycle>) -> bool {
     slot.as_ref()
-        .is_some_and(|lifecycle| lifecycle.writer.persist_failure.is_none())
+        .is_some_and(|lifecycle| lifecycle.is_owner() && lifecycle.writer.persist_failure.is_none())
 }
 
 /// Re-publish the monitor wake source when only the durability of the live watches changed: a writer bound (first
@@ -345,11 +346,6 @@ pub fn bind_monitor_events(
             let transition = previous
                 .as_deref()
                 .is_none_or(|previous| !is_fire_only(previous, &snapshot));
-            let durable = {
-                let slot = lifecycle.lock().await;
-                writer_is_durable(&slot)
-            };
-            emit_monitor_state(&sender, &snapshot, transition, durable);
             if transition
                 && let Some(lifecycle) = lifecycle.lock().await.as_mut()
                 && let Err(error) = lifecycle
@@ -361,6 +357,12 @@ pub fn bind_monitor_events(
                     "terminal manifest monitor sync failed: {error}"
                 ));
             }
+            // Durable is judged after the persist attempt, so a failed write is never published as restorable.
+            let durable = {
+                let slot = lifecycle.lock().await;
+                writer_is_durable(&slot)
+            };
+            emit_monitor_state(&sender, &snapshot, transition, durable);
             previous = Some(snapshot);
             if state.changed().await.is_err() {
                 return;
@@ -730,7 +732,9 @@ mod tests {
             dir.path(),
             "durable",
         ));
-        assert!(writer_is_durable(&slot));
+        // The slot exists and writes are clean, but no lease is held yet: not durable, so monitors are
+        // never reported exhaustible while the writer is still unbound.
+        assert!(!writer_is_durable(&slot));
         slot.as_mut().unwrap().writer.persist_failure = Some(
             maho_core::session_sidecar_store::SidecarError::Invalid("disk full".to_owned()),
         );
