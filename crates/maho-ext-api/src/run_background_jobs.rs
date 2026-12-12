@@ -65,7 +65,48 @@ pub struct RunBackgroundStopOutcome {
 struct Registered {
     next_id: u64,
     by_turn: BTreeMap<String, Vec<(u64, RunBackgroundJob, bool)>>,
-    in_flight: BTreeMap<String, Arc<tokio::sync::Mutex<Option<RunBackgroundStopOutcome>>>>,
+    in_flight: BTreeMap<String, StopSlot>,
+}
+
+#[derive(Clone)]
+struct StopSlot {
+    sender: tokio::sync::watch::Sender<Option<RunBackgroundStopOutcome>>,
+}
+
+impl StopSlot {
+    fn new() -> Self {
+        let (sender, _) = tokio::sync::watch::channel(None);
+        Self { sender }
+    }
+
+    async fn wait(&self) -> RunBackgroundStopOutcome {
+        let mut receiver = self.sender.subscribe();
+        loop {
+            if let Some(outcome) = receiver.borrow().clone() {
+                return outcome;
+            }
+            if receiver.changed().await.is_err() {
+                return RunBackgroundStopOutcome::default();
+            }
+        }
+    }
+
+    fn publish(&self, outcome: RunBackgroundStopOutcome) {
+        let _ = self.sender.send(Some(outcome));
+    }
+}
+
+/// Leaders remove their in-flight slot on drop, including a cancelled stop future, so a later stop can lead again.
+struct InFlightGuard {
+    registered: Arc<Mutex<Registered>>,
+    turn_id: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut registered = lock(&self.registered);
+        registered.in_flight.remove(&self.turn_id);
+    }
 }
 
 fn lock(registered: &Mutex<Registered>) -> MutexGuard<'_, Registered> {
@@ -152,11 +193,8 @@ impl RunBackgroundJobs {
     /// tell "nothing was running" from "still settling".
     pub async fn stop(&self, turn_id: &str) -> RunBackgroundStopOutcome {
         enum Decision {
-            Wait(Arc<tokio::sync::Mutex<Option<RunBackgroundStopOutcome>>>),
-            Lead(
-                Vec<(u64, RunBackgroundJob)>,
-                Arc<tokio::sync::Mutex<Option<RunBackgroundStopOutcome>>>,
-            ),
+            Wait(StopSlot),
+            Lead(Vec<(u64, RunBackgroundJob)>, StopSlot),
             Empty,
         }
         let decision = {
@@ -164,10 +202,10 @@ impl RunBackgroundJobs {
             if let Some(slot) = registered.in_flight.get(turn_id).cloned() {
                 Decision::Wait(slot)
             } else {
-                let slot = Arc::new(tokio::sync::Mutex::new(None));
+                let slot = StopSlot::new();
                 registered
                     .in_flight
-                    .insert(turn_id.to_owned(), Arc::clone(&slot));
+                    .insert(turn_id.to_owned(), slot.clone());
                 match registered.by_turn.get_mut(turn_id) {
                     None => {
                         registered.in_flight.remove(turn_id);
@@ -188,10 +226,14 @@ impl RunBackgroundJobs {
         };
         let (jobs, slot) = match decision {
             Decision::Wait(slot) => {
-                return slot.lock().await.clone().unwrap_or_default();
+                return slot.wait().await;
             }
             Decision::Empty => return RunBackgroundStopOutcome::default(),
             Decision::Lead(jobs, slot) => (jobs, slot),
+        };
+        let _in_flight = InFlightGuard {
+            registered: Arc::clone(&self.registered),
+            turn_id: turn_id.to_owned(),
         };
         let mut outcome = RunBackgroundStopOutcome::default();
         let mut pending: Vec<StoppingGuard> = jobs
@@ -228,11 +270,7 @@ impl RunBackgroundJobs {
                 }
             }
         }
-        {
-            let mut registered = lock(&self.registered);
-            registered.in_flight.remove(turn_id);
-        }
-        *slot.lock().await = Some(outcome.clone());
+        slot.publish(outcome.clone());
         outcome
     }
 }
