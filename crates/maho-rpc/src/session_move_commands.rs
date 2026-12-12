@@ -586,7 +586,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 let answer =
                     maho_core::session_move::move_ledger::parse_move_status(&command["answer"])
                         .ok_or("invalid_move_request: invalid move answer")?;
-                maho_core::session_move::finish::finish_move(
+                let settled = maho_core::session_move::finish::finish_move(
                     maho_core::session_move::finish::FinishMoveOptions {
                         session_file: path,
                         bundle_dir: &root.join("outgoing").join(id),
@@ -607,7 +607,11 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                         }
                     }
                 };
-                Ok(json!({"ownership":state}))
+                if state == "writable" {
+                    Ok(json!({"ownership":state,"held_this_move":settled.held_this_move}))
+                } else {
+                    Ok(json!({"ownership":state}))
+                }
             }
             "import" => {
                 let cwd = Path::new(text(command, "cwd")?);

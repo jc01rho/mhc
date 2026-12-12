@@ -24,14 +24,27 @@ pub enum ResourceCollisionType {
     Theme,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ResourceDiagnosticKind {
+    Collision,
+    ParseError,
+    ReadError,
+    Validation,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceDiagnostic {
     #[serde(rename = "type")]
     pub diagnostic_type: ResourceDiagnosticType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ResourceDiagnosticKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +87,8 @@ mod tests {
         let diagnostic = ResourceDiagnostic {
             category: None,
             diagnostic_type: ResourceDiagnosticType::Collision,
+            kind: None,
+            hint: None,
             message: "collision".to_owned(),
             path: None,
             collision: Some(collision),
