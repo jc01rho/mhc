@@ -8,11 +8,16 @@ use maho_core::mcp_mrtr_presentations::McpMrtrPresentation;
 use maho_ext_api::{AbortSignal, ExtensionUiDialogOptions};
 use serde_json::{Map, Value};
 
-/// `{action:"accept",content}` or `{action:"decline"|"cancel"}` on the wire.
+/// `{action:"accept",content}` or `{action:"decline"|"cancel"}` on the wire. An accepted form always carries its
+/// `content` (an empty form accepts with `{}`; the presenter authority refuses an accept without it); a URL-mode
+/// consent accepts with an empty content, which its senders drop before the answer goes out.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum MrtrInputResponse {
-    Accept { content: Map<String, Value> },
+    Accept {
+        #[serde(default)]
+        content: Map<String, Value>,
+    },
     Decline,
     Cancel,
 }
@@ -119,7 +124,11 @@ impl Form<'_> {
                 else {
                     return false;
                 };
-                Value::Bool(chosen == "true")
+                // Automated RPC replies may answer yes/no or y/n; anything else is invalid, never false.
+                let Some(flag) = boolean_answer(&chosen) else {
+                    return false;
+                };
+                Value::Bool(flag)
             } else if kind == Some("array") || enums(property).is_some() {
                 let choices = if kind == Some("array") {
                     property
@@ -210,6 +219,14 @@ impl Form<'_> {
                 return false;
             }
         }
+    }
+}
+
+fn boolean_answer(answer: &str) -> Option<bool> {
+    match maho_ai::utils::js::trim(answer).to_lowercase().as_str() {
+        "true" | "yes" | "y" => Some(true),
+        "false" | "no" | "n" => Some(false),
+        _ => None,
     }
 }
 

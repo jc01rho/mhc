@@ -194,6 +194,7 @@ async fn cached_server_filtered_to_zero_still_logs_server_name_warning() {
         fetched_at: 0.0,
         tools: vec![json!({"name":"present", "inputSchema":{"type":"object"}})],
         resources: vec![],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     };

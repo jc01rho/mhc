@@ -1,9 +1,11 @@
-//! Port of senpi mcp/elicitation.ts: legacy `elicitation/create` form mode.
+//! Port of senpi mcp/elicitation.ts: legacy (2025-11-25) `elicitation/create`.
 //!
-//! The client declares the capability as an EMPTY object (maximum server compatibility) and answers
-//! mid tool-call by walking the flat-primitive schema through sequential ui primitives (input/select;
-//! never custom UI). Without a UI the request fails with a processing error, never a user refusal. The
-//! whole form is bounded by a timeout that resolves to cancel. URL mode is deliberately unsupported.
+//! Forms and URL-mode consent use the same collectors as modern MRTR (`modern/elicitation.rs`,
+//! `modern/url_elicitation.rs`): every prompt names the requesting server, and the user can Decline as well as
+//! Cancel. Prompts go through sequential ui primitives (input/select; never custom UI). Without a UI the request
+//! fails with a processing error, never a user refusal. Each request is bounded by a timeout that resolves to
+//! cancel.
+use crate::modern::url_elicitation::collect_url_consent;
 use crate::{
     form_types::{
         McpFormInput, McpFormOutcomeKind, McpFormServer, McpFormServerSource, private_mcp_forms,
@@ -12,7 +14,7 @@ use crate::{
     request_origin::{LegacyMcpOperationLookup, legacy_mcp_operation},
     transport_sdk::McpClient,
 };
-use maho_ext_api::{ExtensionUi, ExtensionUiDialogOptions};
+use maho_ext_api::{AbortSignal, ExtensionUi};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{sync::Arc, time::Duration};
@@ -20,15 +22,19 @@ use std::{sync::Arc, time::Duration};
 pub const MCP_ELICITATION_TIMEOUT_MS: u64 = 300000;
 /// JSON-RPC `ErrorCode.InternalError`.
 pub const INTERNAL_ERROR: i64 = -32603;
-/// Declared empty on purpose: maximum server compatibility (form mode only).
+/// Declared empty on purpose: maximum server compatibility (form mode; private presenters show forms only).
 pub fn mcp_client_elicitation_capability() -> Value {
     json!({"elicitation":{}})
 }
-pub fn mcp_client_capabilities(elicitation_enabled: bool) -> Value {
-    if elicitation_enabled {
-        mcp_client_elicitation_capability()
+/// Private presenters show forms only; host UIs also show URL-mode consent.
+pub fn mcp_client_capabilities(elicitation_enabled: bool, url_mode: bool) -> Value {
+    if !elicitation_enabled {
+        return json!({});
+    }
+    if url_mode {
+        crate::modern::url_elicitation::mcp_elicitation_form_and_url_capability()
     } else {
-        json!({})
+        mcp_client_elicitation_capability()
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +196,10 @@ async fn private_elicitation(
 }
 
 /// The client's `elicitation/create` handler (upstream `configureMcpElicitation`).
+/// JSON-RPC code of a sender demanding URL-mode consent before the call runs (upstream
+/// `URL_ELICITATION_REQUIRED`).
+pub const URL_ELICITATION_REQUIRED: i64 = -32042;
+
 pub async fn handle_client_elicitation(
     client: &Arc<McpClient>,
     ui: Option<&Arc<dyn ExtensionUi>>,
@@ -210,155 +220,197 @@ pub async fn handle_client_elicitation(
         // Private validation prevents error data from echoing malformed form bodies.
         return private_elicitation(client, params, request_id, timeout).await;
     }
-    let result = handle_mcp_elicitation(ui.map(|ui| &**ui), params, timeout).await?;
+    let result = handle_mcp_elicitation(ui, params, timeout, &client.server).await?;
     serde_json::to_value(result).map_err(|_| reject())
 }
 
 pub async fn handle_mcp_elicitation(
-    ui: Option<&dyn ExtensionUi>,
+    ui: Option<&Arc<dyn ExtensionUi>>,
     params: &Value,
     timeout: Duration,
+    server_label: &str,
 ) -> Result<ElicitationResponse, ElicitationRejection> {
-    // URL mode is deliberately unsupported in v1 (form mode only).
-    let Some(schema) = params.get("requestedSchema") else {
-        return Err(reject());
-    };
     let Some(ui) = ui else {
         return Err(reject());
     };
-    run_elicitation_form(
+    handle_mcp_elicitation_with_browser(
         ui,
-        params.get("message").and_then(Value::as_str).unwrap_or(""),
-        schema,
+        params,
         timeout,
+        server_label,
+        &crate::auth::challenge_login::system_browser_opener(),
     )
     .await
 }
+
+/// One legacy `elicitation/create`: URL mode asks for consent and opens the browser only on Open; a form goes
+/// through the shared modern collector. A schema the collector cannot show faithfully is a processing error.
+pub async fn handle_mcp_elicitation_with_browser(
+    ui: &Arc<dyn ExtensionUi>,
+    params: &Value,
+    timeout: Duration,
+    server_label: &str,
+    open: &crate::auth::challenge_login::BrowserOpener,
+) -> Result<ElicitationResponse, ElicitationRejection> {
+    let message = params.get("message").and_then(Value::as_str).unwrap_or("");
+    if params.get("mode").and_then(Value::as_str) == Some("url") {
+        let Some(url) = params
+            .get("url")
+            .and_then(crate::modern::url_elicitation::parse_elicitation_url)
+        else {
+            return Err(ElicitationRejection {
+                code: -32602,
+                message: "Elicitation URL is not allowed".into(),
+            });
+        };
+        return run_mcp_elicitation_with_timeout(timeout, || {
+            let open = open.clone();
+            async move {
+                let presentation = crate::modern::url_elicitation::presentation_for_ui(ui);
+                collect_url_consent(
+                    &presentation,
+                    server_label,
+                    message,
+                    &url,
+                    &AbortSignal::default(),
+                    &open,
+                )
+                .await
+            }
+        })
+        .await;
+    }
+    let Some(schema) = params.get("requestedSchema") else {
+        return Err(reject());
+    };
+    run_elicitation_form(ui, server_label, message, schema, timeout).await
+}
+
+/// Runs one collector under the elicitation timeout: on expiry the collector's signal aborts and it resolves to
+/// cancel, so a wedged dialog can never wedge the pipeline.
+async fn run_mcp_elicitation_with_timeout<F, Fut>(
+    timeout: Duration,
+    collect: F,
+) -> Result<ElicitationResponse, ElicitationRejection>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = crate::modern::elicitation::MrtrInputResponse>,
+{
+    let abort = AbortSignal::default();
+    let result = tokio::time::timeout(timeout, collect()).await;
+    abort.abort();
+    match result {
+        // URL-mode consent: an accept carries no content.
+        Ok(answer) => Ok(match answer {
+            crate::modern::elicitation::MrtrInputResponse::Accept { .. } => ElicitationResponse {
+                action: ElicitationAction::Accept,
+                content: None,
+            },
+            crate::modern::elicitation::MrtrInputResponse::Decline => {
+                response(ElicitationAction::Decline)
+            }
+            crate::modern::elicitation::MrtrInputResponse::Cancel => {
+                response(ElicitationAction::Cancel)
+            }
+        }),
+        Err(_) => Ok(response(ElicitationAction::Cancel)),
+    }
+}
+
+/// Answer a legacy `-32042` tool-call error: show each requested URL through the consent dialog, then tell the
+/// model the call needs a retry. `None` when the error is not a well-formed `-32042` or no human can answer, so
+/// the caller keeps the original error.
+pub async fn answer_url_elicitation_required(
+    ui: Option<&Arc<dyn ExtensionUi>>,
+    error: &Value,
+    server_label: &str,
+    open: &crate::auth::challenge_login::BrowserOpener,
+) -> Option<Value> {
+    if error.get("code").and_then(Value::as_i64) != Some(URL_ELICITATION_REQUIRED) {
+        return None;
+    }
+    let entries = error.get("data")?.get("elicitations")?.as_array()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut requests = Vec::new();
+    for entry in entries {
+        let url = (entry.get("mode").and_then(Value::as_str) == Some("url"))
+            .then(|| {
+                entry
+                    .get("url")
+                    .and_then(crate::modern::url_elicitation::parse_elicitation_url)
+            })
+            .flatten()?;
+        let message = entry.get("message")?.as_str()?;
+        requests.push((message.to_owned(), url));
+    }
+    let ui = ui?;
+    if private_mcp_forms(ui).is_some() {
+        return None;
+    }
+    for (message, url) in &requests {
+        let presentation = crate::modern::url_elicitation::presentation_for_ui(ui);
+        let answer = collect_url_consent(
+            &presentation,
+            server_label,
+            message,
+            url,
+            &AbortSignal::default(),
+            open,
+        )
+        .await;
+        if !answer.accepted() {
+            return Some(
+                json!({"content":[{"type":"text","text":"The MCP server needs the user to complete a step in the browser before this tool can run, and the user did not continue. The tool call did not run."}],"isError":true}),
+            );
+        }
+    }
+    Some(
+        json!({"content":[{"type":"text","text":"The MCP server needs the user to complete a step in the browser before this tool can run. The user was sent to complete it. Retry this tool call after the user confirms the step is done."}],"isError":true}),
+    )
+}
 pub async fn run_elicitation_form(
-    ui: &dyn ExtensionUi,
+    ui: &Arc<dyn ExtensionUi>,
+    server_label: &str,
     message: &str,
     schema: &Value,
     timeout: Duration,
 ) -> Result<ElicitationResponse, ElicitationRejection> {
-    match tokio::time::timeout(timeout, collect_form(ui, message, schema)).await {
+    if !validate_mrtr_form(schema) {
+        return Err(reject());
+    }
+    let presentation = crate::modern::url_elicitation::presentation_for_ui(ui);
+    match tokio::time::timeout(timeout, async {
+        match crate::modern::elicitation::collect_mrtr_form(
+            &presentation,
+            server_label,
+            message,
+            schema,
+            &AbortSignal::default(),
+        )
+        .await
+        {
+            Ok(answer) => Ok(match answer {
+                crate::modern::elicitation::MrtrInputResponse::Accept { content } => {
+                    ElicitationResponse {
+                        action: ElicitationAction::Accept,
+                        content: Some(content),
+                    }
+                }
+                crate::modern::elicitation::MrtrInputResponse::Decline => {
+                    response(ElicitationAction::Decline)
+                }
+                crate::modern::elicitation::MrtrInputResponse::Cancel => {
+                    response(ElicitationAction::Cancel)
+                }
+            }),
+            Err(_) => Err(reject()),
+        }
+    })
+    .await
+    {
         Ok(result) => result,
         Err(_) => Ok(response(ElicitationAction::Cancel)),
     }
-}
-async fn collect_form(
-    ui: &dyn ExtensionUi,
-    message: &str,
-    schema: &Value,
-) -> Result<ElicitationResponse, ElicitationRejection> {
-    let mut content = Map::new();
-    let empty = Map::new();
-    let properties = schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
-    let required = |name: &str| {
-        schema
-            .get("required")
-            .and_then(Value::as_array)
-            .is_some_and(|required| required.iter().any(|value| value.as_str() == Some(name)))
-    };
-    for (name, property) in properties {
-        let title = format!(
-            "{message} - {}",
-            property
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(name)
-        );
-        let description = property.get("description").and_then(Value::as_str);
-        let kind = property.get("type").and_then(Value::as_str);
-        if kind == Some("boolean") {
-            // confirm collapses cancellation into false, including automated RPC replies.
-            // A selection preserves dismissal separately from a human's explicit No.
-            let prompt = description.map_or_else(
-                || title.clone(),
-                |description| format!("{title}\n{description}"),
-            );
-            let Some(picked) = ui
-                .select(
-                    &prompt,
-                    &["Yes".to_owned(), "No".to_owned()],
-                    ExtensionUiDialogOptions::default(),
-                )
-                .await
-            else {
-                return Ok(response(ElicitationAction::Cancel));
-            };
-            // The thread gateway also accepts y/n and true/false, ignoring case and whitespace.
-            let flag = match maho_ai::utils::js::trim(&picked).to_lowercase().as_str() {
-                "yes" | "y" | "true" => true,
-                "no" | "n" | "false" => false,
-                _ => return Err(reject()),
-            };
-            content.insert(name.clone(), Value::Bool(flag));
-            continue;
-        }
-        if let Some(options) = property
-            .get("enum")
-            .and_then(Value::as_array)
-            .filter(|options| !options.is_empty())
-        {
-            let options = options
-                .iter()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map_or_else(|| value.to_string(), str::to_owned)
-                })
-                .collect::<Vec<_>>();
-            let Some(picked) = ui
-                .select(&title, &options, ExtensionUiDialogOptions::default())
-                .await
-            else {
-                return Ok(response(ElicitationAction::Cancel));
-            };
-            content.insert(name.clone(), json!(picked));
-            continue;
-        }
-        let Some(answer) = ui
-            .input(&title, description, ExtensionUiDialogOptions::default())
-            .await
-        else {
-            return Ok(response(ElicitationAction::Cancel));
-        };
-        if answer.is_empty() {
-            if required(name) {
-                return Err(reject());
-            }
-            continue;
-        }
-        let value = if matches!(kind, Some("number" | "integer")) {
-            let number = maho_ai::utils::js::string_to_number(&answer);
-            if !number.is_finite() {
-                return Err(reject());
-            }
-            maho_ai::utils::js::json_number(number)
-        } else {
-            json!(answer)
-        };
-        content.insert(name.clone(), value);
-    }
-    // Even a fieldless form needs an explicit submission rather than an automatic accept.
-    if content.is_empty()
-        && ui
-            .select(
-                message,
-                &["Submit".to_owned()],
-                ExtensionUiDialogOptions::default(),
-            )
-            .await
-            .as_deref()
-            != Some("Submit")
-    {
-        return Ok(response(ElicitationAction::Cancel));
-    }
-    Ok(ElicitationResponse {
-        action: ElicitationAction::Accept,
-        content: Some(content),
-    })
 }
