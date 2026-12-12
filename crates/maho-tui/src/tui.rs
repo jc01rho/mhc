@@ -2702,7 +2702,8 @@ impl TuiBase {
     /// (#2836). With the hold on, such a frame repaints only the viewport and leaves the off-screen
     /// rows stale. The terminal cannot report its scroll position in main-screen mode, so the
     /// catch-up replay waits for a moment the user is surely at the bottom: their next keypress, or
-    /// [`TuiBase::catch_up_scrollback`] (the next turn start).
+    /// an explicit [`TuiBase::catch_up_scrollback`] call (interactive mode deliberately does not
+    /// catch up at `AgentStart`).
     ///
     /// senpi `setScrollbackReplayHold(hold: boolean | "until-input")`.
     pub fn set_scrollback_replay_hold(&mut self, hold: impl Into<ScrollbackReplayHold>) {
@@ -2753,6 +2754,10 @@ impl TuiBase {
     /// [`crate::tui_alt_screen::TuiAltScreen`], which consumes the flag before its next frame.
     pub fn reset_forced_render_state(&mut self) {
         let mut state = self.state.borrow_mut();
+        if state.scrollback_catchup_pending {
+            // The pending catch-up is dropped, but its rows are still stale (#2836).
+            state.scrollback_stale = true;
+        }
         state.scrollback_catchup_pending = false;
         state.reset_render_state_pending = true;
         state.previous_lines.clear();
@@ -4256,7 +4261,8 @@ impl TuiBase {
     /// so no row that was on screen is overwritten without reaching the scrollback. Rows the
     /// document grew by scroll naturally into scrollback in their current form, so nothing is
     /// lost there and nothing is cleared, and a reader who scrolled up keeps their place.
-    /// Returns `false` when an image row is involved, so the caller replays as before.
+    /// Returns `Err((new_lines, raw_lines))` without writing when an image row is involved,
+    /// so the caller replays as before.
     #[allow(clippy::too_many_arguments)]
     fn render_held_repaint(
         &mut self,

@@ -68,11 +68,8 @@ pub fn open_controlling_tty() -> std::io::Result<Box<dyn ClipboardTty>> {
 }
 #[cfg(unix)]
 fn open_dev_tty() -> std::io::Result<Box<dyn ClipboardTty>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(rustix::fs::OFlags::CLOEXEC.bits() as i32)
-        .open("/dev/tty")?;
+    // std opens with O_CLOEXEC on Unix, so no custom flags are needed.
+    let file = std::fs::OpenOptions::new().write(true).open("/dev/tty")?;
     Ok(Box::new(DevTty { file: Some(file) }))
 }
 

@@ -1561,6 +1561,16 @@ impl InteractiveMode {
             u16::try_from(rows).unwrap_or(u16::MAX),
         ));
     }
+    /// An aborted run may never emit `AgentEnd`; move the scrollback hold to `until-input`
+    /// there too so it cannot stay armed past the turn (#2836).
+    fn release_scrollback_hold_after_abort(&mut self) {
+        self.with_mounted_renderer(|renderer| {
+            renderer
+                .base_mut()
+                .set_scrollback_replay_hold(maho_tui::tui::ScrollbackReplayHold::UntilInput);
+        });
+    }
+
     fn with_mounted_renderer(
         &mut self,
         apply: impl FnOnce(&mut crate::tui_renderer::InteractiveTui),
@@ -1569,8 +1579,9 @@ impl InteractiveMode {
             .mounted_renderer
             .as_ref()
             .and_then(std::rc::Weak::upgrade)
+            && let Ok(mut renderer) = renderer.try_borrow_mut()
         {
-            apply(&mut renderer.borrow_mut());
+            apply(&mut renderer);
         }
     }
 
@@ -9084,6 +9095,7 @@ impl InteractiveMode {
             .is_some_and(|abort| abort.as_mut().poll(&mut context).is_ready());
         if abort_done {
             self.pending_abort = None;
+            self.release_scrollback_hold_after_abort();
         }
         let turn_result = if self.defer_turn_poll {
             None
@@ -9214,6 +9226,7 @@ impl InteractiveMode {
             });
             if abort_done {
                 self.pending_abort = None;
+                self.release_scrollback_hold_after_abort();
             }
             tokio::select! {
                 result = &mut turn => break result,
