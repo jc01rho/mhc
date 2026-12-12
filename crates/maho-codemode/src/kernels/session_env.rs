@@ -120,6 +120,7 @@ pub fn session_environment_from_extension_context_opts(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let kill_guard = context.get_kill_guard_session_env(&shell_base)?;
+    let kill_guard: HashMap<String, String> = kill_guard.into_iter().collect();
     let shell_entry = crate::kernels::kernel_path_env::kernel_shell_env(
         &crate::kernels::kernel_path_env::KernelShellEnvOptions {
             read_shell_path: Some(&|| {
