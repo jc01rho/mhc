@@ -112,6 +112,31 @@ pub struct MovedStateDelivery {
     pub dir: PathBuf,
     pub redelivered: bool,
 }
+/// With nothing pending, every delivery folder of this session is dead: a handler that outlived its attempt may have
+/// recreated a copy there after the state was restored. Only this session's folders go; `.move-state` is shared by
+/// every session in the directory (senpi#3987).
+async fn remove_dead_deliveries(file: &Path) -> Result<(), String> {
+    let root = file
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(".move-state/delivery");
+    if !super::path_exists(&root).await {
+        return Ok(());
+    }
+    let prefix = format!(
+        "{}.",
+        file.file_stem().unwrap_or_default().to_string_lossy()
+    );
+    let mut entries = tokio::fs::read_dir(&root)
+        .await
+        .map_err(|e| e.to_string())?;
+    while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            super::remove(&entry.path()).await?;
+        }
+    }
+    Ok(())
+}
 pub async fn restore_moved_state<F, Fut>(file: &Path, deliver: F) -> Result<(), String>
 where
     F: FnOnce(MovedStateDelivery) -> Fut,
@@ -149,7 +174,7 @@ where
     MarkFut: std::future::Future<Output = Result<(), String>>,
 {
     let Some(pending) = pending_moved_state(file).await? else {
-        return Ok(());
+        return remove_dead_deliveries(file).await;
     };
     let bookkeeping = pending
         .dir
@@ -173,20 +198,29 @@ where
     tokio::fs::create_dir_all(&bookkeeping)
         .await
         .map_err(|e| e.to_string())?;
+    let copy = bookkeeping.join(format!("attempt-{}", new_attempt()));
+    let copied: Result<(), String> = async {
+        tokio::fs::create_dir_all(&copy)
+            .await
+            .map_err(|e| e.to_string())?;
+        for from in super::files_under(&pending.dir).await? {
+            super::copy(
+                &from,
+                &copy.join(from.strip_prefix(&pending.dir).map_err(|e| e.to_string())?),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = copied {
+        let _ = super::remove(&copy).await;
+        return Err(error);
+    }
+    // Only a copy a handler can actually see counts as a delivery (senpi#3987).
     tokio::fs::write(marker, "")
         .await
         .map_err(|e| e.to_string())?;
-    let copy = bookkeeping.join(format!("attempt-{}", new_attempt()));
-    tokio::fs::create_dir_all(&copy)
-        .await
-        .map_err(|e| e.to_string())?;
-    for from in super::files_under(&pending.dir).await? {
-        super::copy(
-            &from,
-            &copy.join(from.strip_prefix(&pending.dir).map_err(|e| e.to_string())?),
-        )
-        .await?;
-    }
     let result = deliver(MovedStateDelivery {
         move_id: pending.move_id.clone(),
         dir: copy.clone(),
