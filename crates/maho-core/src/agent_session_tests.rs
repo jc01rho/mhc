@@ -2693,6 +2693,10 @@ async fn a_guard_refusing_at_final_admission_keeps_the_held_input_held() {
     .expect("bounded turn")
     .expect("turn");
     assert!(delivered, "without the guard the same turn is admitted");
+    // Settling the run drains the claim list and consumes what the turn carried: the held input is gone, unlike when
+    // the guard refused it.
+    assert!(lock(&session.delivered_held_inputs).is_empty());
+    assert!(session.held_inputs().is_empty());
     session.dispose().await;
 }
 #[tokio::test]
