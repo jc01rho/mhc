@@ -166,10 +166,13 @@ pub async fn gc_host_endpoints_opportunistically(
         }
         examined += 1;
         cursor = Some(endpoint.name.clone());
-        // senpi host-gc-pass.ts: `gcEndpoint(socket, dir, { staleEngine: {} })`, or `reapHusk(dir)` for a directory
-        // nothing names (senpi#7564).
+        // senpi host-gc-pass.ts: `gcEndpoint(socket, dir, { staleEngine: {}, keepDeadNamingSessions: true })`: an
+        // uncleanly exited terminal that still names its session survives automatic reaping (senpi#2680). A directory
+        // nothing names (or already moving aside) is judged as a husk instead (senpi#7564).
         let judged = match &endpoint.socket {
-            Some(socket) => gc_endpoint(socket, &endpoint.dir, Some(&Default::default())).await,
+            Some(socket) => {
+                gc_endpoint(socket, &endpoint.dir, Some(&Default::default()), true).await
+            }
             None => crate::host_gc_husk::reap_husk_blocking(endpoint.dir.clone())
                 .await
                 .map(|removed| {
@@ -183,7 +186,6 @@ pub async fn gc_host_endpoints_opportunistically(
                     }
                 }),
         };
-        match judged {
             Ok(Judged::Removed { .. }) => {
                 removed += 1;
                 skip.remove(&endpoint.name);

@@ -146,6 +146,10 @@ pub struct HostGcOptions {
     pub kinds: Option<Vec<EndpointKind>>,
     /// Also stop running stale older-engine hosts; `Some(Default::default())` judges against this build.
     pub stale_engine: Option<StaleEngineRequest>,
+    /// Keep a dead endpoint whose directory still names a session (`session_record`, senpi#2680): the terminal's
+    /// registration sweep and the budgeted pass pass it, so a dead terminal keeps naming its session; an explicit
+    /// `host gc` does not, and reclaims the endpoint on the same evidence.
+    pub keep_dead_naming_sessions: bool,
 }
 /// One endpoint's verdict (senpi `gcEndpoint`'s outcome).
 pub enum Judged {
@@ -208,6 +212,7 @@ pub async fn gc_host_endpoints(agent_dir: &Path, options: &HostGcOptions) -> Hos
         };
         let Some(socket) = &endpoint.socket else {
             match crate::host_gc_husk::reap_husk_blocking(endpoint.dir.clone()).await {
+                // An unnamed directory names no session, so the dead-naming keep never applies to it.
                 Ok(true) => {
                     result
                         .removed
@@ -224,7 +229,14 @@ pub async fn gc_host_endpoints(agent_dir: &Path, options: &HostGcOptions) -> Hos
             }
             continue;
         };
-        match gc_endpoint(socket, &endpoint.dir, options.stale_engine.as_ref()).await {
+        match gc_endpoint(
+            socket,
+            &endpoint.dir,
+            options.stale_engine.as_ref(),
+            options.keep_dead_naming_sessions,
+        )
+        .await
+        {
             Ok(Judged::Removed { reason, skipped }) => {
                 result.removed.push(entry(reason, skipped, None))
             }
@@ -263,6 +275,7 @@ pub async fn gc_endpoint(
     socket: &str,
     dir: &Path,
     stale_engine: Option<&StaleEngineRequest>,
+    keep_dead_naming_sessions: bool,
 ) -> std::io::Result<Judged> {
     let paths = crate::host_daemon_paths::host_daemon_directory_paths(dir);
     let retries = crate::ownership_safe_lock::LockRetries {
@@ -274,7 +287,8 @@ pub async fn gc_endpoint(
     else {
         return Ok(Judged::Kept("locked"));
     };
-    let judged = judge_and_remove(socket, dir, &paths, stale_engine).await;
+    let judged =
+        judge_and_remove(socket, dir, &paths, stale_engine, keep_dead_naming_sessions).await;
     // A removal deletes the directory holding the lock file; a release failure matters only when the endpoint stays.
     let released = lock.release();
     match (&judged, released) {
@@ -347,12 +361,14 @@ async fn judge_and_remove(
     dir: &Path,
     paths: &crate::host_daemon_paths::HostDaemonPaths,
     stale_engine: Option<&StaleEngineRequest>,
+    keep_dead_naming_sessions: bool,
 ) -> std::io::Result<Judged> {
     judge_evidence(
         socket,
         dir,
         endpoint_in_use(socket, paths).await,
         stale_engine,
+        keep_dead_naming_sessions,
     )
     .await
 }
@@ -363,6 +379,7 @@ async fn judge_evidence(
     dir: &Path,
     evidence: EndpointEvidence,
     stale_engine: Option<&StaleEngineRequest>,
+    keep_dead_naming_sessions: bool,
 ) -> std::io::Result<Judged> {
     match evidence {
         EndpointEvidence::InUse(in_use) => match stale_engine {
@@ -371,6 +388,15 @@ async fn judge_evidence(
             }
             _ => Ok(Judged::Kept(in_use)),
         },
+        EndpointEvidence::Silent(_)
+            if keep_dead_naming_sessions
+                && crate::host_tui_session_record::read_tui_session_record(
+                    &crate::host_daemon_paths::host_daemon_directory_paths(dir),
+                )
+                .is_some() =>
+        {
+            Ok(Judged::Kept("session_record"))
+        }
         EndpointEvidence::Silent(silence) => {
             let skipped = remove_endpoint(socket, dir)?;
             Ok(Judged::Removed {
@@ -408,11 +434,15 @@ async fn stop_if_stale(
             .await?;
             Ok(match outcome {
                 crate::host_stop::StopHostOutcome::Stopped { pid } => Judged::Stopped { pid },
+                // Only a host with work open is kept for its sessions; one whose owner or identity cannot be proven
+                // is kept as unproven (senpi#7568).
                 crate::host_stop::StopHostOutcome::Refuse {
-                    reason: "unknown_owner",
-                } => Judged::Kept("stale_unproven_owner"),
-                crate::host_stop::StopHostOutcome::Refuse { .. }
+                    reason: "sessions_live",
+                }
                 | crate::host_stop::StopHostOutcome::Drain(_) => Judged::Kept("stale_sessions"),
+                crate::host_stop::StopHostOutcome::Refuse { .. } => {
+                    Judged::Kept("stale_unproven_owner")
+                }
             })
         }
     }
@@ -905,6 +935,7 @@ mod credential_tests {
                 temp.path(),
                 EndpointEvidence::InUse(reason),
                 Some(&request),
+                false,
             )
             .await;
             assert!(matches!(judged, Ok(Judged::Kept(kept)) if kept == reason));
