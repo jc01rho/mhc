@@ -1439,6 +1439,11 @@ pub trait SessionManager: ToolSessionManager {
     fn get_session_dir(&self) -> Option<PathBuf> {
         None
     }
+    /// Whether this session is a task/delegate child: its header carries execution ancestry (`spawnedBy`), which is
+    /// not fork provenance. A child is done once its run settles.
+    fn is_spawned_child(&self) -> bool {
+        false
+    }
     fn get_entries(&self) -> Vec<SessionEntry>;
     /// The entries of `get_entries()` whose type is one of `kinds`, in the same order. Hosts that
     /// keep large strings out of memory filter before materializing, so a scan for a few small

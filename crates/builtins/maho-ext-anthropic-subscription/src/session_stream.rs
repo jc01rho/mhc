@@ -568,6 +568,8 @@ impl SessionRegistry {
         // The turn has settled: the idle cap holds here too, not only when the next entry is admitted, so a burst of
         // sessions that each finish a turn cannot leave more than the cap resident until another one starts.
         if result.is_ok() {
+            // A release asked for while this turn was in flight (zero idle TTL) is carried out now that it is idle.
+            self.evict_expired(input.now).await;
             self.trim_idle(self.max_idle(), Some(input.session)).await;
         }
         result

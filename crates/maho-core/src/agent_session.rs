@@ -1765,6 +1765,17 @@ impl maho_ext_api::ToolSessionManager for ExtensionSessionManagerView {
     }
 }
 impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
+    fn is_spawned_child(&self) -> bool {
+        self.session.upgrade().is_some_and(|inner| {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager.header().is_some_and(|header| {
+                    header
+                        .get("spawnedBy")
+                        .is_some_and(|value| !value.is_null())
+                })
+            })
+        })
+    }
     fn get_usage_totals(&self) -> Option<Value> {
         self.session.upgrade().map(|inner| {
             AgentSession { inner }.with_session_manager(|manager| manager.extension_usage_totals())
@@ -6701,7 +6712,17 @@ impl AgentSession {
     }
 
     pub async fn deliver_held_inputs(&self) -> Result<(), String> {
+        self.deliver_held_inputs_guarded(None).await
+    }
+
+    /// `deliver_held_inputs` for a peer's guarded resume (senpi#7104): the guard is asked again right before the
+    /// turn that carries the held input is started, so a Stop or pause that landed during the release refuses it and
+    /// the input stays held.
+    async fn deliver_held_inputs_guarded(&self, guard: Option<ResumeGuard>) -> Result<(), String> {
         if self.held_inputs().is_empty() {
+            return Ok(());
+        }
+        if guard.as_ref().is_some_and(|guard| !guard()) {
             return Ok(());
         }
         Box::pin(self.send_custom_message_content(
@@ -7064,7 +7085,7 @@ impl AgentSession {
             return Ok(());
         }
         self.dispatch_hold_changed("resumed").await;
-        self.deliver_held_inputs().await?;
+        self.deliver_held_inputs_guarded(guard).await?;
         self.refresh_lifecycle();
         Ok(())
     }

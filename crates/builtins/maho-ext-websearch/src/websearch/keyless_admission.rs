@@ -113,34 +113,27 @@ impl KeylessAdmission {
             }
             state.waiters.push_back(waiter.clone());
         }
-        // The abort signal has no future form, so the wait itself polls it (bounded), removing the waiter on abort.
+        let waiting = WaitingSlot {
+            engines: self.engines.clone(),
+            key: key.to_owned(),
+            waiter: waiter.clone(),
+            holds_slot: false,
+        };
+        // The abort signal has no future form, so the wait itself polls it (bounded). An abort, or this future being
+        // dropped, ends the wait through `waiting`'s drop.
         let mut notified = Box::pin(waiter.notified());
         loop {
             tokio::select! {
                 () = &mut notified => break,
                 () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
                     if signal.is_some_and(|signal| signal.is_aborted()) {
-                        let mut engines = self.lock();
-                        if let Some(state) = engines.get_mut(key) {
-                            let queued = state.waiters.len();
-                            state.waiters.retain(|queued| !Arc::ptr_eq(queued, &waiter));
-                            if state.waiters.len() == queued {
-                                // Not in the queue any more: it was woken with a slot already reserved for it, and
-                                // an abort that wins the race must give that slot back.
-                                state.in_flight = state.in_flight.saturating_sub(1);
-                                state.wake();
-                            }
-                        }
                         return None;
                     }
                 }
             }
         }
         // The slot was reserved for this waiter when it was woken.
-        Some(SlotRelease {
-            engines: self.engines.clone(),
-            key: key.to_owned(),
-        })
+        Some(waiting.into_release())
     }
 
     /// A block starts or doubles the cooldown (honoring Retry-After up to the cap); a success clears it.
@@ -169,6 +162,49 @@ impl KeylessAdmission {
                     until: now + backoff.max(requested),
                     reason,
                 });
+            }
+        }
+    }
+}
+
+/// A caller waiting for a slot, from joining the queue until it holds the slot. However the wait ends before that
+/// (an abort, or the caller's future being dropped), dropping it leaves the queue, or gives back the slot that was
+/// already reserved for it when it was woken, so a cancelled waiter never holds capacity (or the recovering
+/// engine's single probe) for good.
+struct WaitingSlot {
+    engines: Arc<Mutex<HashMap<String, EngineAdmission>>>,
+    key: String,
+    waiter: Arc<Notify>,
+    holds_slot: bool,
+}
+impl WaitingSlot {
+    /// The caller now holds the slot reserved for it: hand it over as a `SlotRelease`.
+    fn into_release(mut self) -> SlotRelease {
+        self.holds_slot = true;
+        SlotRelease {
+            engines: self.engines.clone(),
+            key: self.key.clone(),
+        }
+    }
+}
+impl Drop for WaitingSlot {
+    fn drop(&mut self) {
+        if self.holds_slot {
+            return;
+        }
+        let mut engines = self
+            .engines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = engines.get_mut(&self.key) {
+            let queued = state.waiters.len();
+            state
+                .waiters
+                .retain(|queued| !Arc::ptr_eq(queued, &self.waiter));
+            if state.waiters.len() == queued {
+                // Not in the queue any more: it was woken with a slot already reserved for it.
+                state.in_flight = state.in_flight.saturating_sub(1);
+                state.wake();
             }
         }
     }
@@ -264,6 +300,40 @@ mod tests {
         for task in waiting {
             task.abort();
         }
+    }
+    /// A waiter whose future is dropped (not just aborted through the signal) leaves the queue, or gives back the
+    /// slot it was woken with: whichever way the race with the wake goes, no capacity stays held for it.
+    #[tokio::test]
+    async fn a_dropped_waiter_never_keeps_a_slot_or_a_queue_place() {
+        let admission = Arc::new(KeylessAdmission::new());
+        let first = admission.acquire("brave", None).await.expect("slot");
+        let _second = admission.acquire("brave", None).await.expect("slot");
+        let waiting = tokio::spawn({
+            let admission = admission.clone();
+            async move { admission.acquire("brave", None).await.is_some() }
+        });
+        while waiters(&admission, "brave") == 0 {
+            tokio::task::yield_now().await;
+        }
+        // Freeing a slot wakes the waiter with that slot reserved for it; cancelling it right away must return it.
+        drop(first);
+        waiting.abort();
+        let _ = waiting.await;
+        assert_eq!(waiters(&admission, "brave"), 0);
+        assert_eq!(in_flight(&admission, "brave"), KEYLESS_MAX_IN_FLIGHT - 1);
+        // A waiter dropped while still queued leaves the queue without touching the count.
+        let _third = admission.acquire("brave", None).await.expect("slot");
+        let queued = tokio::spawn({
+            let admission = admission.clone();
+            async move { admission.acquire("brave", None).await.is_some() }
+        });
+        while waiters(&admission, "brave") == 0 {
+            tokio::task::yield_now().await;
+        }
+        queued.abort();
+        let _ = queued.await;
+        assert_eq!(waiters(&admission, "brave"), 0);
+        assert_eq!(in_flight(&admission, "brave"), KEYLESS_MAX_IN_FLIGHT);
     }
     /// senpi#4178: a blocked engine recovers through a single probe; a success clears the cooldown.
     #[test]

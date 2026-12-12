@@ -58,15 +58,18 @@ pub fn probe_name_folding(folder: &Path) -> NameFolding {
 /// created and then reached through its own name in the other case: listing the folder and comparing the probe's
 /// name with itself ignoring case would hold on every file system, so the other spelling must actually open.
 fn folder_case_folds(folder: &Path) -> bool {
-    let probe = folder.join(format!(".senpi-fold-probe-{}", std::process::id()));
-    let name = probe
-        .file_name()
-        .expect("probe name")
-        .to_string_lossy()
-        .into_owned();
+    // An unpredictable name, created exclusively: an existing file or link of the user's is never opened, truncated or
+    // followed, so asking the question cannot damage anything.
+    let name = format!(".senpi-fold-probe-{}", uuid::Uuid::new_v4().simple());
+    let probe = folder.join(&name);
     // The name has lower-case letters, so its upper-case spelling differs from it.
     let swapped = folder.join(name.to_ascii_uppercase());
-    if std::fs::write(&probe, b"").is_err() {
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_err()
+    {
         return false;
     }
     let folded = std::fs::symlink_metadata(&swapped).is_ok();
