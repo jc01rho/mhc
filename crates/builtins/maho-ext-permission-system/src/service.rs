@@ -386,7 +386,6 @@ impl PermissionService {
             original_paths: info.original_paths.clone(),
             auto_approve_ask: ask.auto_approve_ask,
             preset_bound: ask.preset_bound,
-            ..Default::default()
         };
         let mut denied = Vec::new();
         let mut needs_ask = false;
