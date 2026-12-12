@@ -147,6 +147,9 @@ impl InteractiveTerminal {
         }
         terminal.set_title(&title);
         self.renderer.borrow_mut().do_render(terminal);
+        // The frame is written: pended after-first-render effects (credential notices
+        // seen-recording, senpi#3499) may now run.
+        self.mode.borrow_mut().after_frame_written();
     }
 
     pub fn stop(

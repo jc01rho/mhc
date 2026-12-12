@@ -133,6 +133,8 @@ fn model_from_json(
             definition.id
         ));
     }
+    let inherited_compat =
+        maho_ai::providers::all::find_builtin_model_compat(id, &definition.id, api);
     Ok(Model {
         id: definition.id.clone(),
         name: definition
@@ -169,7 +171,17 @@ fn model_from_json(
         deprecated: None,
         service_tier: definition.service_tier,
         recover_text_tool_calls: definition.recover_text_tool_calls,
-        compat: merge_compat(config.compat.as_ref(), definition.compat.as_ref()),
+        compat: merge_compat(
+            inherited_compat
+                .as_ref()
+                .or(defaults
+                    .filter(|m| m.id == definition.id)
+                    .and_then(|m| m.compat.as_ref()))
+                .map(|compat| &compat.0),
+            merge_compat(config.compat.as_ref(), definition.compat.as_ref())
+                .as_ref()
+                .map(|compat| &compat.0),
+        ),
         default_thinking_level: definition.default_thinking_level,
         input_limits: definition
             .input_limits
@@ -1256,6 +1268,48 @@ mod tests {
                 .max_tokens,
             42
         );
+    }
+
+    #[test]
+    fn custom_gateway_inherits_only_intrinsic_compat() {
+        let route_bound = [
+            "veniceParameters",
+            "sendSessionAffinityHeaders",
+            "sessionAffinityFormat",
+            "cacheControlFormat",
+            "zaiToolStream",
+            "chatTemplateArgs",
+            "thinkingFormat",
+            "maxTokensField",
+            "supportsStore",
+        ];
+        for (model_id, expected) in [
+            (
+                "claude-opus-4-8",
+                serde_json::json!({"supportsStrictMode": true}),
+            ),
+            (
+                "~anthropic/claude-opus-latest",
+                serde_json::json!({"supportsDeveloperRole": false, "supportsStrictMode": true}),
+            ),
+        ] {
+            let config = ModelConfig::parse(
+                &serde_json::json!({"providers": {"gateway": {
+                    "api": "openai-completions",
+                    "baseUrl": "https://example.invalid",
+                    "models": [{"id": model_id}]
+                }}})
+                .to_string(),
+                "memory",
+            );
+            let models = compose_models("gateway", &[], config.get_provider("gateway"), None)
+                .expect("compose");
+            let compat = models[0].compat.as_ref().expect("compat");
+            for key in route_bound {
+                assert!(!compat.0.contains_key(key), "{key}");
+            }
+            assert_eq!(serde_json::to_value(&compat.0).expect("json"), expected);
+        }
     }
 
     #[test]

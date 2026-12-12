@@ -40,6 +40,7 @@ use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::hash::short_hash;
 use crate::utils::json_parse::{parse_streaming_json, should_reparse_streaming_json};
 use crate::utils::sanitize_unicode::sanitize_surrogates;
+use crate::utils::tool_schema_compat::normalize_tool_parameters_for_object_root;
 
 pub use crate::api::responses_completion_grace::RESPONSES_COMPLETION_GRACE_MS;
 
@@ -883,13 +884,17 @@ pub fn convert_responses_tools(
 
         let constrained_strict = resolve_json_schema_strict_sampling(tool, supports_strict_mode)?;
         let strict = constrained_strict.unwrap_or(default_strict);
+        let mut wire_tool = tool.clone();
+        if let Some(schema) = tool.parameters.as_object() {
+            wire_tool.parameters = Value::Object(normalize_tool_parameters_for_object_root(schema));
+        }
         let mut item = Map::new();
         item.insert("type".into(), json!("function"));
         item.insert("name".into(), json!(tool.name));
         item.insert("description".into(), json!(tool.description));
         item.insert(
             "parameters".into(),
-            get_json_schema_tool_parameters(tool, Some(strict)).map_err(|error| error.0)?,
+            get_json_schema_tool_parameters(&wire_tool, Some(strict)).map_err(|error| error.0)?,
         );
         if defer_loading {
             item.insert("defer_loading".into(), json!(true));

@@ -152,6 +152,7 @@ fn task_output_result_row(details: &TaskOutputDetails) -> ResultRow {
                 category: snapshot.category.as_deref(),
                 agent_type: snapshot.agent_type.as_deref(),
                 resolved_model: effective.as_ref().or(snapshot.resolved_model.as_ref()),
+                effective_model: snapshot.effective_model.as_ref(),
                 model: None,
                 fallback_count: None,
             })

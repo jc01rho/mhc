@@ -6003,7 +6003,63 @@ impl AgentSession {
         }
     }
 
+    /// `admit_external_message` with an atomic admission-time ownership gate (senpi#6074):
+    /// (error code `session_moved_away` when the gate refuses; see CODE_OWNERSHIP_REFUSED)
+    /// `accept` runs under the admission ledger lock together with the reservation, so a
+    /// seal landing between the caller's ownership read and delivery cannot admit input
+    /// into an already-moved session. `accept` returning `false` refuses with `Err(code)`.
+    /// Error code `admit_external_message_guarded` returns only when the ownership gate
+    /// refuses (the session file no longer belongs to this process). Duplicate and closed
+    /// deliveries keep their existing `admit_with_holds` outcomes instead.
+    pub const CODE_OWNERSHIP_REFUSED: &str = "session_moved_away";
+
+    /// `admit_external_message` with an atomic admission-time ownership gate (senpi#6074):
+    /// `accept` is evaluated under the admission ledger lock when the placeholder is
+    /// reserved AND re-evaluated under the same lock immediately before the real lane
+    /// replaces it, so a seal landing anywhere before delivery refuses the input.
+    /// Returns `Err(CODE_OWNERSHIP_REFUSED)` only for an ownership refusal; duplicates
+    /// and closed ledgers fall through to `admit_external_message` unchanged.
+    pub fn admit_external_message_guarded(
+        &self,
+        input: &Value,
+        editor: &Value,
+        accept: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Value, String> {
+        use crate::external_admission::ReserveOutcome;
+        let delivery_id = input["delivery_id"]
+            .as_str()
+            .ok_or_else(|| "missing delivery id".to_owned())?
+            .to_owned();
+        match self
+            .external_admission
+            .reserve_admission(&delivery_id, accept)
+        {
+            ReserveOutcome::OwnershipRefused => Err(Self::CODE_OWNERSHIP_REFUSED.to_owned()),
+            ReserveOutcome::DuplicateOrClosed => {
+                self.admit_external_message_inner(input, editor, None)
+            }
+            ReserveOutcome::Reserved => {
+                match self.admit_external_message_inner(input, editor, Some(accept)) {
+                    Ok(result) => Ok(result),
+                    Err(error) => {
+                        self.external_admission.release_reservation(&delivery_id);
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
     pub fn admit_external_message(&self, input: &Value, editor: &Value) -> Result<Value, String> {
+        self.admit_external_message_inner(input, editor, None)
+    }
+
+    fn admit_external_message_inner(
+        &self,
+        input: &Value,
+        editor: &Value,
+        accept: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<Value, String> {
         let held_by = crate::peer_delivery_hold::holds_keeping_peer_delivery(
             &self.holds(),
             self.requires_human_continuation(),
@@ -6013,6 +6069,7 @@ impl AgentSession {
             editor,
             self.is_streaming(),
             &held_by,
+            accept,
             |message, lane| {
                 let custom = serde_json::from_value(message)
                     .map_err(|e| format!("invalid external message: {e}"))?;
@@ -10125,6 +10182,7 @@ impl AgentSession {
             && !maho_ai::utils::overflow::is_cursor_payload_resource_exhausted(&probe, 0)
             && !maho_ai::utils::overflow::is_cursor_zero_token_resource_exhausted(&probe)
             && !maho_ai::utils::stop_details::is_classifier_refusal(message)
+            && !maho_ai::is_tool_call_recovery_stream_failure(message)
             && !message
                 .content
                 .iter()
