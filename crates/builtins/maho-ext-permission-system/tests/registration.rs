@@ -391,3 +391,135 @@ async fn custom_extension_permission_parser_integration_tool_call() {
         .expect("reloaded call ok");
     assert!(matches!(reloaded_res, EventResult::None));
 }
+
+/// senpi#8324 through the real SessionStart: the project file is read whatever was decided, and the session's own trust
+/// decision clamps both the project preset and the project rules.
+async fn session_start_under(
+    session: &str,
+    global: serde_json::Value,
+    project: serde_json::Value,
+    trusted: bool,
+) -> (
+    Option<maho_ext_permission_system::types::PermissionPresetName>,
+    Vec<String>,
+) {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    std::fs::write(agent_dir.path().join("settings.json"), global.to_string()).expect("global");
+    let project_dir = cwd.path().join(maho_core::config::config_dir_name());
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    std::fs::write(project_dir.join("settings.json"), project.to_string()).expect("project");
+    let ctx = ExtensionContext {
+        ui: Arc::new(TestUi),
+        mode: ExtensionMode::Print,
+        has_ui: false,
+        cwd: cwd.path().to_path_buf(),
+        agent_dir: agent_dir.path().to_path_buf(),
+        session_manager: Arc::new(TestSession(session.into())),
+        model_registry: Arc::new(TestModels),
+        model: None,
+        thinking_level: None,
+        service_tier: None,
+        effective_service_tier: None,
+        scoped_models: Vec::new(),
+        goal_store_file: None,
+        loaded_extension_paths: Vec::new(),
+        signal: None,
+        steering_signal: None,
+        is_idle_fn: Arc::new(|| true),
+        wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+        is_project_trusted_fn: Arc::new(move || trusted),
+        is_compacting_fn: Arc::new(|| false),
+        get_system_prompt_fn: Arc::new(String::new),
+        get_system_prompt_options_fn: Arc::new(maho_ext_api::BuildSystemPromptOptions::default),
+        registered_mcp_servers: Vec::new(),
+        update_tool_hook_status: None,
+        logger: None,
+        idle_coordinator: None,
+        defer_macrotask: None,
+        compaction_signal: Default::default(),
+    };
+    let runtime = ExtensionRuntime::default();
+    let actions = Arc::new(TestSessionActions {
+        active: Mutex::new(vec!["webfetch".into()]),
+    });
+    runtime.bind_session_actions(actions.clone());
+    let scoped_runtime = runtime.registration_scope();
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("test-perm", cwd.path().to_path_buf(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        scoped_runtime.clone(),
+    );
+    PermissionSystem.register(&mut api);
+    scoped_runtime
+        .commit_registration()
+        .expect("commit registration succeeds");
+    let mut start_event = ExtensionEvent::SessionStart(maho_ext_api::SessionStartEvent {
+        sizes_only: false,
+        reason: maho_ext_api::SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    for handler in api.registered.handlers[&EventKind::SessionStart].clone() {
+        handler(&mut start_event, &ctx).await.expect("start ok");
+    }
+    let preset = maho_ext_permission_system::preset_registry::read_permission_preset(session);
+    let active = actions.active.lock().expect("active tools lock").clone();
+    (preset, active)
+}
+
+#[tokio::test]
+async fn session_start_lets_an_untrusted_project_narrow_but_never_widen() {
+    use maho_ext_permission_system::types::PermissionPresetName;
+    let workspace = json!({"permissionPreset":"workspace"});
+    let (preset, _) = session_start_under(
+        "narrow",
+        workspace.clone(),
+        json!({"permissionPreset":"read-only"}),
+        false,
+    )
+    .await;
+    assert_eq!(preset, Some(PermissionPresetName::ReadOnly));
+    let (preset, _) = session_start_under(
+        "widen-untrusted",
+        workspace.clone(),
+        json!({"permissionPreset":"full-access"}),
+        false,
+    )
+    .await;
+    assert_eq!(preset, Some(PermissionPresetName::Workspace));
+    let (preset, _) = session_start_under(
+        "widen-trusted",
+        workspace,
+        json!({"permissionPreset":"full-access"}),
+        true,
+    )
+    .await;
+    assert_eq!(preset, Some(PermissionPresetName::FullAccess));
+}
+
+#[tokio::test]
+async fn session_start_honours_only_an_untrusted_projects_deny_rules() {
+    let (_, active) = session_start_under(
+        "deny-untrusted",
+        json!({}),
+        json!({"permission":{"webfetch":"deny"}}),
+        false,
+    )
+    .await;
+    assert!(active.is_empty(), "{active:?}");
+    let global_deny = json!({"permission":{"webfetch":"deny"}});
+    let project_allow = json!({"permission":{"webfetch":"allow"}});
+    let (_, active) = session_start_under(
+        "allow-untrusted",
+        global_deny.clone(),
+        project_allow.clone(),
+        false,
+    )
+    .await;
+    assert!(active.is_empty(), "{active:?}");
+    let (_, active) = session_start_under("allow-trusted", global_deny, project_allow, true).await;
+    assert_eq!(active, ["webfetch"]);
+}

@@ -104,14 +104,17 @@ fn join(base: &str, child: &str) -> String {
 
 const KNOWN_BRAND_CONFIG_DIRS: &[&str] = &[".senpi", ".omo", ".pi"];
 
-/// A test run resolved the real user's agent directory, where its writes would land in live state (#3867).
+/// A test run resolved a path inside the real user's config directory, where its writes would land in live state:
+/// the agent directory (#3867) or a settings file written there (#6246).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "Refusing to use the real agent directory {agent_dir} from a test run. \
+    "Refusing to use the real {what} {agent_dir} from a test run. \
      Point <BRAND>_CODING_AGENT_DIR at a temp dir, or set SENPI_TEST_USE_REAL_AGENT_DIR=1 to opt in."
 )]
 pub struct RealAgentDirInTestError {
     pub agent_dir: String,
+    /// What the refused path is: `agent directory` or `settings file`.
+    pub what: &'static str,
 }
 
 fn is_guarded_test_run(env: &HashMap<String, String>) -> bool {
@@ -159,24 +162,62 @@ pub fn assert_agent_dir_allowed_in_tests_with_home(
             None => return Ok(()),
         },
     };
-    let target = Path::new(agent_dir);
-    let target_canonical = target
-        .canonicalize()
-        .unwrap_or_else(|_| target.to_path_buf());
+    if is_in_config_dir_of(&home, agent_dir, active_config_dir_name) {
+        return Err(RealAgentDirInTestError {
+            agent_dir: agent_dir.to_owned(),
+            what: "agent directory",
+        });
+    }
+    Ok(())
+}
+
+/// The canonical spelling of `path`, resolving its deepest existing ancestor so a file not written yet still compares
+/// under a symlinked home.
+fn canonical_form(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if parent != path => canonical_form(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+fn is_in_real_config_dir(path: &str, active_config_dir_name: &str) -> bool {
+    real_home_dir().is_some_and(|home| is_in_config_dir_of(&home, path, active_config_dir_name))
+}
+
+fn is_in_config_dir_of(home: &Path, path: &str, active_config_dir_name: &str) -> bool {
+    let target = canonical_form(Path::new(path));
     let mut brand_dirs = KNOWN_BRAND_CONFIG_DIRS.to_vec();
     if !brand_dirs.contains(&active_config_dir_name) {
         brand_dirs.push(active_config_dir_name);
     }
-    for config_dir in brand_dirs {
-        let root = home.join(config_dir);
-        let root_canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-        if target_canonical == root_canonical || target_canonical.starts_with(&root_canonical) {
-            return Err(RealAgentDirInTestError {
-                agent_dir: agent_dir.to_owned(),
-            });
-        }
+    brand_dirs.into_iter().any(|config_dir| {
+        let root = canonical_form(&home.join(config_dir));
+        target == root || target.starts_with(&root)
+    })
+}
+
+/// senpi `assertSettingsWriteAllowedInTests` (#6246): a test run (`SENPI_TEST_AGENT_DIR_GUARD=1`) may not write a
+/// settings file inside the real user's brand config directory: `~/.senpi/settings.json` is the project settings file
+/// of a project rooted at the home directory, so a fixture whose project resolved there broke every later session
+/// opened in that home. A refusal is also one stderr line naming the path, so a test that swallows the error shows it.
+pub fn assert_settings_write_allowed_in_tests(
+    path: &str,
+    env: &HashMap<String, String>,
+) -> Result<(), RealAgentDirInTestError> {
+    if !is_guarded_test_run(env)
+        || env.get("SENPI_TEST_USE_REAL_AGENT_DIR").map(|v| v.as_str()) == Some("1")
+        || !is_in_real_config_dir(path, &config_dir_name())
+    {
+        return Ok(());
     }
-    Ok(())
+    eprintln!("senpi test guard: refused the real settings file {path}");
+    Err(RealAgentDirInTestError {
+        agent_dir: path.to_owned(),
+        what: "settings file",
+    })
 }
 
 /// `getAgentDir()`: resolves against the process cwd, `$HOME` and the env override.
@@ -622,6 +663,57 @@ mod tests {
                 assert_agent_dir_allowed_in_tests(&forbidden.to_string_lossy(), ".senpi", &env);
             assert!(result.is_ok());
         }
+    }
+
+    #[test]
+    fn a_guarded_test_run_may_not_write_a_settings_file_in_the_real_config_dir() {
+        let mut env = HashMap::new();
+        env.insert("SENPI_TEST_AGENT_DIR_GUARD".to_owned(), "1".to_owned());
+        let Some(home) = real_home_dir() else {
+            return;
+        };
+        let real = home.join(config_dir_name()).join("settings.json");
+        let refused = assert_settings_write_allowed_in_tests(&real.to_string_lossy(), &env)
+            .expect_err("the real settings file is refused");
+        assert_eq!(refused.what, "settings file");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("Refusing to use the real settings file ")
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fixture = tmp.path().join(config_dir_name()).join("settings.json");
+        assert!(assert_settings_write_allowed_in_tests(&fixture.to_string_lossy(), &env).is_ok());
+
+        env.insert("SENPI_TEST_USE_REAL_AGENT_DIR".to_owned(), "1".to_owned());
+        assert!(assert_settings_write_allowed_in_tests(&real.to_string_lossy(), &env).is_ok());
+        env.remove("SENPI_TEST_USE_REAL_AGENT_DIR");
+        env.remove("SENPI_TEST_AGENT_DIR_GUARD");
+        assert!(assert_settings_write_allowed_in_tests(&real.to_string_lossy(), &env).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_path_through_a_symlink_to_the_real_home_is_refused_before_it_exists() {
+        let mut env = HashMap::new();
+        env.insert("SENPI_TEST_AGENT_DIR_GUARD".to_owned(), "1".to_owned());
+        let Some(home) = real_home_dir() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let link = tmp.path().join("home-link");
+        std::os::unix::fs::symlink(&home, &link).expect("symlink");
+        // Nothing below the link needs to exist: its deepest existing ancestor resolves into the real home.
+        let through_link = link
+            .join(config_dir_name())
+            .join("not-written-yet")
+            .join("settings.json");
+        let refused = assert_settings_write_allowed_in_tests(&through_link.to_string_lossy(), &env)
+            .expect_err("a symlinked parent does not hide the real config dir");
+        assert_eq!(refused.what, "settings file");
+        let outside = link.join("not-a-config-dir").join("settings.json");
+        assert!(assert_settings_write_allowed_in_tests(&outside.to_string_lossy(), &env).is_ok());
     }
 
     #[test]

@@ -545,6 +545,8 @@ fn with_path_lock(
     if next.is_none() {
         return Ok(());
     }
+    crate::config::assert_settings_write_allowed_in_tests(path, &crate::config::current_env())
+        .map_err(|error| error.to_string())?;
     if !Path::new(&directory).exists() {
         std::fs::create_dir_all(&directory)
             .map_err(|error| format!("Failed to write settings {path}: {error}"))?;
@@ -757,6 +759,8 @@ pub struct SettingsManager {
     trust_epoch: u64,
     global_settings_load_error: Option<String>,
     project_settings_load_error: Option<String>,
+    /// Load diagnostics only (parse errors and misplaced-key warnings per scope); a reload rebuilds them and
+    /// `set_project_trusted` drops the project scope's. Write failures are returned to the caller, never kept here.
     errors: Vec<SettingsError>,
     settings_paths: HashMap<SettingsScope, String>,
     selected_sources: HashMap<SettingsScope, SettingsSourceSelection>,
@@ -776,14 +780,26 @@ impl SettingsManager {
             settings_paths.insert(SettingsScope::Global, source.path.clone());
             selected_sources.insert(SettingsScope::Global, source);
         }
-        let global_load =
-            Self::try_load_from_storage(storage.as_ref(), SettingsScope::Global, true);
+        let global_load = Self::try_load_from_storage(
+            storage.as_ref(),
+            SettingsScope::Global,
+            true,
+            settings_paths
+                .get(&SettingsScope::Global)
+                .map(String::as_str),
+        );
         if project_trusted && let Some(source) = storage.select_source(SettingsScope::Project) {
             settings_paths.insert(SettingsScope::Project, source.path.clone());
             selected_sources.insert(SettingsScope::Project, source);
         }
-        let project_load =
-            Self::try_load_from_storage(storage.as_ref(), SettingsScope::Project, project_trusted);
+        let project_load = Self::try_load_from_storage(
+            storage.as_ref(),
+            SettingsScope::Project,
+            project_trusted,
+            settings_paths
+                .get(&SettingsScope::Project)
+                .map(String::as_str),
+        );
 
         let mut errors = Vec::new();
         if let Some(error) = &global_load.1 {
@@ -799,6 +815,18 @@ impl SettingsManager {
                 path: settings_paths.get(&SettingsScope::Project).cloned(),
                 error: error.clone(),
             });
+        }
+        for (scope, warnings) in [
+            (SettingsScope::Global, &global_load.2),
+            (SettingsScope::Project, &project_load.2),
+        ] {
+            for warning in warnings {
+                errors.push(SettingsError {
+                    scope,
+                    path: settings_paths.get(&scope).cloned(),
+                    error: warning.clone(),
+                });
+            }
         }
 
         let settings = deep_merge_settings(&global_load.0, &project_load.0);
@@ -850,13 +878,16 @@ impl SettingsManager {
         SettingsManager::from_storage(Box::new(storage), project_trusted)
     }
 
+    /// Loads one scope; the third value holds the warnings for what the load dropped or ignored (senpi#6673, #8439),
+    /// each naming `path` (the selected file), else the scope.
     fn try_load_from_storage(
         storage: &dyn SettingsStorage,
         scope: SettingsScope,
         trusted: bool,
-    ) -> (Settings, Option<String>) {
+        path: Option<&str>,
+    ) -> (Settings, Option<String>, Vec<String>) {
         if !trusted {
-            return (Settings::new(), None);
+            return (Settings::new(), None, Vec::new());
         }
         let mut loaded: Settings = Settings::new();
         let mut error: Option<String> = None;
@@ -878,7 +909,7 @@ impl SettingsManager {
             error = Some(storage_error);
         }
         if error.is_some() {
-            return (Settings::new(), error);
+            return (Settings::new(), error, Vec::new());
         }
         if scope == SettingsScope::Global && storage.has_state_store() {
             if crate::settings_state::STATE_KEYS
@@ -889,7 +920,43 @@ impl SettingsManager {
             }
             loaded.extend(crate::settings_state::read_settings_state(storage));
         }
-        (migrate_settings(loaded), None)
+        let mut settings = migrate_settings(loaded);
+        let file = path.map_or_else(
+            || match scope {
+                SettingsScope::Global => "global settings".to_owned(),
+                SettingsScope::Project => "project settings".to_owned(),
+            },
+            str::to_owned,
+        );
+        let mut warnings =
+            crate::settings_resource_lists::drop_invalid_resource_lists(&mut settings, &file);
+        warnings.extend(crate::settings_misplaced_keys::misplaced_settings_key_warnings(&settings));
+        (settings, None, warnings)
+    }
+
+    /// senpi `selectedPath`: the file the last source selection picked for `scope`, else the recorded settings path.
+    fn selected_path(&self, scope: SettingsScope) -> Option<String> {
+        self.selected_sources
+            .get(&scope)
+            .map(|source| source.path.clone())
+            .or_else(|| self.settings_paths.get(&scope).cloned())
+    }
+
+    fn record_load_error(&mut self, scope: SettingsScope, error: Option<String>) {
+        if let Some(error) = error {
+            let path = self.selected_path(scope);
+            self.errors.push(SettingsError { scope, path, error });
+        }
+    }
+
+    fn record_warnings(&mut self, scope: SettingsScope, warnings: Vec<String>) {
+        for warning in warnings {
+            self.errors.push(SettingsError {
+                scope,
+                path: self.selected_path(scope),
+                error: warning,
+            });
+        }
     }
 
     pub fn get(&self) -> &Settings {
@@ -968,6 +1035,9 @@ impl SettingsManager {
         }
         self.project_trusted = trusted;
         self.trust_epoch += 1;
+        // The project scope's diagnostics come from the load this change replaces.
+        self.errors
+            .retain(|entry| entry.scope != SettingsScope::Project);
         if !trusted {
             self.project_settings = Settings::new();
             self.project_settings_load_error = None;
@@ -978,17 +1048,17 @@ impl SettingsManager {
             return;
         }
         self.select_and_publish_source(SettingsScope::Project);
-        let (project_settings, error) =
-            Self::try_load_from_storage(self.storage.as_ref(), SettingsScope::Project, true);
+        let path = self.selected_path(SettingsScope::Project);
+        let (project_settings, error, warnings) = Self::try_load_from_storage(
+            self.storage.as_ref(),
+            SettingsScope::Project,
+            true,
+            path.as_deref(),
+        );
         self.project_settings = project_settings;
         self.project_settings_load_error = error.clone();
-        if let Some(error) = error {
-            self.errors.push(SettingsError {
-                scope: SettingsScope::Project,
-                path: self.settings_paths.get(&SettingsScope::Project).cloned(),
-                error,
-            });
-        }
+        self.record_load_error(SettingsScope::Project, error);
+        self.record_warnings(SettingsScope::Project, warnings);
         self.settings = deep_merge_settings(
             &deep_merge_settings(&self.global_settings, &self.project_settings),
             &self.overrides,
@@ -2127,16 +2197,34 @@ impl SettingsManager {
 
     pub fn reload(&mut self) {
         self.select_and_publish_source(SettingsScope::Global);
-        let global_load =
-            Self::try_load_from_storage(self.storage.as_ref(), SettingsScope::Global, true);
+        let global_path = self.selected_path(SettingsScope::Global);
+        let global_load = Self::try_load_from_storage(
+            self.storage.as_ref(),
+            SettingsScope::Global,
+            true,
+            global_path.as_deref(),
+        );
         if self.project_trusted {
             self.select_and_publish_source(SettingsScope::Project);
         }
+        let project_path = self.selected_path(SettingsScope::Project);
         let project_load = Self::try_load_from_storage(
             self.storage.as_ref(),
             SettingsScope::Project,
             self.project_trusted,
+            project_path.as_deref(),
         );
+        // Every scope's diagnostics come from its load, so a reload rebuilds them: a repeated reload does not duplicate
+        // them, and a fixed file drops its old ones.
+        self.errors.clear();
+        for (scope, error) in [
+            (SettingsScope::Global, &global_load.1),
+            (SettingsScope::Project, &project_load.1),
+        ] {
+            self.record_load_error(scope, error.clone());
+        }
+        self.record_warnings(SettingsScope::Global, global_load.2);
+        self.record_warnings(SettingsScope::Project, project_load.2);
         self.global_settings = global_load.0;
         self.project_settings = project_load.0;
         self.global_settings_load_error = global_load.1;
@@ -2993,6 +3081,176 @@ mod tests {
         assert!(manager.get_project().is_empty());
         assert!(!manager.is_project_trusted());
         assert!(manager.selected_source(SettingsScope::Project).is_none());
+    }
+
+    fn non_array_fixture(
+        global: &str,
+        project: &str,
+    ) -> (tempfile::TempDir, String, String, String) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let agent = home.join(".omo").join("agent");
+        let project_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        std::fs::create_dir_all(project_dir.join(config_dir_name())).expect("mkdir");
+        std::fs::write(agent.join("settings.json"), global).expect("write");
+        std::fs::write(
+            project_dir.join(config_dir_name()).join("settings.json"),
+            project,
+        )
+        .expect("write");
+        let home = home.to_string_lossy().into_owned();
+        let agent = agent.to_string_lossy().into_owned();
+        let project_dir = project_dir.to_string_lossy().into_owned();
+        (tmp, home, agent, project_dir)
+    }
+
+    fn error_messages(manager: &SettingsManager) -> Vec<(SettingsScope, String)> {
+        manager
+            .errors()
+            .iter()
+            .map(|entry| (entry.scope, entry.error.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_non_array_resource_list_is_ignored_with_one_diagnostic_naming_the_file() {
+        let (_tmp, home, agent, project) = non_array_fixture(
+            "{\"extensions\":7,\"defaultThinkingLevel\":\"high\"}",
+            "{\"prompts\":\"p.md\"}",
+        );
+        let manager = SettingsManager::create(&project, &agent, &home, true);
+        let global_path = manager
+            .settings_path(SettingsScope::Global)
+            .expect("global path")
+            .to_owned();
+        let project_path = manager
+            .settings_path(SettingsScope::Project)
+            .expect("project path")
+            .to_owned();
+        assert_eq!(
+            error_messages(&manager),
+            vec![
+                (
+                    SettingsScope::Global,
+                    format!(
+                        "\"extensions\" in {global_path} must be an array of path strings, got number; the setting is ignored"
+                    )
+                ),
+                (
+                    SettingsScope::Project,
+                    format!(
+                        "\"prompts\" in {project_path} must be an array of path strings, got string; the setting is ignored"
+                    )
+                ),
+            ]
+        );
+        assert!(manager.get_global().get("extensions").is_none());
+        assert_eq!(manager.get_global()["defaultThinkingLevel"], "high");
+    }
+
+    #[test]
+    fn an_ignored_project_file_is_neither_loaded_nor_diagnosed_until_trusted() {
+        let (_tmp, home, agent, project) = non_array_fixture("{}", "{\"themes\":3}");
+        let mut manager = SettingsManager::create(&project, &agent, &home, false);
+        assert!(manager.errors().is_empty());
+
+        manager.set_project_trusted(true);
+
+        let project_path = manager
+            .settings_path(SettingsScope::Project)
+            .expect("project path")
+            .to_owned();
+        assert_eq!(
+            error_messages(&manager),
+            vec![(
+                SettingsScope::Project,
+                format!(
+                    "\"themes\" in {project_path} must be an array of path strings, got number; the setting is ignored"
+                )
+            )]
+        );
+    }
+
+    #[test]
+    fn repeated_reloads_keep_one_diagnostic_per_problem_and_a_fix_clears_it() {
+        let (_tmp, home, agent, project) =
+            non_array_fixture("{\"extensions\":7}", "{\"prompts\":\"p.md\"}");
+        let mut manager = SettingsManager::create(&project, &agent, &home, true);
+        let initial = error_messages(&manager);
+        assert_eq!(initial.len(), 2, "{initial:?}");
+
+        manager.reload();
+        manager.reload();
+        assert_eq!(error_messages(&manager), initial);
+
+        std::fs::write(
+            Path::new(&agent).join("settings.json"),
+            "{\"extensions\":[]}",
+        )
+        .expect("write");
+        manager.reload();
+        assert_eq!(
+            error_messages(&manager),
+            vec![initial[1].clone()],
+            "only the still-broken project file keeps its diagnostic"
+        );
+
+        std::fs::write(
+            Path::new(&project)
+                .join(config_dir_name())
+                .join("settings.json"),
+            "{\"prompts\":[]}",
+        )
+        .expect("write");
+        manager.reload();
+        assert!(manager.errors().is_empty(), "{:?}", manager.errors());
+    }
+
+    #[test]
+    fn toggling_project_trust_does_not_duplicate_project_diagnostics() {
+        let (_tmp, home, agent, project) = non_array_fixture("{}", "{\"themes\":3}");
+        let mut manager = SettingsManager::create(&project, &agent, &home, true);
+        let trusted = error_messages(&manager);
+        assert_eq!(trusted.len(), 1, "{trusted:?}");
+
+        manager.set_project_trusted(false);
+        assert!(manager.errors().is_empty(), "{:?}", manager.errors());
+        manager.set_project_trusted(true);
+        assert_eq!(error_messages(&manager), trusted);
+    }
+
+    #[test]
+    fn a_list_or_retry_key_that_appears_on_reload_is_diagnosed() {
+        let (_tmp, home, agent, project) = non_array_fixture("{}", "{}");
+        let mut manager = SettingsManager::create(&project, &agent, &home, true);
+        assert!(manager.errors().is_empty());
+
+        std::fs::write(
+            Path::new(&agent).join("settings.json"),
+            "{\"extensions\":{\"mcp\":true},\"maxRetries\":4}",
+        )
+        .expect("write");
+        manager.reload();
+
+        let global_path = manager
+            .settings_path(SettingsScope::Global)
+            .expect("global path")
+            .to_owned();
+        assert_eq!(
+            error_messages(&manager),
+            vec![
+                (
+                    SettingsScope::Global,
+                    format!("\"extensions\" in {global_path} must be an array of path strings, got object; the setting is ignored")
+                ),
+                (
+                    SettingsScope::Global,
+                    "Top-level setting \"maxRetries\" is ignored: it is read only under \"retry\". Did you mean \"retry.maxRetries\"?"
+                        .to_owned()
+                ),
+            ]
+        );
     }
 
     #[test]
