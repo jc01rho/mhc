@@ -147,12 +147,10 @@ pub fn attach_to_open_session(
 /// The live launch choices shared by attach-on-open and claiming an already-built session.
 pub fn apply_attached_profile(entry: &mut RpcSessionEntry, profile: &RpcSessionLaunchProfile) {
     // The surface, browser engine and permission preset follow the client: an attach that names one moves the
-    // live session to it; an attach without one keeps what the session has.
-    if let Some(surface) = profile
-        .prompt_surface
-        .as_ref()
-        .filter(|surface| entry.profile.prompt_surface.as_ref() != Some(*surface))
-    {
+    // live session to it; an attach without one keeps what the session has. Each is applied even when the record
+    // already names it: the record is not the live session, so a resent attach also repairs a session that
+    // drifted from it (senpi#2842 for the preset, senpi#2852 for the surface and engine).
+    if let Some(surface) = &profile.prompt_surface {
         entry.profile.prompt_surface = Some(surface.clone());
         if let Some(runtime) = &entry.runtime
             && let Some(surface) = prompt_surface(surface)
@@ -160,11 +158,7 @@ pub fn apply_attached_profile(entry: &mut RpcSessionEntry, profile: &RpcSessionL
             runtime.session().set_prompt_surface(surface);
         }
     }
-    if let Some(engine) = profile
-        .browser_engine
-        .as_ref()
-        .filter(|engine| entry.profile.browser_engine.as_ref() != Some(*engine))
-    {
+    if let Some(engine) = &profile.browser_engine {
         entry.profile.browser_engine = Some(engine.clone());
         if let Some(runtime) = &entry.runtime {
             runtime.session().set_browser_engine(engine.clone());
@@ -251,6 +245,27 @@ mod tests {
         entry
     }
 
+    /// senpi#2852: a resent attach that names the same surface/engine still re-applies it to the live session,
+    /// repairing one that drifted from the record.
+    #[test]
+    fn a_resent_attach_reapplies_the_same_surface_and_engine() {
+        let mut entry = RpcSessionEntry {
+            profile: RpcSessionLaunchProfile {
+                prompt_surface: Some("app".into()),
+                browser_engine: Some("webkit".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let requested = RpcSessionLaunchProfile {
+            prompt_surface: Some("app".into()),
+            browser_engine: Some("webkit".into()),
+            ..Default::default()
+        };
+        apply_attached_profile(&mut entry, &requested);
+        assert_eq!(entry.profile.prompt_surface.as_deref(), Some("app"));
+        assert_eq!(entry.profile.browser_engine.as_deref(), Some("webkit"));
+    }
     #[test]
     fn an_open_session_is_joined_and_retention_only_ever_turns_on() {
         let mut entry = open_entry("/p");
