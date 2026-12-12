@@ -45,16 +45,20 @@ pub fn compute_mcp_exposure_policy<T: CatalogIdentity + Clone>(
             .then_with(|| collator.compare(a.tool(), b.tool()))
     });
     if filtered.is_empty() {
+        // A server with no catalog yet (needs auth, not connected) has nothing to filter: only filters that emptied
+        // a non-empty catalog warn, and the warning names the server from that catalog.
         return McpExposurePolicyResult {
             active_entries: Vec::new(),
             registered_entries: Vec::new(),
             filtered_entries: filtered,
             mode: Exposure::Direct,
             reason: ExposureReason::Explicit,
-            warnings: vec![format!(
-                "MCP server {} has 0 exposed tools after includeTools/excludeTools filters.",
-                entries.first().map_or("<unknown>", CatalogIdentity::server)
-            )],
+            warnings: entries.first().map_or_else(Vec::new, |entry| {
+                vec![format!(
+                    "MCP server {} has 0 exposed tools after includeTools/excludeTools filters.",
+                    entry.server()
+                )]
+            }),
         };
     }
     let (mode, reason) = if config.direct_tools == Some(DirectTools::All(true)) {
