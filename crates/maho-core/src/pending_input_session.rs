@@ -177,6 +177,8 @@ pub struct SessionPendingInputs {
     pub lifetime_id: String,
     options: SessionPendingInputsOptions,
     store_opening: Mutex<Option<StoreOpening>>,
+    /// The store once its open finished; the synchronous guard in `AgentSession` reads it.
+    opened_store: Arc<Mutex<Option<Arc<PendingInputStore>>>>,
     port: Mutex<Option<Arc<dyn QueuedInputPort>>>,
     attempts: Arc<AtomicU64>,
     /// Bumped synchronously by every clear, so a change can tell a clear it raced from a real divergence.
@@ -192,6 +194,7 @@ impl SessionPendingInputs {
             lifetime_id: uuid::Uuid::new_v4().to_string(),
             options,
             store_opening: Mutex::new(None),
+            opened_store: Arc::new(Mutex::new(None)),
             port: Mutex::new(None),
             attempts: Arc::new(AtomicU64::new(0)),
             clears: AtomicU64::new(0),
@@ -215,6 +218,15 @@ impl SessionPendingInputs {
             }
         }
         inputs
+    }
+
+    /// Whether the store already opened and holds this input: only then does its record own the copy (senpi#4087).
+    pub fn has_admitted(&self, client_message_id: &str) -> bool {
+        self.opened_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|store| store.current(client_message_id).is_some())
     }
 
     /// How a restored input re-enters the native queue: under the store's rebound queue id while it is still
@@ -465,8 +477,12 @@ impl SessionPendingInputs {
         };
         let on_change = self.options.on_change.clone();
         let lifetime_id = self.lifetime_id.clone();
+        let opened_store = self.opened_store.clone();
         let opening = async move {
             let store = PendingInputStore::open(options).await?;
+            *opened_store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store.clone());
             if let Some(on_change) = on_change {
                 store.subscribe(Arc::new(
                     move |projections: &[PendingInputProjection], cursor: u64| {
@@ -686,6 +702,21 @@ mod tests {
             expected_revision: None,
             effect_id: None,
         }
+    }
+
+    /// senpi#4087: only an input the opened store holds is in durable custody.
+    #[tokio::test]
+    async fn an_input_is_admitted_only_once_the_store_holds_it() {
+        let inputs = inputs_over(Arc::default(), Some(Arc::new(MemoryJournal::default())));
+        assert!(!inputs.has_admitted("c-1"));
+        assert!(
+            inputs
+                .admit(identified("c-1", "draft"), |_| {})
+                .await
+                .is_ok()
+        );
+        assert!(inputs.has_admitted("c-1"));
+        assert!(!inputs.has_admitted("c-2"));
     }
 
     #[tokio::test]

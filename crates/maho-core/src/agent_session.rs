@@ -21629,7 +21629,7 @@ impl AgentSession {
         queued_id: &str,
         expected_revision: Option<u64>,
     ) -> QueuedInputChange {
-        self.change_queued_input_now(queued_id, None, expected_revision)
+        self.change_queued_input_now(queued_id, None, expected_revision, false)
     }
 
     /// senpi `editQueuedInput`: replaces the text of one queued input in place, keeping its order and identity,
@@ -21640,7 +21640,7 @@ impl AgentSession {
         text: &str,
         expected_revision: Option<u64>,
     ) -> QueuedInputChange {
-        self.change_queued_input_now(queued_id, Some(text), expected_revision)
+        self.change_queued_input_now(queued_id, Some(text), expected_revision, false)
     }
 
     /// senpi `changeQueuedInput`: removes (`text: None`) or edits one queued input. An input in durable custody
@@ -21671,7 +21671,7 @@ impl AgentSession {
                         expected_revision,
                         effect_id,
                     },
-                    || self.change_queued_input_now(queued_id, native_text.as_deref(), None),
+                    || self.change_queued_input_now(queued_id, native_text.as_deref(), None, true),
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -21682,18 +21682,23 @@ impl AgentSession {
                 queued_id,
                 native_text.as_deref(),
                 expected_revision,
+                false,
             ));
         }
-        Ok(self.change_queued_input_now(queued_id, text.as_deref(), expected_revision))
+        Ok(self.change_queued_input_now(queued_id, text.as_deref(), expected_revision, false))
     }
 
     /// senpi `_changeQueuedInput`: synchronous from the revision check to the change, so nothing else on the
     /// session can land in between.
+    ///
+    /// `via_store` is the store-backed `change_queued_input` applying the native half of a change its record
+    /// already carries; the synchronous public methods call with it unset.
     fn change_queued_input_now(
         &self,
         queued_id: &str,
         next_text: Option<&str>,
         expected_revision: Option<u64>,
+        via_store: bool,
     ) -> QueuedInputChange {
         let changed = {
             let mut guard = self.state();
@@ -21767,6 +21772,28 @@ impl AgentSession {
                             occurrence,
                             Some(message.clone()),
                         )
+                });
+                return if queued {
+                    QueuedInputChange::Conflict
+                } else {
+                    QueuedInputChange::AlreadyDelivered
+                };
+            }
+            // A durable copy changes only through the store-backed path (senpi#4087): the record is the authority,
+            // and a synchronous change would leave it behind, so a reopen would queue the input again. This check
+            // runs before the probe below, which already changes the native queue; the read here is non-destructive.
+            // An input the store never admitted keeps the legacy sync answers, and the store-backed call itself passes
+            // `via_store`. A drained durable copy still answers `already_delivered`.
+            if !via_store
+                && let Some(client_message_id) = record.client_message_id.as_deref()
+                && self
+                    .pending_inputs
+                    .get()
+                    .is_some_and(|pending| pending.has_admitted(client_message_id))
+            {
+                let queued = message.as_ref().is_some_and(|message| {
+                    deferred_index.is_some()
+                        || self.agent.peek_queued_messages(true).contains(message)
                 });
                 return if queued {
                     QueuedInputChange::Conflict
