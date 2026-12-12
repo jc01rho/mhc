@@ -502,6 +502,9 @@ pub fn profile_to_wire(
     if let Some(env) = &profile.session_env {
         value["sessionEnv"] = serde_json::json!(env);
     }
+    if let Some(persona) = &profile.persona {
+        value["persona"] = serde_json::json!(persona);
+    }
     if let Some(endpoint) = &profile.holder_endpoint {
         let mut holder = serde_json::Map::new();
         if let Some(instance) = &endpoint.host_instance {
@@ -596,6 +599,7 @@ pub fn profile_from_wire(
             .get("spawnedBy")
             .and_then(|ancestry| serde_json::from_value(ancestry.clone()).ok()),
         session_start_reason: None,
+        persona: crate::session_persona::parse_session_persona(value.get("persona")),
         speculative: false,
     })
 }
@@ -877,6 +881,11 @@ mod tests {
                 task_id: "t".into(),
             }),
             session_start_reason: None,
+            persona: Some(crate::session_persona::SessionPersona {
+                append_system_prompt: Some("be brief".into()),
+                tools: Some(vec![]),
+                exclude_tools: Some(vec!["write".into()]),
+            }),
             speculative: false,
         };
         assert_eq!(
