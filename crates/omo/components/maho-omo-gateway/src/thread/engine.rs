@@ -291,9 +291,12 @@ impl GatewayEngine {
             // An undispatched refusal (the other device took nothing: its service is updating, its host routed no
             // key, or it did not answer in bound) is abandoned rather than completed under the send's key
             // (#15004), so its refusal is not replayed as the send's answer.
-            // No result this settle can receive is undispatched today: every `Error` it is handed is a row-read
-            // refusal or an internal failure, none of which `undispatched()` admits, so this branch is inert until
-            // an undispatched answer reaches this settle. When one does, the abandon marks the receipt uncertain;
+            // No result this settle can receive is undispatched today, so this branch is inert until one is
+            // routed here: its three call sites hand it only `result_from_row` answers (Collapsed/Inserted), whose
+            // `Error` codes are the row-refusal mapping (`not_steerable`, `turn_conflict`, `not_resumable`,
+            // `internal_error`) or `idempotency_uncertain`, and whose details carry only `delivery_id` -- never the
+            // `details.reason` (`route_unlisted` / `host_not_answering` / `draining`) `undispatched()` requires.
+            // When an undispatched answer does reach this settle, the abandon marks the receipt uncertain;
             // `classify_receipt` then refuses a same-key retry uncertain rather than sending twice, so no
             // undispatched refusal is replayed from the completed receipt (see the store test).
             let undispatched = matches!(&result, GatewayDeliveryResult::Error { error }

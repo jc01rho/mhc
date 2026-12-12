@@ -237,9 +237,10 @@ pub(crate) async fn deliver_thread_send(
     };
     let result = engine.deliver(request).await;
     let answered = delivery_result(result, thread_link(&target, thread));
+    let answer_is_ok = answered.get("kind").and_then(Value::as_str) == Some("ok");
     crate::thread::engine_outdated::with_target_engine_outdated(
         answered,
-        local_engine.as_deref(),
+        (answer_is_ok).then_some(local_engine.as_deref()).flatten(),
         &target,
         installed.as_deref(),
     )

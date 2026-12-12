@@ -504,17 +504,10 @@ pub fn outcome_failure(
     // dispatched, so the retry is a wait, never scope_denied (#15004).
     // The endpoint form names the grant beside the reason in its `detail` too (an engine refusal's receipt
     // reason is the detail the relay leg read, `command_outcome`): either field naming `draining` is the update.
-    let draining = outcome
-        .receipt
-        .as_ref()
-        .and_then(|receipt| {
-            receipt
-                .get("detail")
-                .and_then(Value::as_str)
-                .or_else(|| receipt.get("reason").and_then(Value::as_str))
-        })
-        .and_then(|detail| (detail == DEVICE_UPDATING).then_some(()))
-        .is_some();
+    let draining = outcome.receipt.as_ref().is_some_and(|receipt| {
+        receipt.get("detail").and_then(Value::as_str) == Some(DEVICE_UPDATING)
+            || receipt.get("reason").and_then(Value::as_str) == Some(DEVICE_UPDATING)
+    });
     if outcome.state == "engine_refused" && reason == "capability_missing" && draining {
         return remote_failure(
             "overloaded",
@@ -997,6 +990,9 @@ mod tests {
         for receipt in [
             json!({ "detail": "draining" }),
             json!({ "reason": "draining" }),
+            // Both fields present: either one naming the update is the update.
+            json!({ "detail": "not_carried", "reason": "draining" }),
+            json!({ "detail": "draining", "reason": "not_carried" }),
         ] {
             let failure = outcome_failure(
                 &addr(),

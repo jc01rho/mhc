@@ -255,11 +255,16 @@ impl InboxDrain {
             ) {
                 Ok(next) => next,
                 Err(error) => {
-                    self.record(row, OutcomeRecord::Requeue)?;
                     self.log(&format!(
                         "admission closed for {}: failed to re-promise turn: {error}",
                         self.options.durable_id
                     ));
+                    if let Err(record_error) = self.record(row, OutcomeRecord::Requeue) {
+                        self.log(&format!(
+                            "admission closed for {}: failed to requeue after re-promise failure: {record_error}",
+                            self.options.durable_id
+                        ));
+                    }
                     return Ok(AdmitStep::Stop);
                 }
             };
