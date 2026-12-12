@@ -208,3 +208,89 @@ fn an_unsigned_helper_is_named_as_the_cause_without_a_reinstall_notice() {
         }
     }
 }
+
+// PR #292 merge-gate M2: the binding's verdict cache only ever holds Ready. A Ready seen first,
+// then a helper replaced on disk (Invalid), must not leave a stale verdict behind: backend()
+// resolves fresh and clears the cache on a non-Ready verdict, so the guard re-resolves, and a
+// helper reinstalled afterwards is seen again instead of a cached Invalid.
+#[test]
+fn a_replaced_helper_never_leaves_a_stale_cached_verdict() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use account_core::keychain_helper::access::{HelperAccess, HelperCallFn};
+    use account_core::keychain_helper::client::{HelperCall, HelperLease, HelperProtocolError};
+    use account_core::keychain_helper::darwin_backend::{EmptySecrets, KeychainHelperOptions};
+    use account_core::keychain_helper::owner_marker::MarkerVerdict;
+    use account_core::keychain_helper::store_binding::{BindInput, bind_keychain_helper};
+
+    let call: Arc<HelperCallFn> = Arc::new(|_: &HelperCall, _: Option<&dyn HelperLease>| {
+        Err(HelperProtocolError("unused in this test".to_string()))
+    });
+    let ready = HelperAccess::Ready {
+        path: PathBuf::from("/pinned/omo-keychain"),
+        call,
+    };
+    let invalid = HelperAccess::Invalid {
+        rejected: vec![PathBuf::from("/dev/omo-keychain")],
+    };
+    let current = Arc::new(StdMutex::new(ready.clone()));
+    let resolutions = Arc::new(AtomicUsize::new(0));
+    let owned = Arc::new(|_: &str, _: &str| MarkerVerdict::HelperOwned);
+    let binding = bind_keychain_helper(BindInput {
+        platform: "darwin".to_string(),
+        namespace: "omo-cli".to_string(),
+        secrets: Arc::new(EmptySecrets),
+        service: "svc".to_string(),
+        name: "acct".to_string(),
+        background: false,
+        origin: "https://accounts.example.com".to_string(),
+        notice: Arc::new(|_: &str| {}),
+        module_file: PathBuf::from("/mod/file.rs"),
+        injected_secrets: false,
+        options: Some(KeychainHelperOptions {
+            access: Some({
+                let current = Arc::clone(&current);
+                let resolutions = Arc::clone(&resolutions);
+                Arc::new(move || {
+                    resolutions.fetch_add(1, Ordering::SeqCst);
+                    current.lock().expect("current verdict").clone()
+                })
+            }),
+            owner_marker: Some(owned),
+            ..KeychainHelperOptions::default()
+        }),
+    });
+
+    // 1. Ready: the guard resolves once and caches it.
+    let first = binding
+        .guard_helperless()
+        .expect_err("helper-owned refuses");
+    assert!(!first.to_string().contains("not signed by OmO"), "{first}");
+    assert_eq!(resolutions.load(Ordering::SeqCst), 1);
+
+    // 2. The helper is replaced on disk: backend() resolves fresh, finds Invalid, offers no
+    //    backend, and clears the cached Ready.
+    *current.lock().expect("current verdict") = invalid;
+    assert!(binding.backend().expect("non-dedicated store").is_none());
+    assert_eq!(resolutions.load(Ordering::SeqCst), 2);
+
+    // 3. The guard re-resolves (nothing stale cached) and names the unsigned helper.
+    let second = binding
+        .guard_helperless()
+        .expect_err("helper-owned refuses");
+    assert_eq!(
+        resolutions.load(Ordering::SeqCst),
+        3,
+        "no stale verdict served"
+    );
+    assert!(second.to_string().contains("not signed by OmO"), "{second}");
+
+    // 4. A signed helper is reinstalled: the guard sees it, not a cached Invalid.
+    *current.lock().expect("current verdict") = ready;
+    let third = binding
+        .guard_helperless()
+        .expect_err("helper-owned refuses");
+    assert_eq!(resolutions.load(Ordering::SeqCst), 4);
+    assert!(!third.to_string().contains("not signed by OmO"), "{third}");
+}

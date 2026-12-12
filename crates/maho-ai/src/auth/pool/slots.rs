@@ -49,6 +49,7 @@ const OAUTH_ACCOUNT_FIELDS: &[&str] = &[
     "scopes",
     "planUsageEnabled",
     "signedOut",
+    "refreshContinuity",
 ];
 
 fn copy_oauth_account_fields(
@@ -813,8 +814,12 @@ pub fn assert_login_pooled_key_present(
 }
 
 pub enum LoginSlotOrigin {
+    /// A new account named by the store.
     Generated,
+    /// A new account the provider named.
     Provider,
+    /// The login signed a saved account in again, keeping its name and display name (senpi#5107).
+    Replaced,
 }
 
 pub fn append_login_slot(
@@ -837,6 +842,52 @@ type AccountIdentity<'a> = &'a (dyn Fn(&str) -> Option<String> + Sync);
 pub struct AppendLoginSlotOptions<'a> {
     pub account_identity: Option<AccountIdentity<'a>>,
     pub reauthorize_slot: Option<&'a str>,
+}
+
+/// The saved SIWC account a login signs in again: SIWC names an account by issuer, subject and issued
+/// client ID, which a sign-out keeps. An environment account is configuration, never rewritten by a login.
+fn find_same_siwc_account(
+    slots: &[CredentialSlot],
+    flat: &PooledCredential,
+) -> Option<CredentialSlot> {
+    if flat.credential_type != PooledCredentialType::OAuth || oauth_route(&flat.extra) != "siwc" {
+        return None;
+    }
+    slots
+        .iter()
+        .find(|slot| {
+            slot.source != Some(CredentialSlotSource::Env)
+                && oauth_route(&slot.extra) == "siwc"
+                && ["issuer", "subject", "clientId"].into_iter().all(|field| {
+                    let value = flat.extra.get(field);
+                    value
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|v| !v.trim().is_empty())
+                        && slot.extra.get(field) == value
+                })
+        })
+        .cloned()
+}
+
+/// A whole signed-out pool that a provider-owned login gave a signed-in account projects that account
+/// again (senpi#5107).
+fn signed_in_projection(pool: &PooledCredential) -> PooledCredential {
+    if !signed_out(pool) {
+        return pool.clone();
+    }
+    let Some(active) = list_slots(Some(pool)).into_iter().find(|slot| {
+        slot.extra
+            .get("signedOut")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+            && slot.access.as_ref().is_some_and(|v| !v.is_empty())
+            && slot.refresh.as_ref().is_some_and(|v| !v.is_empty())
+    }) else {
+        return pool.clone();
+    };
+    let mut next = project_flat_fields(pool, &active);
+    next.extra.remove("signedOut");
+    next
 }
 
 pub fn append_login_slot_with_options(
@@ -888,7 +939,7 @@ pub fn append_login_slot_with_options(
             .and_then(|name| find_slot(Some(&current), name))
     {
         assert_same_reauthorized_account(&target, &flat, options.account_identity)?;
-        on_allocated(&target.name, LoginSlotOrigin::Generated);
+        on_allocated(&target.name, LoginSlotOrigin::Replaced);
         if stored_accounts.as_ref().is_none_or(Vec::is_empty) {
             return Ok(flat);
         }
@@ -906,6 +957,24 @@ pub fn append_login_slot_with_options(
         return Ok(next);
     }
     if provided.is_none() && signed_out(&current) {
+        // senpi#5107: the same SIWC account is restored in place; another one takes over as a new
+        // account and a pin on a signed-out account is dropped.
+        if let Some(same) = find_same_siwc_account(&list_slots(Some(&current)), &flat)
+            && stored_accounts.is_some()
+        {
+            // Replaced wholesale like upstream `restoreReauthorizedSlot`, keeping only the display name: a
+            // field-merge (`upsert_slot`) would carry the signed-out copy's `signedOut` marker into the slot.
+            let fresh = replacement_slot(&flat, &same)?;
+            let mut next = project_flat_fields(&current, &fresh);
+            if let Some(accounts) = &mut next.accounts
+                && let Some(slot) = accounts.iter_mut().find(|slot| slot.name == same.name)
+            {
+                *slot = fresh;
+            }
+            next.extra.remove("signedOut");
+            on_allocated(&same.name, LoginSlotOrigin::Replaced);
+            return Ok(next);
+        }
         let (name, mut next) = if stored_accounts.is_some() {
             let name = next_login_slot_name(&current).map_err(anyhow::Error::msg)?;
             let incoming = flat
@@ -920,26 +989,33 @@ pub fn append_login_slot_with_options(
             (DEFAULT_SLOT_NAME.to_owned(), flat)
         };
         next.extra.remove("signedOut");
+        if let Some(pinned) = &next.pinned
+            && stored_accounts.as_ref().is_some_and(|slots| {
+                slots.iter().any(|slot| {
+                    &slot.name == pinned
+                        && slot
+                            .extra
+                            .get("signedOut")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                })
+            })
+        {
+            next.pinned = None;
+        }
         on_allocated(&name, LoginSlotOrigin::Generated);
         return Ok(next);
     }
     if let Some(provided) = provided {
         return Ok(match stored_accounts {
-            Some(stored) => merge_provided_pool(&current, &stored, &provided),
+            Some(stored) => {
+                signed_in_projection(&merge_provided_pool(&current, &stored, &provided))
+            }
             None => flat,
         });
     }
     if flat.credential_type == PooledCredentialType::OAuth && oauth_route(&flat.extra) == "siwc" {
-        if let Some(target) = list_slots(Some(&current)).into_iter().find(|slot| {
-            oauth_route(&slot.extra) == "siwc"
-                && ["issuer", "subject", "clientId"].into_iter().all(|field| {
-                    let value = flat.extra.get(field);
-                    value
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
-                        && slot.extra.get(field) == value
-                })
-        }) {
+        if let Some(target) = find_same_siwc_account(&list_slots(Some(&current)), &flat) {
             let fresh = replacement_slot(&flat, &target)?;
             let mut next = if slot_mirrors_flat(&current, &target) {
                 project_flat_fields(&current, &fresh)
@@ -951,7 +1027,7 @@ pub fn append_login_slot_with_options(
             {
                 *slot = fresh;
             }
-            on_allocated(&target.name, LoginSlotOrigin::Generated);
+            on_allocated(&target.name, LoginSlotOrigin::Replaced);
             return Ok(next);
         }
     } else if let Some(identity) = options.account_identity
@@ -968,7 +1044,7 @@ pub fn append_login_slot_with_options(
             })
             .collect::<Vec<_>>();
         if let Some(kept) = matches.first() {
-            on_allocated(&kept.name, LoginSlotOrigin::Generated);
+            on_allocated(&kept.name, LoginSlotOrigin::Replaced);
             if stored_accounts.as_ref().is_none_or(Vec::is_empty) {
                 return Ok(flat);
             }
@@ -1151,6 +1227,21 @@ pub fn repair_managed_sentinel_slots(
     Some(repaired)
 }
 
+/// The slot a desynced flat projection is assumed to mirror (senpi#3407): the primary (first) slot, but only
+/// while no other slot is pinned. A pinned non-first slot owns the projection (`project_flat_fields`), so the
+/// first slot's tokens must never be written over it.
+fn primary_flat_fallback<'a>(
+    current: &PooledCredential,
+    accounts: &'a [CredentialSlot],
+) -> Option<&'a CredentialSlot> {
+    let first = accounts.first()?;
+    current
+        .pinned
+        .as_deref()
+        .is_none_or(|pinned| pinned == first.name)
+        .then_some(first)
+}
+
 pub fn merge_refreshed_slot(
     current: &PooledCredential,
     name: &str,
@@ -1171,7 +1262,10 @@ pub fn merge_refreshed_slot(
     let Some(target) = accounts.iter().find(|slot| slot.name == name).cloned() else {
         return current.clone();
     };
-    let mirrors_flat = slot_mirrors_flat(current, &target);
+    // senpi#3407: the primary slot mirrors the flat projection even when an external write desynced its tokens,
+    // unless another (pinned) slot owns the projection.
+    let mirrors_flat = slot_mirrors_flat(current, &target)
+        || primary_flat_fallback(current, accounts).is_some_and(|first| first.name == target.name);
     let mut rotation = slot_from_flat_credential_named(refreshed, name);
     rotation.extra.remove("loginId");
     let rotated_accounts: Vec<CredentialSlot> = accounts
@@ -1224,9 +1318,12 @@ pub fn merge_refreshed(current: &PooledCredential, refreshed: &Credential) -> Po
     if current.credential_type != PooledCredentialType::OAuth {
         return refreshed.clone().into();
     }
+    // senpi#3407: when neither access nor refresh matches the flat tokens, fall back to the primary slot
+    // instead of leaving its expired tokens behind while only the flat fields rotate.
     let target = accounts
         .iter()
         .find(|slot| slot_mirrors_flat(current, slot))
+        .or_else(|| primary_flat_fallback(current, accounts))
         .cloned();
     let mut rotation = slot_from_flat_credential_named(refreshed, DEFAULT_SLOT_NAME);
     rotation.extra.remove("loginId");
@@ -1446,6 +1543,101 @@ mod tests {
     }
 
     #[test]
+    fn merge_refreshed_updates_primary_slot_even_when_flat_tokens_desynced() {
+        // senpi#3407: an external write desynced the flat tokens from accounts[0]; the primary slot still rotates.
+        let current = oauth_pool(
+            "desynced-top-access",
+            "desynced-top-refresh",
+            vec![
+                slot("default", "old-slot-access", "old-slot-refresh"),
+                slot("secondary", "sec-access", "sec-refresh"),
+            ],
+        );
+        let refreshed =
+            Credential::OAuth(OAuthCredential::new("fresh-access", "fresh-refresh", 200.0));
+        let merged = merge_refreshed(&current, &refreshed);
+        assert_eq!(merged.access.as_deref(), Some("fresh-access"));
+        assert_eq!(merged.refresh.as_deref(), Some("fresh-refresh"));
+        assert_eq!(merged.expires, Some(200.0));
+        let accounts = merged.accounts.expect("accounts");
+        assert_eq!(accounts[0].access.as_deref(), Some("fresh-access"));
+        assert_eq!(accounts[0].refresh.as_deref(), Some("fresh-refresh"));
+        assert_eq!(accounts[0].expires, Some(200.0));
+        assert_eq!(accounts[1].access.as_deref(), Some("sec-access"));
+    }
+
+    #[test]
+    fn merge_refreshed_slot_keeps_flat_projection_and_primary_slot_in_sync() {
+        // senpi#3407: rotating the primary slot by name keeps the flat projection in sync.
+        let current = oauth_pool(
+            "old-access",
+            "old-refresh",
+            vec![
+                slot("default", "old-access", "old-refresh"),
+                slot("secondary", "sec-access", "sec-refresh"),
+            ],
+        );
+        let refreshed =
+            Credential::OAuth(OAuthCredential::new("fresh-access", "fresh-refresh", 200.0));
+        let merged = merge_refreshed_slot(&current, "default", &refreshed);
+        assert_eq!(merged.access.as_deref(), Some("fresh-access"));
+        let accounts = merged.accounts.expect("accounts");
+        assert_eq!(accounts[0].access.as_deref(), Some("fresh-access"));
+        assert_eq!(accounts[1].access.as_deref(), Some("sec-access"));
+    }
+
+    #[test]
+    fn rotating_the_first_slot_never_overwrites_a_pinned_secondary_flat_projection() {
+        // Gate M1: the pinned secondary owns the flat projection, so rotating the first slot by name
+        // rotates that slot only and the flat tokens keep serving the pinned account.
+        let mut current = oauth_pool(
+            "sec-access",
+            "sec-refresh",
+            vec![
+                slot("default", "first-access", "first-refresh"),
+                slot("secondary", "sec-access", "sec-refresh"),
+            ],
+        );
+        current.pinned = Some("secondary".into());
+        let refreshed =
+            Credential::OAuth(OAuthCredential::new("fresh-first", "fresh-first-r", 200.0));
+        let merged = merge_refreshed_slot(&current, "default", &refreshed);
+        assert_eq!(merged.access.as_deref(), Some("sec-access"));
+        assert_eq!(merged.refresh.as_deref(), Some("sec-refresh"));
+        let accounts = merged.accounts.expect("accounts");
+        assert_eq!(accounts[0].access.as_deref(), Some("fresh-first"));
+        assert_eq!(accounts[1].access.as_deref(), Some("sec-access"));
+    }
+
+    #[test]
+    fn a_desynced_flat_refresh_with_a_pinned_secondary_never_rotates_the_first_slot() {
+        // Gate M1 (desync case): no slot mirrors the flat tokens and a non-first slot is pinned, so the
+        // first-slot fallback does not apply; only the flat fields rotate.
+        let mut current = oauth_pool(
+            "desynced-access",
+            "desynced-refresh",
+            vec![
+                slot("default", "first-access", "first-refresh"),
+                slot("secondary", "sec-access", "sec-refresh"),
+            ],
+        );
+        current.pinned = Some("secondary".into());
+        let refreshed = Credential::OAuth(OAuthCredential::new("fresh", "fresh-r", 200.0));
+        let merged = merge_refreshed(&current, &refreshed);
+        assert_eq!(merged.access.as_deref(), Some("fresh"));
+        let accounts = merged.accounts.expect("accounts");
+        assert_eq!(accounts[0].access.as_deref(), Some("first-access"));
+        assert_eq!(accounts[1].access.as_deref(), Some("sec-access"));
+        // A pin on the first slot keeps the senpi#3407 fallback.
+        current.pinned = Some("default".into());
+        let merged = merge_refreshed(&current, &refreshed);
+        assert_eq!(
+            merged.accounts.expect("accounts")[0].access.as_deref(),
+            Some("fresh")
+        );
+    }
+
+    #[test]
     fn merge_refreshed_rotates_matching_slot_and_flat_fields() {
         let current = oauth_pool("old-a", "old-r", vec![slot("default", "old-a", "old-r")]);
         let refreshed = Credential::OAuth(OAuthCredential::new("new-a", "new-r", 2.0));
@@ -1544,6 +1736,80 @@ mod tests {
         assert!(assert_valid_slot_name("valid-name_1").is_ok());
         assert!(assert_valid_slot_name("-bad").is_err());
         assert!(assert_valid_slot_name("has space").is_err());
+    }
+
+    #[test]
+    fn the_same_siwc_account_signing_back_in_after_a_pooled_sign_out_is_restored_in_place() {
+        // senpi#5107 (chatgpt-subscription-relogin-siwc.test.ts): no signed-out copy beside it, its label and
+        // pin stay, and the restored slot no longer carries the `signedOut` marker.
+        let registration = |subject: &str, signed_out: bool| {
+            let mut extra = serde_json::Map::new();
+            extra.insert("route".into(), serde_json::json!("siwc"));
+            extra.insert(
+                "issuer".into(),
+                serde_json::json!("https://auth.openai.com"),
+            );
+            extra.insert("subject".into(), serde_json::json!(subject));
+            extra.insert("clientId".into(), serde_json::json!("client-1"));
+            if signed_out {
+                extra.insert("signedOut".into(), serde_json::json!(true));
+            }
+            extra
+        };
+        let cleared = |name: &str, subject: &str| CredentialSlot {
+            name: name.into(),
+            source: Some(CredentialSlotSource::Login),
+            access: Some(String::new()),
+            refresh: Some(String::new()),
+            expires: Some(0.0),
+            extra: registration(subject, true),
+            ..Default::default()
+        };
+        let mut work = cleared("work", "sub-a");
+        work.display_name = Some("Work".into());
+        let stored = PooledCredential {
+            credential_type: PooledCredentialType::OAuth,
+            access: Some(String::new()),
+            refresh: Some(String::new()),
+            expires: Some(0.0),
+            accounts: Some(vec![work, cleared("home", "sub-b")]),
+            pinned: Some("work".into()),
+            extra: registration("sub-a", true),
+            ..Default::default()
+        };
+        let fresh = PooledCredential {
+            credential_type: PooledCredentialType::OAuth,
+            access: Some("access-new".into()),
+            refresh: Some("refresh-new".into()),
+            expires: Some(2.0),
+            extra: registration("sub-a", false),
+            ..Default::default()
+        };
+        let mut receipts = Vec::new();
+        let next = append_login_slot(Some(stored), fresh, |name, origin| {
+            receipts.push((name.to_owned(), matches!(origin, LoginSlotOrigin::Replaced)));
+        })
+        .expect("restore in place");
+        let slots = list_slots(Some(&next));
+        assert_eq!(
+            slots
+                .iter()
+                .map(|slot| (
+                    slot.name.as_str(),
+                    slot.refresh.as_deref(),
+                    slot.extra.get("signedOut").cloned()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("work", Some("refresh-new"), None),
+                ("home", Some(""), Some(serde_json::json!(true))),
+            ]
+        );
+        assert_eq!(slots[0].display_name.as_deref(), Some("Work"));
+        assert_eq!(next.refresh.as_deref(), Some("refresh-new"));
+        assert_eq!(next.pinned.as_deref(), Some("work"));
+        assert!(next.extra.get("signedOut").is_none());
+        assert_eq!(receipts, vec![("work".to_owned(), true)]);
     }
 
     #[test]

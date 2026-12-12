@@ -7187,6 +7187,58 @@ async fn esc_releases_a_held_turn_start_handler_after_the_abort_grace() {
     session.dispose().await;
 }
 
+// senpi#4054 (ce3cc093a4, issue-4054-settlement "settles via escape"): an Esc that joins the open agent_end
+// boundary signals the raw subscriber holding the core's finalization, so the run settles without waiting
+// out that subscriber's 60-second budget.
+#[tokio::test]
+async fn esc_at_the_agent_end_boundary_releases_a_raw_subscriber_holding_the_run() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("Clean stop", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    let (entered, mut ends) = tokio::sync::mpsc::unbounded_channel();
+    session.agent.subscribe(Arc::new(move |event, _signal| {
+        let entered = entered.clone();
+        Box::pin(async move {
+            if matches!(event, maho_agent::types::AgentEvent::AgentEnd { .. }) {
+                let _ = entered.send(());
+                std::future::pending::<()>().await;
+            }
+        })
+    }));
+
+    let esc = async {
+        ends.recv()
+            .await
+            .expect("the raw subscriber holds agent_end");
+        session.abort().await;
+    };
+    // Without the boundary signal the raw subscriber holds the run for its whole budget.
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), esc)
+    })
+    .await
+    .expect("Esc at the boundary releases the raw subscriber's wait");
+
+    assert!(!session.is_streaming());
+    session.dispose().await;
+}
+
 // senpi#3227 / #3650: the session's own turn deadline, armed at prompt admission, stops a run held by an
 // extension handler no abort reaches: it records the durable stop, captures it for the run's lifecycle,
 // and releases the turn's held handler waits after the grace so the run settles.
