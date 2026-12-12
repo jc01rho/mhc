@@ -178,6 +178,9 @@ pub struct HostCore {
     pending_capabilities: std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>,
     /// Each connection's opens still in flight (senpi `opensByConnection`): an open's barrier settles when it answers.
     opens_by_connection: std::sync::Mutex<OpensByConnection>,
+    /// The client each connection declared with `set_client_info { client_id }` (senpi#6443): two connections of one
+    /// client share an id. A connection that named none is its own client, as it was without the capability.
+    client_ids: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     bindings: tokio::sync::Mutex<
         std::collections::BTreeMap<
             String,
@@ -230,8 +233,6 @@ pub struct HostCore {
     /// senpi `HostCoreHooks.runtimeBuildId`: the runtime this host loaded at startup, reported by `get_protocol_info`
     /// on every platform (the idle handover that also reads it is POSIX-only).
     runtime_build_id: std::sync::OnceLock<String>,
-    /// Requests in flight that carry no session (an open being admitted): the idle judgement waits for them.
-    sessionless_requests: std::sync::atomic::AtomicUsize,
     /// senpi `HostCoreGate.answering`: `begin_handover` requests whose answer has not been delivered yet.
     handover_answering: std::sync::atomic::AtomicUsize,
     /// Woken whenever a `begin_handover` answer was delivered.
@@ -307,13 +308,6 @@ fn fork_refusal(source: &str, code: &str, detail: String) -> OpenRefusal {
         serde_json::json!({ "reason": code, "forkFrom": source, "detail": detail }),
     )
 }
-/// A sessionless request in flight, until dropped.
-struct SessionlessGuard<'a>(&'a std::sync::atomic::AtomicUsize);
-impl Drop for SessionlessGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
 /// senpi `HostCoreGate.intercept`'s `answering` entry: held until the `begin_handover` answer was delivered.
 struct HandoverAnswering<'a>(&'a HostCore);
 impl<'a> HandoverAnswering<'a> {
@@ -329,15 +323,6 @@ impl Drop for HandoverAnswering<'_> {
             .handover_answering
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         self.0.handover_answered.notify_waiters();
-    }
-}
-/// Re-checks a pending handover once a routed request settles (senpi `handover?.observe()` in `dispatch`).
-struct HandoverObserve<'a>(Option<&'a crate::host_idle_handover::HostIdleHandover>);
-impl Drop for HandoverObserve<'_> {
-    fn drop(&mut self) {
-        if let Some(handover) = self.0 {
-            handover.observe();
-        }
     }
 }
 /// Counts one routed request against its session until dropped.
@@ -401,6 +386,7 @@ impl HostCore {
             memory_pressure: std::sync::atomic::AtomicBool::new(false),
             pending_capabilities: Default::default(),
             opens_by_connection: Default::default(),
+            client_ids: Default::default(),
             bindings: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             options,
             tool_runtime: crate::host_capabilities::ToolRuntimeKind::InProcess,
@@ -423,7 +409,6 @@ impl HostCore {
             handover: std::sync::OnceLock::new(),
             public_socket: std::sync::OnceLock::new(),
             runtime_build_id: std::sync::OnceLock::new(),
-            sessionless_requests: std::sync::atomic::AtomicUsize::new(0),
             handover_answering: std::sync::atomic::AtomicUsize::new(0),
             handover_answered: tokio::sync::Notify::new(),
             inherited_handover: std::sync::Mutex::new(None),
@@ -465,9 +450,9 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
     }
-    /// Installs the conditional idle handover (senpi `runSocketHost` `canHandOver`): the operation judges idleness
-    /// over this core and performs the successor launch with this host's successor enrollment channel
-    /// ([`Self::presenter_successor_bootstrap`]). The first call wins.
+    /// Installs the conditional idle handover (senpi `runSocketHost` `canHandOver`): the operation starts the
+    /// successor at once, with this host's successor enrollment channel ([`Self::presenter_successor_bootstrap`]), and
+    /// this host keeps serving what it still runs while it drains. The first call wins.
     pub fn enable_idle_handover(
         self: &std::sync::Arc<Self>,
         endpoint: crate::host_handover_wire::HostEndpoint,
@@ -476,7 +461,6 @@ impl HostCore {
         // Resolve the install root now, while it is still on disk: a first resolution after its removal would
         // cache a deleted/missing path and the host could never report its install gone (senpi#7086).
         let _ = crate::host_install::resolve_running_install_path();
-        let idle = std::sync::Arc::downgrade(self);
         let identity_build = runtime_build_id.clone();
         let performer = std::sync::Arc::downgrade(self);
         let perform_endpoint = endpoint.clone();
@@ -489,7 +473,6 @@ impl HostCore {
                     ),
                     runtime_build_id: Some(identity_build.clone()),
                 }),
-                is_idle: Box::new(move || idle.upgrade().is_some_and(|core| core.is_host_idle())),
                 perform: Box::new(move |request| {
                     let core = performer.upgrade();
                     let endpoint = perform_endpoint.clone();
@@ -507,8 +490,6 @@ impl HostCore {
                         .await
                     })
                 }),
-                poll_ms: None,
-                wait_limit_ms: None,
                 log: Some(Box::new(|line: &str| eprintln!("senpi rpc host: {line}"))),
             },
         );
@@ -524,56 +505,6 @@ impl HostCore {
     /// senpi `HostCoreHooks.runtimeBuildId`: reported by `get_protocol_info`; the first call wins.
     pub fn set_runtime_build_id(&self, runtime_build_id: String) {
         let _ = self.runtime_build_id.set(runtime_build_id);
-    }
-    /// senpi `isHostIdle` over this core: no sessionless request in flight and every session settled.
-    ///
-    /// ADAPTATION: senpi's registry is synchronous; the in-process registry here is an async lock, and a judgement
-    /// made while another task holds it (an open, a close, a sweep) answers "not idle". That is the same answer the
-    /// work in progress would give, and the idle handover re-judges on its next poll and after every request.
-    fn is_host_idle(&self) -> bool {
-        let sessionless = self
-            .sessionless_requests
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > 0;
-        let in_flight = |id: &str| self.active_request_count(id) > 0;
-        match &self.workers {
-            Some(workers) => {
-                let rows = workers.list_sessions(true);
-                let candidates = rows
-                    .iter()
-                    .filter_map(|row| row["sessionId"].as_str())
-                    .map(|id| crate::session_drain::DrainCandidate {
-                        session_id: id,
-                        session_path: None,
-                        worker_handoff_busy: workers
-                            .worker(id)
-                            .is_some_and(|worker| worker.handoff_busy()),
-                        activity: None,
-                    })
-                    .collect();
-                crate::host_handover_wire::is_host_idle(candidates, sessionless, in_flight)
-            }
-            None => {
-                let Ok(registry) = self.registry.try_lock() else {
-                    return false;
-                };
-                let rows = registry.list_sessions(true);
-                let candidates = rows
-                    .iter()
-                    .filter_map(|row| row["sessionId"].as_str())
-                    .map(|id| crate::session_drain::DrainCandidate {
-                        session_id: id,
-                        session_path: None,
-                        worker_handoff_busy: false,
-                        activity: registry
-                            .get(id)
-                            .and_then(|entry| entry.runtime.as_ref())
-                            .map(|runtime| Ok(runtime.session().activity_snapshot())),
-                    })
-                    .collect();
-                crate::host_handover_wire::is_host_idle(candidates, sessionless, in_flight)
-            }
-        }
     }
     /// Names the daemon directory the handoff-parked record lives under (senpi `handoverParkedDir`); the first
     /// call wins.
@@ -620,12 +551,6 @@ impl HostCore {
                 return;
             }
             answered.await;
-        }
-    }
-    /// senpi shutdown `handover?.dispose()`: a pending idle handover stops its timer with the host.
-    pub fn dispose_handover(&self) {
-        if let Some(gate) = self.handover.get() {
-            gate.handover.dispose();
         }
     }
     /// Whether a handoff drain is running (senpi `router.draining`).
@@ -893,6 +818,10 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_connection(connection);
+        self.client_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(connection);
         self.connection_roles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -958,6 +887,8 @@ impl HostCore {
             SESSION_ENV_CAPABILITY,
             crate::host_capabilities::UNLOAD_SESSION_CAPABILITY,
             crate::host_capabilities::UNLOAD_REFUSE_DELIVERIES_CAPABILITY,
+            crate::host_capabilities::UNLOAD_SESSION_DRY_RUN_CAPABILITY,
+            crate::host_capabilities::CLIENT_IDENTITY_CAPABILITY,
             crate::host_capabilities::FIND_SESSION_CAPABILITY,
             crate::host_capabilities::OPEN_SESSION_FORK_CAPABILITY,
             DETACH_CONNECTION_CAPABILITY,
@@ -1974,28 +1905,8 @@ impl HostCore {
                 return Ok(());
             }
         }
-        // senpi `HostCoreGate.dispatch`: while a handover is pending, new work is refused; everything else is routed.
-        if let Some(gate) = self.handover.get()
-            && let Some(view) = gate.handover.view()
-            && !gate.handover.admits(kind)
-        {
-            let refusal =
-                crate::host_handover_wire::handover_refusal(command.id.as_deref(), kind, &view);
-            self.respond_record(connection, "", refusal);
-            return Ok(());
-        }
-        let _settled = HandoverObserve(self.handover.get().map(|gate| &gate.handover));
-        // A warm or park_session holds no session and no path, so it stays out of the accounting a drain or idle window waits on.
-        let warm = matches!(
-            command.body,
-            crate::rpc_types::RpcCommandBody::Warm { .. }
-                | crate::rpc_types::RpcCommandBody::ParkSession { .. }
-        );
-        let _sessionless = (command.session_id.is_none() && !warm).then(|| {
-            self.sessionless_requests
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            SessionlessGuard(&self.sessionless_requests)
-        });
+        // senpi#8345: a handover refuses nothing; its successor takes the new connections, and this host keeps
+        // serving the sessions it still runs until they settle.
         // senpi router `handle`: every routed request counts against its session until it answers, so a
         // release can tell other work from itself.
         let _request = self.begin_request(command.session_id.as_deref());
@@ -2122,6 +2033,7 @@ impl HostCore {
             crate::rpc_types::RpcCommandBody::SetClientInfo {
                 width,
                 capabilities,
+                client_id,
             } => {
                 // Session-less: the connection's capabilities (senpi router `set_client_info`); with a
                 // handle, also this connection's render width for that session (senpi `sharedWidth`).
@@ -2147,6 +2059,14 @@ impl HostCore {
                     return Ok(());
                 }
                 if let Some(connection) = connection {
+                    // senpi#6443: the name is kept only now that the declaration was accepted; a refused one
+                    // changed nothing, and a later declaration without a name keeps the one already declared.
+                    if let Some(client_id) = client_id {
+                        self.client_ids
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(connection.to_owned(), client_id.clone());
+                    }
                     let capabilities = capabilities.clone().unwrap_or_default();
                     self.pending_capabilities
                         .lock()
@@ -2239,6 +2159,10 @@ impl HostCore {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .release(&owner);
+                            core.client_ids
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&owner);
                             let owned = core
                                 .attachments
                                 .lock()
@@ -5602,6 +5526,21 @@ impl crate::session_worker_client::WorkerSecurityWriter for HostSecurityWriter {
     }
 }
 
+/// Whether `other` is the asking connection or another connection of the same declared client (senpi#6443). A
+/// connection that declared no `client_id` is its own client.
+fn is_own_client_connection(
+    client_ids: &std::collections::BTreeMap<String, String>,
+    caller: Option<&str>,
+    other: &str,
+) -> bool {
+    let Some(caller) = caller else {
+        return false;
+    };
+    caller == other
+        || client_ids
+            .get(caller)
+            .is_some_and(|client| client_ids.get(other) == Some(client))
+}
 /// The router's side of `release_session` (senpi `releaseSession(port, command)` wiring in `handle`).
 struct HostReleasePort<'a> {
     core: &'a HostCore,
@@ -5692,7 +5631,14 @@ impl crate::session_release::SessionReleasePort for HostReleasePort<'_> {
         self.core.active_request_count(session_id).saturating_sub(1)
     }
     fn other_attachments(&self, session_id: &str) -> u64 {
-        // The requesting connection's own attachment is not another client: it is drained with the rest.
+        // The requesting connection's own attachment is not another client: it is drained with the rest. Neither is
+        // any other connection of the caller's own client (senpi#6443).
+        let client_ids = self
+            .core
+            .client_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let fanout = self
             .core
             .fanout
@@ -5703,7 +5649,7 @@ impl crate::session_release::SessionReleasePort for HostReleasePort<'_> {
                 .targets
                 .attached_connections(session_id)
                 .iter()
-                .filter(|id| Some(id.as_str()) != self.connection)
+                .filter(|id| !is_own_client_connection(&client_ids, self.connection, id))
                 .count(),
         )
         .unwrap_or(u64::MAX)
@@ -6114,8 +6060,6 @@ mod handoff_tests {
         assert_eq!(answer["success"], true);
         assert_eq!(answer["data"]["refused"], "foreign_agent_dir");
         assert!(core.handover.get().unwrap().handover.view().is_none());
-        // An idle host with no sessions and nothing in flight is at its safe idle point.
-        assert!(core.is_host_idle());
     }
     /// senpi `withHostIdentity(response, runtimeBuildId, ...)`: the loaded runtime is reported with no idle handover
     /// installed (a Windows host has none).
@@ -6252,6 +6196,8 @@ mod handoff_tests {
             "memory_receipts",
             "memory_forget",
             crate::session_move_wire::RELEASE_SESSION_EXPECT_ID_CAPABILITY,
+            crate::host_capabilities::UNLOAD_SESSION_DRY_RUN_CAPABILITY,
+            crate::host_capabilities::CLIENT_IDENTITY_CAPABILITY,
         ] {
             assert_eq!(
                 capabilities
@@ -8751,7 +8697,6 @@ async fn run_socket_host(
     let _ = observers_stop.send(true);
     observers.abort();
     idle.abort();
-    core.dispose_handover();
     if let Some(reaper) = reaper {
         reaper.stop();
     }
@@ -9677,5 +9622,46 @@ mod tests {
                 empty_exit_ms: 0.
             }
         );
+    }
+}
+
+/// senpi#6443: holds are counted per client, not per connection.
+#[cfg(test)]
+mod client_identity_tests {
+    use super::is_own_client_connection;
+    use std::collections::BTreeMap;
+
+    fn declared(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(connection, client)| ((*connection).to_owned(), (*client).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_connection_that_named_no_client_is_only_its_own() {
+        let ids = declared(&[]);
+        assert!(is_own_client_connection(&ids, Some("c1"), "c1"));
+        assert!(!is_own_client_connection(&ids, Some("c1"), "c2"));
+    }
+
+    #[test]
+    fn every_connection_of_the_callers_client_is_its_own() {
+        let ids = declared(&[("c1", "app"), ("c2", "app"), ("c3", "other")]);
+        assert!(is_own_client_connection(&ids, Some("c1"), "c2"));
+        assert!(!is_own_client_connection(&ids, Some("c1"), "c3"));
+    }
+
+    #[test]
+    fn a_named_caller_is_not_the_client_of_an_unnamed_connection() {
+        let ids = declared(&[("c1", "app")]);
+        assert!(!is_own_client_connection(&ids, Some("c1"), "c2"));
+        assert!(!is_own_client_connection(&ids, Some("c2"), "c1"));
+    }
+
+    #[test]
+    fn no_asking_connection_owns_nothing() {
+        let ids = declared(&[("c1", "app")]);
+        assert!(!is_own_client_connection(&ids, None, "c1"));
     }
 }
