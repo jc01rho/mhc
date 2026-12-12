@@ -112,16 +112,27 @@ async fn wait_for_outcome(
 }
 
 /// Leaders remove their in-flight slot on drop, including a cancelled stop future, so a later stop can lead again.
-/// Dropping also publishes the empty outcome, waking followers that hold only the receiver.
+/// Dropping also publishes the empty outcome, waking followers that hold only the receiver. A leader that
+/// finished normally has already published its real outcome, which drop must not overwrite.
 struct InFlightGuard {
     registered: Arc<Mutex<Registered>>,
     turn_id: String,
     slot: StopSlot,
+    published: std::sync::atomic::AtomicBool,
+}
+
+impl InFlightGuard {
+    fn mark_published(&self) {
+        self.published
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.slot.publish(RunBackgroundStopOutcome::default());
+        if !self.published.load(std::sync::atomic::Ordering::SeqCst) {
+            self.slot.publish(RunBackgroundStopOutcome::default());
+        }
         let mut registered = lock(&self.registered);
         registered.in_flight.remove(&self.turn_id);
     }
@@ -249,10 +260,11 @@ impl RunBackgroundJobs {
             Decision::Empty => return RunBackgroundStopOutcome::default(),
             Decision::Lead(jobs, slot) => (jobs, slot),
         };
-        let _in_flight = InFlightGuard {
+        let in_flight = InFlightGuard {
             registered: Arc::clone(&self.registered),
             turn_id: turn_id.to_owned(),
             slot: slot.clone(),
+            published: std::sync::atomic::AtomicBool::new(false),
         };
         let mut outcome = RunBackgroundStopOutcome::default();
         let mut pending: Vec<StoppingGuard> = jobs
@@ -290,6 +302,7 @@ impl RunBackgroundJobs {
             }
         }
         slot.publish(outcome.clone());
+        in_flight.mark_published();
         outcome
     }
 }
