@@ -141,6 +141,7 @@ pub mod package_identity;
 pub mod pending_input_journal;
 pub mod pi_manifest;
 pub mod project_trust;
+pub mod project_trust_folder;
 pub mod prompt_cache_budget;
 pub mod prompt_cache_prefix_request;
 pub mod prompt_size_extension_names;

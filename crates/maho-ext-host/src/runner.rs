@@ -641,6 +641,14 @@ impl ExtensionContextActions for ContextSessionManager {
         self.active();
         self.actions.is_project_trusted()
     }
+    fn refresh_project_trust(&self) -> ExtensionFuture<'_, bool> {
+        Box::pin(async move {
+            self.runtime.assert_active()?;
+            let trusted = self.actions.refresh_project_trust().await?;
+            self.runtime.assert_active()?;
+            Ok(trusted)
+        })
+    }
     fn get_signal(&self) -> Option<AbortSignal> {
         self.active();
         self.actions.get_signal()
