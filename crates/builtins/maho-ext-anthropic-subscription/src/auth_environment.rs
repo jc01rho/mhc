@@ -238,11 +238,10 @@ mod tests {
             strip_ambient_auth_environment(&parent),
             environment(&[("claude_code_oauth_token", "login"), ("PATH", "/usr/bin")])
         );
-        assert!(
-            strip_managed_auth_environment(&parent).is_empty()
-                || !strip_managed_auth_environment(&parent).contains_key("PATH") == false
+        assert_eq!(
+            strip_managed_auth_environment(&parent),
+            environment(&[("PATH", "/usr/bin")])
         );
-        assert!(!strip_managed_auth_environment(&parent).contains_key("claude_code_oauth_token"));
     }
     #[test]
     fn managed_lane_strips_all_auth_and_senpi_markers() {
