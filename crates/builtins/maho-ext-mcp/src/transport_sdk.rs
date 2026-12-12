@@ -40,7 +40,7 @@ pub enum McpTransportSpec {
 }
 type Reply = oneshot::Sender<Result<Value, McpError>>;
 pub struct McpClient {
-    server: String,
+    pub(crate) server: String,
     io: ClientTransport,
     pending: Arc<Mutex<BTreeMap<u64, Reply>>>,
     next_id: AtomicU64,

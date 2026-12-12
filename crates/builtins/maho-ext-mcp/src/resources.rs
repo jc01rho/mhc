@@ -183,12 +183,13 @@ pub fn create_mcp_resource_tools(
     );
     list.label = "List MCP resources".into();
     list.execution_mode = Some(ToolExecutionMode::Parallel);
+    let read_servers = servers.clone();
     let mut read = ToolDefinition::new(
         "mcp_read_resource",
         "Read one MCP resource by server name and URI; returns its (guarded) content.",
         json!({"type":"object","properties":{"server":{"type":"string","description":"MCP server name (from mcp_list_resources)."},"uri":{"type":"string","description":"Resource URI to read."}},"required":["server","uri"]}),
         Arc::new(move |call| {
-            let servers = servers();
+            let servers = read_servers();
             Box::pin(async move {
                 let name = call
                     .params

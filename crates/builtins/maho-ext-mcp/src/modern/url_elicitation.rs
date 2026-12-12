@@ -9,12 +9,12 @@ use maho_ext_api::{AbortSignal, ExtensionUi, ExtensionUiDialogOptions};
 use serde_json::Value;
 use std::sync::Arc;
 
-/// A presentation over a bare `ExtensionUi` (a legacy caller UI), for the shared collectors. The UI stays borrowed
-/// by the caller for the whole collector call; only `select`/`input` are ever used through it.
-pub fn presentation_for_ui(ui: &dyn ExtensionUi) -> McpMrtrPresentation {
+/// A presentation over a bare `ExtensionUi` (a legacy caller UI), for the shared collectors. The presentation shares
+/// the caller's UI handle; only `select`/`input` are ever used through it.
+pub fn presentation_for_ui(ui: &Arc<dyn ExtensionUi>) -> McpMrtrPresentation {
     McpMrtrPresentation {
-        ui: Arc::new(ui),
-        signal: maho_ai::utils::abort::AbortSignal::default(),
+        ui: Arc::clone(ui),
+        signal: maho_ai::utils::abort::AbortController::new().signal(),
         admit: None,
         presented: None,
         private_forms: None,

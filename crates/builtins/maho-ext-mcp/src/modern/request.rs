@@ -387,8 +387,8 @@ impl Operation {
                     queued_form(origin.binding, &linked.signal, || {
                         presented.store(true, Ordering::Release);
                         match &input.mode {
-                            McpMrtrInputMode::Url(url) => futures::future::ready(
-                                super::url_elicitation::collect_url_consent(
+                            McpMrtrInputMode::Url(url) => async {
+                                Ok(super::url_elicitation::collect_url_consent(
                                     &presentation,
                                     &origin.server_label,
                                     &input.message,
@@ -396,8 +396,8 @@ impl Operation {
                                     &linked.signal,
                                     &crate::auth::challenge_login::system_browser_opener(),
                                 )
-                                .await,
-                            )
+                                .await)
+                            }
                             .boxed(),
                             McpMrtrInputMode::Form => collect_mrtr_form(
                                 &presentation,

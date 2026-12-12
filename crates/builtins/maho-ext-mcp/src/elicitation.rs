@@ -220,13 +220,12 @@ pub async fn handle_client_elicitation(
         // Private validation prevents error data from echoing malformed form bodies.
         return private_elicitation(client, params, request_id, timeout).await;
     }
-    let result =
-        handle_mcp_elicitation(ui.map(|ui| &**ui), params, timeout, &client.server).await?;
+    let result = handle_mcp_elicitation(ui, params, timeout, &client.server).await?;
     serde_json::to_value(result).map_err(|_| reject())
 }
 
 pub async fn handle_mcp_elicitation(
-    ui: Option<&dyn ExtensionUi>,
+    ui: Option<&Arc<dyn ExtensionUi>>,
     params: &Value,
     timeout: Duration,
     server_label: &str,
@@ -247,7 +246,7 @@ pub async fn handle_mcp_elicitation(
 /// One legacy `elicitation/create`: URL mode asks for consent and opens the browser only on Open; a form goes
 /// through the shared modern collector. A schema the collector cannot show faithfully is a processing error.
 pub async fn handle_mcp_elicitation_with_browser(
-    ui: &dyn ExtensionUi,
+    ui: &Arc<dyn ExtensionUi>,
     params: &Value,
     timeout: Duration,
     server_label: &str,
@@ -331,7 +330,7 @@ where
 /// model the call needs a retry. `None` when the error is not a well-formed `-32042` or no human can answer, so
 /// the caller keeps the original error.
 pub async fn answer_url_elicitation_required(
-    ui: Option<&dyn ExtensionUi>,
+    ui: Option<&Arc<dyn ExtensionUi>>,
     error: &Value,
     server_label: &str,
     open: &crate::auth::challenge_login::BrowserOpener,
@@ -381,7 +380,7 @@ pub async fn answer_url_elicitation_required(
     )
 }
 pub async fn run_elicitation_form(
-    ui: &dyn ExtensionUi,
+    ui: &Arc<dyn ExtensionUi>,
     server_label: &str,
     message: &str,
     schema: &Value,

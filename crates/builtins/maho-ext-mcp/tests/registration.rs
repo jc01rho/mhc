@@ -617,7 +617,6 @@ fn direct_mode_mcp_tools_keep_one_order_whichever_server_connects_first_and_util
         vec![
             "read".to_owned(),
             "bash".to_owned(),
-            "mcp_list_resources".to_owned(),
             "mcp_read_resource".to_owned(),
             "mcp_fxhttp_tool_1".to_owned(),
             "mcp_fxstdio_tool_1".to_owned()

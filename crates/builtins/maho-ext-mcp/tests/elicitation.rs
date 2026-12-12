@@ -30,13 +30,16 @@ fn default_select(title: &str) -> Option<String> {
         "beta".into()
     })
 }
-fn ui(input: Answer, select: Answer) -> ScriptedUi {
-    ScriptedUi {
+fn scripted(input: Answer, select: Answer) -> Arc<ScriptedUi> {
+    Arc::new(ScriptedUi {
         input,
         select,
         hanging: false,
         confirmed: Mutex::new(false),
-    }
+    })
+}
+fn ui(input: Answer, select: Answer) -> Arc<dyn ExtensionUi> {
+    scripted(input, select)
 }
 impl ExtensionUi for ScriptedUi {
     fn select<'a>(
@@ -94,7 +97,7 @@ fn bool_schema() -> JsonValue {
     json!({"properties":{"confirmed":{"type":"boolean"}},"required":["confirmed"]})
 }
 async fn run(
-    ui: &ScriptedUi,
+    ui: &Arc<dyn ExtensionUi>,
     schema: &JsonValue,
 ) -> Result<ElicitationResponse, ElicitationRejection> {
     run_elicitation_form(ui, "fx", "Server asks", schema, Duration::from_secs(5)).await
@@ -128,9 +131,10 @@ fn capability_declares_form_and_url_for_host_uis() {
 }
 #[tokio::test]
 async fn cancels_an_automated_task_parents_dialog_without_fabricating_boolean_values() {
-    let ui = ui(default_input, |_| None);
+    let probe = scripted(default_input, |_| None);
+    let ui: Arc<dyn ExtensionUi> = probe.clone();
     assert_eq!(run(&ui, &bool_schema()).await.unwrap(), cancel());
-    assert!(!*ui.confirmed.lock().unwrap());
+    assert!(!*probe.confirmed.lock().unwrap());
 }
 #[tokio::test]
 async fn accepts_an_explicit_human_boolean_answer() {
@@ -280,12 +284,12 @@ async fn rejects_an_empty_required_answer_rather_than_fabricating_a_refusal() {
 }
 #[tokio::test(start_paused = true)]
 async fn cancels_via_the_bounded_timeout_without_wedging() {
-    let ui = ScriptedUi {
+    let ui: Arc<dyn ExtensionUi> = Arc::new(ScriptedUi {
         input: default_input,
         select: default_select,
         hanging: true,
         confirmed: Mutex::new(false),
-    };
+    });
     assert_eq!(
         run_elicitation_form(&ui, "fx", "Ask", &schema(), Duration::from_millis(50))
             .await
@@ -330,7 +334,7 @@ async fn stdio_server_request_with_colliding_client_id_reaches_native_form() {
         )),
     )
     .unwrap();
-    transport.elicitation_ui = Some(Arc::new(ui(default_input, default_select)));
+    transport.elicitation_ui = Some(ui(default_input, default_select));
     let client = connect_mcp_transport(&transport).await.unwrap();
     assert_eq!(client.server_info.read().await["name"], "accept:Ada");
     shutdown_mcp_transport(&transport).await.unwrap();
@@ -392,6 +396,7 @@ async fn url_mode_decline_never_opens_the_url() {
 #[tokio::test]
 async fn an_unsafe_elicitation_url_is_rejected_before_any_dialog() {
     let ui = ui(default_input, |_| panic!("no dialog may be shown"));
+    let open: maho_ext_mcp::auth::challenge_login::BrowserOpener = Arc::new(|_| Ok(()));
     for url in [
         "http://example.com/x",
         "https://user:pw@example.com/",
@@ -402,7 +407,7 @@ async fn an_unsafe_elicitation_url_is_rejected_before_any_dialog() {
             &json!({"mode":"url","message":"Sign in","url":url}),
             Duration::from_secs(5),
             "fx",
-            &Arc::new(|_| Ok(())),
+            &open,
         )
         .await
         .expect_err("an unsafe URL is refused");

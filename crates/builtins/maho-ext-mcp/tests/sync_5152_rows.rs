@@ -511,6 +511,7 @@ async fn origin_bound_resource_read_refreshes_first_and_redacts_the_failure() {
         output_guard: None,
         request_timeout: Duration::from_secs(2),
         resources: vec![],
+        resource_templates: vec![],
         connection: Some(connection.clone()),
         request_origin: Some(Arc::new(move || Some(issued.clone()))),
         ensure_fresh: Some(Arc::new(move || {
