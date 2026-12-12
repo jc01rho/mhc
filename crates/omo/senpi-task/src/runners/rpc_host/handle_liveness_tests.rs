@@ -482,8 +482,13 @@ impl HostSessionPort for CountingClosePort {
     fn send(&self, _command: Value) -> Result<(), HostError> {
         Ok(())
     }
+    // The session is stalled: every state probe times out (not `unknown_session`, which would
+    // read as a missing session), so the heartbeat counts misses, goes unresponsive and then
+    // terminal-pending, and the handle starts its confirmed closes against this port.
     fn get_state(&self) -> Result<Value, HostError> {
-        Ok(json!({ "sessionId": "counting-child" }))
+        Err(HostError {
+            message: "Timeout waiting for response to get_state".into(),
+        })
     }
     fn on_event(&self, _listener: ManagedChildListener) -> Unsubscribe {
         Box::new(|| {})
