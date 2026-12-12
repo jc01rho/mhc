@@ -203,6 +203,9 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
         "continuation_error" => Some(E::ContinuationError {
             error_message: get(record, "errorMessage")?,
         }),
+        "provider_wait" => Some(E::ProviderWait {
+            silent_since: record.get("silentSince").and_then(Value::as_i64),
+        }),
         "resume_compaction_required" => Some(E::ResumeCompactionRequired {
             projection: record.get("projection").cloned().unwrap_or(Value::Null),
             notice: get(record, "notice")?,
