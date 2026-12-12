@@ -40,10 +40,12 @@ pub struct MessageHandoffBlock {
 }
 
 fn from_segment(segment: HandoffSegment) -> HandoffBlock {
-    let shape = if segment.for_you.is_some() || segment.ask.is_some() || segment.wanted.is_some() {
-        HandoffShape::Claude
-    } else {
+    // The shape is decided by the slots that only its form carries, not by which slot happens to be filled:
+    // a Claude block that omits Ask/For you/wanted but keeps Now/Next is still the Claude form.
+    let shape = if segment.outcome.is_some() || segment.you_need.is_some() {
         HandoffShape::Gpt
+    } else {
+        HandoffShape::Claude
     };
     HandoffBlock {
         shape,

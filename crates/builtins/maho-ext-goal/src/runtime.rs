@@ -74,10 +74,20 @@ impl GoalRuntime {
                             })
                             .collect::<Vec<_>>()
                     });
-                wake_monitor
+                let mut monitor = wake_monitor
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .set_wake_source_count(source, count, &deadlines, wake_now(), question_idle_ms);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let change = monitor.set_wake_source_count(
+                    source,
+                    count,
+                    &deadlines,
+                    wake_now(),
+                    question_idle_ms,
+                );
+                if change == crate::monitor_continuation::WakeSourceChange::Drained {
+                    // senpi#5160: a wake-source drain resets the idle count.
+                    monitor.note_wake_drain();
+                }
             }),
             Arc::new(move |source, active| {
                 let mut monitor = hold_monitor

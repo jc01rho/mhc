@@ -225,7 +225,7 @@ impl GoalDelivery {
         });
         let cache = crate::cache_warm::estimate_cache_warm_metrics(
             ctx.model.as_ref(),
-            &std::env::vars().collect(),
+            &maho_ext_api::process_env::vars()(),
             usage,
         );
         let schedule = self
@@ -396,6 +396,8 @@ impl GoalDelivery {
         ctx: &ExtensionContext,
         goal: Option<&Goal>,
     ) -> Result<(), ExtensionFailure> {
+        // The wait an AgentSettled arm took is queued in the tail below, with the same admission as every other delivery.
+        let mut settled_due: Option<crate::monitor_continuation::DueGoalContinuation> = None;
         // Pin goal/index.ts session_start/session_tree/agent_start: the todo-waiting footer status
         // describes only the turn that just ended, so every new turn or branch change clears it.
         if matches!(
@@ -747,6 +749,12 @@ impl GoalDelivery {
                     .await?;
             }
             ExtensionEvent::AgentSettled => {
+                // A wait that came due while the session was busy retries here, once the run is idle (senpi#4050).
+                let due = {
+                    let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
+                    monitor.take_due_continuation((self.now)(), true, false)
+                };
+                settled_due = due;
                 // A provider failure backs off into an armed `providerRetry` timer instead of
                 // sealing the turn; `reconcile` below arms it and its delivery queues the recovery.
                 let recovery = self
@@ -768,6 +776,8 @@ impl GoalDelivery {
                 self.pending.store(false, Ordering::Release);
             }
             ExtensionEvent::SessionAbort => {
+                // An abort cancels the parked wait before the rest of this handling can yield (senpi#4050).
+                self.runtime.monitor.lock().map_err(failure)?.cancel_wait();
                 if let Some(goal) = goal.filter(|goal| goal.status == GoalStatus::Paused)
                     && crate::stop_pause::stop_hold_live(ctx)
                 {
@@ -795,6 +805,10 @@ impl GoalDelivery {
                 return Ok(());
             }
             _ => {}
+        }
+        if let Some(due) = settled_due.take() {
+            let goal = due.goal.clone();
+            self.queue(ctx, &goal, due.path).await?;
         }
         self.reconcile(ctx).await
     }

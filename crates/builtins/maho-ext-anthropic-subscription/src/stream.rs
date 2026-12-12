@@ -359,6 +359,9 @@ pub fn stream_anthropic_subscription(
                         failover.select((deps.now)() as f64, select)?
                     };
                     selected = Some(slot.clone());
+                    // The one cold seat this turn may use (oh-my-openagent#10304): the same admission run_failover
+                    // makes, so a stream turn cannot seed seat after seat.
+                    failover.admit_cold_seat(&slot, (deps.now)() as f64)?;
                     pool.refresh_for_attempt(deps.store.as_ref(), &mut slot, (deps.now)() as f64, signal.clone().unwrap_or_else(|| maho_ai::utils::abort::AbortController::new().signal()), deps.refresh.clone()).await?;
                     // The failover verdict compares the token this attempt sent, so it carries the refreshed material.
                     selected = Some(slot.clone());

@@ -294,10 +294,30 @@ impl DirectoryLock {
             }
         });
         // A holder stalled past the stale bound between the directory create and this write can still overwrite the
-        // next holder's token (senpi#6431 residual); no token leaves release at its plain removal, never worse than
-        // before.
+        // next holder's token (senpi#6431 residual), so the token write is revalidated under the mtime lock: if the
+        // directory was taken while stalled, this holder removes only its own token and gives the lock up instead of
+        // claiming it.
         let token = new_owner_token();
         let token = fs::write(owner_path(path), &token).is_ok().then_some(token);
+        let still_ours = {
+            let expected = mtime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+                && modified(path).is_ok_and(|current| current == *expected)
+        };
+        if !still_ours {
+            stop.store(true, Ordering::Release);
+            heartbeat.thread().unpark();
+            let _joined = heartbeat.join();
+            if token.is_some() {
+                let _ = fs::remove_file(owner_path(path));
+            }
+            return Err(std::io::Error::other(format!(
+                "Lock {} was taken over before its token was written",
+                path.display()
+            )));
+        }
         Ok(Self {
             path: path.to_path_buf(),
             token,

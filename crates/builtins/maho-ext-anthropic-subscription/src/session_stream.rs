@@ -80,9 +80,7 @@ impl SessionRegistry {
     /// The idle-resident cap: this registry's own, else the process environment's.
     fn max_idle(&self) -> usize {
         self.max_idle_entries.unwrap_or_else(|| {
-            crate::session_registry::resolve_max_idle_entries(
-                &std::env::vars().collect::<BTreeMap<_, _>>(),
-            )
+            crate::session_registry::resolve_max_idle_entries(&maho_ext_api::process_env::vars())
         })
     }
     /// Closes least-recently-used idle entries beyond the idle cap; in-use entries are never candidates. `settling` is

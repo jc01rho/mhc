@@ -208,7 +208,7 @@ impl MonitorAwareGoalContinuation {
             let usage = crate::turn_usage::collect_assistant_usage(&event.messages);
             let cache = crate::cache_warm::estimate_cache_warm_metrics(
                 context.model.as_ref(),
-                &std::env::vars().collect(),
+                &maho_ext_api::process_env::vars()(),
                 Some((usage.cache_read as f64, usage.cache_write as f64)),
             );
             return self.rearm_monitor_backstop(
@@ -442,12 +442,8 @@ impl MonitorAwareGoalContinuation {
     pub fn note_monitor_wake_admitted(&mut self) {
         self.awaiting_monitor_wake_reply = true;
     }
-    /// A wake-source drain resets the idle count (senpi#5160).
+    /// A wake-source drain resets the idle count and clears the waiting-for-a-wake flag (senpi#5160).
     pub fn note_wake_drain(&mut self) {
-        self.idle_reply_streak = 0;
-    }
-    /// A wake-source drain also clears any armed monitor wait (senpi#5160 drain reset).
-    pub fn note_wake_drained(&mut self) {
         self.idle_reply_streak = 0;
         self.awaiting_monitor_wake_reply = false;
     }

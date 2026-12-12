@@ -1298,6 +1298,110 @@ mod tests {
             );
         }
     }
+    fn three_accounts(names: &[&str]) -> Vec<AccountSlot> {
+        names
+            .iter()
+            .map(|name| AccountSlot {
+                name: (*name).to_owned(),
+                display_name: None,
+                refresh: String::new(),
+                access: String::new(),
+                expires: 0.0,
+                source: AccountSource::Login,
+                blocked_until: None,
+                block_reason: None,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// oh-my-openagent#10304: with the warm seat in the pool, a turn may use one cold seat; the next cold seat
+    /// stops the turn instead of dispatching, so a refused seat never runs.
+    #[tokio::test]
+    async fn a_turn_may_use_one_cold_seat_and_the_next_cold_seat_is_refused() {
+        use maho_ai::auth::credential_store::InMemoryCredentialStore;
+        crate::cold_seat_budget::forget_cold_seat(None);
+        let accounts = three_accounts(&["warm", "cold1", "cold2"]);
+        let store = InMemoryCredentialStore::new();
+        let credential = crate::accounts::empty_credential().with_extra(
+            "accounts",
+            serde_json::to_value(&accounts).expect("accounts"),
+        );
+        store
+            .modify(
+                "provider",
+                Box::new(move |_| Box::pin(async move { Ok(Some(Credential::OAuth(credential))) })),
+                None,
+            )
+            .await
+            .expect("seed");
+        let fail = || vec![Err(serde_json::json!("rate_limit"))];
+        let mut boundary = Boundary {
+            streams: vec![fail(), fail(), fail()].into(),
+            emitted: Vec::new(),
+            attempts: Vec::new(),
+            failovers: Vec::new(),
+        };
+        let result = run_failover(
+            FailoverOptions {
+                warm_account: Some("warm"),
+                turn_key: Some("turn-1"),
+                accounts: &accounts,
+                store: &store,
+                provider: "provider",
+                now: &|| 1_000.0,
+                base_block_ms: DEFAULT_RATE_LIMIT_BLOCK_MS,
+                account_fallback: None,
+                model: None,
+                session_key: Some("session-1"),
+                signal: None,
+                sleep: None,
+                persist_blocks: true,
+                agent_dir: None,
+                rechecked_accounts: None,
+            },
+            &mut boundary,
+        )
+        .await;
+        let error = result.expect_err("the turn stops at the second cold seat");
+        assert!(
+            error
+                .downcast_ref::<crate::cold_seat_budget::ColdSeedLimitError>()
+                .is_some()
+        );
+        assert_eq!(
+            boundary.attempts,
+            ["warm", "cold1"],
+            "cold2 is never dispatched"
+        );
+        crate::cold_seat_budget::forget_cold_seat(None);
+    }
+
+    /// A retry-after hint past the cap lasts the 48h limit (senpi#3462): the blocked account comes back
+    /// exactly at the cap, and `cold_due_back` reports the next turn unblocked from then on.
+    #[test]
+    fn a_retry_after_hint_past_the_cap_is_clamped() {
+        let accounts = three_accounts(&["a"]);
+        let classification = SdkErrorClassification {
+            kind: SdkErrorKind::RateLimit,
+            retryable: true,
+        };
+        let blocked = blocked_account(
+            &accounts[0],
+            classification,
+            10.0,
+            0,
+            1_000.0,
+            &serde_json::json!({"retryAfterMs": 10.0 * 48.0 * 3_600.0 * 1_000.0}),
+            None,
+        );
+        assert_eq!(blocked.blocked_until, Some(10.0 + MAX_RATE_LIMIT_BLOCK_MS));
+        let cleared = crate::affinity::clear_expired_blocks(
+            std::slice::from_ref(&blocked),
+            10.0 + MAX_RATE_LIMIT_BLOCK_MS,
+        );
+        assert!(cleared[0].blocked_until.is_none());
+    }
     #[test]
     fn explicit_backoff_clamps_and_auth_blocks_until_reprobe() {
         let slot = AccountSlot {

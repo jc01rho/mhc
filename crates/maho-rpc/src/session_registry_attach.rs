@@ -17,7 +17,7 @@ const OPEN_IN_PROGRESS_WAIT_RETRY_MS: u64 = 2_000;
 
 /// The wait is read at call time so a test can shorten it via `<BRAND>_OPEN_IN_PROGRESS_WAIT_MS`.
 fn open_in_progress_wait_ms() -> u64 {
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let env: std::collections::HashMap<String, String> = maho_ext_api::process_env::vars()();
     maho_core::brand::env_value("OPEN_IN_PROGRESS_WAIT_MS", &env)
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value > 0.)
@@ -263,6 +263,21 @@ mod tests {
         apply_attached_profile(&mut entry, &requested);
         assert_eq!(entry.profile.prompt_surface.as_deref(), Some("app"));
         assert_eq!(entry.profile.browser_engine.as_deref(), Some("webkit"));
+    }
+    /// An attach that names no surface or engine leaves both as the session already has them (senpi#2852).
+    /// What a resent attach re-applies beyond the record (the live session's setters) has no seam here, see
+    /// `apply_attached_profile`.
+    #[test]
+    fn an_attach_without_a_surface_or_engine_keeps_both() {
+        let mut entry = open_entry("/s/a.jsonl");
+        entry.profile = RpcSessionLaunchProfile {
+            prompt_surface: Some("terminal".into()),
+            browser_engine: Some("chromium".into()),
+            ..Default::default()
+        };
+        apply_attached_profile(&mut entry, &RpcSessionLaunchProfile::default());
+        assert_eq!(entry.profile.prompt_surface.as_deref(), Some("terminal"));
+        assert_eq!(entry.profile.browser_engine.as_deref(), Some("chromium"));
     }
     #[test]
     fn an_open_session_is_joined_and_retention_only_ever_turns_on() {

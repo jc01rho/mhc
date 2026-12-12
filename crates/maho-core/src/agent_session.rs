@@ -2560,7 +2560,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 .as_ref()
                 .and_then(|value| value.get("safetyBufferSeconds"))
                 .and_then(Value::as_f64),
-            &std::env::vars().collect(),
+            &maho_ext_api::process_env::vars()(),
         )
         .map(|value| value as f64)
     }
@@ -22462,9 +22462,16 @@ impl AgentSession {
                     .get()
                     .is_some_and(|pending| pending.has_admitted(client_message_id))
             {
+                // The native queues hold the text mirrors, and the steering/follow-up lists hold their copies too:
+                // a custody check that saw only one side split a copy that is still queued in the other.
                 let queued = message.as_ref().is_some_and(|message| {
                     deferred_index.is_some()
                         || self.agent.peek_queued_messages(true).contains(message)
+                        || state
+                            .steering_messages
+                            .iter()
+                            .chain(state.follow_up_messages.iter())
+                            .any(|queued| queued == message)
                 });
                 return if queued {
                     QueuedInputChange::Conflict
@@ -23299,10 +23306,9 @@ impl AgentSession {
         }
     }
 
-    /// Whether extensions registered handlers for an event kind.
-    /// Whether a non-builtin extension owns compaction through `session_before_compact`. Such a session
-    /// can still compact with `compaction.enabled: false`, so resume admission treats it as compaction-capable
-    /// (senpi#3121). The builtin compaction and hooks handlers do not count: they are always registered.
+    /// Whether a non-builtin extension owns manual compaction through `session_compact_requested` (senpi#3354).
+    /// Such a session can still compact with `compaction.enabled: false`, so resume admission treats it as
+    /// compaction-capable. The builtin compaction handler does not count: it is always registered.
     pub async fn has_compaction_owner(&self) -> bool {
         self.extension_runner
             .lock()
@@ -23310,7 +23316,7 @@ impl AgentSession {
             .as_ref()
             .is_some_and(|runner| {
                 runner
-                    .handler_extension_paths(maho_ext_api::EventKind::SessionBeforeCompact)
+                    .handler_extension_paths(maho_ext_api::EventKind::SessionCompactRequested)
                     .iter()
                     .any(|path| !path.starts_with("<builtin:"))
             })
