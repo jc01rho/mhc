@@ -18444,6 +18444,7 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
+        false,
     );
     let queued = session.state().queued_messages.clone();
     assert_eq!(queued.len(), 1, "the prompt is queued");
@@ -18459,6 +18460,52 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
     );
 }
 
+/// senpi#3785: an answer the agent asked for queues ahead of the input already waiting, in the text mirror, the
+/// native queue and the enqueue order.
+#[test]
+fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
+    let session = test_session();
+    for text in ["first", "second"] {
+        session.queue_expanded_input(
+            text.to_string(),
+            None,
+            StreamingBehavior::FollowUp,
+            None,
+            Some(InputSource::Extension),
+            None,
+            false,
+        );
+    }
+    session.queue_expanded_input(
+        "answer".to_string(),
+        None,
+        StreamingBehavior::FollowUp,
+        None,
+        Some(InputSource::Extension),
+        None,
+        true,
+    );
+    assert_eq!(
+        session.get_follow_up_messages(),
+        ["answer", "first", "second"]
+    );
+    let ordered = session.get_queued_input_order();
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|input| input.text.as_str())
+            .collect::<Vec<_>>(),
+        ["answer", "first", "second"]
+    );
+    let native: Vec<String> = session
+        .agent
+        .peek_queued_messages(true)
+        .iter()
+        .map(user_message_text)
+        .collect();
+    assert_eq!(native, ["answer", "first", "second"]);
+}
+
 #[test]
 fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
     // The message knows only its text, so two queued inputs with the same text cannot be told apart: attributing
@@ -18472,6 +18519,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
             None,
             Some(InputSource::Interactive),
             Some(id.to_string()),
+            false,
         );
     }
     assert_eq!(
@@ -18486,6 +18534,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.4".to_string()),
+        false,
     );
     assert_eq!(
         queued_input_client_message_id(&session.state(), "only").as_deref(),

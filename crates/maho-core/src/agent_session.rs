@@ -354,6 +354,8 @@ pub struct QueuedInputOptions {
     pub expand_prompt_templates: Option<bool>,
     /// Internal: the client confirmed this text is a message, not a command.
     pub unknown_command_as_text: bool,
+    /// Queue ahead of the input already waiting, as an answer the agent asked for is (senpi#3785).
+    pub ahead: bool,
 }
 
 #[derive(Clone)]
@@ -433,6 +435,8 @@ pub struct PromptOptions {
     pub held_input_ids: Vec<String>,
     /// Internal: who started this input when it differs from `source` (a person's answer sent through the extension API).
     pub input_origin: Option<InputOrigin>,
+    /// If the message ends up queued, it goes ahead of the input already waiting (senpi#3785).
+    pub ahead: bool,
 }
 
 /// Who started an input, classified once at its entry point (senpi input-origin.ts).
@@ -3275,6 +3279,7 @@ impl SessionExtensionActions {
                         source: Some(InputSource::Extension),
                         input_origin: person.then_some(InputOrigin::Person),
                         streaming_behavior: options.deliver_as,
+                        ahead: options.ahead,
                         expand_prompt_templates: Some(options.expand_prompt_templates),
                         prompt_admitted: admission,
                         ..Default::default()
@@ -3300,6 +3305,7 @@ impl SessionExtensionActions {
                         None,
                         Some(InputSource::Extension),
                         None,
+                        options.ahead,
                     );
                 }
                 session.emit(AgentSessionEvent::ContinuationError {
@@ -7800,6 +7806,7 @@ impl AgentSession {
                 None,
                 options.source,
                 options.client_message_id.clone(),
+                options.ahead,
             );
             return Ok(PromptDisposition::Handled);
         }
@@ -7926,6 +7933,7 @@ impl AgentSession {
                         submitted_text: Some(submitted_text.to_owned()),
                         expand_prompt_templates: options.expand_prompt_templates,
                         unknown_command_as_text: options.unknown_command_as_text,
+                        ahead: options.ahead,
                         ..Default::default()
                     },
                 )
@@ -8046,6 +8054,7 @@ impl AgentSession {
                 None,
                 options.source,
                 options.client_message_id.clone(),
+                options.ahead,
             );
             heap_future(|| {
                 self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
@@ -8746,6 +8755,7 @@ impl AgentSession {
             options.enqueue_order,
             options.source,
             options.client_message_id.clone(),
+            options.ahead,
         );
         self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
             input_id,
@@ -8763,7 +8773,9 @@ impl AgentSession {
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
         client_message_id: Option<String>,
+        ahead: bool,
     ) {
+        let enqueue_order = enqueue_order.or_else(|| ahead.then(|| self.order_ahead_of_queued()));
         let queued_id =
             self.record_queued_input(&text, mode, enqueue_order, client_message_id.clone(), None);
         let message = make_user_message(&text, images, client_message_id);
@@ -8777,23 +8789,49 @@ impl AgentSession {
         };
         match mode {
             StreamingBehavior::Steer => {
-                self.state().steering_messages.push(text);
-                if defer {
-                    self.state()
-                        .post_compaction_deferred_steering_messages
-                        .push(message);
+                let mut state = self.state();
+                if ahead {
+                    state.steering_messages.insert(0, text);
                 } else {
-                    self.agent.steer(message);
+                    state.steering_messages.push(text);
+                }
+                if defer {
+                    if ahead {
+                        state
+                            .post_compaction_deferred_steering_messages
+                            .insert(0, message);
+                    } else {
+                        state
+                            .post_compaction_deferred_steering_messages
+                            .push(message);
+                    }
+                    drop(state);
+                } else {
+                    drop(state);
+                    self.agent.steer_with(message, ahead);
                 }
             }
             StreamingBehavior::FollowUp => {
-                self.state().follow_up_messages.push(text);
-                if defer {
-                    self.state()
-                        .post_compaction_deferred_follow_up_messages
-                        .push(message);
+                let mut state = self.state();
+                if ahead {
+                    state.follow_up_messages.insert(0, text);
                 } else {
-                    self.agent.follow_up(message);
+                    state.follow_up_messages.push(text);
+                }
+                if defer {
+                    if ahead {
+                        state
+                            .post_compaction_deferred_follow_up_messages
+                            .insert(0, message);
+                    } else {
+                        state
+                            .post_compaction_deferred_follow_up_messages
+                            .push(message);
+                    }
+                    drop(state);
+                } else {
+                    drop(state);
+                    self.agent.follow_up_with(message, ahead);
                 }
             }
         }
@@ -21554,6 +21592,20 @@ impl AgentSession {
     }
 
     /// Reserve a global order for input temporarily owned outside the native queues.
+    /// An order that sorts before every input still queued, for input that goes ahead of it.
+    fn order_ahead_of_queued(&self) -> u64 {
+        let lowest = self
+            .state()
+            .queued_input_order
+            .iter()
+            .map(|input| input.enqueue_order)
+            .min();
+        match lowest {
+            Some(lowest) => lowest.saturating_sub(1),
+            None => self.reserve_queued_input_order(),
+        }
+    }
+
     pub fn reserve_queued_input_order(&self) -> u64 {
         let mut state = self.state();
         state.next_queued_input_order += 1;

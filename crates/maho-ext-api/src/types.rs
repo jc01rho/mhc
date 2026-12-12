@@ -4248,6 +4248,9 @@ impl Drop for MessageDeliveryGuard {
 pub struct SendUserMessageOptions {
     pub deliver_as: Option<StreamingBehavior>,
     pub expand_prompt_templates: bool,
+    /// If the message is queued, it goes ahead of the input already waiting, as an answer the agent asked for does
+    /// (senpi#3785).
+    pub ahead: bool,
 }
 #[derive(Clone, Debug)]
 pub enum UserMessageContent {

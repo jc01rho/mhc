@@ -194,6 +194,7 @@ impl Delivery for SteerDelivery {
                 SendUserMessageOptions {
                     deliver_as: Some(StreamingBehavior::Steer),
                     expand_prompt_templates: false,
+                    ..Default::default()
                 },
             )
             .map_err(|error| error.message)
