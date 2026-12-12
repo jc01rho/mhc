@@ -470,6 +470,7 @@ impl SessionPendingInputs {
             next_queued_id: self.options.next_queued_id.clone(),
             dispatch: None,
             restore_to_draft: None,
+            on_recovered: None,
             // The agent port commits consumption before any provider sees an input, so an attempt left `sending`
             // by a crash was never sent and returns to the queue under its id (T28).
             uncommitted_attempts_are_unsent: true,

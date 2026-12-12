@@ -118,6 +118,8 @@ pub struct PendingInputStoreOptions {
     pub next_queued_id: Arc<dyn Fn() -> String + Send + Sync>,
     pub dispatch: Option<DispatchHook>,
     pub restore_to_draft: Option<RestoreToDraftHook>,
+    /// Reconciles native custody after an uncertain append has been replayed and synced, under the gate (senpi#4045).
+    pub on_recovered: Option<Arc<dyn Fn(&[PendingInput]) + Send + Sync>>,
     /// Passed to every reopen rebind; see the `Rebind` event (senpi#3549).
     pub uncommitted_attempts_are_unsent: bool,
     /// Receives a listener's failure. Without it the failure is written to stderr so it is never silently lost.
@@ -179,6 +181,11 @@ struct StoreState {
     inputs: IndexMap<String, PendingInput>,
     cursor: u64,
     unavailable: Option<PendingInputError>,
+    /// Sending inputs whose consumption landed but whose owner was told it failed: corrected by a release
+    /// record on recovery, never by rewriting an old cursor (senpi#4045).
+    unsent_consumption: Vec<PendingInput>,
+    /// Effects reconciled against the recovered state (dispatch/restore only when the record landed).
+    recovery_effects: Option<Vec<(PendingInputDecision, String)>>,
 }
 
 /// The one owner of every pending input in a session: reduce, commit, then publish and dispatch (senpi#3549).
@@ -225,7 +232,6 @@ impl PendingInputTransaction {
 impl PendingInputStore {
     /// Rebuilds from the complete journal, then gives every still-pending input a handle of this lifetime.
     pub async fn open(options: PendingInputStoreOptions) -> Result<Arc<Self>, PendingInputError> {
-        let records = options.journal.read().await?;
         let store = Arc::new(Self {
             options,
             gate: tokio::sync::Mutex::new(()),
@@ -233,14 +239,9 @@ impl PendingInputStore {
             listeners: Mutex::new(Vec::new()),
             next_listener: Mutex::new(0),
         });
+        store.rebuild(false).await?;
         let pending: Vec<String> = {
-            let mut state = store.state();
-            for record in records {
-                state.cursor = state.cursor.max(record.cursor);
-                for input in std::iter::once(record.input).chain(record.batch.unwrap_or_default()) {
-                    state.inputs.insert(input.client_message_id.clone(), input);
-                }
-            }
+            let state = store.state();
             state
                 .inputs
                 .values()
@@ -393,12 +394,146 @@ impl PendingInputStore {
 
     async fn enter(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, PendingInputError> {
         let gate = self.gate.lock().await;
-        if let Some(cause) = self.state().unavailable.clone() {
-            return Err(PendingInputError::StoreUnavailable {
-                cause: Box::new(cause),
-            });
+        if self.state().unavailable.is_some() {
+            // senpi#4045: the next command rebuilds under this same gate before it may reduce or append anything.
+            self.rebuild(true)
+                .await
+                .map_err(|error| PendingInputError::StoreUnavailable {
+                    cause: Box::new(error),
+                })?;
         }
         Ok(gate)
+    }
+
+    /// Replays the journal into the store; with `recover`, first appends a synced checkpoint (the last record's
+    /// inputs, plus a release for any consumption that landed but was reported failed), then reconciles effects.
+    async fn rebuild(&self, recover: bool) -> Result<(), PendingInputError> {
+        let records = self.options.journal.read().await?;
+        let mut inputs: IndexMap<String, PendingInput> = IndexMap::new();
+        let mut cursor = 0u64;
+        for record in &records {
+            for input in
+                std::iter::once(&record.input).chain(record.batch.as_deref().unwrap_or(&[]))
+            {
+                inputs.insert(input.client_message_id.clone(), input.clone());
+            }
+            cursor = cursor.max(record.cursor);
+        }
+        let mut checkpoint: Option<PendingInputJournalRecord> = None;
+        if recover && let Some(last) = records.last() {
+            let mut changes: IndexMap<String, PendingInput> = IndexMap::new();
+            for input in std::iter::once(&last.input).chain(last.batch.as_deref().unwrap_or(&[])) {
+                changes.insert(input.client_message_id.clone(), input.clone());
+            }
+            let unsent = std::mem::take(&mut self.state().unsent_consumption);
+            for previous in unsent {
+                let delivered = inputs
+                    .get(&previous.client_message_id)
+                    .is_some_and(|input| input.phase == PendingInputPhase::Delivered);
+                let Some(attempt) = previous.attempt.clone() else {
+                    continue;
+                };
+                if !delivered {
+                    continue;
+                }
+                let released = crate::pending_input::reduce_pending_input(
+                    Some(&previous),
+                    &PendingInputEvent::Release { token: attempt },
+                );
+                if let Some(next) = released.next {
+                    changes.insert(next.client_message_id.clone(), next);
+                }
+            }
+            let mut values = changes.into_values();
+            if let Some(first) = values.next() {
+                let rest: Vec<PendingInput> = values.collect();
+                let record = PendingInputJournalRecord {
+                    kind: PENDING_INPUT_TRANSITION.to_owned(),
+                    cursor: cursor + 1,
+                    input: first.clone(),
+                    result: None,
+                    batch: (!rest.is_empty()).then_some(rest),
+                };
+                // Reading an unsynced record is not durability. Even a replay/no-op command must pass this fence.
+                self.options.journal.append(&record).await?;
+                cursor = record.cursor;
+                for input in
+                    std::iter::once(&record.input).chain(record.batch.as_deref().unwrap_or(&[]))
+                {
+                    inputs.insert(input.client_message_id.clone(), input.clone());
+                }
+                checkpoint = Some(record);
+            }
+        }
+        let effects = {
+            let mut state = self.state();
+            state.inputs = inputs.clone();
+            state.cursor = cursor;
+            if recover {
+                state.unavailable = None;
+                state.recovery_effects.take()
+            } else {
+                None
+            }
+        };
+        if !recover {
+            return Ok(());
+        }
+        if let Some(record) = &checkpoint {
+            let published: Vec<PendingInput> = std::iter::once(&record.input)
+                .chain(record.batch.as_deref().unwrap_or(&[]))
+                .cloned()
+                .collect();
+            self.publish(&published, record.cursor);
+        }
+        if let Some(effects) = effects {
+            for (decision, client_message_id) in effects {
+                let recovered = self.current(&client_message_id);
+                for effect in &decision.effects {
+                    match effect {
+                        PendingInputEffect::Dispatch { token } => {
+                            if recovered.as_ref().is_some_and(|input| {
+                                input
+                                    .attempt
+                                    .as_ref()
+                                    .is_some_and(|attempt| &attempt.attempt_id == &token.attempt_id)
+                            }) && let Some(dispatch) = &self.options.dispatch
+                            {
+                                dispatch(token, recovered.as_ref().expect("recovered"));
+                            }
+                        }
+                        PendingInputEffect::RestoreToDraft { text } => {
+                            if recovered
+                                .as_ref()
+                                .is_some_and(|input| input.phase == PendingInputPhase::Removed)
+                                && let Some(restore) = &self.options.restore_to_draft
+                            {
+                                restore(text);
+                            }
+                        }
+                        PendingInputEffect::Persist => {}
+                    }
+                }
+            }
+        }
+        if let Some(on_recovered) = &self.options.on_recovered {
+            let all: Vec<PendingInput> = inputs.into_values().collect();
+            on_recovered(&all);
+        }
+        Ok(())
+    }
+
+    /// One notification per record: every input it changed, under its one cursor.
+    fn publish(&self, inputs: &[PendingInput], cursor: u64) {
+        let projections: Vec<PendingInputProjection> =
+            inputs.iter().map(project_pending_input).collect();
+        let listeners: Vec<PendingInputListener> =
+            self.listeners().iter().map(|(_, l)| l.clone()).collect();
+        for listener in listeners {
+            if let Err(error) = listener(&projections, cursor) {
+                self.report_listener_error(error);
+            }
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, StoreState> {
@@ -455,6 +590,7 @@ impl PendingInputStore {
         let mut results = Vec::with_capacity(changes.len());
         let mut committed: Vec<(PendingInput, PendingInputDecision)> = Vec::new();
         let mut staged: IndexMap<String, PendingInput> = IndexMap::new();
+        let mut unsent: Vec<PendingInput> = Vec::new();
         let cursor = {
             let state = self.state();
             for PendingInputChange {
@@ -479,6 +615,15 @@ impl PendingInputStore {
                 if decision.effects.is_empty() {
                     continue;
                 }
+                // A consumption that lands but is reported failed never reached the provider: recovery releases it.
+                if self.options.uncommitted_attempts_are_unsent
+                    && matches!(event, PendingInputEvent::Consumed { .. })
+                    && current.is_some_and(|current| current.phase == PendingInputPhase::Sending)
+                    && next.phase == PendingInputPhase::Delivered
+                    && let Some(current) = current
+                {
+                    unsent.push(current.clone());
+                }
                 staged.insert(client_message_id.clone(), next.clone());
                 committed.push((next, PendingInputDecision { result, ..decision }));
             }
@@ -501,9 +646,17 @@ impl PendingInputStore {
         };
         if let Err(error) = self.options.journal.append(&record).await {
             // A write that may have landed cannot be retried at the same cursor, or the next reopen would see a gap:
-            // stop accepting commands until a reopen rebuilds the store from what the file actually holds.
+            // the next command rebuilds under this same gate before it may reduce or append anything (senpi#4045).
             if matches!(error, PendingInputError::AppendUncertain { .. }) {
-                self.state().unavailable = Some(error.clone());
+                let mut state = self.state();
+                state.unavailable = Some(error.clone());
+                state.unsent_consumption = unsent.clone();
+                state.recovery_effects = Some(
+                    committed
+                        .iter()
+                        .map(|(next, decision)| (decision.clone(), next.client_message_id.clone()))
+                        .collect(),
+                );
             }
             return Err(error);
         }
@@ -517,17 +670,8 @@ impl PendingInputStore {
             }
         }
         // One notification per record: every input it changed, under its one cursor.
-        let projections: Vec<PendingInputProjection> = committed
-            .iter()
-            .map(|(next, _)| project_pending_input(next))
-            .collect();
-        let listeners: Vec<PendingInputListener> =
-            self.listeners().iter().map(|(_, l)| l.clone()).collect();
-        for listener in listeners {
-            if let Err(error) = listener(&projections, record.cursor) {
-                self.report_listener_error(error);
-            }
-        }
+        let published: Vec<PendingInput> = committed.iter().map(|(next, _)| next.clone()).collect();
+        self.publish(&published, record.cursor);
         for (next, decision) in &committed {
             for effect in &decision.effects {
                 match effect {
@@ -641,6 +785,7 @@ pub(crate) mod test_support {
             }),
             dispatch: None,
             restore_to_draft: None,
+            on_recovered: None,
             uncommitted_attempts_are_unsent: false,
             on_listener_error: None,
         }
@@ -1134,7 +1279,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_every_command_after_an_uncertain_append_until_reopen() {
+    async fn recovers_in_place_after_an_uncertain_append() {
         let journal = Arc::new(MemoryJournal::default());
         let opened = open_store(&journal, "life-1").await;
         struct Uncertain;
@@ -1162,10 +1307,12 @@ mod tests {
             first.err().map(|e| e.code()),
             Some("pending_input_append_uncertain")
         );
+        // senpi#4045: the next command recovers in place (rebuild + synced checkpoint) instead of refusing forever.
         let second = store.submit(submit_request()).await;
         assert_eq!(
             second.err().map(|e| e.code()),
-            Some("pending_input_store_unavailable")
+            Some("pending_input_append_uncertain"),
+            "recovery replays the (empty) journal and retries the submit, which fails uncertain again"
         );
     }
 }
