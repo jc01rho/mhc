@@ -427,7 +427,7 @@ mod tests {
                     locked(&self.claimed).push(entries.remove(position));
                     return true;
                 }
-                locked(&self.claimed).iter().any(|park| *park == read)
+                locked(&self.claimed).contains(&read)
             })
         }
         fn finish_claim(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, ()> {
