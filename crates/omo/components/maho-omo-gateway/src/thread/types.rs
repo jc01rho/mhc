@@ -543,11 +543,13 @@ pub struct DeliveryWait {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum GatewayDeliveryDelivery {
-    #[serde(rename = "new_turn")]
+    // FAP names (#16509) serialize; the pre-rename names still read, so a receipt an older binary completed
+    // replays instead of failing this build's typed read (`engine.rs` Replay).
+    #[serde(rename = "new_turn", alias = "started")]
     NewTurn { turn_id: String },
-    #[serde(rename = "steer")]
+    #[serde(rename = "steer", alias = "steered")]
     Steer { turn_id: String },
-    #[serde(rename = "follow_up")]
+    #[serde(rename = "follow_up", alias = "queued")]
     FollowUp {
         queue_position: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -737,7 +739,7 @@ pub struct GatewayStoreStats {
 
 #[cfg(test)]
 mod delivery_kind_serde_tests {
-    use super::GatewayDeliveryDelivery;
+    use super::{GatewayDeliveryDelivery, GatewayDeliveryResult};
     use serde_json::json;
 
     #[test]
@@ -788,6 +790,63 @@ mod delivery_kind_serde_tests {
         assert!(matches!(
             peer,
             GatewayDeliveryDelivery::QueuedOffline { .. }
+        ));
+    }
+
+    #[test]
+    fn a_receipt_completed_before_the_fap_rename_still_reads_and_serializes_in_fap_names() {
+        // A stored receipt from a build that named the kinds started/steered/queued (and a mixed-version peer's
+        // answer in those names) reads back into the same variants; writing it again uses the FAP names.
+        let cases: Vec<(Value, GatewayDeliveryDelivery, &str)> = vec![
+            (
+                json!({ "kind": "started", "turn_id": "7" }),
+                GatewayDeliveryDelivery::NewTurn {
+                    turn_id: "7".into(),
+                },
+                "new_turn",
+            ),
+            (
+                json!({ "kind": "steered", "turn_id": "7" }),
+                GatewayDeliveryDelivery::Steer {
+                    turn_id: "7".into(),
+                },
+                "steer",
+            ),
+            (
+                json!({ "kind": "queued", "queue_position": 2 }),
+                GatewayDeliveryDelivery::FollowUp {
+                    queue_position: 2,
+                    waiting_on: None,
+                    turn_id: None,
+                },
+                "follow_up",
+            ),
+        ];
+        for (stored, expected, fap_name) in cases {
+            let read: GatewayDeliveryDelivery =
+                serde_json::from_value(stored).expect("pre-rename receipt reads");
+            assert_eq!(read, expected);
+            let written = serde_json::to_value(&read).expect("serialize");
+            assert_eq!(written["kind"], json!(fap_name));
+        }
+        // The whole stored result replays through the typed read the engine's Replay path uses.
+        let replay: GatewayDeliveryResult = serde_json::from_value(json!({
+            "kind": "ok",
+            "thread_id": "dur-1",
+            "delivery_id": "d-1",
+            "message_seq": 3,
+            "delivery": { "kind": "steered", "turn_id": "9" },
+            "effective_mode": "steer",
+            "endpoint_kind": null,
+            "deduplicated": false,
+        }))
+        .expect("pre-rename stored result reads");
+        assert!(matches!(
+            replay,
+            GatewayDeliveryResult::Ok {
+                delivery: GatewayDeliveryDelivery::Steer { .. },
+                ..
+            }
         ));
     }
 }

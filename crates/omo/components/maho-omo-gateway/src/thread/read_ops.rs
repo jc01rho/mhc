@@ -398,6 +398,11 @@ pub async fn read_thread(
         queued_turns: None,
         queued_turns_error: None,
     });
+    // A live thread on another device waits in that device's queue, which this device's store must not be
+    // consulted for under the same durable id (a local leftover row would be the wrong queue, as in retract).
+    if device.is_some() {
+        return Ok(result);
+    }
     Ok(crate::thread::queued_turns::with_queued_turns(
         store, result,
     ))

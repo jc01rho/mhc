@@ -245,13 +245,23 @@ impl InboxDrain {
             }
             rereserve_attempts += 1;
             let issued = result.turn_epoch.max((runtime.admission_gate)().turn_epoch);
+            // Upstream wraps the re-promise and its retry in the same try as the first admit: a store failure
+            // there requeues the row and closes this pass, logged like every other admission failure, instead of
+            // falling through to the conflict handling with the promised id silently unadvanced.
             let next = match self.options.store.rereserve_turn(
                 &row.delivery_id,
                 &self.options.durable_id,
                 issued,
             ) {
                 Ok(next) => next,
-                Err(_) => break,
+                Err(error) => {
+                    self.record(row, OutcomeRecord::Requeue)?;
+                    self.log(&format!(
+                        "admission closed for {}: failed to re-promise turn: {error}",
+                        self.options.durable_id
+                    ));
+                    return Ok(AdmitStep::Stop);
+                }
             };
             reserved = Some(next);
             // upstream: the engine learns the new promise before the retry opens it.

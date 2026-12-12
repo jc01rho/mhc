@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use omo_config_core::loader::paths::{process_env, resolve_home_dir};
 use omo_config_core::loader::types::{DIAGNOSTIC_PARSE, LoadOmoConfigOptions};
@@ -23,11 +24,13 @@ pub const PROJECT_MODEL_PROFILE_SET: &str = "omo.project.model_profile.set";
 
 const MAX_PROFILE_LENGTH: usize = 200;
 
-/// The session a folder's `model_profile` is read and written for: its cwd and whether the folder is trusted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The session a folder's `model_profile` is read and written for: its cwd and the folder's trust, read when a
+/// write asks (upstream `isProjectTrusted: () => boolean`), so a trust change mid-session takes effect without a
+/// restart. The fn is an `Arc` so the session stays `Clone` for the RPC binding's snapshot.
+#[derive(Clone)]
 pub struct ProjectModelProfileSession {
     pub cwd: PathBuf,
-    pub is_project_trusted: bool,
+    pub is_project_trusted: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// A folder's project `model_profile` state, as the read verb answers it.
@@ -200,7 +203,7 @@ pub fn set_project_model_profile(
             "The home folder has no project config; its .omo is the user layer.",
         );
     }
-    if !session.is_project_trusted {
+    if !(session.is_project_trusted)() {
         return refused(
             "project_not_trusted",
             "The folder is not trusted; its omo config is not changed.",
@@ -238,9 +241,18 @@ pub fn set_project_model_profile(
     });
     match written {
         Ok(written) => {
-            // The write is an atomic rename, so the writer's pre-write copy has served its purpose.
-            if let Some(backup) = &written.backup_path {
-                let _ = std::fs::remove_file(backup);
+            // The write is an atomic rename, so the writer's pre-write copy has served its purpose. A copy that
+            // cannot be removed is named rather than swallowed: the write landed, but the no-backup guarantee
+            // (#13193) did not, and the caller must not be told it held while a copy sits in `.omo`.
+            if let Some(backup) = &written.backup_path
+                && let Err(error) = std::fs::remove_file(backup)
+            {
+                return refused(
+                    "project_config_write_failed",
+                    format!(
+                        "The config write landed, but its pre-write backup at {backup} could not be removed ({error}); delete it so no backup copy stays in .omo."
+                    ),
+                );
             }
             let (state, _ids) = read_state(&session.cwd, Some(env));
             state_reply(&state)
@@ -281,7 +293,7 @@ mod tests {
         let (_dir, cwd) = folder(Some(COMMENTED));
         let session = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let reply = set_project_model_profile(
             Some(&session),
@@ -304,7 +316,7 @@ mod tests {
         let (_dir, cwd) = folder(None);
         let session = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let reply = set_project_model_profile(
             Some(&session),
@@ -327,7 +339,7 @@ mod tests {
         let (_dir, cwd) = folder(Some(COMMENTED));
         let untrusted = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: false,
+            is_project_trusted: Arc::new(|| false),
         };
         let reply = set_project_model_profile(
             Some(&untrusted),
@@ -342,7 +354,7 @@ mod tests {
         let (_dir2, cwd2) = folder(Some(broken));
         let trusted = ProjectModelProfileSession {
             cwd: cwd2.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let reply = set_project_model_profile(
             Some(&trusted),
@@ -358,7 +370,7 @@ mod tests {
         let (_dir, cwd) = folder(Some(COMMENTED));
         let session = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         for value in [
             json!("not-a-profile"),
@@ -390,7 +402,7 @@ mod tests {
         let (_dir, cwd) = folder(Some(COMMENTED));
         let session = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         for value in [
             json!("daily-heavy"),
@@ -424,7 +436,7 @@ mod tests {
         env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
         let session = ProjectModelProfileSession {
             cwd: home.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let set = set_project_model_profile(
             Some(&session),
@@ -446,7 +458,7 @@ mod tests {
         ));
         let session = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let reply =
             set_project_model_profile(Some(&session), &json!({ "modelProfile": "custom" }), None);
@@ -467,7 +479,7 @@ mod session_binding_tests {
         let (_dir, cwd) = folder_like("bound");
         let bound = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: true,
+            is_project_trusted: Arc::new(|| true),
         };
         let reply = set_project_model_profile(
             Some(&bound),
@@ -494,7 +506,7 @@ mod session_binding_tests {
         // An untrusted bound folder refuses even when the payload names a trusted-looking other session.
         let untrusted = ProjectModelProfileSession {
             cwd: cwd.clone(),
-            is_project_trusted: false,
+            is_project_trusted: Arc::new(|| false),
         };
         let refused = set_project_model_profile(
             Some(&untrusted),

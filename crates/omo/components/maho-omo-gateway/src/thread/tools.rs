@@ -215,13 +215,14 @@ pub(crate) async fn deliver_thread_send(
         .get("collapse_key")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let result = engine.deliver(request).await;
-    let answered = delivery_result(result, thread_link(&target, thread));
-    // #15901: a send's answer names the gap when its target is a thread on this device running an older engine
-    // than the installed one; the message still delivered. Another device's thread claims nothing here.
-    let local_engine = if answered.get("kind").and_then(Value::as_str) == Some("ok")
-        && options.installed_engine().is_some()
-    {
+    // #15901: the target engine version is read from the view this send resolves in, before the delivery, so a
+    // session restarted during the send cannot move the claim to the new holder or lose it. Upstream's
+    // `withTargetEngineOutdated(answer, target, current, installed)` reads that same pre-send view and claims
+    // nothing for a target that is not local; a fresh post-delivery scan here named a holder the delivery may
+    // not have reached. The reply-target resolution above already scanned when it applied; without it this is
+    // the one scan the send itself needs, and only when an installed version could make a claim.
+    let installed = options.installed_engine();
+    let local_engine = if installed.is_some() {
         match super::control_tools::thread_call(options).await {
             Ok(call) => call
                 .view
@@ -234,11 +235,13 @@ pub(crate) async fn deliver_thread_send(
     } else {
         None
     };
+    let result = engine.deliver(request).await;
+    let answered = delivery_result(result, thread_link(&target, thread));
     crate::thread::engine_outdated::with_target_engine_outdated(
         answered,
         local_engine.as_deref(),
         &target,
-        options.installed_engine().as_deref(),
+        installed.as_deref(),
     )
 }
 

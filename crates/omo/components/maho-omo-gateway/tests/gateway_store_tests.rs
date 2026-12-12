@@ -129,6 +129,35 @@ fn a_target_nobody_runs_frees_a_backlog_slot_as_its_oldest_queued_row_expires() 
     assert!(!oldest_wake.exists(), "the expired row's wake is gone");
 }
 
+#[test]
+fn an_abandoned_receipt_refuses_its_retry_instead_of_sending_twice() {
+    // The engine settles an undispatched refusal by abandoning its prepared receipt (#15004) instead of completing
+    // it. On the store side that abandon only marks the receipt uncertain: a retry under the same key is refused
+    // `idempotency_uncertain` by `classify_receipt`, never taken as a fresh send, so no second row is written.
+    // (The engine's abandon branch has no producing path today; see the engine settle note.)
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = open(&dir);
+    let first = store.enqueue(&send("d-1", 1_000)).expect("first enqueue");
+    assert!(
+        matches!(first, EnqueueOutcome::Inserted { .. }),
+        "{first:?}"
+    );
+    assert!(
+        store
+            .abandon_receipt(1_001, "session:notifier", "d-1", "undispatched")
+            .expect("abandon"),
+        "the prepared receipt was abandoned"
+    );
+    match store.enqueue(&send("d-2", 1_002)).expect("retry enqueue") {
+        EnqueueOutcome::Refused { code, .. } => {
+            assert_eq!(code.as_str(), "idempotency_uncertain");
+        }
+        other => panic!("expected the retry refused uncertain, got {other:?}"),
+    }
+    let rows = store.list(Some("lead"), None).expect("list");
+    assert_eq!(rows.len(), 1, "no second delivery row: {rows:?}");
+}
+
 fn keyed(delivery_id: &str, now: i64, collapse_key: &str) -> EnqueueRequest {
     EnqueueRequest {
         collapse_key: Some(collapse_key.into()),
