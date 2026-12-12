@@ -421,11 +421,13 @@ pub async fn run_credential_failover<H: FailoverHost>(
                 failure
             }
         };
-        // senpi#5894, deferred: release only now that this attempt's outcome is settled, and only slots
-        // the request never tried. Releasing every listed slot up front freed the next candidate's probe
-        // lease before a failover to it, letting another request take the same slot.
-        let attempted_now = failure.is_some();
-        if attempted_now {
+        // senpi#5894, deferred: release only now that this attempt's outcome is settled, for the slots the
+        // request will not try next. The next candidate keeps its probe lease until the failover reaches it;
+        // when the turn ends, every slot that was listed but never attempted gives its lease back.
+        let next_candidate = host
+            .select(&candidates)
+            .is_some_and(|next| next.name != slot.name);
+        if !next_candidate {
             for listed in slots
                 .iter()
                 .filter(|listed| listed.name != slot.name && !attempted.contains(&listed.name))
