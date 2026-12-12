@@ -438,6 +438,14 @@ fn a_relative_path_entry_is_skipped_for_an_absolute_runtime() {
     let node = dir.path().join("bin").join("node");
     std::fs::write(&node, "").expect("node stub");
     std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    // A real decoy in the RELATIVE entry: if cwd-relative PATH resolution were used, this bun
+    // would win; the absolute node must be chosen instead (cwd-hijack regression guard).
+    let relative_bin = Path::new("relative/bin");
+    let made_relative = std::fs::create_dir_all(relative_bin).is_ok();
+    let decoy = relative_bin.join("bun");
+    let planted = made_relative
+        && std::fs::write(&decoy, "").is_ok()
+        && std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).is_ok();
     let options = UnitLaunchOptions {
         mhc_bin: "/npm/bin/omo.js".into(),
         agent_dir: "/home/me/.omo/agent".into(),
@@ -447,4 +455,28 @@ fn a_relative_path_entry_is_skipped_for_an_absolute_runtime() {
     };
     let launch = SessionHostLaunch::session_host(&options).expect("launch via absolute PATH entry");
     assert_eq!(launch.argv()[0], node.to_string_lossy());
+    if planted {
+        assert!(
+            decoy.exists(),
+            "decoy must exist for the skip to be meaningful"
+        );
+        let _ = std::fs::remove_file(&decoy);
+        let _ = std::fs::remove_dir(relative_bin);
+        let _ = std::fs::remove_dir(Path::new("relative"));
+    }
+}
+
+#[test]
+fn an_uppercase_exe_exec_path_matches_case_insensitively() {
+    for exec_path in ["/opt/BUN.EXE", "/opt/Bun.Exe", "/opt/NODE.EXE"] {
+        let options = UnitLaunchOptions {
+            mhc_bin: "/npm/bin/omo.js".into(),
+            agent_dir: "/home/me/.omo/agent".into(),
+            exec_path: exec_path.into(),
+            ..UnitLaunchOptions::default()
+        };
+        let launch = SessionHostLaunch::session_host(&options)
+            .unwrap_or_else(|error| panic!("{exec_path} must be accepted: {error}"));
+        assert_eq!(launch.argv()[0], exec_path);
+    }
 }

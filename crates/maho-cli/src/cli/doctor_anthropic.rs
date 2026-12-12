@@ -33,30 +33,35 @@ fn lane_settings(agent_dir: &Path, env: &BTreeMap<String, String>) -> LaneSettin
     let settings_file: Option<Value> = std::fs::read_to_string(agent_dir.join("settings.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok());
-    // Per-field fallback across both provider blocks: an empty first block does not hide the
-    // second block's fields, and an invalid env value does not discard a valid settings value.
-    let block_field = |key: &str| {
-        settings_file.as_ref().and_then(|file| {
+    // Per-field, per-block fallback: parse and validate inside the search so a wrong-typed or
+    // out-of-enum value in the first block falls through to the second block's valid value.
+    let blocks: Vec<&serde_json::Map<String, Value>> = settings_file
+        .as_ref()
+        .map(|file| {
             SETTINGS_KEYS
                 .iter()
                 .filter_map(|provider_key| file.get(*provider_key))
-                .filter(|candidate| candidate.is_object())
-                .find_map(|block| block.get(key))
+                .filter_map(as_object)
+                .collect()
         })
-    };
-    let enabled = env_bool(env.get("SENPI_CLAUDE_SDK_OAUTH_ENABLED"))
-        .or_else(|| block_field("enabled").and_then(Value::as_bool));
+        .unwrap_or_default();
+    let enabled = env_bool(env.get("SENPI_CLAUDE_SDK_OAUTH_ENABLED")).or_else(|| {
+        blocks
+            .iter()
+            .find_map(|block| block.get("enabled").and_then(Value::as_bool))
+    });
     let env_injection = env
         .get("SENPI_CLAUDE_SDK_OAUTH_TOKEN_INJECTION")
         .cloned()
         .filter(|injection| matches!(injection.as_str(), "oauth-slots" | "config-dir" | "ambient"));
     let token_injection = env_injection.or_else(|| {
-        block_field("tokenInjection")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .filter(|injection| {
-                matches!(injection.as_str(), "oauth-slots" | "config-dir" | "ambient")
-            })
+        blocks.iter().find_map(|block| {
+            block
+                .get("tokenInjection")
+                .and_then(Value::as_str)
+                .filter(|injection| matches!(*injection, "oauth-slots" | "config-dir" | "ambient"))
+                .map(str::to_owned)
+        })
     });
     LaneSettings {
         enabled,
@@ -598,5 +603,90 @@ mod tests {
         let joined = lines.join("\n");
         assert!(!joined.contains(canary), "canary leaked: {joined}");
         assert!(!joined.contains("work"), "account name leaked: {joined}");
+    }
+}
+
+#[cfg(test)]
+mod lane_settings_tests {
+    use super::*;
+
+    fn settings_dir(settings: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let host = tempfile::tempdir().expect("tempdir");
+        let dir = host.path().to_path_buf();
+        std::fs::write(dir.join("settings.json"), settings).expect("settings.json");
+        (host, dir)
+    }
+
+    fn env_of(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+        extra
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn an_invalid_env_injection_falls_back_to_the_settings_value() {
+        let (_host, dir) =
+            settings_dir(r#"{"anthropicSubscriptionProvider":{"tokenInjection":"ambient"}}"#);
+        let settings = lane_settings(
+            &dir,
+            &env_of(&[("SENPI_CLAUDE_SDK_OAUTH_TOKEN_INJECTION", "bogus")]),
+        );
+        assert_eq!(settings.token_injection.as_deref(), Some("ambient"));
+    }
+
+    #[test]
+    fn a_valid_env_injection_wins_over_settings() {
+        let (_host, dir) =
+            settings_dir(r#"{"anthropicSubscriptionProvider":{"tokenInjection":"ambient"}}"#);
+        let settings = lane_settings(
+            &dir,
+            &env_of(&[("SENPI_CLAUDE_SDK_OAUTH_TOKEN_INJECTION", "oauth-slots")]),
+        );
+        assert_eq!(settings.token_injection.as_deref(), Some("oauth-slots"));
+    }
+
+    #[test]
+    fn a_wrong_typed_first_block_falls_through_to_the_second_block() {
+        let (_host, dir) = settings_dir(
+            r#"{"anthropicSubscriptionProvider":{"enabled":"yes","tokenInjection":"bogus"},"claudeSdkOauthProvider":{"enabled":true,"tokenInjection":"ambient"}}"#,
+        );
+        let settings = lane_settings(&dir, &env_of(&[]));
+        assert_eq!(settings.enabled, Some(true));
+        assert_eq!(settings.token_injection.as_deref(), Some("ambient"));
+    }
+
+    #[test]
+    fn an_empty_first_block_does_not_hide_the_second_block() {
+        let (_host, dir) = settings_dir(
+            r#"{"anthropicSubscriptionProvider":{},"claudeSdkOauthProvider":{"enabled":false}}"#,
+        );
+        let settings = lane_settings(&dir, &env_of(&[]));
+        assert_eq!(settings.enabled, Some(false));
+    }
+
+    #[test]
+    fn disabled_lane_is_silent_even_with_malformed_auth() {
+        let (_host, dir) = settings_dir(r#"{"anthropicSubscriptionProvider":{"enabled":false}}"#);
+        std::fs::write(dir.join("auth.json"), "{ not json").expect("auth.json");
+        assert!(
+            anthropic_subscription_lines(&dir, &env_of(&[]), NOW).is_empty(),
+            "disabled lane must stay silent before the malformed-auth warning"
+        );
+    }
+
+    #[test]
+    fn malformed_auth_warns_when_the_lane_is_enabled() {
+        let (_host, dir) = settings_dir(r#"{"anthropicSubscriptionProvider":{"enabled":true}}"#);
+        std::fs::write(dir.join("auth.json"), "{ not json").expect("auth.json");
+        let lines = anthropic_subscription_lines(&dir, &env_of(&[]), NOW);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("could not be parsed"), "{lines:?}");
+    }
+
+    #[test]
+    fn missing_auth_is_silent_when_the_lane_was_never_used() {
+        let (_host, dir) = settings_dir("{}");
+        assert!(anthropic_subscription_lines(&dir, &env_of(&[]), NOW).is_empty());
     }
 }

@@ -208,3 +208,66 @@ fn an_unsigned_helper_is_named_as_the_cause_without_a_reinstall_notice() {
         }
     }
 }
+
+// MEDIUM 3 (PR #292 merge-gate): a helper replaced on disk after a Ready verdict must not leave
+// a stale Ready in the binding cache — a fresh backend() resolution overwrites it, and the
+// guard's found_invalid follows the fresh verdict.
+#[test]
+fn a_replaced_helper_invalidates_a_cached_ready_verdict() {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use account_core::keychain_helper::access::HelperAccess;
+    use account_core::keychain_helper::darwin_backend::{
+        EmptySecrets, KeychainError, KeychainHelperOptions,
+    };
+    use account_core::keychain_helper::owner_marker::MarkerVerdict;
+    use account_core::keychain_helper::store_binding::{BindInput, bind_keychain_helper};
+
+    let verdicts: Arc<StdMutex<Vec<HelperAccess>>> = Arc::new(StdMutex::new(vec![
+        HelperAccess::Missing,
+        HelperAccess::Invalid {
+            rejected: vec![PathBuf::from("/dev/omo-keychain")],
+        },
+    ]));
+    let owned = Arc::new(|_: &str, _: &str| MarkerVerdict::HelperOwned);
+    let binding = bind_keychain_helper(BindInput {
+        platform: "darwin".to_string(),
+        namespace: "omo-cli".to_string(),
+        secrets: Arc::new(EmptySecrets),
+        service: "svc".to_string(),
+        name: "acct".to_string(),
+        background: false,
+        origin: "https://accounts.example.com".to_string(),
+        notice: Arc::new(|_: &str| {}),
+        module_file: PathBuf::from("/mod/file.rs"),
+        injected_secrets: false,
+        options: Some(KeychainHelperOptions {
+            access: Some({
+                let verdicts = Arc::clone(&verdicts);
+                Arc::new(move || {
+                    let mut locked = verdicts.lock().expect("verdicts");
+                    if locked.len() > 1 {
+                        locked.remove(0)
+                    } else {
+                        locked.first().cloned().unwrap_or(HelperAccess::Missing)
+                    }
+                })
+            }),
+            owner_marker: Some(owned),
+            ..KeychainHelperOptions::default()
+        }),
+    });
+    // First guard: Missing -> reinstall notice.
+    let first = binding
+        .guard_helperless()
+        .expect_err("helper-owned refuses");
+    assert!(first.to_string().contains("Reinstall omo"), "{first}");
+    // The verdict flips to Invalid (helper replaced on disk): the guard must follow the fresh
+    // verdict, naming the unsigned helper instead of repeating the reinstall notice.
+    let second = binding
+        .guard_helperless()
+        .expect_err("helper-owned refuses");
+    assert!(second.to_string().contains("not signed by OmO"), "{second}");
+    assert!(!second.to_string().contains("Reinstall omo"), "{second}");
+    let _ = KeychainError::Store(String::new());
+}

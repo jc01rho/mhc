@@ -26,7 +26,9 @@ const PROTECTED_IMAGES: &[&str] = &[
 
 // Stock powershell.exe 5.1 writes redirected output as UTF-16LE; force UTF-8 so the ASCII
 // numeric rows parse instead of decoding to zero rows.
-const LISTING_SCRIPT: &str = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object { $created = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { 0 }; \"{0} {1} {2} {3}\" -f $_.ProcessId, $_.ParentProcessId, $created, $_.Name }";
+// UTF8Encoding($false) emits no BOM: a BOM would corrupt the first row's PID token and the row
+// would be silently dropped by parse_rows.
+const LISTING_SCRIPT: &str = "[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false); Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object { $created = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { 0 }; \"{0} {1} {2} {3}\" -f $_.ProcessId, $_.ParentProcessId, $created, $_.Name }";
 
 const LISTING_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -136,6 +138,8 @@ pub fn windows_taskkill_args_with(
 }
 
 fn parse_rows(stdout: &str) -> Vec<ProcessRow> {
+    // Defense in depth: strip a leading BOM if the encoder ever emits one.
+    let stdout = stdout.strip_prefix('\u{feff}').unwrap_or(stdout);
     stdout
         .lines()
         .filter_map(|line| {
@@ -380,6 +384,21 @@ mod refusal_tests {
     }
 
     #[test]
+    fn force_true_prepends_slash_f() {
+        let rows = &parse_rows(ROWS);
+        let forced = plan_tree_kill_args(1003, rows, 9999, None, true);
+        assert!(
+            forced.is_empty(),
+            "protected root stays empty even forced: {forced:?}"
+        );
+        let clean = "1000 4 200 node.exe\r\n1001 1000 300 bash.exe";
+        let forced = plan_tree_kill_args(1000, &parse_rows(clean), 9999, None, true);
+        assert_eq!(forced, vec!["/F", "/PID", "1000", "/PID", "1001"]);
+        let unforced = plan_tree_kill_args(1000, &parse_rows(clean), 9999, None, false);
+        assert_eq!(unforced, vec!["/PID", "1000", "/PID", "1001"]);
+    }
+
+    #[test]
     fn stale_descendants_are_never_included() {
         let rows = "1000 4 200 node.exe\r\n1001 1000 150 older.exe\r\n1002 1000 300 newer.exe";
         assert_eq!(plan(rows, 1000, None), vec!["/PID", "1000", "/PID", "1002"]);
@@ -392,8 +411,14 @@ mod refusal_tests {
             .list()
             .expect("real listing succeeds on Windows");
         assert!(
-            !parse_rows(&rows).is_empty(),
-            "real listing must yield rows"
+            !rows.starts_with('\u{feff}'),
+            "listing must not start with a BOM (first row PID would be dropped)"
+        );
+        let parsed = parse_rows(&rows);
+        assert!(!parsed.is_empty(), "real listing must yield rows");
+        assert!(
+            parsed.iter().all(|row| row.pid > 0),
+            "every parsed row must carry a pid: {parsed:?}"
         );
     }
 }

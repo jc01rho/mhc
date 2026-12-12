@@ -335,29 +335,33 @@ pub fn request_options(parsed: &ParsedHostArgs) -> RunHostRequestOptions {
     }
 }
 
+/// The production transport: a named `Clone + FnMut` type satisfying the `run_with` seam, so
+/// `run()` and the wiring tests exercise the exact same code path. A closure wrapping
+/// `run_host_request_with` cannot satisfy that bound (its internally captured future is tied to
+/// one concrete lifetime), hence the named struct.
+#[derive(Clone, Default)]
+pub struct ProductionTransport;
+
+impl FnMut<(HostRequest, RunHostRequestOptions)> for ProductionTransport {
+    type Output = std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
+    >;
+
+    fn call_mut(
+        &mut self,
+        (request, options): (HostRequest, RunHostRequestOptions),
+    ) -> Self::Output {
+        Box::pin(run_host_request_with(request, options))
+    }
+}
+
 /// senpi `runHostCommand` body: perform the request and return its outcome.
 pub async fn run(
     parsed: &ParsedHostArgs,
     socket: &str,
     agent_dir: &Path,
 ) -> Result<HostOutcome, HostCommandError> {
-    // The real transport cannot be a caller-supplied closure: `run_host_request_with` captures
-    // its future by value, and an internal closure inside it is tied to one concrete lifetime,
-    // so it satisfies no `Fn`/`FnMut` trait-object bound. Fold the real call in here instead of
-    // wrapping it: `run_with` keeps the handover wiring testable behind a `Clone + FnMut` seam.
-    let request = build_host_request(parsed, socket, agent_dir)?;
-    let outcome = run_host_request_with(request, request_options(parsed))
-        .await
-        .map_err(|error| HostCommandError::Host(error.to_string()))?;
-    // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build asks
-    // the host's conditional idle handover for the installed build. The host keeps serving, so
-    // the run's exit code does not change.
-    if let Some(handover_request) = stale_handover_request(parsed, socket, agent_dir, &outcome)
-        && let Err(error) = run_host_request_with(handover_request, request_options(parsed)).await
-    {
-        eprintln!("host handover for the stale host could not be asked: {error}");
-    }
-    Ok(outcome)
+    run_with(parsed, socket, agent_dir, ProductionTransport).await
 }
 
 /// `run` with an injectable transport, for tests: the second (handover) RPC goes through the
@@ -383,10 +387,25 @@ where
     let outcome = transport(request, request_options(parsed))
         .await
         .map_err(|error| HostCommandError::Host(error.to_string()))?;
-    if let Some(handover_request) = stale_handover_request(parsed, socket, agent_dir, &outcome)
-        && let Err(error) = transport.clone()(handover_request, request_options(parsed)).await
-    {
-        eprintln!("host handover for the stale host could not be asked: {error}");
+    // omo b9a4f146d5 (#14375): a reused stale host is asked to hand over when idle. The host
+    // keeps serving either way, so a refused or failed handover is reported on stderr and the
+    // ensure's outcome and exit code are preserved unchanged.
+    if let Some(handover_request) = stale_handover_request(parsed, socket, agent_dir, &outcome) {
+        match transport.clone()(handover_request, request_options(parsed)).await {
+            Ok(handover) if handover.exit_code == maho_rpc::host_runner::HOST_EXIT_OK => {}
+            Ok(handover) => {
+                eprintln!(
+                    "host handover for the stale host was refused (exit {}): {}",
+                    handover.exit_code,
+                    handover.payload["reason"]
+                        .as_str()
+                        .unwrap_or(&handover.payload.to_string())
+                );
+            }
+            Err(error) => {
+                eprintln!("host handover for the stale host could not be asked: {error}");
+            }
+        }
     }
     Ok(outcome)
 }
@@ -826,6 +845,35 @@ mod run_handover_wiring_tests {
                 payload: ensure.payload.clone(),
             }),
             Err(std::io::Error::other("handover transport down")),
+        ]);
+        let outcome = run_with(
+            &parsed(&["ensure"]),
+            "/s.sock",
+            std::path::Path::new("/agent"),
+            transport,
+        )
+        .await
+        .expect("run keeps the ensure outcome");
+        assert_eq!(outcome.exit_code, HOST_EXIT_OK);
+        assert_eq!(outcome.payload, ensure.payload);
+        assert_eq!(*calls.lock().expect("calls"), ["ensure", "handoff"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_handover_keeps_the_ensure_outcome() {
+        let ensure = HostOutcome {
+            exit_code: HOST_EXIT_OK,
+            payload: reuse_payload(),
+        };
+        let (transport, calls) = recording_transport(vec![
+            Ok(HostOutcome {
+                exit_code: HOST_EXIT_OK,
+                payload: ensure.payload.clone(),
+            }),
+            Ok(HostOutcome {
+                exit_code: HOST_EXIT_REFUSED,
+                payload: serde_json::json!({"reason": "handover_in_progress"}),
+            }),
         ]);
         let outcome = run_with(
             &parsed(&["ensure"]),

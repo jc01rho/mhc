@@ -12,7 +12,7 @@ use super::creator_handoff::{
 use super::darwin_backend::{
     DarwinBackend, DarwinBackendOptions, KeychainError, KeychainHelperOptions, ROW_9B_DEFAULT,
     Row9bChoice, Secrets, create_darwin_backend, dedicated_helper_missing, guard_unsigned_notice,
-    helper_access, owner_marker_probe,
+    helper_access, helperless_read_outcome, owner_marker_probe,
 };
 use super::darwin_read::Row8bChoice;
 use super::darwin_store::{DarwinSection, WriteError, WriteIntent};
@@ -218,16 +218,15 @@ impl HelperBinding {
         if let Some(known) = known {
             return Ok(Some(known));
         }
-        // Resolve fresh at backend creation and only then cache: a Ready verdict cached for the
-        // binding's life would trust a helper since replaced on disk without re-verification.
-        // `create_darwin_backend` re-checks the signature before every spawn regardless.
+        // Resolve fresh at backend creation and always reflect it in the cache: a Ready
+        // verdict cached for the binding's life would otherwise trust a helper since replaced
+        // on disk. A non-Ready fresh verdict clears any stale Ready. `create_darwin_backend`
+        // still re-checks the signature before every spawn regardless.
         let access = (self.access)();
-        if matches!(access, HelperAccess::Ready { .. }) {
-            *self
-                .access_verdict
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(access.clone());
-        }
+        *self
+            .access_verdict
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(access.clone());
         if !matches!(access, HelperAccess::Ready { .. }) {
             if dedicated {
                 return Err(dedicated_helper_missing());
@@ -267,7 +266,8 @@ impl HelperBinding {
         let resolved = (self.access)();
         // Only a Ready verdict is cached for the binding's life: a helper installed or replaced
         // after a Missing/Invalid resolution is picked up on the next call instead of staying
-        // invisible until the process ends.
+        // invisible until the process ends. `backend()` resolves fresh too and overwrites this
+        // cache with whatever it finds, so a replaced helper cannot hide behind a stale Ready.
         if matches!(resolved, HelperAccess::Ready { .. }) {
             *self
                 .access_verdict
@@ -323,19 +323,13 @@ impl HelperBinding {
         let probe = self.owner_marker.clone().unwrap_or_else(owner_marker_probe);
         // One probe, one resolution: only a helper-owned item needs the found-kind distinction,
         // so resolve lazily after the probe confirms ownership, and decide from that verdict.
-        if probe(&self.key_service, &self.key_name)
-            != super::owner_marker::MarkerVerdict::HelperOwned
-        {
+        let verdict = probe(&self.key_service, &self.key_name);
+        if verdict != super::owner_marker::MarkerVerdict::HelperOwned {
             return Ok(());
         }
         let found_invalid = matches!(self.cached_access(), HelperAccess::Invalid { .. });
-        let notice = if found_invalid {
-            guard_unsigned_notice()
-        } else {
-            "OmO's keychain helper is missing or damaged on this Mac. Reinstall omo, then try again."
-                .to_string()
-        };
-        Err(KeychainError::Store(notice))
+        helperless_read_outcome(verdict, found_invalid, self.row9b)
+            .map_err(|refusal| KeychainError::Store(refusal.to_string()))
     }
 }
 

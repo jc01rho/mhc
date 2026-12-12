@@ -462,6 +462,74 @@ fn terminate_process_tree(
     }
 }
 
+/// How a taskkill plan attempt maps to an outcome: listing failure, an empty (refused/gone)
+/// plan, or the arguments to send. Extracted so the mapping is unit-testable without a process.
+#[cfg(not(unix))]
+fn taskkill_plan(
+    pid: u32,
+    plan: &Result<Vec<String>, String>,
+) -> Result<Vec<String>, ProcessTreeSignalAttempt> {
+    match plan {
+        Ok(args) if !args.is_empty() => Ok(args.clone()),
+        Ok(_) => Err(ProcessTreeSignalAttempt {
+            error: Some(
+                "Windows process tree signalled nothing (gone, protected, or an ancestor)"
+                    .to_string(),
+            ),
+            outcome: ProcessTreeSignalOutcome::Missing,
+            pid,
+            signal: TreeSignal::Term,
+            target: ProcessTreeSignalTarget::ProcessTree,
+        }),
+        Err(listing_error) => Err(ProcessTreeSignalAttempt {
+            error: Some(format!(
+                "Windows process listing failed ({listing_error}); nothing was signalled"
+            )),
+            outcome: ProcessTreeSignalOutcome::Failed,
+            pid,
+            signal: TreeSignal::Term,
+            target: ProcessTreeSignalTarget::ProcessTree,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod taskkill_plan_tests {
+    use super::*;
+
+    #[test]
+    fn empty_plan_is_missing_not_listing_failed() {
+        let plan: Result<Vec<String>, String> = Ok(Vec::new());
+        let attempt = taskkill_plan(4242, &plan).unwrap_err();
+        assert_eq!(attempt.outcome, ProcessTreeSignalOutcome::Missing);
+        assert!(
+            attempt
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("signalled nothing"))
+        );
+    }
+
+    #[test]
+    fn listing_failure_is_failed_with_the_reason() {
+        let plan: Result<Vec<String>, String> = Err("listing unavailable".to_string());
+        let attempt = taskkill_plan(4242, &plan).unwrap_err();
+        assert_eq!(attempt.outcome, ProcessTreeSignalOutcome::Failed);
+        assert!(
+            attempt
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("listing unavailable"))
+        );
+    }
+
+    #[test]
+    fn nonempty_plan_passes_through() {
+        let plan: Result<Vec<String>, String> = Ok(vec!["/PID".to_string(), "4242".to_string()]);
+        assert_eq!(taskkill_plan(4242, &plan).expect("args"), plan.unwrap());
+    }
+}
+
 #[cfg(not(unix))]
 fn terminate_process_tree(
     pid: u32,
@@ -469,21 +537,42 @@ fn terminate_process_tree(
     grace_ms: u64,
     wait_ms: u64,
 ) -> ProcessTreeTerminationReport {
+    // Total termination budget across both passes (Term + grace + Kill + wait): the Windows
+    // listing can block up to its own 5 s timeout per pass, so a caller's hook budget must be
+    // enforced here total, not per listing. Each listing also gets a shorter cap below.
+    let total_deadline = Instant::now() + Duration::from_millis(grace_ms.saturating_add(wait_ms));
     let taskkill = |signal: TreeSignal| {
         // Creation-checked descendants by explicit /PID, never a bare /T: Windows never rewrites
         // ParentProcessId, so /T would also end an older unrelated process naming a recycled
-        // parent PID (#11006). The listing runs synchronously here (up to its own 5 s timeout);
-        // an unlistable tree signals nothing, which the Failed outcome below reports.
-        let plan = crate::windows_taskkill_args::windows_taskkill_args(
-            pid,
-            matches!(signal, TreeSignal::Kill),
-        );
-        let args = match &plan {
-            Ok(args) if !args.is_empty() => args.clone(),
-            _ => {
+        // parent PID (#11006). Listing runs on a worker thread capped well under the hook budget;
+        // the caller waits on a channel with the total deadline, never the listing's own timeout.
+        let remaining = total_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return ProcessTreeSignalAttempt {
+                error: Some(
+                    "Windows termination budget exhausted before listing; nothing was signalled"
+                        .to_string(),
+                ),
+                outcome: ProcessTreeSignalOutcome::Failed,
+                pid,
+                signal,
+                target: ProcessTreeSignalTarget::ProcessTree,
+            };
+        }
+        let (tx, rx) = mpsc::channel();
+        let list_pid = pid;
+        let force = matches!(signal, TreeSignal::Kill);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::windows_taskkill_args::windows_taskkill_args(
+                list_pid, force,
+            ));
+        });
+        let plan = match rx.recv_timeout(remaining.min(Duration::from_millis(1_000))) {
+            Ok(result) => result,
+            Err(_) => {
                 return ProcessTreeSignalAttempt {
                     error: Some(
-                        "Windows process tree could not be listed; nothing was signalled"
+                        "Windows process listing did not finish within the termination budget; nothing was signalled"
                             .to_string(),
                     ),
                     outcome: ProcessTreeSignalOutcome::Failed,
@@ -491,6 +580,13 @@ fn terminate_process_tree(
                     signal,
                     target: ProcessTreeSignalTarget::ProcessTree,
                 };
+            }
+        };
+        let args = match taskkill_plan(pid, &plan) {
+            Ok(args) => args,
+            Err(mut attempt) => {
+                attempt.signal = signal;
+                return attempt;
             }
         };
         match Command::new("taskkill.exe").args(&args).output() {

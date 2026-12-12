@@ -445,6 +445,28 @@ pub fn guard_helperless_read(
     guard_helperless_read_with_found(service, account, choice, probe, false)
 }
 
+/// The single row-9b decision, shared by the free guard and the helper binding so the notice
+/// text and the Dialog short-circuit exist in exactly one place.
+pub fn helperless_read_outcome(
+    verdict: MarkerVerdict,
+    found_invalid: bool,
+    choice: Row9bChoice,
+) -> Result<(), HelperMissingForOwnedItem> {
+    if choice == Row9bChoice::Dialog {
+        return Ok(());
+    }
+    if verdict == MarkerVerdict::HelperOwned {
+        let notice = if found_invalid {
+            guard_unsigned_notice()
+        } else {
+            "OmO's keychain helper is missing or damaged on this Mac. Reinstall omo, then try again."
+                .to_string()
+        };
+        return Err(HelperMissingForOwnedItem(notice));
+    }
+    Ok(())
+}
+
 pub fn guard_helperless_read_with_found(
     service: &str,
     account: &str,
@@ -455,16 +477,7 @@ pub fn guard_helperless_read_with_found(
     if choice == Row9bChoice::Dialog {
         return Ok(());
     }
-    if probe(service, account) == MarkerVerdict::HelperOwned {
-        let notice = if found_invalid {
-            guard_unsigned_notice()
-        } else {
-            "OmO's keychain helper is missing or damaged on this Mac. Reinstall omo, then try again."
-                .to_string()
-        };
-        return Err(HelperMissingForOwnedItem(notice));
-    }
-    Ok(())
+    helperless_read_outcome(probe(service, account), found_invalid, choice)
 }
 
 /// The owner-marker probe this process uses.

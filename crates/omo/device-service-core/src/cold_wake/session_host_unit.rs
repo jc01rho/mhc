@@ -143,11 +143,9 @@ fn launcher_runtime(options: &UnitLaunchOptions) -> Result<String, ColdWakeUnitE
     // relative exec_path (the default) is skipped, never an error, so PATH fallback still runs.
     // On Windows the binary is bun.exe/node.exe: compare without the extension, case-insensitively.
     if !options.exec_path.is_empty() {
-        let raw_name = basename(&options.exec_path);
-        let name = raw_name
-            .strip_suffix(".exe")
-            .unwrap_or(raw_name.as_str())
-            .to_ascii_lowercase();
+        // Lowercase first, then strip a trailing .exe: BUN.EXE / Bun.Exe must match too.
+        let lowered = basename(&options.exec_path).to_ascii_lowercase();
+        let name = lowered.strip_suffix(".exe").unwrap_or(lowered.as_str());
         if (name == "bun" || name == "node")
             && let Ok(current) = checked("runtime", &options.exec_path, true)
         {
