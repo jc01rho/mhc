@@ -7732,6 +7732,73 @@ done"#
             Some(1)
         );
     }
+    /// senpi#7974: a worker-runtime open's reply names the durable id its registry entry carries.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_open_reply_names_the_durable_id_its_registry_entry_carries() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        let core = stand_in_worker_core(&path, ":;");
+        let mut client = peer(&core, "c");
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path})
+            .to_string();
+        core.handle(Some("c"), &open).await.unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        let recorded = core
+            .workers
+            .as_ref()
+            .unwrap()
+            .with_entry(&handle, |entry| entry.durable_session_id.clone())
+            .flatten();
+        assert_eq!(recorded.as_deref(), Some("d"));
+        assert_eq!(
+            opened["data"]["durableSessionId"].as_str(),
+            recorded.as_deref()
+        );
+    }
+    /// senpi#7380: an idle sweep leaves a retained worker session resident while its park record lacks a launch
+    /// choice and its worker has no snapshot to supply one; it closes nothing and writes no record.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_idle_sweep_keeps_a_retained_worker_session_with_an_incomplete_park_resident() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        let core = stand_in_worker_core(&path, ":;");
+        let mut client = peer(&core, "c");
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path})
+            .to_string();
+        core.handle(Some("c"), &open).await.unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        let daemon_dir = temp.path().join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        core.set_handover_parked_dir(daemon_dir.clone());
+        let workers = core.workers.clone().unwrap();
+        let (snapshotless, _outbox) =
+            crate::session_worker_client::SessionWorkerClient::detached_for_test();
+        workers
+            .with_entry(&handle, |entry| {
+                entry.close.retain_on_disconnect = true;
+                entry.worker = std::sync::Arc::new(snapshotless);
+            })
+            .expect("the opened entry");
+        core.evict_idle_session(&handle).await;
+        // The record's other inputs are all present, so only its missing model and thinking level keep it.
+        assert_eq!(
+            workers.with_entry(&handle, |entry| (
+                entry.close.state,
+                entry.session_path.is_some()
+            )),
+            Some((crate::session_registry::RpcSessionState::Open, true))
+        );
+        assert!(
+            crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir)
+                .await
+                .is_empty()
+        );
+    }
     /// The in-process post-open recheck reads the runtime's own durable id: a lease on it that the pre-check
     /// (keyed by the id the open named) missed refuses the open and disposes the fresh runtime, even when
     /// the open asked to be retained.
@@ -8976,22 +9043,35 @@ mod tests {
             };
             handle
         };
+        {
+            let mut registry = core.registry.lock().await;
+            let entry = registry.get_mut(&handle).expect("admitted");
+            entry.close.retain_on_disconnect = true;
+            entry.close.state = crate::session_registry::RpcSessionState::Open;
+        }
+        // Retained and Open, with a file and a model but no thinking level and no runtime to supply one: the only
+        // thing that can keep it is the incomplete record, so it stays resident (not Closing) and nothing is written.
         core.evict_idle_session(&handle).await;
         assert!(core.has_session(&handle).await);
         {
             let registry = core.registry.lock().await;
             let entry = registry.get(&handle).expect("still resident");
+            assert!(entry.session_path.is_some());
             assert_eq!(
                 entry.close.state,
-                crate::session_registry::RpcSessionState::Opening
+                crate::session_registry::RpcSessionState::Open
             );
         }
+        assert!(
+            crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir)
+                .await
+                .is_empty()
+        );
+        // Only the thinking level changes: the record is now complete, so the sweep evicts and writes it.
         {
             let mut registry = core.registry.lock().await;
             let entry = registry.get_mut(&handle).expect("still resident");
             entry.profile.runtime.initial_thinking_level = Some("low".into());
-            entry.close.retain_on_disconnect = true;
-            entry.close.state = crate::session_registry::RpcSessionState::Open;
         }
         core.evict_idle_session(&handle).await;
         assert!(!core.has_session(&handle).await);
