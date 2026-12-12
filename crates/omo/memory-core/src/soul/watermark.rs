@@ -230,9 +230,25 @@ fn write_watermark(
 
     let published = write_exclusive(&temporary, format!("{json}\n").as_bytes())
         .and_then(|()| std::fs::rename(&temporary, &target));
+    #[cfg(test)]
+    let remove_temp = |path: &Path| -> std::io::Result<()> {
+        if crate::support::test_hooks::watermark_remove_failure_armed() {
+            Err(crate::support::test_hooks::watermark_cleanup_error())
+        } else {
+            crate::fs::resilient::remove_file(path)
+        }
+    };
+    #[cfg(not(test))]
+    let remove_temp = |path: &Path| crate::fs::resilient::remove_file(path);
     if let Err(error) = published {
-        // Cleanup is best-effort: a failing remove must not replace the original error.
-        let _ = std::fs::remove_file(&temporary);
+        // Cleanup is best-effort: a failing remove must not replace the original error, but its
+        // own failure is reported (#11353) before the original error propagates.
+        if let Err(cleanup_error) = remove_temp(&temporary) {
+            on_warn(
+                "[memory] Soul watermark temporary-file cleanup failed:",
+                Some(&crate::support::errno::io_error_code(&cleanup_error)),
+            );
+        }
         return Err(error.into());
     }
     if let Err(JournalError::Io(error)) = sync_journal_directory(notices_dir) {

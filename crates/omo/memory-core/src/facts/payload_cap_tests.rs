@@ -514,3 +514,50 @@ fn lead_context_never_counts_toward_model_payload_bytes() {
     assert_eq!(serialize_facts_payload(&payload), base);
     assert_eq!(measure_facts_payload_bytes(&payload), base.len());
 }
+
+#[test]
+fn secret_like_spans_are_masked_in_serialized_payload_but_lead_stays_absent() {
+    // given: a queued message carrying a secret-like span (#10116)
+    let entry = sample_entry(
+        "alpha",
+        "m1",
+        1,
+        Some("please remember t o k e n: abcd1234efgh for later"),
+        None,
+    );
+    let payload = test_envelope().to_payload(vec![entry]);
+
+    // when
+    let serialized = serialize_facts_payload(&payload);
+
+    // then: the extractor-visible text carries no secret-like span, and the queue entry the
+    // caller keeps still holds the original text.
+    assert!(serialized.contains("please remember"));
+    assert!(!crate::sync::contains_secret_like_material(&serialized));
+    assert_eq!(
+        payload.entries[0].entries[0].text(),
+        Some("please remember t o k e n: abcd1234efgh for later")
+    );
+}
+
+#[test]
+fn tool_args_and_results_are_masked_in_serialized_payload() {
+    let mut entry = sample_entry("alpha", "m1", 1, Some("clean"), None);
+    entry.entries = vec![TranscriptEntry::ToolCall(
+        crate::journal::entries::ToolCallTranscriptEntry::new(
+            Some("read".to_string()),
+            Some("token=abcd1234efgh".to_string()),
+            Some("password: hunter2Abrx9".to_string()),
+            Some(true),
+            T0,
+            "m1:tool:c1",
+            "m1",
+        ),
+    )];
+    let payload = test_envelope().to_payload(vec![entry]);
+
+    let serialized = serialize_facts_payload(&payload);
+
+    assert!(!crate::sync::contains_secret_like_material(&serialized));
+    assert!(serialized.contains("***"));
+}

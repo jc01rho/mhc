@@ -880,6 +880,17 @@ impl FactsExtractorRunner {
                 outcome: None,
             })
             .map_err(|error| error.to_string())?;
+            // A cancelled run's batch stays claimable for the next session instead of waiting
+            // out the fifteen-minute claim reclaim (#10817).
+            if session_result.cancelled
+                && let crate::worker::spawn_payload::FactsLaunchPayload::Facts(payload) =
+                    &input.payload
+                && let Err(error) = self.queue.release_claim(&payload.entries, batch)
+            {
+                warn(&format!(
+                    "facts cancelled batch claim release failed: {error}"
+                ));
+            }
             return Ok(FactsLaunchResult::Failed { run_id: run.into() });
         }
 
@@ -1349,6 +1360,196 @@ mod tests {
             !memory_core::locks::memory_writer_lock_path(&runner.identity.paths.locks).exists()
         );
         assert!(!dir.join("facts-payload.json").exists());
+    }
+    struct CancelledFactsChildSpawner;
+    impl crate::facts_child_spawner::FactsChildSessionSpawner for CancelledFactsChildSpawner {
+        fn spawn<'a>(
+            &'a self,
+            _input: crate::facts_child_spawner::FactsChildSpawnInput,
+        ) -> crate::facts_child_spawner::FactsChildSpawnFuture<'a> {
+            Box::pin(async move {
+                Ok(crate::facts_child_spawner::FactsChildSessionResult {
+                    completed: false,
+                    timed_out: false,
+                    cancelled: true,
+                    error_message: Some("cancelled".into()),
+                    attempt: 1,
+                    model: Some("mock/model".into()),
+                })
+            })
+        }
+    }
+
+    /// Claims one queued batch for `batch-cancelled-test`, then drives a cancelled in-process
+    /// child through `execute_child`. `break_claims` swaps `claims.json` for a directory after the
+    /// claim, so the cancelled branch's `release_claim` fails deterministically (EISDIR).
+    async fn run_cancelled_claimed_batch(
+        root: &Path,
+        break_claims: bool,
+    ) -> (FactsExtractorRunner, FactsLaunchResult, Vec<String>) {
+        let mut runner = runner(root);
+        runner.now = Arc::new(|| 1_700_000_000_000);
+        runner.spawner = Some(Arc::new(CancelledFactsChildSpawner));
+        crate::engine_session::prepare_memory_engine_session(
+            &runner.identity.id,
+            &runner.identity.paths,
+            Default::default(),
+        )
+        .unwrap();
+        runner
+            .queue
+            .enqueue(memory_core::facts::queue::FactsEnqueueRequest {
+                identity: "agent".into(),
+                session_id: "session".into(),
+                conversation_id: "conversation".into(),
+                signal: None,
+                entries: vec![memory_core::journal::entries::TranscriptEntry::Text(
+                    memory_core::journal::entries::TextTranscriptEntry::new(
+                        "user",
+                        "question",
+                        "2026-08-16T00:00:00.000Z",
+                        "m:user",
+                        "m",
+                    ),
+                )],
+            })
+            .unwrap();
+        let pending = runner.queue.list_pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            runner
+                .queue
+                .claim(&pending, "batch-cancelled-test")
+                .unwrap()
+                .len(),
+            1
+        );
+        if break_claims {
+            let claims = runner.identity.paths.facts_queue.join("claims.json");
+            std::fs::remove_file(&claims).unwrap();
+            std::fs::create_dir(&claims).unwrap();
+        }
+        let entry = pending.into_iter().next().unwrap();
+        let dir = crate::facts_run_storage::reserve_facts_run_dir(
+            &crate::facts_run_storage::ReserveFactsRunDirOptions {
+                facts_dir: &runner.identity.paths.facts,
+                locks_dir: &runner.identity.paths.locks,
+                entries: std::slice::from_ref(&entry),
+                batch_id: "batch-cancelled-test",
+                launched_at: 0,
+                deadline_ms: None,
+                termination_grace_ms: None,
+                lock_wait_ms: None,
+                receipts_dir: None,
+                receipts: None,
+                warn: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let payload = FactsPayload {
+            version: 1,
+            agreement_event_version: Some(1),
+            identity: "agent".into(),
+            today: "1970-01-01".into(),
+            known_people: vec![],
+            primary_human: memory_core::facts::FactsPrimaryHuman {
+                slug: "human".into(),
+                aliases: vec![],
+            },
+            entries: vec![entry.clone()],
+            agreements: None,
+        };
+        let run_id = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let resolution = ReflectionModelResolution::Resolved {
+            category: "quick".into(),
+            model: "mock/model".into(),
+            thinking: None,
+            source: None,
+            fallbacks: vec![],
+        };
+        let mut cache = crate::worker::model_preflight::ModelPreflight::default();
+        let people = memory_core::facts::person_routing::FactsPeopleRouting {
+            enabled: true,
+            max_entries: 40,
+            max_entry_chars: 200,
+        };
+        let input = crate::worker::facts_child_launch::FactsChildLaunchInput {
+            sandbox: None,
+            run_id: &run_id,
+            run_dir: &dir,
+            payload: (&payload).into(),
+            do_not_record: &[],
+            oversized: false,
+            agreements: false,
+            record_limits: None,
+            resolution: &resolution,
+            env: &std::collections::BTreeMap::new(),
+            config_sources: &[],
+            launch: &crate::worker::model_preflight::Launcher {
+                command: "must-not-run".into(),
+                prefix_args: vec![],
+            },
+            hard_deadline_at: 100_000.0,
+            options: crate::worker::spawn_supervisor::FactsChildOptions {
+                termination_grace_ms: 100.0,
+                max_output_bytes: 1024,
+                supervisor_command: Path::new("must-not-run"),
+                supervisor_args: &[],
+                batch_id: "batch-cancelled-test",
+                queued: &[],
+                launched_at: 0,
+            },
+            signal: None,
+        };
+        let mut warnings = Vec::new();
+        let mut warn = |message: &str| warnings.push(message.to_owned());
+        // The cancelled child drives execute_child_in_process's cancelled branch.
+        let result = runner
+            .execute_child(&mut cache, input, &people, &mut warn)
+            .await
+            .unwrap();
+        (runner, result, warnings)
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_claim_is_released_for_the_next_session() {
+        // Given/When: a claimed batch whose run the session cancels mid-extraction.
+        let root = tempfile::tempdir().unwrap();
+        let (runner, result, warnings) = run_cancelled_claimed_batch(root.path(), false).await;
+        assert!(
+            matches!(result, FactsLaunchResult::Failed { .. }),
+            "{result:?}"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.starts_with("facts cancelled batch claim release failed:")),
+            "{warnings:?}"
+        );
+        // Then: the next owner claims immediately, inside the fifteen-minute window.
+        let pending = runner.queue.list_pending().unwrap();
+        assert_eq!(runner.queue.claim(&pending, "next-run").unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_cancelled_claim_release_is_warned_and_the_run_stays_failed() {
+        // Given/When: the same cancelled run, but claims.json can no longer be read.
+        let root = tempfile::tempdir().unwrap();
+        let (_runner, result, warnings) = run_cancelled_claimed_batch(root.path(), true).await;
+        // Then: the release failure is reported and the run's Failed result is kept.
+        assert!(
+            matches!(result, FactsLaunchResult::Failed { .. }),
+            "{result:?}"
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|warning| warning.starts_with("facts cancelled batch claim release failed:"))
+                .count(),
+            1,
+            "{warnings:?}"
+        );
     }
     fn runner(root: &Path) -> FactsExtractorRunner {
         FactsExtractorRunner::new(
