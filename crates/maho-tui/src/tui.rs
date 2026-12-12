@@ -3762,7 +3762,9 @@ impl TuiBase {
             }
 
             let Some(first_visible_changed) = first_visible_changed else {
-                if line_count_delta != 0 {
+                // Growth above the viewport replays (or holds); shrinkage clears the stale
+                // tail in place below, exactly as upstream's differential path does.
+                if line_count_delta > 0 {
                     if preserve_mux_scrollback {
                         // Above-viewport scrollback may stay stale in mux panes; only the visible viewport is repainted.
                         if let Err((new_lines, raw_lines)) = self.render_mux_viewport_repaint(
@@ -3833,7 +3835,8 @@ impl TuiBase {
             };
 
             if viewport_top != prev_viewport_top {
-                if line_count_delta != 0 {
+                // Same split as the firstVisibleChanged == None dispatch above.
+                if line_count_delta > 0 {
                     if preserve_mux_scrollback {
                         if let Err((new_lines, raw_lines)) = self.render_mux_viewport_repaint(
                             terminal,
