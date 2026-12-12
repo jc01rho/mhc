@@ -15,6 +15,34 @@ pub const DEFAULT_PERMISSION_PRESET: PermissionPresetName = PermissionPresetName
 pub const ACCEPT_EDITS_PERMISSION_PRESET_CAPABILITY: &str = "permission_preset_accept_edits";
 pub const AUTO_PERMISSION_PRESET_CAPABILITY: &str = "permission_preset_auto";
 
+/// The presets each preset contains: every call the listed preset runs without a prompt, the key preset runs without one
+/// too (senpi#8324). This is a partial order, not a ranking: `auto` approves allowlisted read-only shell commands that
+/// `accept-edits` asks for, and asks for credential-path reads that `read-only` allows. `guarded` (fork-only) allows
+/// everything `workspace` does and more, and is itself contained by `full-access`.
+pub fn presets_within(bound: PermissionPresetName) -> &'static [PermissionPresetName] {
+    use PermissionPresetName::{AcceptEdits, Ask, Auto, FullAccess, Guarded, ReadOnly, Workspace};
+    match bound {
+        FullAccess => &[
+            FullAccess,
+            Guarded,
+            Workspace,
+            AcceptEdits,
+            Auto,
+            ReadOnly,
+            Ask,
+        ],
+        Guarded => &[Guarded, Workspace, AcceptEdits, Auto, ReadOnly, Ask],
+        Workspace => &[Workspace, AcceptEdits, Auto, ReadOnly, Ask],
+        AcceptEdits => &[AcceptEdits, ReadOnly, Ask],
+        Auto => &[Auto, Ask],
+        ReadOnly => &[ReadOnly, Ask],
+        Ask => &[Ask],
+    }
+}
+/// True when `preset` runs nothing without a prompt that `bound` would prompt for.
+pub fn preset_within(preset: PermissionPresetName, bound: PermissionPresetName) -> bool {
+    presets_within(bound).contains(&preset)
+}
 pub fn expand(path: &str, home: &str) -> String {
     if path == "~" {
         return home.into();

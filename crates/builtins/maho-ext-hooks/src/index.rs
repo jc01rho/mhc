@@ -9,12 +9,17 @@ use crate::trust::HookTrustStorageScope;
 use crate::trust_state_json::empty_hook_trust_state;
 use crate::trust_storage::FileHookStateStorage;
 use crate::types::{HookTrustState, ParsedHookConfig};
+use crate::untrusted_project_notice::{
+    untrusted_project_hooks_notice, without_untrusted_project_handlers,
+};
 use maho_ext_api::types::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 pub struct HookRuntimeState {
     pub parsed: ParsedHookConfig,
+    /// The project's own handlers an untrusted folder held back from `parsed`: what the person is told did not run.
+    pub held_back: Vec<crate::types::ExecutableHookHandler>,
     pub trust: HookTrustState,
     pub storage: FileHookStateStorage,
 }
@@ -44,7 +49,10 @@ fn load_state(
     skip_trust_without_handlers: bool,
 ) -> Result<HookRuntimeState, ExtensionFailure> {
     let options = source_options(ctx)?;
-    let parsed = load_hook_config_files(&options);
+    let (parsed, held_back) = without_untrusted_project_handlers(
+        load_hook_config_files(&options),
+        ctx.is_project_trusted(),
+    );
     let storage = FileHookStateStorage::new(
         std::path::Path::new(&options.agent_dir),
         std::path::Path::new(&options.cwd),
@@ -52,6 +60,7 @@ fn load_state(
     if skip_trust_without_handlers && parsed.executable_handlers.is_empty() {
         return Ok(HookRuntimeState {
             parsed,
+            held_back,
             trust: empty_hook_trust_state(),
             storage,
         });
@@ -69,6 +78,7 @@ fn load_state(
     trust.hooks.extend(project.hooks);
     Ok(HookRuntimeState {
         parsed,
+        held_back,
         trust,
         storage,
     })
@@ -77,7 +87,10 @@ async fn refresh_notification_state(
     ctx: &ExtensionContext,
 ) -> Result<HookRuntimeState, ExtensionFailure> {
     let options = source_options(ctx)?;
-    let parsed = crate::config_loader::load_hook_config_sources_async(&options).await;
+    let (parsed, held_back) = without_untrusted_project_handlers(
+        crate::config_loader::load_hook_config_sources_async(&options).await,
+        ctx.is_project_trusted(),
+    );
     let storage = FileHookStateStorage::new(
         std::path::Path::new(&options.agent_dir),
         std::path::Path::new(&options.cwd),
@@ -98,6 +111,7 @@ async fn refresh_notification_state(
     );
     Ok(HookRuntimeState {
         parsed,
+        held_back,
         trust,
         storage,
     })
@@ -112,6 +126,12 @@ async fn dispatch(
         } else {
             load_state(ctx, true)?
         };
+    if input.get("event").and_then(serde_json::Value::as_str) == Some("SessionStart")
+        && let Some(notice) =
+            untrusted_project_hooks_notice(&state.held_back, &ctx.cwd, ctx.is_project_trusted())
+    {
+        ctx.ui.notify(&notice, NotificationType::Warning);
+    }
     let cwd = ctx.cwd.clone();
     let signal = ctx.signal.clone();
     let wire = input.clone();
