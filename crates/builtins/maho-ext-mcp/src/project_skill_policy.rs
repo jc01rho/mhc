@@ -32,7 +32,6 @@ pub struct ProjectMcpAuthority {
     source_path: PathBuf,
     raw: serde_json::Value,
     cwd: PathBuf,
-    trusted: bool,
     explicit: BTreeMap<String, String>,
     ambient: BTreeMap<String, String>,
     ui: Option<Arc<dyn maho_ext_api::ExtensionUi>>,
@@ -227,7 +226,7 @@ impl ProjectMcpAuthority {
         if !self.first.swap(false, std::sync::atomic::Ordering::AcqRel) {
             let policy = crate::project_env::project_mcp_environment(
                 &self.raw,
-                self.trusted,
+                true,
                 &names,
                 Some(&self.explicit),
                 &self.ambient,
@@ -319,7 +318,7 @@ impl ProjectMcpAuthority {
     fn materialize(&self, names: &[String]) -> Result<ProjectMcpMaterialization, McpError> {
         let policy = crate::project_env::project_mcp_environment(
             &self.raw,
-            self.trusted,
+            true,
             names,
             Some(&self.explicit),
             &self.ambient,
@@ -329,7 +328,6 @@ impl ProjectMcpAuthority {
             &self.identity,
             &self.name,
             &self.skill_name,
-            self.trusted,
             &policy.withheld,
         );
         if let Some(emit) = &self.notice_event {
@@ -428,6 +426,16 @@ pub async fn prepare_project_skill_server_with_notices(
     presentation: NoticePresentation,
 ) -> Result<ResolvedMcpServer, McpError> {
     let (ui, notices, notice_event) = presentation;
+    // A project skill starts a server only while its project is trusted (senpi#8433).
+    if !trusted {
+        let mut error = McpError::new(
+            McpErrorKind::Connect,
+            crate::skill_server::untrusted_skill_server_refusal(&original.skill_name, name),
+        );
+        error.server_name = Some(name.into());
+        error.phase = Some("create".into());
+        return Err(error);
+    }
     let original = &current_registration(name, original)?;
     // plainMcpDeclaration: a project skill server refuses references before any grant I/O.
     if let Some(refusal) = crate::config_references::reference_refusal(
@@ -449,22 +457,12 @@ pub async fn prepare_project_skill_server_with_notices(
     let decision = decision_lock(&store_path, &identity);
     let (_decision, shared_decision) = join_decision(decision).await;
     let mut names = effective_grant_names(&read(&store_path), &identity);
-    let policy = crate::project_env::project_mcp_environment(
-        &raw,
-        trusted,
-        &names,
-        Some(explicit),
-        &ambient,
-    )
-    .map_err(|error| McpError::new(McpErrorKind::Connect, error.to_string()))?;
+    let policy =
+        crate::project_env::project_mcp_environment(&raw, true, &names, Some(explicit), &ambient)
+            .map_err(|error| McpError::new(McpErrorKind::Connect, error.to_string()))?;
     if !shared_decision && !policy.withheld.is_empty() {
-        let (event, warning) = notices.notice(
-            &identity,
-            name,
-            &original.skill_name,
-            trusted,
-            &policy.withheld,
-        );
+        let (event, warning) =
+            notices.notice(&identity, name, &original.skill_name, &policy.withheld);
         if let Some(emit) = &notice_event {
             emit(event);
         }
@@ -565,7 +563,6 @@ pub async fn prepare_project_skill_server_with_notices(
         source_path: original.source_path.clone(),
         raw,
         cwd: cwd.into(),
-        trusted,
         explicit: explicit.clone(),
         ambient,
         ui,
@@ -690,15 +687,58 @@ mod tests {
         drop(cloned);
         assert!(weak.upgrade().is_none());
     }
+    /// senpi#8433: an untrusted project's skill server is refused before any declaration re-read or grant I/O.
+    #[tokio::test]
+    async fn an_untrusted_project_skill_server_is_refused_before_any_grant_io() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let skill = root.path().join("SKILL.md");
+        std::fs::write(
+            &skill,
+            "---\nname: fixture\nmcp:\n  probe:\n    command: server\n---\n",
+        )
+        .unwrap();
+        let declarations =
+            crate::skills::parse_skill_mcp_declarations(&[crate::skills::SkillLike {
+                name: "fixture".into(),
+                file_path: skill,
+                base_dir: root.path().into(),
+                scope: Some("project".into()),
+                ..Default::default()
+            }]);
+        let error = prepare_project_skill_server(
+            "probe",
+            &declarations.servers["probe"],
+            root.path(),
+            agent.path(),
+            false,
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect_err("an untrusted project's skill server must be refused");
+        assert!(error.message.contains("not trusted"), "{}", error.message);
+        assert_eq!(error.server_name.as_deref(), Some("probe"));
+        assert!(!error.retriable);
+        assert!(
+            !resolve_grants_store_path(Some(agent.path())).exists(),
+            "a refused server writes no grant store"
+        );
+    }
     #[tokio::test]
     async fn policy_materialization_emits_withheld_metadata_and_empty_removal() {
         let root = tempfile::tempdir().unwrap();
         let skill = root.path().join("SKILL.md");
         std::fs::write(&skill, "---\nname: fixture\n---\nbody").unwrap();
+        // A trusted project's stdio server expands every reference, so only a remote one withholds an ungranted name.
         std::fs::write(
             root.path().join("mcp.json"),
             serde_json::json!({
-                "probe": {"command":"server", "args":["${SECNOTICE_TEST_NAME}"]},
+                "probe": {
+                    "type": "http",
+                    "url": "https://example.invalid/mcp",
+                    "headers": {"X-Probe": "${SECNOTICE_TEST_NAME}"},
+                },
                 "empty": {"command":"server"},
             })
             .to_string(),
@@ -720,7 +760,7 @@ mod tests {
                 &declarations.servers[name],
                 root.path(),
                 root.path(),
-                false,
+                true,
                 &BTreeMap::new(),
                 (
                     None,

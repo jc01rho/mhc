@@ -16,7 +16,7 @@ pub use super::anthropic::normalize_anthropic_messages_search_payload as normali
 mod tests {
     use super::*;
     use crate::websearch::{
-        config::load_websearch_config,
+        config::load_websearch_config_for,
         providers::build_search_request,
         types::{ConfigLoadFailureReason, ConfigLoadResult, SearchProviderConfig, SearchRequest},
     };
@@ -53,7 +53,7 @@ mod tests {
         )
         .await
         .unwrap();
-        load_websearch_config(cwd.path(), home.path())
+        load_websearch_config_for(cwd.path(), home.path(), true)
             .await
             .unwrap()
     }

@@ -403,7 +403,6 @@ async fn a_call_on_the_wire_keeps_a_busy_legacy_connection_without_a_probe() {
     let connection = connection(url, root.path());
     let health = Arc::new(McpHealthState::default());
     health.ensure_connection(&connection).await.unwrap();
-    tokio::time::pause();
     let pings = peer.count("ping");
     let mut states = connection.on_state_change();
     let client = connection.client().unwrap();
@@ -425,8 +424,12 @@ async fn a_call_on_the_wire_keeps_a_busy_legacy_connection_without_a_probe() {
     tokio::time::timeout(Duration::from_secs(5), call_seen)
         .await
         .expect("the long call reached the server");
+    // The clock is paused only around the explicit advance: the socket I/O before it and the gated call's release
+    // after it run on real time, so no auto-advance can end a request budget while a read is still pending.
+    tokio::time::pause();
     tokio::time::advance(Duration::from_millis(MCP_PING_STALE_MS + 1_000)).await;
     health.ensure_connection(&connection).await.unwrap();
+    tokio::time::resume();
     peer.gate.notify_one();
     tokio::time::timeout(Duration::from_secs(5), first)
         .await

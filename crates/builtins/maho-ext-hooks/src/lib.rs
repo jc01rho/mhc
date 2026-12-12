@@ -24,3 +24,4 @@ pub mod trust;
 pub mod trust_state_json;
 pub mod trust_storage;
 pub mod types;
+pub mod untrusted_project_notice;
