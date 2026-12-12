@@ -138,13 +138,26 @@ pub fn assert_agent_dir_allowed_in_tests(
     active_config_dir_name: &str,
     env: &HashMap<String, String>,
 ) -> Result<(), RealAgentDirInTestError> {
+    assert_agent_dir_allowed_in_tests_with_home(agent_dir, active_config_dir_name, env, None)
+}
+
+pub fn assert_agent_dir_allowed_in_tests_with_home(
+    agent_dir: &str,
+    active_config_dir_name: &str,
+    env: &HashMap<String, String>,
+    home_override: Option<&str>,
+) -> Result<(), RealAgentDirInTestError> {
     if !is_guarded_test_run(env)
         || env.get("SENPI_TEST_USE_REAL_AGENT_DIR").map(|v| v.as_str()) == Some("1")
     {
         return Ok(());
     }
-    let Some(home) = real_home_dir() else {
-        return Ok(());
+    let home = match home_override.map(str::trim).filter(|home| !home.is_empty()) {
+        Some(home) => PathBuf::from(home),
+        None => match real_home_dir() {
+            Some(home) => home,
+            None => return Ok(()),
+        },
     };
     let target = Path::new(agent_dir);
     let target_canonical = target
@@ -427,5 +440,54 @@ mod tests {
                 assert_agent_dir_allowed_in_tests(&forbidden.to_string_lossy(), ".senpi", &env);
             assert!(result.is_ok());
         }
+    }
+
+    #[test]
+    fn an_empty_injected_home_falls_back_to_the_real_home() {
+        let mut env = HashMap::new();
+        env.insert("SENPI_TEST_AGENT_DIR_GUARD".to_owned(), "1".to_owned());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join("agent");
+        let real_home = real_home_dir().expect("real home");
+        let forbidden = real_home.join(".senpi/agent");
+        let result = assert_agent_dir_allowed_in_tests_with_home(
+            &forbidden.to_string_lossy(),
+            ".senpi",
+            &env,
+            Some("   "),
+        );
+        assert!(result.is_err());
+        let ok = assert_agent_dir_allowed_in_tests_with_home(
+            &agent.to_string_lossy(),
+            ".senpi",
+            &env,
+            Some("   "),
+        );
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn assert_agent_dir_allowed_in_tests_accepts_an_injected_home() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home-account");
+        std::fs::create_dir_all(&home).expect("home");
+        let forbidden = home.join(".senpi/agent");
+        let mut env = HashMap::new();
+        env.insert("SENPI_TEST_AGENT_DIR_GUARD".to_owned(), "1".to_owned());
+        let result = assert_agent_dir_allowed_in_tests_with_home(
+            &forbidden.to_string_lossy(),
+            ".senpi",
+            &env,
+            Some(&home.to_string_lossy()),
+        );
+        assert!(result.is_err());
+        let allowed = tmp.path().join("elsewhere/agent");
+        let result = assert_agent_dir_allowed_in_tests_with_home(
+            &allowed.to_string_lossy(),
+            ".senpi",
+            &env,
+            Some(&home.to_string_lossy()),
+        );
+        assert!(result.is_ok());
     }
 }
