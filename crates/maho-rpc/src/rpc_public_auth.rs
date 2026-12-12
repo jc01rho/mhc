@@ -462,7 +462,7 @@ where
             challenge_budget_ms.unwrap_or_default(),
         ));
         tokio::pin!(budget);
-        let mut budget_done = challenge_budget_ms.is_none();
+        let budget_done = challenge_budget_ms.is_none();
         let mut input_open = true;
         let mut outgoing: Vec<u8> = Vec::new();
         let mut chunk = vec![0u8; 16 * 1024];
@@ -475,7 +475,6 @@ where
                     if let Err(reason) = auth.deadline() { auth.drop_connection(reason); break 'pump; }
                 }
                 () = &mut budget, if !budget_done && auth.challenge_pending() => {
-                    budget_done = true;
                     if let Some(PublicLine::Reply(reply)) = auth.overloaded() {
                         if socket_output.try_send(reply.into_bytes()).is_err() { break 'pump; }
                     }

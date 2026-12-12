@@ -380,6 +380,7 @@ impl HostCore {
         options: HostCoreOptions,
         default_writer: std::sync::Arc<crate::session_event_writer::SessionWriterActor>,
     ) -> Self {
+        let on_telemetry_containment_lost = options.on_telemetry_containment_lost.clone();
         // Resolve the install root at construction, while it is still on disk (senpi#7086): a host that reports
         // its install through `get_protocol_info` must have resolved it before a removal could make the exe link
         // read as deleted. Idempotent across cores in one process.
@@ -443,7 +444,7 @@ impl HostCore {
             telemetry_delivery_once: std::sync::OnceLock::new(),
             telemetry_containment: std::sync::Arc::new(
                 crate::host_telemetry_delivery::TelemetryContainment {
-                    observer: options.on_telemetry_containment_lost.clone(),
+                    observer: on_telemetry_containment_lost,
                 },
             ),
             parks: std::sync::OnceLock::new(),
@@ -9031,12 +9032,9 @@ async fn run_socket_host(
         .map(|config| {
             let guard = crate::host_internal_hop_guard::InternalHopGuard::new(
                 path.clone(),
-                Some(
-                    bound_identity
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()?,
-                ),
+                *bound_identity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
                 crate::host_internal_hop_guard::InternalHopGuard::owner_from_watchdog(config),
             );
             let socket = path.clone();
