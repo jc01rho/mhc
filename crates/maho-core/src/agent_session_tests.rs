@@ -1083,7 +1083,11 @@ async fn answer_session_control_inputs(
                 if let maho_ext_api::ExtensionEvent::Input(input) = event
                     && input.source == maho_ext_api::InputSource::SessionControl
                 {
-                    lock(&recorded).push((input.source, input.streaming_behavior, input.text));
+                    lock(&recorded).push((
+                        input.source,
+                        input.streaming_behavior,
+                        input.text.clone(),
+                    ));
                     if handled {
                         result = maho_ext_api::InputEventResult::Handled;
                     }
@@ -1162,9 +1166,11 @@ async fn a_delivery_admitted_while_a_question_waits_is_taken_as_its_answer() {
     let retire_reader =
         maho_ext_api::register_blocking_question_reader(&session.session_id(), Arc::new(|| true));
     let (emitted, mut emitted_rx) = tokio::sync::mpsc::unbounded_channel();
-    let _subscription = session.external_admission.on_emitted(Arc::new(move |id| {
-        let _ = emitted.send(id.to_owned());
-    }));
+    let _subscription = session
+        .external_admission
+        .on_emitted(Arc::new(move |id: &str| {
+            let _ = emitted.send(id.to_owned());
+        }));
     let mut input = json!({"delivery_id":"ctl-1","text":"answer it","deliverAs":"steer"});
     input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
     let admitted = session
