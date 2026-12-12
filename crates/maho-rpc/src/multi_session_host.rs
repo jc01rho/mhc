@@ -6968,8 +6968,12 @@ mod handoff_tests {
             .await
             .expect("a parked session");
         assert_eq!(parked, crate::host_park_ledger::ParkOutcome::Parked);
+        // `persona` is a present-value field: an explicit `null` still names a persona, so a claim naming none omits it.
         let claim = |persona: Option<serde_json::Value>| {
-            let body = serde_json::json!({"id":"claim","type":"claim_session","cwd":cwd,"persona":persona});
+            let mut body = serde_json::json!({"id":"claim","type":"claim_session","cwd":cwd});
+            if let Some(persona) = persona {
+                body["persona"] = persona;
+            }
             body
         };
         let with_persona: crate::rpc_types::RpcCommand =
