@@ -198,8 +198,17 @@ mod tests {
 
         let mut host_owned = SessionTelemetryCallers::new(TelemetryStanding::Host);
         host_owned.answer("stdio", TelemetryConsent::Declined);
-        assert_eq!(host_owned.verdict(), HOST_ONLY_VERDICT);
+        // A decline counts while its connection is attached, but never becomes the session's standing answer.
+        assert_eq!(
+            host_owned.verdict(),
+            TelemetryCallersVerdict {
+                events: false,
+                attribution: false
+            }
+        );
         assert_eq!(host_owned.standing_consent(), None);
+        host_owned.leave("stdio");
+        assert_eq!(host_owned.verdict(), HOST_ONLY_VERDICT);
         assert_eq!(opening_callers_verdict(None), HOST_ONLY_VERDICT);
         assert!(!telemetry_permitted(false, true));
         assert!(telemetry_permitted(true, true));

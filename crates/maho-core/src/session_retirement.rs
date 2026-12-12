@@ -562,6 +562,8 @@ mod tests {
     async fn an_ordinary_admission_is_refused_and_an_explicit_one_consumes_only_on_success() {
         let temp = tempfile::tempdir().unwrap();
         let agent_dir = temp.path().join("agent");
+        // The store directory is created under an agent dir that already exists.
+        std::fs::create_dir_all(&agent_dir).unwrap();
         let path = transcript(temp.path(), "retirement-control");
         let marker = retire_session(&agent_dir, Some(&path), RetirementReason::Takeover)
             .await
