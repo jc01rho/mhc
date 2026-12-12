@@ -1742,22 +1742,36 @@ fn given_a_failed_run_that_owns_an_unattached_live_child_when_cancelled_then_the
  {
     use crate::manager::manager_tests::fakes::{base_spec, wait_terminal};
 
-    let fixture = fixture(definition(vec![node("a", &[])]), 5);
-    let mut record = fixture.scheduler.snapshot();
+    let store = temp_store();
+    let mut record = record_for(&definition(vec![node("a", &[])]));
     record.status = DagRunStatus::Failed;
     record.nodes[0].state = DagNodeState::Completed;
-    fixture
-        .store
+    store
         .write_checkpoint(&run_id(), &record)
-        .expect("failed checkpoint");
-    let owner = owner_of(&record, &"a".into());
-    let manager = Arc::clone(&fixture.scheduler.options.task_manager);
-    let OwnedStartResult::Started { task, .. } = manager.start_owned(&base_spec(), &owner) else {
+        .expect("write failed checkpoint");
+    let harness = make_manager(HarnessOptions::default());
+    let manager = Arc::new(harness.manager);
+    let OwnedStartResult::Started { task, .. } =
+        manager.start_owned(&base_spec(), &owner_of(&record, &"a".into()))
+    else {
         panic!("the owned child did not start");
     };
+    let scheduler = create_dag_scheduler(DagSchedulerOptions {
+        store: Arc::clone(&store),
+        task_manager: Arc::clone(&manager),
+        initial_record: record,
+        execution_mode: None,
+        ancestry: None,
+        node_spawn_policy: None,
+        subscriber_ring: None,
+        pre_attached_tasks: None,
+        schedule_retry: None,
+        now: None,
+        resume_credential: None,
+    })
+    .expect("scheduler");
 
-    fixture
-        .scheduler
+    scheduler
         .cancel(&run_id(), Some("stop now"))
         .expect("cancel");
 
@@ -1765,5 +1779,5 @@ fn given_a_failed_run_that_owns_an_unattached_live_child_when_cancelled_then_the
         wait_terminal(&manager, &task.task_id).status,
         TaskStatus::Cancelled
     );
-    assert_eq!(fixture.scheduler.snapshot().status, DagRunStatus::Failed);
+    assert_eq!(scheduler.snapshot().status, DagRunStatus::Failed);
 }
