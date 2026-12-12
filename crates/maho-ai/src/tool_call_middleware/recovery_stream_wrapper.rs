@@ -508,7 +508,7 @@ pub fn wrap_stream_with_invoke_recovery(
                                 terminate_for_failure_with_event!(
                                     &partial,
                                     RecoveryStreamFailure::InvalidNativeEventOrder,
-                                    refused_event!("LBL", &partial, content_index)
+                                    refused_event!("toolcall_delta", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -530,7 +530,7 @@ pub fn wrap_stream_with_invoke_recovery(
                                 terminate_for_failure_with_event!(
                                     &partial,
                                     RecoveryStreamFailure::InvalidNativeEventOrder,
-                                    refused_event!("LBL", &partial, content_index)
+                                    refused_event!("toolcall_start", &partial, content_index)
                                 );
                             }
                         }
@@ -545,7 +545,7 @@ pub fn wrap_stream_with_invoke_recovery(
                                 terminate_for_failure_with_event!(
                                     &partial,
                                     RecoveryStreamFailure::InvalidNativeEventOrder,
-                                    refused_event!("LBL", &partial, content_index)
+                                    refused_event!("toolcall_end", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
