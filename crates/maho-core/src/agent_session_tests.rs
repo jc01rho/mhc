@@ -18494,10 +18494,20 @@ async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty
     });
     let served = Arc::new(Mutex::new(false));
     let flag = served.clone();
+    let before_called = Arc::new(Mutex::new(false));
+    let before_flag = before_called.clone();
     let mut extension = maho_ext_api::LoadedExtension::new(
         "<inline:owner-compact>",
         session.cwd().into(),
         Default::default(),
+    );
+    // An owner-served compaction is precomputed: session_before_compact never runs for it (upstream asserts 0 calls).
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |_, _| {
+            *lock(&before_flag) = true;
+            Box::pin(async move { Ok(maho_ext_api::EventResult::None) })
+        })],
     );
     extension.handlers.insert(
         maho_ext_api::EventKind::SessionCompactRequested,
@@ -18505,6 +18515,8 @@ async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty
             let maho_ext_api::ExtensionEvent::SessionCompactRequested(request) = event else {
                 panic!("compact requested");
             };
+            assert_eq!(request.reason, "manual");
+            assert_eq!(request.native_outcome, "too-small");
             assert!(!request.branch_entries.is_empty());
             *lock(&flag) = true;
             Box::pin(async move {
@@ -18532,6 +18544,10 @@ async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty
         .await;
     let result = session.compact(None).await;
     assert!(*lock(&served), "the owner must be asked");
+    assert!(
+        !*lock(&before_called),
+        "session_before_compact does not run for an owner-served compaction"
+    );
     assert_eq!(result.expect("served").summary, "owner summary");
 }
 /// senpi#3890: a local failure's OS text can read like a provider's resource-exhausted wording, but the typed

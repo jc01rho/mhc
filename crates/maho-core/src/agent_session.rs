@@ -9565,7 +9565,18 @@ impl AgentSession {
         if preparation.is_none()
             && matches!(reason, "manual" | "extension")
             && let Some(result) = self
-                .request_owner_compaction(&entries, instructions)
+                .request_owner_compaction(
+                    &entries,
+                    if entries
+                        .last()
+                        .is_some_and(|entry| entry["type"] == "compaction")
+                    {
+                        "already-compacted"
+                    } else {
+                        "too-small"
+                    },
+                    instructions,
+                )
                 .await?
         {
             owner_compaction = Some(result);
@@ -9578,6 +9589,24 @@ impl AgentSession {
                 );
             }
         }
+        // The owner's result runs as a precomputed compaction when even the summary-only preparation is empty:
+        // upstream passes no preparation then, and the parts of this flow that read one see an empty stand-in.
+        let preparation = match (preparation, owner_compaction.as_ref()) {
+            (Some(preparation), _) => Some(preparation),
+            (None, Some(owner)) => Some(crate::compaction::compaction::CompactionPreparation {
+                first_kept_entry_id: owner.first_kept_entry_id.clone(),
+                messages_to_summarize: Vec::new(),
+                source_messages: Vec::new(),
+                turn_prefix_messages: Vec::new(),
+                turn_prefix_source_messages: Vec::new(),
+                is_split_turn: false,
+                tokens_before: owner.tokens_before,
+                previous_summary: None,
+                file_ops: Default::default(),
+                settings,
+            }),
+            (None, None) => None,
+        };
         let Some(preparation) = preparation else {
             let error = if entries
                 .last()
@@ -9647,7 +9676,12 @@ impl AgentSession {
             let compaction_model = self.resolve_compaction_model(&self.model())?;
             let messages_before_extension = self.messages();
             let before = {
-                let runner = self.extension_runner.lock().await.clone();
+                // An owner-served compaction is precomputed: session_before_compact does not run for it.
+                let runner = if owner_compaction.is_some() {
+                    None
+                } else {
+                    self.extension_runner.lock().await.clone()
+                };
                 if let Some(mut runner) = runner {
                     let event = maho_ext_api::SessionBeforeCompactEvent {
                         reason: compact_reason,
@@ -12948,6 +12982,7 @@ impl AgentSession {
     async fn request_owner_compaction(
         &self,
         entries: &[serde_json::Value],
+        native_outcome: &'static str,
         instructions: Option<&str>,
     ) -> Result<Option<crate::compaction::compaction::CompactionResult>, String> {
         if !self
@@ -12958,6 +12993,8 @@ impl AgentSession {
         }
         let event = maho_ext_api::ExtensionEvent::SessionCompactRequested(
             maho_ext_api::SessionCompactRequestedEvent {
+                reason: "manual",
+                native_outcome,
                 branch_entries: entries
                     .iter()
                     .cloned()

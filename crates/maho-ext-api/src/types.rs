@@ -3269,6 +3269,10 @@ pub struct ResourcesDiscoverEvent {
 /// Additive: `session_before_compact` is unchanged (senpi#3354).
 #[derive(Clone, Debug)]
 pub struct SessionCompactRequestedEvent {
+    /// Always `"manual"`: only a manual `/compact` asks an owner (senpi#3354).
+    pub reason: &'static str,
+    /// Why native preparation produced nothing: `"already-compacted"` or `"too-small"`.
+    pub native_outcome: &'static str,
     pub branch_entries: Vec<SessionEntry>,
     pub custom_instructions: Option<String>,
 }
