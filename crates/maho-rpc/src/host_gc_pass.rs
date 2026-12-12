@@ -128,7 +128,7 @@ pub async fn gc_host_endpoints_opportunistically(
         .await
         .map_err(std::io::Error::other)??;
     }
-    crate::host_gc::sweep_husk_leftovers(&options.agent_dir);
+    crate::host_gc::sweep_husk_leftovers_blocking(&options.agent_dir).await;
     let candidates = gc_candidates(options);
     let present: HashSet<&str> = candidates
         .iter()
@@ -170,16 +170,18 @@ pub async fn gc_host_endpoints_opportunistically(
         // nothing names (senpi#7564).
         let judged = match &endpoint.socket {
             Some(socket) => gc_endpoint(socket, &endpoint.dir, Some(&Default::default())).await,
-            None => crate::host_gc_husk::reap_husk(&endpoint.dir).map(|removed| {
-                if removed {
-                    Judged::Removed {
-                        reason: "identity_unknown_expired",
-                        skipped: Vec::new(),
+            None => crate::host_gc_husk::reap_husk_blocking(endpoint.dir.clone())
+                .await
+                .map(|removed| {
+                    if removed {
+                        Judged::Removed {
+                            reason: "identity_unknown_expired",
+                            skipped: Vec::new(),
+                        }
+                    } else {
+                        Judged::Kept("unknown_identity")
                     }
-                } else {
-                    Judged::Kept("unknown_identity")
-                }
-            }),
+                }),
         };
         match judged {
             Ok(Judged::Removed { .. }) => {

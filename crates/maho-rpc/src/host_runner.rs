@@ -663,6 +663,22 @@ pub async fn stop_outcome_with(
             ]),
         ));
     }
+    // `if_idle` is a conditional DRAIN of a named generation: refused here too, not only in the CLI parser, so a caller
+    // that skips the parser cannot reach the hard-stop path with it and have that stop reported as a refusal.
+    if if_idle && (!drain || instance_id.is_none()) {
+        return Ok(refusal(
+            false,
+            None,
+            serde_json::Map::from_iter([
+                ("reason".into(), "invalid_argument".into()),
+                ("socket".into(), socket.into()),
+                (
+                    "detail".into(),
+                    "if_idle requires drain and an instance id".into(),
+                ),
+            ]),
+        ));
+    }
     if let Some(expected) = &expected_generation
         && let Some(reason) = stale_stop_generation(socket, agent_dir, expected)?
     {
@@ -703,8 +719,11 @@ pub async fn stop_outcome_with(
             crate::host_stop::StopHostOutcome::Refuse { reason } => {
                 ("refuse", Some(reason), None, None, None)
             }
+            // The guard above makes a conditional drain a drain request, which never hard-stops the host.
             crate::host_stop::StopHostOutcome::Stopped { .. } => {
-                ("refuse", Some("drain_unsupported"), None, None, None)
+                return Err(std::io::Error::other(
+                    "a conditional drain cannot end in a hard stop",
+                ));
             }
         };
         let mut payload = serde_json::json!({"action": action, "socket": socket});

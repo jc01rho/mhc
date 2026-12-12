@@ -75,13 +75,36 @@ pub fn reap_husk_with(
         std::process::id()
     ));
     std::fs::rename(dir, &moved)?;
-    after_move(&moved)?;
-    if !collectable(&moved, probe)? {
-        std::fs::rename(&moved, dir)?;
-        return Ok(false);
+    match after_move(&moved).and_then(|()| collectable(&moved, probe)) {
+        Ok(true) => {
+            std::fs::remove_dir_all(&moved)?;
+            Ok(true)
+        }
+        Ok(false) => {
+            std::fs::rename(&moved, dir)?;
+            Ok(false)
+        }
+        // A failure between the rename and the delete must not leave the endpoint files hidden in the reap tree: put
+        // the directory back on a best-effort basis (an ensure may have created the name meanwhile) and say so when it
+        // cannot be.
+        Err(error) => {
+            if let Err(restore) = std::fs::rename(&moved, dir) {
+                eprintln!(
+                    "senpi rpc host gc: could not restore {} to {}: {restore}",
+                    moved.display(),
+                    dir.display()
+                );
+            }
+            Err(error)
+        }
     }
-    std::fs::remove_dir_all(&moved)?;
-    Ok(true)
+}
+
+/// [`reap_husk`] off the runtime's worker threads: it walks and deletes a whole tree.
+pub async fn reap_husk_blocking(dir: PathBuf) -> std::io::Result<bool> {
+    tokio::task::spawn_blocking(move || reap_husk(&dir))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// A `.reap-<name>-<pid>` tree its reaper left by dying between the rename and the delete: deleted when it still
@@ -306,6 +329,28 @@ mod tests {
         assert!(!kept);
         assert!(dir.join("endpoint.json").exists());
         assert!(seen.borrow().as_ref().is_some_and(|moved| !moved.exists()));
+    }
+
+    // A failure between the rename and the delete puts the directory back instead of leaving its endpoint files hidden
+    // in the reap tree, and is still reported.
+    #[test]
+    fn a_failure_after_the_move_restores_the_directory_and_is_reported() {
+        let flat = tempfile::tempdir().expect("tempdir");
+        let dir = husk(flat.path(), &[("crashes.jsonl", "{}\n")]);
+        let old = later(15);
+        let dead = |_: &HuskPidRecord| false;
+        let failed = reap_husk_with(&dir, &probe_at(&old, &dead), |_| {
+            Err(std::io::Error::other("after-move check failed"))
+        })
+        .expect_err("the failure is reported");
+        assert_eq!(failed.to_string(), "after-move check failed");
+        assert!(dir.join("crashes.jsonl").exists(), "restored to its name");
+        let leftovers = std::fs::read_dir(flat.path())
+            .expect("list")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(REAP_PREFIX))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     // senpi#7564: a reaper that died between the rename and the delete leaves a tree the next sweep settles; a live

@@ -573,16 +573,24 @@ impl HostCore {
             }
         }
     }
-    /// senpi `closeIdleDrainAdmission`: a conditional drain of THIS generation, settled synchronously and refused
-    /// while the host is busy or attached, with admission untouched. `begin_drain` then parks what settled.
+    /// senpi `closeIdleDrainAdmission`: a conditional drain of THIS generation, settled synchronously (no await) and
+    /// refused while the host is busy or attached, with admission left as it was.
     ///
-    /// It takes `Arc<Self>` because the settled drain it starts is the ordinary one (`begin_drain`, itself an
-    /// `Arc<Self>` method that runs a sweep); the verdict itself needs only `&self`.
-    async fn conditional_drain(
-        self: &std::sync::Arc<Self>,
+    /// Atomicity does not rest on a single-threaded executor: admission is closed FIRST, in one step with reading
+    /// whether it already was, and only then is the census read, so a request another thread admits meanwhile finds
+    /// admission closed. A refusal reopens the gate it closed. (The shared host does run on a current-thread runtime,
+    /// where nothing can interleave between these steps at all.) The caller answers, then runs `begin_drain` for a
+    /// settled drain, so the client's reply never waits on the sweep.
+    fn conditional_drain(
+        &self,
         instance_id: &str,
     ) -> crate::host_conditional_drain::ConditionalDrainDecision {
         use crate::host_conditional_drain::{ConditionalDrainEvidence, close_idle_drain_admission};
+        let was_draining = self
+            .drain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close();
         let (rows, busy_lock) = match &self.workers {
             Some(workers) => (workers.list_sessions(true), false),
             None => match self.registry.try_lock() {
@@ -591,7 +599,7 @@ impl HostCore {
             },
         };
         let mut evidence = ConditionalDrainEvidence {
-            draining: self.is_draining(),
+            draining: was_draining,
             busy: busy_lock
                 || self
                     .sessionless_requests
@@ -614,9 +622,11 @@ impl HostCore {
             .any(|row| row["attachments"].as_u64().is_some_and(|count| count > 0));
         evidence.worker = rows.iter().any(|row| row["kind"] == "worker");
         if self.workers.is_some() {
-            evidence.worker = true;
-        }
-        if self.workers.is_none() {
+            // A session in a worker process has no activity snapshot here: it can only be refused
+            // `drain_unsupported` (never judged busy from a count of zero), and a host with no session has none unseen.
+            evidence.worker |= !rows.is_empty();
+            evidence.settled = evidence.sessions;
+        } else {
             let mut readable = true;
             let candidates = rows
                 .iter()
@@ -644,21 +654,19 @@ impl HostCore {
                 });
             evidence.activity_readable = readable;
             evidence.settled = verdicts.park.len() + verdicts.gone.len();
-        } else {
-            evidence.settled = if evidence.worker {
-                0
-            } else {
-                evidence.sessions
-            };
         }
         let decision = close_idle_drain_admission(
             instance_id,
             crate::protocol_identity::host_instance_id(),
             evidence,
         );
-        if decision == crate::host_conditional_drain::ConditionalDrainDecision::Drained {
-            // The same drain `begin_drain` starts: guards closed, parks stopped, one sweep to park what settled.
-            self.clone().begin_drain().await;
+        if decision != crate::host_conditional_drain::ConditionalDrainDecision::Drained
+            && !was_draining
+        {
+            self.drain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reopen();
         }
         decision
     }
@@ -1875,12 +1883,17 @@ impl HostCore {
                 .get("instanceId")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            let decision = self.conditional_drain(instance_id).await;
+            let decision = self.conditional_drain(instance_id);
             let answer = crate::host_conditional_drain::conditional_drain_response(
                 record.get("id"),
                 decision,
             );
             self.respond_record(connection, "", answer);
+            // The same drain `begin_drain` starts (guards closed, parks stopped, one sweep to park what settled), run
+            // only after the answer is written: the client's `drained` never waits on the sweep.
+            if decision == crate::host_conditional_drain::ConditionalDrainDecision::Drained {
+                self.clone().begin_drain().await;
+            }
             return Ok(());
         }
         // senpi `gate.intercept`: the conditional idle handover's own request, answered with `success: true`

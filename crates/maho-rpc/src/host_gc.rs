@@ -182,7 +182,7 @@ pub async fn gc_host_endpoints(agent_dir: &Path, options: &HostGcOptions) -> Hos
             .is_none_or(|kinds| kinds.contains(&kind))
     };
     if wanted(EndpointKind::RpcHost) {
-        sweep_husk_leftovers(agent_dir);
+        sweep_husk_leftovers_blocking(agent_dir).await;
     }
     if wanted(EndpointKind::RpcHost)
         && let Some(legacy) = legacy_flat_directory(agent_dir)
@@ -207,7 +207,7 @@ pub async fn gc_host_endpoints(agent_dir: &Path, options: &HostGcOptions) -> Hos
             error,
         };
         let Some(socket) = &endpoint.socket else {
-            match crate::host_gc_husk::reap_husk(&endpoint.dir) {
+            match crate::host_gc_husk::reap_husk_blocking(endpoint.dir.clone()).await {
                 Ok(true) => {
                     result
                         .removed
@@ -240,6 +240,13 @@ pub async fn gc_host_endpoints(agent_dir: &Path, options: &HostGcOptions) -> Hos
     }
     result
 }
+/// [`sweep_husk_leftovers`] off the runtime's worker threads. Best effort like the sweep itself: a sweep that panicked
+/// leaves its leftovers for the next pass.
+pub async fn sweep_husk_leftovers_blocking(agent_dir: &Path) {
+    let dir = agent_dir.to_path_buf();
+    let _swept = tokio::task::spawn_blocking(move || sweep_husk_leftovers(&dir)).await;
+}
+
 /// The `.reap-*` trees a husk reaper left by dying mid-removal (`host_gc_husk.rs`), settled with the real clock and
 /// process liveness.
 pub fn sweep_husk_leftovers(agent_dir: &Path) {
