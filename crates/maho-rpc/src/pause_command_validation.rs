@@ -103,7 +103,6 @@ mod tests {
         assert!(validate_pause_command(&json!({"type":"abort","background":"keep"})).is_none());
     }
     #[test]
-    #[test]
     fn interrupted_mode_requires_expected_seq_and_unless_stopped() {
         assert!(validate_pause_command(&json!({"type":"resume_session","mode":"interrupted","expectedSeq":1,"unlessStopped":true})).is_none());
         for value in [
