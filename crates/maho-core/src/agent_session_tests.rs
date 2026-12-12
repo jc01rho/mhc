@@ -19316,19 +19316,28 @@ async fn handler_keep_queued_abort_begins_inline_and_never_aborts_the_delivered_
         before + 1,
         "exactly one abort began; none landed on the delivered turn"
     );
-    let delivered: Vec<StopReason> = session
-        .messages()
-        .into_iter()
+    // The held first request never consumed a faux response, so the delivered turn's reply
+    // text is fixture-order dependent; identify it structurally instead: the replies that
+    // follow the (single) delivered queued user message.
+    let messages = session.messages();
+    let queued_positions: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| {
+            message.role() == "user"
+                && format!("{message:?}").contains("queued behind handler abort")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        queued_positions.len(),
+        1,
+        "queued follow-up delivered exactly once"
+    );
+    let delivered: Vec<StopReason> = messages[queued_positions[0] + 1..]
+        .iter()
         .filter_map(|message| match message {
-            AgentMessage::Llm(maho_ai::types::Message::Assistant(assistant))
-                if assistant.content.iter().any(|block| {
-                    matches!(
-                        block,
-                        maho_ai::types::ContentBlock::Text(content)
-                            if content.text == "answered the queued message"
-                    )
-                }) =>
-            {
+            AgentMessage::Llm(maho_ai::types::Message::Assistant(assistant)) => {
                 Some(assistant.stop_reason)
             }
             _ => None,
