@@ -339,6 +339,21 @@ fn ok(payload: Value) -> HostOutcome {
     }
 }
 
+/// The `find_session_too_many` refusal `act` answers when a durable-id lookup walks more session files than its
+/// bound allows: the host's own folder held too many files to answer from, and nothing was opened.
+fn too_many_refusal(socket: &str, reference: &str, detail: &str) -> HostOutcome {
+    refusal(
+        false,
+        None,
+        body(vec![
+            ("reason", "find_session_too_many".into()),
+            ("ref", reference.into()),
+            ("detail", detail.into()),
+            ("socket", socket.into()),
+        ]),
+    )
+}
+
 async fn act(
     client: &RpcClient,
     request: &HostSessionRequest,
@@ -349,7 +364,10 @@ async fn act(
     let mut durable_session_id = None;
     if let Some(reference) = request.action.reference() {
         let rows = client.list_sessions(ListSessionsOptions::default()).await?;
-        let reopen = match resolve_session_ref(&rows, reference, &request.target.agent_dir) {
+        let reopen = match resolve_session_ref(&rows, reference, &request.target.agent_dir).await {
+            ResolvedSessionRef::TooMany(detail) => {
+                return Ok(too_many_refusal(socket, reference, &detail));
+            }
             ResolvedSessionRef::Unknown => {
                 return Ok(refusal(
                     false,
@@ -692,6 +710,24 @@ fn bare_code(detail: &str) -> Option<&str> {
     .then_some(detail)
 }
 
+/// The code an exit maps on. A refusal may carry its detail after the code (`invalid_launch_profile: <detail>`), in
+/// `errorCode` or in the message alone; the stable code is the part before the first `: ` (senpi#3283). Prose with no
+/// code stays unmapped, except that a usage refusal's own prefix still names its usage code.
+fn stable_code(error_code: Option<&str>, detail: &str) -> Option<String> {
+    if let Some(code) = error_code {
+        return Some(code_prefix(code).to_owned());
+    }
+    if let Some(code) = bare_code(detail) {
+        return Some(code.to_owned());
+    }
+    let prefix = code_prefix(detail);
+    USAGE_CODES.contains(&prefix).then(|| prefix.to_owned())
+}
+
+fn code_prefix(text: &str) -> &str {
+    text.split_once(": ").map_or(text, |(code, _)| code)
+}
+
 fn host_error(detail: &str, socket: &str) -> HostOutcome {
     HostOutcome {
         exit_code: HOST_EXIT_ERROR,
@@ -705,11 +741,7 @@ pub fn map_error(error: &RpcClientError, socket: &str) -> HostOutcome {
     let detail = error.to_string();
     match error {
         RpcClientError::Command(command) => {
-            let Some(code) = command
-                .error_code
-                .clone()
-                .or_else(|| bare_code(&detail).map(str::to_owned))
-            else {
+            let Some(code) = stable_code(command.error_code.as_deref(), &detail) else {
                 return host_error(&detail, socket);
             };
             let exit_code = if USAGE_CODES.contains(&code.as_str()) {
@@ -1075,6 +1107,29 @@ mod tests {
 
     fn reference(id: &str) -> SessionRef {
         id.into()
+    }
+
+    // The `find_session_too_many` refusal `act` answers for a `TooMany` resolution: the reason, the reference, the
+    // detail and the socket. `act` resolves with the shared file limit, so the resolver's own bound is pinned in
+    // `host_session_ref`'s tests, with a small one.
+    #[test]
+    fn the_too_many_refusal_names_the_reason_the_reference_and_the_socket() {
+        let outcome = too_many_refusal(
+            "/tmp/host.sock",
+            "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9e5",
+            "This device keeps more than 3 session files.",
+        );
+        assert_eq!(outcome.exit_code, HOST_EXIT_REFUSED);
+        assert_eq!(outcome.payload["reason"], "find_session_too_many");
+        assert_eq!(
+            outcome.payload["ref"],
+            "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9e5"
+        );
+        assert_eq!(
+            outcome.payload["detail"],
+            "This device keeps more than 3 session files."
+        );
+        assert_eq!(outcome.payload["socket"], "/tmp/host.sock");
     }
 
     #[tokio::test]
@@ -1656,6 +1711,34 @@ mod tests {
                     "data": { "provider": "openai" },
                 })
             );
+        }
+    }
+
+    // senpi#3283 item 3: a launch-profile refusal carries its detail after the code; it is still a usage error.
+    #[test]
+    fn launch_profile_refusals_exit_as_usage_errors() {
+        for (message, with_data) in [
+            (
+                "invalid_launch_profile: expectedHostInstance must be a non-empty string",
+                true,
+            ),
+            (
+                "invalid_launch_profile: promptSurface must be \"terminal\", \"app\" or \"chat\".",
+                false,
+            ),
+        ] {
+            let outcome = map_error(
+                &RpcClientError::Command(crate::rpc_client::RpcCommandError {
+                    message: message.into(),
+                    error_code: with_data.then(|| message.to_owned()),
+                    error_data: with_data.then(|| json!({ "reason": "r" })),
+                }),
+                "/rpc.sock",
+            );
+            assert_eq!(outcome.exit_code, HOST_EXIT_USAGE);
+            assert_eq!(outcome.payload["action"], "error");
+            assert_eq!(outcome.payload["reason"], "invalid_launch_profile");
+            assert_eq!(outcome.payload["detail"], message);
         }
     }
 }
