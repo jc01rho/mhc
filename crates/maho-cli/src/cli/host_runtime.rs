@@ -367,15 +367,19 @@ pub struct LaunchProjectTrust {
     /// Something decided `trusted`; `false` only when the project needs trust, nothing answered, and no
     /// prompt could run (senpi `resolveProjectTrusted` falling through to `!hasUI`).
     pub decided: bool,
+    /// senpi `projectTrustLocked`: the launch named the trust (`--approve`/`--no-approve`), so a "Do not trust" saved
+    /// later never withdraws it. Hand it to `SettingsManager::set_project_trust_locked`.
+    pub project_trust_locked: bool,
     pub warnings: Vec<String>,
 }
 
 impl LaunchProjectTrust {
-    /// `SettingsManager.create(cwd, agentDir, { projectTrusted, trustFromFullAccess })`.
+    /// `SettingsManager.create(cwd, agentDir, { projectTrusted, trustFromFullAccess, projectTrustLocked })`.
     pub fn settings_manager(&self, cwd: &str, agent_dir: &str) -> SettingsManager {
         let mut settings =
             SettingsManager::create(cwd, agent_dir, &maho_core::config::home_dir(), self.trusted);
         settings.set_trust_from_full_access(self.trust_from_full_access);
+        settings.set_project_trust_locked(self.project_trust_locked);
         settings
     }
 }
@@ -441,11 +445,13 @@ pub async fn resolve_launch_project_trust_with(
         && cached.is_none()
         && config.project_trust_override.is_none()
         && saved != Some(true);
+    let project_trust_locked = config.project_trust_override.is_some();
     if let Some(trusted) = cached {
         return LaunchProjectTrust {
             trusted,
             trust_from_full_access,
             decided: true,
+            project_trust_locked,
             warnings: Vec::new(),
         };
     }
@@ -454,6 +460,7 @@ pub async fn resolve_launch_project_trust_with(
             trusted: true,
             trust_from_full_access,
             decided: true,
+            project_trust_locked,
             warnings: Vec::new(),
         };
     }
@@ -578,6 +585,7 @@ pub async fn resolve_launch_project_trust_with(
         trusted,
         trust_from_full_access: false,
         decided,
+        project_trust_locked,
         warnings,
     }
 }
