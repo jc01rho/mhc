@@ -237,7 +237,7 @@ impl MonitorAwareGoalContinuation {
     /// the instant it frees up.
     pub fn after_agent_settled(
         &mut self,
-        _now: f64,
+        now: f64,
     ) -> Option<(
         crate::continuation::GoalContinuationPath,
         PendingGoalRecovery,
