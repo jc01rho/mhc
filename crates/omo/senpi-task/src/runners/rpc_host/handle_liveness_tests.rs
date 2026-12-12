@@ -435,7 +435,7 @@ struct CountingClosePort {
     /// The caller of the currently-settling attempt has been told `release` is its to send:
     /// it receives on a bounded channel per attempt, so a blocked attempt never holds a lock.
     release: Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<()>>>,
-    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    entered: Mutex<std::collections::VecDeque<std::sync::mpsc::Sender<()>>>,
 }
 
 impl CountingClosePort {
@@ -445,7 +445,7 @@ impl CountingClosePort {
             failures_left: std::sync::atomic::AtomicUsize::new(failures),
             failure_message: Mutex::new(None),
             release: Mutex::new(std::collections::VecDeque::new()),
-            entered: Mutex::new(None),
+            entered: Mutex::new(std::collections::VecDeque::new()),
         })
     }
 
@@ -453,7 +453,7 @@ impl CountingClosePort {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         self.release.lock().expect("release").push_back(release_rx);
-        *self.entered.lock().expect("entered") = Some(entered_tx);
+        self.entered.lock().expect("entered").push_back(entered_tx);
         (release_tx, entered_rx)
     }
 
@@ -497,7 +497,7 @@ impl HostSessionPort for CountingClosePort {
     fn close_confirmed(&self) -> Option<Result<(), HostError>> {
         self.attempts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some(entered) = self.entered.lock().expect("entered").take() {
+        if let Some(entered) = self.entered.lock().expect("entered").pop_front() {
             entered.send(()).expect("close listener");
         }
         if let Some(release) = self.release.lock().expect("release").pop_front() {
@@ -647,21 +647,23 @@ fn three_failed_close_attempts_escalate_once_at_the_handle_layer() {
     }
     let start = now_ms() + HOST_HEARTBEAT_INTERVAL_MS;
     miss_three(&handle, start);
-    // Drive the handle at the machine's own schedule: each step asks `next_wake` first, and only
-    // steps when due. The first due step after the 120 s deadline enters terminal-pending and
-    // starts a close; subsequent closes are due every MAX_BACKOFF_MS after the previous one.
+    // Drive the handle at the machine's own schedule: after each settle the next close is due
+    // MAX_BACKOFF_MS after the due time that started it, so step at `start + 170_000` for the
+    // first attempt and then at the previous due time plus that backoff. (The heartbeat machine
+    // only starts a close when the driver's `now` reaches `next_close_at`.)
+    let mut due = start + 170_000;
     for attempt in 0_usize..3 {
         handle
-            .liveness_step_at(start + 170_000 + (attempt as i64) * 30_000)
+            .liveness_step_at(due)
             .expect("terminal-pending / close step");
-        let (release_tx, entered_rx) = releases.pop().expect("armed attempt");
+        let (release_tx, entered_rx) = releases.remove(0);
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the close attempt entered the port");
         // A tick while this attempt is in flight collects nothing and starts nothing new:
         // `start_close` keeps the single pending close.
         handle
-            .liveness_step_at(start + 170_000 + (attempt as i64) * 30_000)
+            .liveness_step_at(due)
             .expect("a tick while the attempt is in flight joins it");
         assert_eq!(
             port.attempts(),
@@ -671,6 +673,7 @@ fn three_failed_close_attempts_escalate_once_at_the_handle_layer() {
         release_tx.send(()).expect("release the close");
         handle.settle_close_for_tests();
         notices.push(handle.liveness());
+        due += 30_000;
     }
     assert_eq!(port.attempts(), 3);
     let finally_escalated = notices
@@ -680,10 +683,8 @@ fn three_failed_close_attempts_escalate_once_at_the_handle_layer() {
     assert_eq!(finally_escalated, 1, "{notices:?}");
     assert_eq!(*escalations.lock().expect("escalations"), 1);
     // A fourth failed attempt does not escalate again.
-    handle
-        .liveness_step_at(start + 260_000)
-        .expect("close retry");
-    let (release_tx, entered_rx) = releases.pop().expect("armed fourth attempt");
+    handle.liveness_step_at(due).expect("close retry");
+    let (release_tx, entered_rx) = releases.remove(0);
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("the fourth attempt entered the port");
