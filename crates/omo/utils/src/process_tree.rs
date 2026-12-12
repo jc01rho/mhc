@@ -525,7 +525,6 @@ mod taskkill_plan_tests {
 
     #[test]
     fn nonempty_plan_passes_through() {
-        let plan: Result<Vec<String>, String> = Ok(vec!["/PID".to_string(), "4242".to_string()]);
         let expected = vec!["/PID".to_string(), "4242".to_string()];
         assert_eq!(
             taskkill_plan(4242, &Ok(expected.clone())).expect("args"),
