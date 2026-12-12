@@ -855,6 +855,9 @@ struct AgentSessionState {
     pending_bash_messages: Vec<maho_agent::harness::messages::BashExecutionMessage>,
     pending_next_turn_messages: Vec<AgentMessage>,
     pending_custom_messages: Vec<maho_agent::harness::messages::CustomMessage>,
+    /// senpi `_modelSwitchMarkers`: the fallback switch notes waiting for the next request boundary
+    /// (senpi#6524). Written right before a request starts, so the answering model reads them.
+    model_switch_markers: crate::model_switch_marker::PendingModelSwitchMarkers,
     extension_event_signal: Option<maho_ext_api::AbortSignal>,
     compaction_extension_signal: Option<maho_ext_api::AbortSignal>,
     branch_summary_abort_controller: Option<maho_ai::utils::abort::AbortController>,
@@ -4096,6 +4099,14 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
         Box::pin(async move {
             let inner = self.0.upgrade().ok_or("Session disposed")?;
             let session = AgentSession { inner };
+            // senpi#6524: the note names the model in force before the switch, so the answering model
+            // reads which model it is.
+            let from = Some(format!(
+                "{}/{}",
+                session.model().provider,
+                session.model().id
+            ));
+            let to = format!("{}/{}", model.provider, model.id);
             session
                 .switch_model_with_thinking(
                     model,
@@ -4110,6 +4121,17 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
                     None,
                 )
                 .await?;
+            session.record_model_switch_marker(
+                crate::model_switch_marker::ModelSwitchMarkerDetails {
+                    from,
+                    to,
+                    reason: if revert {
+                        crate::model_switch_marker::ModelSwitchReason::FallbackRevert
+                    } else {
+                        crate::model_switch_marker::ModelSwitchReason::Fallback
+                    },
+                },
+            );
             Ok(())
         })
     }
@@ -4849,6 +4871,7 @@ impl AgentSession {
             pending_bash_messages: Vec::new(),
             pending_next_turn_messages: Vec::new(),
             pending_custom_messages: Vec::new(),
+            model_switch_markers: crate::model_switch_marker::PendingModelSwitchMarkers::default(),
             extension_event_signal: None,
             compaction_extension_signal: None,
             branch_summary_abort_controller: None,
@@ -8492,6 +8515,11 @@ impl AgentSession {
         // allows it and a configured fallback chain can take over.
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
+        // senpi#6524: a switch recorded at this turn's start (or while idle) is written before the
+        // request it answers.
+        if !self.is_streaming() {
+            self.flush_model_switch_markers();
+        }
         self.state().required_compaction_admission_error = None;
         let title_prompt = match options.session_title_prompt {
             Some(SessionTitlePrompt::Disabled) => None,
@@ -10999,6 +11027,7 @@ impl AgentSession {
                 && self.agent.signal().is_none()
                 && self.agent.has_queued_messages()
             {
+                self.flush_model_switch_markers();
                 if let Err(error) =
                     heap_future(|| self.agent.continue_with_queued_messages(Default::default()))
                         .await
@@ -11065,6 +11094,7 @@ impl AgentSession {
                 }
                 return Ok(());
             }
+            self.flush_model_switch_markers();
             if let Err(error) =
                 heap_future(|| self.agent.continue_with_queued_messages(Default::default())).await
             {
@@ -11142,6 +11172,7 @@ impl AgentSession {
                     let has_deferred = self.flush_post_compaction_deferred_messages();
                     if has_deferred && !self.state().user_aborted {
                         if let Err(error) = heap_future(|| {
+                            self.flush_model_switch_markers();
                             self.agent.continue_with_queued_messages(Default::default())
                         })
                         .await
@@ -11373,6 +11404,7 @@ impl AgentSession {
                         self.agent.set_messages(messages);
                         self.state().message_revision += 1;
                     }
+                    self.flush_model_switch_markers();
                     if let Err(error) =
                         heap_future(|| self.agent.continue_with_queued_messages(Default::default()))
                             .await
@@ -11479,6 +11511,7 @@ impl AgentSession {
                 {
                     if self.flush_post_compaction_deferred_messages() {
                         if let Err(error) = heap_future(|| {
+                            self.flush_model_switch_markers();
                             self.agent.continue_with_queued_messages(Default::default())
                         })
                         .await
@@ -19155,6 +19188,7 @@ impl AgentSession {
         self.hydrate_runtime_messages_for_run_offloaded().await;
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
+        self.flush_model_switch_markers();
         if let Err(error) = self
             .agent
             .continue_with_queued_messages(Default::default())
@@ -22418,6 +22452,34 @@ impl AgentSession {
             }
         }
         Ok(())
+    }
+
+    /// senpi#6524: queue the fallback switch note for the next request-start flush.
+    pub fn record_model_switch_marker(
+        &self,
+        details: crate::model_switch_marker::ModelSwitchMarkerDetails,
+    ) {
+        let mut state = self.state();
+        state
+            .model_switch_markers
+            .record(&details, maho_ai::utils::diagnostics::now_ms());
+    }
+
+    /// senpi `_flushModelSwitchMarkers`: writes the fallback switch notes before a request starts, so
+    /// the answering model reads which model it is.
+    pub fn flush_model_switch_markers(&self) {
+        let mut pending = {
+            let mut state = self.state();
+            std::mem::take(&mut state.model_switch_markers)
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let session = self.clone();
+        pending.flush(move |message| {
+            // `append_extension_custom_message` is synchronous and emits incrementally.
+            let _ = session.append_extension_custom_message(message);
+        });
     }
 
     fn append_extension_custom_message(
