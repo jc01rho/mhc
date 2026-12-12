@@ -11,8 +11,8 @@ use super::creator_handoff::{
 };
 use super::darwin_backend::{
     DarwinBackend, DarwinBackendOptions, KeychainError, KeychainHelperOptions, ROW_9B_DEFAULT,
-    Row9bChoice, Secrets, create_darwin_backend, dedicated_helper_missing,
-    guard_helperless_read_with_found, helper_access, owner_marker_probe,
+    Row9bChoice, Secrets, create_darwin_backend, dedicated_helper_missing, guard_unsigned_notice,
+    helper_access, owner_marker_probe,
 };
 use super::darwin_read::Row8bChoice;
 use super::darwin_store::{DarwinSection, WriteError, WriteIntent};
@@ -218,7 +218,16 @@ impl HelperBinding {
         if let Some(known) = known {
             return Ok(Some(known));
         }
-        let access = self.cached_access();
+        // Resolve fresh at backend creation and only then cache: a Ready verdict cached for the
+        // binding's life would trust a helper since replaced on disk without re-verification.
+        // `create_darwin_backend` re-checks the signature before every spawn regardless.
+        let access = (self.access)();
+        if matches!(access, HelperAccess::Ready { .. }) {
+            *self
+                .access_verdict
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(access.clone());
+        }
         if !matches!(access, HelperAccess::Ready { .. }) {
             if dedicated {
                 return Err(dedicated_helper_missing());
@@ -308,21 +317,25 @@ impl HelperBinding {
                 "{HANDOFF_NO_DIALOG}{PENDING_SUFFIX}"
             )));
         }
+        if self.row9b == Row9bChoice::Dialog {
+            return Ok(());
+        }
         let probe = self.owner_marker.clone().unwrap_or_else(owner_marker_probe);
-        // Lazy: only a helper-owned item needs the found-kind distinction, so resolve here and
-        // only after the probe confirms ownership. `guard_helperless_read_with_found` re-checks
-        // the probe, so delegating the verdict to it keeps one ownership decision.
-        let found_invalid = probe(&self.key_service, &self.key_name)
-            == super::owner_marker::MarkerVerdict::HelperOwned
-            && matches!(self.cached_access(), HelperAccess::Invalid { .. });
-        guard_helperless_read_with_found(
-            &self.key_service,
-            &self.key_name,
-            self.row9b,
-            &probe,
-            found_invalid,
-        )
-        .map_err(|refusal| KeychainError::Store(refusal.to_string()))
+        // One probe, one resolution: only a helper-owned item needs the found-kind distinction,
+        // so resolve lazily after the probe confirms ownership, and decide from that verdict.
+        if probe(&self.key_service, &self.key_name)
+            != super::owner_marker::MarkerVerdict::HelperOwned
+        {
+            return Ok(());
+        }
+        let found_invalid = matches!(self.cached_access(), HelperAccess::Invalid { .. });
+        let notice = if found_invalid {
+            guard_unsigned_notice()
+        } else {
+            "OmO's keychain helper is missing or damaged on this Mac. Reinstall omo, then try again."
+                .to_string()
+        };
+        Err(KeychainError::Store(notice))
     }
 }
 

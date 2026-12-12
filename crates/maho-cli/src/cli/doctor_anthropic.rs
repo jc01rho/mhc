@@ -33,28 +33,31 @@ fn lane_settings(agent_dir: &Path, env: &BTreeMap<String, String>) -> LaneSettin
     let settings_file: Option<Value> = std::fs::read_to_string(agent_dir.join("settings.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok());
-    let block = settings_file.as_ref().and_then(|file| {
-        SETTINGS_KEYS
-            .iter()
-            .filter_map(|key| file.get(*key))
-            .find(|candidate| candidate.is_object())
-    });
-    let enabled = env_bool(env.get("SENPI_CLAUDE_SDK_OAUTH_ENABLED")).or_else(|| {
-        block
-            .and_then(|block| block.get("enabled"))
-            .and_then(Value::as_bool)
-    });
-    let injection = env
+    // Per-field fallback across both provider blocks: an empty first block does not hide the
+    // second block's fields, and an invalid env value does not discard a valid settings value.
+    let block_field = |key: &str| {
+        settings_file.as_ref().and_then(|file| {
+            SETTINGS_KEYS
+                .iter()
+                .filter_map(|provider_key| file.get(*provider_key))
+                .filter(|candidate| candidate.is_object())
+                .find_map(|block| block.get(key))
+        })
+    };
+    let enabled = env_bool(env.get("SENPI_CLAUDE_SDK_OAUTH_ENABLED"))
+        .or_else(|| block_field("enabled").and_then(Value::as_bool));
+    let env_injection = env
         .get("SENPI_CLAUDE_SDK_OAUTH_TOKEN_INJECTION")
         .cloned()
-        .or_else(|| {
-            block
-                .and_then(|block| block.get("tokenInjection"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-    let token_injection = injection
         .filter(|injection| matches!(injection.as_str(), "oauth-slots" | "config-dir" | "ambient"));
+    let token_injection = env_injection.or_else(|| {
+        block_field("tokenInjection")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|injection| {
+                matches!(injection.as_str(), "oauth-slots" | "config-dir" | "ambient")
+            })
+    });
     LaneSettings {
         enabled,
         token_injection,
@@ -102,10 +105,25 @@ fn slot_state(slot: &serde_json::Map<String, Value>, now: i64) -> SlotStateKind 
     }
 }
 
-fn malformed_auth(agent_dir: &Path) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthRead {
+    Ok,
+    Missing,
+    Unreadable,
+    Malformed,
+}
+
+fn classify_auth(agent_dir: &Path) -> AuthRead {
     match std::fs::read_to_string(agent_dir.join("auth.json")) {
-        Ok(text) => serde_json::from_str::<Value>(&text).is_err(),
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        Ok(text) => {
+            if serde_json::from_str::<Value>(&text).is_ok() {
+                AuthRead::Ok
+            } else {
+                AuthRead::Malformed
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => AuthRead::Missing,
+        Err(_) => AuthRead::Unreadable,
     }
 }
 
@@ -130,11 +148,25 @@ pub fn anthropic_subscription_lines(
     env: &BTreeMap<String, String>,
     now_ms: i64,
 ) -> Vec<String> {
-    if malformed_auth(agent_dir) {
-        return vec![
-            "WARN anthropic-subscription: auth.json could not be parsed, so the account lane cannot be checked"
-                .to_owned(),
-        ];
+    // An explicitly disabled lane stays silent before any auth read is judged.
+    let settings = lane_settings(agent_dir, env);
+    if settings.enabled == Some(false) && settings.token_injection.is_none() {
+        return Vec::new();
+    }
+    match classify_auth(agent_dir) {
+        AuthRead::Malformed => {
+            return vec![
+                "WARN anthropic-subscription: auth.json could not be parsed, so the account lane cannot be checked"
+                    .to_owned(),
+            ];
+        }
+        AuthRead::Unreadable => {
+            return vec![
+                "WARN anthropic-subscription: auth.json could not be read, so the account lane cannot be checked"
+                    .to_owned(),
+            ];
+        }
+        AuthRead::Ok | AuthRead::Missing => {}
     }
     let entries = auth_entries(agent_dir);
     let credential = PROVIDER_IDS
@@ -185,12 +217,6 @@ pub fn anthropic_subscription_lines(
                 .unwrap_or_default();
             env_slots.push(persisted);
         }
-    }
-    let settings = lane_settings(agent_dir, env);
-    // An explicitly disabled lane (enabled=false via env or settings) stays silent: the user opted
-    // out, so there is nothing to nag about. A pinned injection lane still reports (handled below).
-    if settings.enabled == Some(false) && settings.token_injection.is_none() {
-        return Vec::new();
     }
     if credential.is_none()
         && env_slots.is_empty()

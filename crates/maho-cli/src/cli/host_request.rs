@@ -341,15 +341,37 @@ pub async fn run(
     socket: &str,
     agent_dir: &Path,
 ) -> Result<HostOutcome, HostCommandError> {
+    run_with(parsed, socket, agent_dir, |request, options| {
+        Box::pin(run_host_request_with(request, options))
+    })
+    .await
+}
+
+/// `run` with an injectable transport: the second (handover) RPC goes through the same transport,
+/// and any failure there is reported on stderr without changing the ensure's outcome or exit code.
+pub async fn run_with<F>(
+    parsed: &ParsedHostArgs,
+    socket: &str,
+    agent_dir: &Path,
+    transport: F,
+) -> Result<HostOutcome, HostCommandError>
+where
+    F: Fn(
+        HostRequest,
+        RunHostRequestOptions,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send>,
+    >,
+{
     let request = build_host_request(parsed, socket, agent_dir)?;
-    let outcome = run_host_request_with(request, request_options(parsed))
+    let outcome = transport(request, request_options(parsed))
         .await
         .map_err(|error| HostCommandError::Host(error.to_string()))?;
     // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build asks
     // the host's conditional idle handover for the installed build. The host keeps serving, so
     // the run's exit code does not change.
     if let Some(handover_request) = stale_handover_request(parsed, socket, agent_dir, &outcome)
-        && let Err(error) = run_host_request_with(handover_request, request_options(parsed)).await
+        && let Err(error) = transport(handover_request, request_options(parsed)).await
     {
         eprintln!("host handover for the stale host could not be asked: {error}");
     }
@@ -664,5 +686,170 @@ mod tests {
         }
         assert!(validate_launch_extensions(&native).is_ok());
         assert!(validate_launch_extensions(&trailing).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod run_handover_wiring_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::cli::host_command::parse_host_args;
+    use maho_rpc::host_runner::{HOST_EXIT_OK, HOST_EXIT_REFUSED, HostOutcome};
+
+    fn reuse_payload() -> serde_json::Value {
+        serde_json::json!({
+            "action": "reuse",
+            "runtimeBuildId": "sha256:aaa",
+            "clientRuntimeBuildId": "sha256:bbb",
+            "instanceId": "inst-1",
+            "generation": 3.0,
+            "handover": {"state": "handover_pending"},
+        })
+    }
+
+    fn recording_transport(
+        ensure: HostOutcome,
+        handover_result: std::io::Result<HostOutcome>,
+    ) -> (
+        impl Fn(
+            HostRequest,
+            RunHostRequestOptions,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send>,
+        >,
+        Arc<Mutex<Vec<&'static str>>>,
+    ) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let ensure = Arc::new(ensure);
+        let handover_result = Arc::new(handover_result);
+        let transport = move |request: HostRequest, _options: RunHostRequestOptions| {
+            let calls = Arc::clone(&seen);
+            let ensure = Arc::clone(&ensure);
+            let handover_result = Arc::clone(&handover_result);
+            Box::pin(async move {
+                match request {
+                    HostRequest::Ensure { .. } => {
+                        calls.lock().expect("calls").push("ensure");
+                        Ok(HostOutcome {
+                            exit_code: ensure.exit_code,
+                            payload: ensure.payload.clone(),
+                        })
+                    }
+                    HostRequest::Handoff { .. } => {
+                        calls.lock().expect("calls").push("handoff");
+                        handover_result
+                            .as_ref()
+                            .map(|outcome| HostOutcome {
+                                exit_code: outcome.exit_code,
+                                payload: outcome.payload.clone(),
+                            })
+                            .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
+                    }
+                    _ => {
+                        calls.lock().expect("calls").push("other");
+                        Ok(HostOutcome {
+                            exit_code: HOST_EXIT_OK,
+                            payload: serde_json::json!({}),
+                        })
+                    }
+                }
+            })
+        };
+        (transport, calls)
+    }
+
+    fn parsed(args: &[&str]) -> ParsedHostArgs {
+        parse_host_args(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+            .expect("args parse")
+    }
+
+    #[tokio::test]
+    async fn a_stale_ensure_sends_one_handover_and_keeps_the_ensure_outcome() {
+        let ensure = HostOutcome {
+            exit_code: HOST_EXIT_OK,
+            payload: reuse_payload(),
+        };
+        let (transport, calls) = recording_transport(
+            ensure.clone(),
+            Ok(HostOutcome {
+                exit_code: HOST_EXIT_OK,
+                payload: serde_json::json!({"action": "handover_pending"}),
+            }),
+        );
+        let outcome = run_with(
+            &parsed(&["ensure"]),
+            "/s.sock",
+            std::path::Path::new("/agent"),
+            transport,
+        )
+        .await
+        .expect("run");
+        assert_eq!(outcome.exit_code, HOST_EXIT_OK);
+        assert_eq!(outcome.payload, ensure.payload);
+        assert_eq!(*calls.lock().expect("calls"), ["ensure", "handoff"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_handover_preserves_the_ensure_outcome() {
+        let ensure = HostOutcome {
+            exit_code: HOST_EXIT_OK,
+            payload: reuse_payload(),
+        };
+        let (transport, calls) = recording_transport(
+            ensure.clone(),
+            Err(std::io::Error::other("handover transport down")),
+        );
+        let outcome = run_with(
+            &parsed(&["ensure"]),
+            "/s.sock",
+            std::path::Path::new("/agent"),
+            transport,
+        )
+        .await
+        .expect("run keeps the ensure outcome");
+        assert_eq!(outcome.exit_code, HOST_EXIT_OK);
+        assert_eq!(outcome.payload, ensure.payload);
+        assert_eq!(*calls.lock().expect("calls"), ["ensure", "handoff"]);
+    }
+
+    #[tokio::test]
+    async fn never_status_and_failed_ensure_never_send_a_second_request() {
+        for (args, exit_code) in [
+            (&["ensure", "--policy", "never"][..], HOST_EXIT_OK),
+            (&["ensure"][..], HOST_EXIT_REFUSED),
+            (&["status"][..], HOST_EXIT_OK),
+        ] {
+            let ensure = HostOutcome {
+                exit_code,
+                payload: reuse_payload(),
+            };
+            let (transport, calls) = recording_transport(
+                ensure,
+                Ok(HostOutcome {
+                    exit_code: HOST_EXIT_OK,
+                    payload: serde_json::json!({}),
+                }),
+            );
+            let outcome = run_with(
+                &parsed(args),
+                "/s.sock",
+                std::path::Path::new("/agent"),
+                transport,
+            )
+            .await
+            .expect("run");
+            assert_eq!(outcome.exit_code, exit_code, "{args:?}");
+            assert_eq!(
+                *calls.lock().expect("calls"),
+                [if args[0] == "status" {
+                    "other"
+                } else {
+                    "ensure"
+                }],
+                "{args:?} must not send a second request"
+            );
+        }
     }
 }

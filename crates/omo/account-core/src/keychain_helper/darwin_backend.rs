@@ -425,6 +425,12 @@ pub fn dedicated_helper_missing() -> KeychainError {
     )
 }
 
+/// The notice for a helper-owned item when only an unsigned copy exists (omo#13749).
+#[must_use]
+pub fn guard_unsigned_notice() -> String {
+    "This omo's keychain helper is not signed by OmO (a dev build carries an unsigned one), and no signed copy was found on this Mac. Install omo or the OmO app on this Mac, then try again.".to_string()
+}
+
 /// Without a verified helper, the read is today's, except for an item the helper owns (row 9b): today's
 /// read could only reach it through a dialog, so by default this answers with a notice instead.
 /// `found_invalid` is why no helper was verified: a copy that failed the signature check (a dev build
@@ -451,11 +457,12 @@ pub fn guard_helperless_read_with_found(
     }
     if probe(service, account) == MarkerVerdict::HelperOwned {
         let notice = if found_invalid {
-            "This omo's keychain helper is not signed by OmO (a dev build carries an unsigned one), and no signed copy was found on this Mac. Install omo or the OmO app on this Mac, then try again."
+            guard_unsigned_notice()
         } else {
             "OmO's keychain helper is missing or damaged on this Mac. Reinstall omo, then try again."
+                .to_string()
         };
-        return Err(HelperMissingForOwnedItem(notice.to_string()));
+        return Err(HelperMissingForOwnedItem(notice));
     }
     Ok(())
 }

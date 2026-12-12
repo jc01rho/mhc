@@ -4,8 +4,9 @@
 //! unrelated process naming a recycled parent PID (#11006). The tree is read once and only
 //! descendants created after their parent are signalled, by explicit `/PID`. Empty means
 //! nothing may be signalled (the PID is gone, protected, or an ancestor of this process).
-//! The listing runs through a spawned PowerShell child rather than blocking the caller, so
-//! planning never blocks a hook timeout.
+//! The listing runs in a spawned PowerShell child drained on its own thread; the caller still
+//! blocks up to [`LISTING_TIMEOUT`] waiting for it. Callers on a hook-timeout path must offload
+//! the call to their own worker if that bound matters.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
@@ -23,7 +24,9 @@ const PROTECTED_IMAGES: &[&str] = &[
     "svchost.exe",
 ];
 
-const LISTING_SCRIPT: &str = "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object { $created = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { 0 }; \"{0} {1} {2} {3}\" -f $_.ProcessId, $_.ParentProcessId, $created, $_.Name }";
+// Stock powershell.exe 5.1 writes redirected output as UTF-16LE; force UTF-8 so the ASCII
+// numeric rows parse instead of decoding to zero rows.
+const LISTING_SCRIPT: &str = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object { $created = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { 0 }; \"{0} {1} {2} {3}\" -f $_.ProcessId, $_.ParentProcessId, $created, $_.Name }";
 
 const LISTING_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -313,6 +316,83 @@ mod tests {
             windows_taskkill_args_with(9999, true, &Failing, 9999, None)
                 .unwrap()
                 .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    // Rows: pid parent created name. ROOT=1000, child 1001 (created 300 > parent 200),
+    // grandchild 1002 (400), protected child 1003 (svchost.exe), ancestor 900 (self 9999
+    // created 500; its parent 900 created 100 < 500, so 900 is self's ancestor).
+    const ROWS: &str = "1000 4 200 node.exe\r\n1001 1000 300 bash.exe\r\n1002 1001 400 git.exe\r\n1003 1000 350 svchost.exe\r\n900 4 100 sched.exe\r\n9999 900 500 self.exe";
+
+    fn plan(rows: &str, root: u32, started: Option<u64>) -> Vec<String> {
+        plan_tree_kill_args(root, &parse_rows(rows), 9999, started, false)
+    }
+
+    #[test]
+    fn root_first_then_descendants_in_tree_order() {
+        assert_eq!(
+            plan(ROWS, 1000, None),
+            vec!["/PID", "1000", "/PID", "1001", "/PID", "1002"]
+        );
+    }
+
+    #[test]
+    fn a_protected_descendant_is_excluded_and_the_rest_are_signalled() {
+        // 1003 (svchost.exe) is protected: the tree keeps root + clean descendants.
+        let args = plan(ROWS, 1000, None);
+        assert!(!args.iter().any(|arg| arg == "1003"), "{args:?}");
+        assert!(args.iter().any(|arg| arg == "1001"), "{args:?}");
+    }
+
+    #[test]
+    fn a_protected_root_signals_nothing() {
+        assert!(plan(ROWS, 1003, None).is_empty());
+    }
+
+    #[test]
+    fn an_ancestor_root_signals_nothing() {
+        // self(9999) -> 900: the ancestor set contains 900, so signalling it is refused entirely.
+        assert!(plan(ROWS, 900, None).is_empty());
+    }
+
+    #[test]
+    fn a_refused_non_root_node_signals_only_the_root() {
+        // Protected child under an otherwise clean root: refused is non-root, so only root.
+        let rows = "1000 4 200 node.exe\r\n1003 1000 350 svchost.exe";
+        assert_eq!(plan(rows, 1000, None), vec!["/PID", "1000"]);
+    }
+
+    #[test]
+    fn a_missing_root_with_started_at_signals_only_creation_checked_descendants() {
+        let rows = "1001 1000 300 bash.exe\r\n1002 1000 100 older.exe";
+        // Root absent but started at 200: the 300 descendant qualifies, the 100 one does not,
+        // and the missing root itself is never a kill target.
+        assert_eq!(plan(rows, 1000, Some(200)), vec!["/PID", "1001"]);
+        // Without a proven root start, nothing is signalled.
+        assert!(plan(rows, 1000, None).is_empty());
+        assert!(plan(rows, 1000, Some(0)).is_empty());
+    }
+
+    #[test]
+    fn stale_descendants_are_never_included() {
+        let rows = "1000 4 200 node.exe\r\n1001 1000 150 older.exe\r\n1002 1000 300 newer.exe";
+        assert_eq!(plan(rows, 1000, None), vec!["/PID", "1000", "/PID", "1002"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_table_lists_real_rows() {
+        let rows = PowerShellTable
+            .list()
+            .expect("real listing succeeds on Windows");
+        assert!(
+            !parse_rows(&rows).is_empty(),
+            "real listing must yield rows"
         );
     }
 }

@@ -430,3 +430,21 @@ fn an_npm_launcher_finds_its_runtime_on_the_unit_path() {
     let launch = SessionHostLaunch::session_host(&options).expect("launch");
     assert_eq!(launch.argv()[0], dir.path().join("node").to_string_lossy());
 }
+
+#[test]
+fn a_relative_path_entry_is_skipped_for_an_absolute_runtime() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("bin")).expect("bin dir");
+    let node = dir.path().join("bin").join("node");
+    std::fs::write(&node, "").expect("node stub");
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let options = UnitLaunchOptions {
+        mhc_bin: "/npm/bin/omo.js".into(),
+        agent_dir: "/home/me/.omo/agent".into(),
+        exec_path: "/bin/omo".into(),
+        path: Some(format!("relative/bin:{}", dir.path().join("bin").display())),
+        ..UnitLaunchOptions::default()
+    };
+    let launch = SessionHostLaunch::session_host(&options).expect("launch via absolute PATH entry");
+    assert_eq!(launch.argv()[0], node.to_string_lossy());
+}
