@@ -289,8 +289,16 @@ impl GatewayEngine {
         };
         let settle = |result: GatewayDeliveryResult| {
             // An undispatched refusal (the other device took nothing: its service is updating, its host routed no
-            // key, or it did not answer in bound) is never completed under the send's key, so the advised retry
-            // under the same key is a fresh send that delivers once instead of replaying the refusal (#15004).
+            // key, or it did not answer in bound) is abandoned rather than completed under the send's key
+            // (#15004), so its refusal is not replayed as the send's answer.
+            // No result this settle can receive is undispatched today, so this branch is inert until one is
+            // routed here: its three call sites hand it only `result_from_row` answers (Collapsed/Inserted), whose
+            // `Error` codes are the row-refusal mapping (`not_steerable`, `turn_conflict`, `not_resumable`,
+            // `internal_error`) or `idempotency_uncertain`, and whose details carry only `delivery_id` -- never the
+            // `details.reason` (`route_unlisted` / `host_not_answering` / `draining`) `undispatched()` requires.
+            // When an undispatched answer does reach this settle, the abandon marks the receipt uncertain;
+            // `classify_receipt` then refuses a same-key retry uncertain rather than sending twice, so no
+            // undispatched refusal is replayed from the completed receipt (see the store test).
             let undispatched = matches!(&result, GatewayDeliveryResult::Error { error }
                 if crate::thread::remote::outcome::undispatched(error));
             if undispatched {

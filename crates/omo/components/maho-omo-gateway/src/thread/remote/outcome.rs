@@ -502,15 +502,13 @@ pub fn outcome_failure(
     let reason = outcome.reason.clone().unwrap_or_default();
     // A device service updating itself refuses with the grant reason naming `draining` beside it: nothing was
     // dispatched, so the retry is a wait, never scope_denied (#15004).
-    if outcome.state == "engine_refused"
-        && reason == "capability_missing"
-        && outcome
-            .receipt
-            .as_ref()
-            .and_then(|receipt| receipt.get("reason"))
-            .and_then(Value::as_str)
-            == Some(DEVICE_UPDATING)
-    {
+    // The endpoint form names the grant beside the reason in its `detail` too (an engine refusal's receipt
+    // reason is the detail the relay leg read, `command_outcome`): either field naming `draining` is the update.
+    let draining = outcome.receipt.as_ref().is_some_and(|receipt| {
+        receipt.get("detail").and_then(Value::as_str) == Some(DEVICE_UPDATING)
+            || receipt.get("reason").and_then(Value::as_str) == Some(DEVICE_UPDATING)
+    });
+    if outcome.state == "engine_refused" && reason == "capability_missing" && draining {
         return remote_failure(
             "overloaded",
             format!(
@@ -983,6 +981,52 @@ mod tests {
             })
         );
         assert!(undispatched(&failure));
+    }
+
+    #[test]
+    fn an_endpoint_grant_refusal_naming_draining_in_its_detail_is_overloaded() {
+        // The endpoint (CommandOutcome) form of the same refusal: the grant names `draining` beside
+        // `capability_missing` in the receipt's `detail` (the relay leg's field), not only its `reason`.
+        for receipt in [
+            json!({ "detail": "draining" }),
+            json!({ "reason": "draining" }),
+            // Both fields present: either one naming the update is the update.
+            json!({ "detail": "not_carried", "reason": "draining" }),
+            json!({ "detail": "draining", "reason": "not_carried" }),
+        ] {
+            let failure = outcome_failure(
+                &addr(),
+                "b",
+                &refused("capability_missing", Some(receipt)),
+                None,
+            );
+            assert_eq!(failure["error"]["code"], "overloaded", "{failure}");
+            assert_eq!(
+                failure["error"]["details"],
+                json!({
+                    "device": "b",
+                    "reason": "draining",
+                    "state": "updating",
+                    "effect": "none",
+                    "retry_after_ms": 30_000,
+                }),
+                "{failure}"
+            );
+            let mapped: ThreadToolFailure =
+                serde_json::from_value(failure["error"].clone()).expect("failure reads");
+            assert!(undispatched(&mapped), "{mapped:?}");
+        }
+        // A grant refusal naming anything else on this leg stays unsupported here (never scope_denied).
+        let other = outcome_failure(
+            &addr(),
+            "b",
+            &refused(
+                "capability_missing",
+                Some(json!({ "detail": "not_carried" })),
+            ),
+            None,
+        );
+        assert_eq!(other["error"]["code"], "unsupported", "{other}");
     }
 
     #[test]
