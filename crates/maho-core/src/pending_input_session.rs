@@ -414,6 +414,7 @@ impl SessionPendingInputs {
             .transaction({
                 let native_slot = native_slot.clone();
                 let effect_id = effect_id.clone();
+                let inputs = self.clone();
                 move |tx| async move {
                     let Some(current) = tx.current(&request.client_message_id) else {
                         return Ok::<_, PendingInputError>(None);
@@ -446,7 +447,9 @@ impl SessionPendingInputs {
                         .map_or(QueuedInputChangeOutcome::NotFound, |apply| apply());
                     // A synchronous clear can empty the queue while the change is being journaled; its own record of
                     // the clear is queued behind this step and retires the input, so the change simply found nothing.
-                    if native == QueuedInputChangeOutcome::NotFound {
+                    if native == QueuedInputChangeOutcome::NotFound
+                        && inputs.clears.load(Ordering::SeqCst) != clears_at_start
+                    {
                         return Ok(Some(QueuedInputChangeOutcome::NotFound));
                     }
                     if native != outcome {
