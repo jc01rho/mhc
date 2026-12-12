@@ -1,4 +1,5 @@
 source	sha	date	verdict	crate	subject	reason
+source	sha	date	verdict	crate	subject	reason
 omo	05f415e87b	2026-10-23	check	crates/omo/model-core	fix(omo-native): warn on broken catalog cache for proxy blocks and name keyed ids missing from the catalog	카탈로그 캐시 손상과 누락 id 경고 로직 변경으로, 포크의 Rust 프로바이더 설정에 동일 처리가 있는지 확인이 필요하다.
 omo	195df63521	2026-10-25	ported	crates/omo/senpi-task	fix(senpi-task): bound Windows contention and persist spawn failures	crates/omo/senpi-task/src/store/record_store.rs의 mark_spawn_failed 사이드카와 record_lock.rs의 지수 백오프·3000ms 대기로 Windows 경합을 제한했고 store_tests.rs의 mark_spawn_failed_commits_a_terminal_sidecar_readers_resolve 테스트로 검증했다.
 omo	33d3e94b3d	2026-10-26	ported	crates/omo/senpi-task	fix(senpi-task): preserve spawn persistence causes	crates/omo/senpi-task/src/manager/spawn_failure.rs의 spawn_failure_message·persist_spawn_refusal이 원인을 보존·정제해 전달하고 record_store.rs가 선택 경로 캐시를 유지하며 spawn_failure.rs 단위 테스트로 검증했다.
@@ -11,13 +12,8 @@ omo	e31061d420	2026-11-22	already-present	-	fix(senpi-desktop-service): an unkno
 omo	c775d0ab82	2026-11-22	n/a	-	fix(device-service): skip sidecar imports when neither startup path can run	포크에 omo-senpi device-service 컴포넌트(index.ts/registrant-start/runtime)가 없어 sidecar import 스킵 대상 없음
 omo	0dfd5cd532	2026-11-22	ported	crates/omo/senpi-task	fix(senpi-task): state-aware steering reply, reset confirmingClose, one in-flight close confirm, one-time escalation (#11347)	crates/omo/senpi-task/src/steering/engine.rs가 terminal-pending 응답 문구를 바꾸고 handle_heartbeat.rs가 3회 실패 시 1회 에스컬레이션을 게시하며 manager.rs가 렌더 텍스트로 중복을 제거하고 handle_heartbeat_tests.rs의 three_failed_close_confirms_escalate_once 테스트로 검증했다.
 omo	81d9bc7200	2026-11-22	port	crates/omo/lsp-core	fix(lsp): configure freshness waits and report timeouts as notes	진단 신선도 대기 설정과 타임아웃 보고 방식이 바뀌는 동작 수정으로 이식이 필요함.
-<<<<<<< HEAD
-omo	5bd45e7024	2026-11-22	port	crates/omo/senpi-task, crates/omo/omo-senpi	fix(senpi-task): settle lost queued admissions, prune unheld lost participants, record resume failures (#10864)	run-controller와 engine-run-pause에서 유실된 큐 수락 정산·참가자 정리·resume 실패 기록이라는 동작 수정이 있어 이식이 필요합니다.
-omo	7f7d64832e	2026-11-22	ported	crates/omo/omo-senpi	fix(memory): a retrying reconcile joiner waits for a free slot and runs under its own signal (#11277)	ported: identity_runtime.reconcile_with_signal의 foreign-abort 재시도가 슬롯을 기다린 뒤 자기 signal로 flight를 운전하도록 이식
-=======
 omo	5bd45e7024	2026-11-22	ported	crates/omo/senpi-task, crates/omo/omo-senpi	fix(senpi-task): settle lost queued admissions, prune unheld lost participants, record resume failures (#10864)	후속 커밋 d3076fc909가 guidance·install 실패 기록과 released 맵, 비보유 참가자 정리를 업스트림에서 되돌렸으므로 그 최종 상태대로 살아남은 자격증명 없는 유실 큐 수락 정리만 crates/omo/senpi-task/src/pause/run_controller.rs의 retry_lost에 이식했고 pause/parity_tests.rs의 retry_lost_drops_a_queued_admission_without_a_credential 테스트로 검증했다.
-omo	7f7d64832e	2026-11-22	port	crates/omo/omo-senpi	fix(memory): a retrying reconcile joiner waits for a free slot and runs under its own signal (#11277)	identity-runtime의 재시도 reconcile 조이너가 슬롯 대기 후 자체 시그널로 실행되도록 동작이 바뀌었습니다.
->>>>>>> origin/main
+omo	7f7d64832e	2026-11-22	ported	crates/omo/omo-senpi	fix(memory): a retrying reconcile joiner waits for a free slot and runs under its own signal (#11277)	ported: identity_runtime.reconcile_with_signal의 foreign-abort 재시도가 슬롯을 기다린 뒤 자기 signal로 flight를 운전하도록 이식
 omo	30ac6ae607	2026-11-22	port	crates/omo/memory-core	fix(memory): mask secret-like spans in the facts payload so one span cannot park its batch (#10116)	payload-cap에서 시크릿 유사 스팬을 마스킹해 배치 정체를 막는 동작 수정이 있어 이식 대상입니다.
 omo	3c7923ff35	2026-11-22	ported	-	fix(utils): end Windows process trees by creation-checked PIDs instead of taskkill /T (#11006)	ported: windows_taskkill_args의 creation-checked PID 계획으로 taskkill /T를 제거하고 process_tree/exec/hook 전반에 적용
 omo	f441c09eed	2026-11-22	port	crates/omo/omo-opencode	fix(config-migration): import legacy keys with current equivalents and report the rest (Fixes #10957, Fixes #10974)	config-migration이 레거시 키를 현행 키로 이관하고 나머지를 보고하도록 동작이 바뀌어 이식이 필요합니다.
@@ -27,17 +23,10 @@ omo	fa01619240	2026-11-22	ported	crates/omo	fix(omo-senpi): give config apply gu
 omo	abb79507f4	2026-11-22	ported	maho-tui, crates/omo	fix(status): one shared braille spinner profile at 90 ms from a shared origin (#12901)	crates/omo/utils/src/loading_spinner.rs의 loading_spinner_frame이 epoch 기준 90ms 공용 프로파일을 제공하고 memory·task·ulw footer와 startup indicator가 이를 쓴다
 omo	234e7d30b6	2026-11-22	ported	crates/omo/senpi-task	fix(senpi-task): name a dropped --spawned-by on the CLI spawn path (#11352)	crates/omo/senpi-task/src/runners/rpc/spawn.rs가 --spawned-by 탈락 시 대상과 엔진 버전을 경고하며, 싱크가 없는 생산 빌더(maho-cli native_rpc_options 등)에서는 업스트림 기본 런타임처럼 debug log(SPAWN_WARNING_LOG)로 대체되고 rpc_tests/spawn.rs의 a_dropped_spawned_by 테스트들로 검증했다.
 omo	86064e8d3a	2026-11-22	port	crates/omo/config-resolution	fix(config): warn when an agent model names no provider on Native (#11763)	Native에서 provider 없는 에이전트 모델 지정 시 경고를 내는 설정 해석 동작 변경이라 Rust 쪽 config-resolution 이식이 필요하다.
-<<<<<<< HEAD
 omo	7eee0d0c20	2026-11-22	ported	crates/omo/memory-core	fix(omo-senpi): launch the shutdown reflection with the current session context (#7114)	ported: wiring_reflection_live의 retire/outstanding_binds와 wiring.on_session_shutdown(event_ctx)로 셧다운 리플렉션을 현재 세션 컨텍스트로 실행하도록 이식
 omo	071ca82175	2026-11-22	ported	crates/omo/memory-core	fix(memory): enforce POSIX tree kill through the reflection grace period (#11384)	ported: supervisor_process_identity의 signal_own_supervisor_group와 memory_run_supervisor의 needsHardKill 대체(group EOF 대기)로 POSIX 유예 기간 트리 킬 강제 이식
 omo	16cc79539c	2026-11-22	ported	crates/omo/memory-core	fix(memory): preserve the model exit status through POSIX grace kill	ported: memory_run_supervisor의 read_recorded_child_exit가 durable child-exit.json에서 모델 상태를 복원해 파이프 유실 시에도 종료 상태를 보존
-omo	d3076fc909	2026-11-22	port	senpi-task	fix(senpi-task): narrow lost pause recovery (#10864)	pause admission barrier와 run-controller의 lost pause 복구 로직이 변경되어 senpi-task의 Rust 구현에 이식이 필요하다.
-=======
-omo	7eee0d0c20	2026-11-22	port	crates/omo/memory-core	fix(omo-senpi): launch the shutdown reflection with the current session context (#7114)	종료 시 리플렉션을 현재 세션 컨텍스트로 실행하도록 memory wiring 동작이 바뀌어 memory-core 이식이 필요하다.
-omo	071ca82175	2026-11-22	port	crates/omo/memory-core	fix(memory): enforce POSIX tree kill through the reflection grace period (#11384)	리플렉션 유예 기간 동안 POSIX 프로세스 트리 킬을 강제하는 supervisor 동작 변경이라 Rust 프로세스 감독 로직에 반영이 필요하다.
-omo	16cc79539c	2026-11-22	port	crates/omo/memory-core	fix(memory): preserve the model exit status through POSIX grace kill	유예 기간 킬 이후에도 모델 종료 상태를 보존하도록 supervisor 종료 코드 처리가 바뀌어 이식이 필요하다.
 omo	d3076fc909	2026-11-22	ported	senpi-task	fix(senpi-task): narrow lost pause recovery (#10864)	crates/omo/senpi-task/src/pause/admission_barrier.rs의 released_credential로 배리어에서 자격증명을 읽고 run_controller.rs의 retry_lost가 터미널 증거가 있을 때만 정리하며 pause/parity_tests.rs 테스트로 검증했다.
->>>>>>> origin/main
 omo	f892a2ae05	2026-11-22	ported	-	fix(status): keep startup toast time monotonic	crates/maho-cli startup_loading_indicator가 단조 Instant 스케줄을 유지하고 monotonic_schedule_ignores_wall_clock_steps 테스트가 벽시계 단계와 무관함을 검증한다
 omo	fd7d1d8f2e	2026-11-22	ported	-	fix(ulw-loop): keep evidence ignore setup nonblocking	crates/omo/ulw-loop-core/src/evidence_ignore.rs가 lstat 검사와 실패 시 경고만 남기는 비차단 설정을 구현하고 plan_commit이 커밋 뒤에 호출한다
 omo	53bda65e39	2026-11-22	ported	-	fix(status): align Senpi spinner repaint boundaries	crates/omo/utils의 delay_to_next_loading_spinner_frame과 memory wiring·task schedule_live_refresh·ulw footer가 공용 90ms 경계에 리페인트를 맞춘다
@@ -65,13 +54,8 @@ omo	0b500cd119	2026-12-05	n/a	crates/omo	fix(thread): devices answers the fixed 
 omo	baa5012f4a	2026-12-06	ported	-	fix(cold-wake): run npm launchers under a JavaScript runtime	crates/omo/device-service-core/src/cold_wake/session_host_unit.rs launcher_runtime, 테스트 an_npm_launcher_runs_under_a_js_runtime_from_a_compiled_caller
 omo	e4eeae0d81	2026-12-06	ported	-	fix(senpi-desktop-service): an interventionWatch state this host does not know reads as unknown	crates/omo/senpi-desktop-service/src/parse.rs to_capabilities+InterventionWatch::Unknown, 테스트 an_unknown_intervention_watch_reads_as_unknown
 omo	aa8edb869a	2026-12-06	n/a	crates/omo/device-service	fix(omo-senpi): escalate the device-service bootstrap worker to SIGKILL after its deadline	포크에 omo-senpi runner.ts 부트스트랩 워커가 없고 device-service-core install/bootstrap도 Rust에 없어 해당 없음
-<<<<<<< HEAD
 omo	50af4efa92	2026-12-06	ported	crates/omo/memory-core	fix(omo-senpi): launch the shutdown reflection with the current session context	ported: 7eee0d0c20와 동일 변경의 재적용분으로 wiring의 eventCtx 전달과 retire 게이트를 그대로 이식해 중복 행도 ported로 반영
-omo	f5d1502e3c	2026-12-06	port	crates/omo/senpi-task	fix(senpi-task): let reviewer and QA children run the eval their prompts require	reviewer·QA 자식 에이전트의 도구 allowlist에 eval을 추가하는 동작 변경이라 프롬프트/도구 정의를 함께 이식해야 한다.
-=======
-omo	50af4efa92	2026-12-06	port	crates/omo/memory-core	fix(omo-senpi): launch the shutdown reflection with the current session context	셧다운 리플렉션이 bind 시점이 아닌 셧다운 이벤트의 현재 세션 컨텍스트를 쓰도록 고친 런타임 동작 수정이다.
 omo	f5d1502e3c	2026-12-06	ported	crates/omo/senpi-task	fix(senpi-task): let reviewer and QA children run the eval their prompts require	crates/omo/senpi-task/src/agents/task_agents.rs가 병합 시 ULW 리뷰어·QA 에이전트에 eval 허용과 tool.bash 안내를 보장하며 포크에 리뷰어 정의가 config로 오기 때문이다.
->>>>>>> origin/main
 omo	4f19d188d4	2026-12-06	ported	crates/omo/init-deep-advisor	fix(omo-senpi): run the init-deep advisor on the first real prompt, not session_start	crates/omo/components/maho-omo-init-deep-advisor/src/component.rs가 session_start 대신 첫 실제 프롬프트의 before_agent_start에서 한 번만 무장한다
 omo	2dbc543d53	2026-12-06	port	crates/omo/memory-core	fix(memory): mask secret-like spans in the facts payload so one span cannot park its batch	facts payload 직렬화 시 시크릿 유사 구간을 마스킹해 배치 전체가 park되는 것을 막는 동작 수정이다.
 omo	844cc01d4c	2026-12-06	ported	crates/omo/senpi-task	fix(senpi-task): bound Windows record retries and terminate failed spawns	crates/omo/senpi-task/src/store/record_store.rs의 write_atomic_at가 1270ms 백오프 뒤에도 실패하면 RecordWrite로 분류하고 임시 파일 정리가 원인을 가리지 않으며 실패한 spawn을 터미널로 종료해 store_tests.rs로 검증했다.
@@ -105,19 +89,11 @@ omo	09d56bc251	2026-12-08	already-present	crates/omo/start-work-continuation	fix
 omo	6cb70d82af	2026-12-08	ported	-	fix(ulw-plan): bind plan review by a parent-side SHA-256 instead of an unavailable descriptor read (#10137)	assets/omo-latest/skills/ulw-plan/references/full-workflow.md의 intake 계약이 부모 측 SHA-256 artifact_hash_check와 content_only_review 거부로 바뀌었다
 omo	37a7995517	2026-12-08	ported	memory-core	fix(memory): decide reflection lock ownership by machine id hash	ported: launcher_host의 launcher_host_ownership과 launcherMachineId 기록으로 stale-holder/stale-lock-reaper 소유권 판정을 머신 해시 기반으로 이식
 omo	c9598c6c5d	2026-12-08	ported	device-service-core	fix(cold-wake): look up the launcher runtime on the unit PATH inside device-service-core	crates/omo/device-service-core/src/cold_wake/session_host_unit.rs executable_on_path(unit PATH 기본 탐색), 테스트 an_npm_launcher_finds_its_runtime_on_the_unit_path
-<<<<<<< HEAD
 omo	2b8cbce4f5	2026-12-09	ported	crates/omo/memory-core	fix(memory): pin the reflection child's model with --no-model-fallback (#13243)	ported: spawn_payload의 prepare_reflection_spawn와 prepare_reflection_fork_spawn argv에 --no-model-fallback을 넣어 자식 모델을 고정
-omo	c69e4b886a	2026-12-09	port	crates/omo/senpi-task	fix(senpi-task): create record-lock directories 0700 whatever the umask (#12194)	umask와 무관하게 record-lock 디렉터리를 0700으로 생성하는 동작 수정이라 senpi-task에 이식이 필요하다.
-omo	07f062a8a2	2026-12-09	port	crates/omo/senpi-task	fix(senpi-task): route a dropped --spawned-by to the runner's warning sink and name the Senpi CLI	senpi-task RPC 스폰의 경고 전달 경로와 Windows shim 메시지가 바뀌는 동작 수정이다.
-omo	77fca27021	2026-12-09	check	crates/omo	fix(delegate-task): drive the sync poller from an injectable clock so its tests never race wall time	폴러가 Date.now/실제 타이머 대신 주입 가능한 clock을 쓰도록 바뀐 것으로 보이지만, 제시된 파일 목록이 테스트와 잘린 경로뿐이라 실제 폴러 소스의 동작 변경 여부를 확인해야 한다.
-omo	6f7276ff3f	2026-12-09	port	crates/omo	fix(senpi-task): reattach after a late lifecycle frame and count one failure per close attempt (#11347)	rpc-host의 handle-heartbeat.ts/handle.ts에서 지연 lifecycle 프레임 후 재attach와 close 시도당 실패 1회 집계라는 동작 수정이 있어 senpi-task Rust 포트에 이식이 필요하다.
-=======
-omo	2b8cbce4f5	2026-12-09	port	crates/omo/memory-core	fix(memory): pin the reflection child's model with --no-model-fallback (#13243)	reflection 자식 프로세스의 모델 선택에 --no-model-fallback를 전달하는 동작 수정이라 메모리 워커에 이식이 필요하다.
 omo	c69e4b886a	2026-12-09	ported	crates/omo/senpi-task	fix(senpi-task): create record-lock directories 0700 whatever the umask (#12194)	crates/omo/senpi-task/src/store/private_directory.rs의 ensure_private_directory가 만들 때만 0700으로 고정하고 record_lock.rs가 이를 쓰며 private_directory.rs 단위 테스트로 검증했다.
 omo	07f062a8a2	2026-12-09	ported	crates/omo/senpi-task	fix(senpi-task): route a dropped --spawned-by to the runner's warning sink and name the Senpi CLI	crates/omo/senpi-task/src/runners/rpc/spawn.rs가 탈락한 --spawned-by 경고에서 Windows shim의 첫 prefix 인자(Senpi CLI)를 대상으로 지칭하고 rpc_process.rs가 러너 on_warning 옵션이 주어지면 그 싱크로 라우팅하되, 현재 생산 빌더는 싱크를 연결하지 않아 사용자 노출 없이 debug log로만 대체된다.
 omo	77fca27021	2026-12-09	n/a	crates/omo	fix(delegate-task): drive the sync poller from an injectable clock so its tests never race wall time	포크에는 omo-opencode delegate-task sync poller가 없어 주입형 clock을 이식할 폴러 대응물이 존재하지 않는다.
 omo	6f7276ff3f	2026-12-09	ported	crates/omo	fix(senpi-task): reattach after a late lifecycle frame and count one failure per close attempt (#11347)	crates/omo/senpi-task/src/runners/rpc_host/handle.rs가 terminal-pending 중 lifecycle 프레임에서 transport_lost를 알리고 collect_close가 시도당 실패를 1회만 세며 handle_heartbeat_tests.rs로 검증했다.
->>>>>>> origin/main
 omo	eb45ec90fa	2026-12-09	n/a	-	fix(codex): keep sandboxed cleanup walks and telemetry diagnostics inside the sandbox (#13253)	omo-codex TS 설치 경로 전용이라 포크에 대응 크레이트 없음
 omo	f4f14bb344	2026-12-09	ported	crates/omo/omo-opencode	fix(status): schedule startup toast repaints on the shared spinner boundaries (#12901)	crates/maho-cli startup_loading_indicator의 delay_to_next_shared_frame과 공용 프로파일 테스트가 토스트 리페인트를 90ms 경계에 맞춘다
 omo	3ba1fa18c0	2026-12-09	ported	-	fix(omo-senpi): validate a model_profile set over RPC against the native harness view (review of #13193)	프로필 id 집합을 load_senpi_omo_config 네이티브 뷰에서 읽어 [native] 전용 프로필도 허용한다.
