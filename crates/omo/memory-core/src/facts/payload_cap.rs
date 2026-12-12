@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::schema::FactsQueueEntry;
+use crate::journal::entries::TranscriptEntry;
 use crate::support::time::parse_rfc3339;
+use crate::sync::redact_secret_like_material;
 
 /// Hard ceiling for one launched payload in bytes (128 KiB).
 pub const MAX_FACTS_PAYLOAD_BYTES: usize = 131_072;
@@ -109,11 +111,43 @@ pub struct CappedFactsBatch {
     pub envelope_oversized: bool,
 }
 
+/// Mask secret-like spans in one transcript entry seen by the facts model.
+fn redact_transcript_entry(entry: &TranscriptEntry) -> TranscriptEntry {
+    match entry {
+        TranscriptEntry::Text(text) => {
+            TranscriptEntry::Text(crate::journal::entries::TextTranscriptEntry {
+                text: redact_secret_like_material(&text.text),
+                ..text.clone()
+            })
+        }
+        TranscriptEntry::ToolCall(tool) => {
+            TranscriptEntry::ToolCall(crate::journal::entries::ToolCallTranscriptEntry {
+                args_text: tool
+                    .args_text
+                    .as_ref()
+                    .map(|value| redact_secret_like_material(value)),
+                result_text: tool
+                    .result_text
+                    .as_ref()
+                    .map(|value| redact_secret_like_material(value)),
+                ..tool.clone()
+            })
+        }
+    }
+}
+
 /// Serialize payload to formatted, newline-terminated JSON text.
 pub fn serialize_facts_payload(payload: &FactsPayload) -> String {
     let mut payload = payload.clone();
     for entry in &mut payload.entries {
         entry.lead = None;
+        // Secret-like spans are masked here, so the facts model never sees one and cannot quote
+        // one into a record: the commit gate refuses a whole batch on any secret-like blob, which
+        // let one such span park every endpoint of the batch (#10116). The queue keeps the
+        // original text; only what the extractor reads is masked.
+        for transcript in &mut entry.entries {
+            *transcript = redact_transcript_entry(transcript);
+        }
     }
     let mut rendered = serde_json::to_string_pretty(&payload).unwrap_or_default();
     rendered.push('\n');
