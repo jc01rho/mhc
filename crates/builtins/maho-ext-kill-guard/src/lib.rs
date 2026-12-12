@@ -1,14 +1,16 @@
 //! Port of `packages/coding-agent/src/core/extensions/builtin/kill-guard/index.ts` (senpi#5349).
 
 use maho_core::kill_guard::{
-    ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardSetting, KillGuardShell,
-    KillGuardVantage, KillGuardVerdict, activate_kill_guard_runtime, host_kill_guard_context,
-    judge_command, kill_guard_protected_pids, read_kill_guard_setting, release_kill_guard_runtime,
+    ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardRule, KillGuardSetting,
+    KillGuardShell, KillGuardVantage, KillGuardVerdict, activate_kill_guard_runtime,
+    host_kill_guard_context, judge_command, kill_guard_protected_pids, read_kill_guard_setting,
+    refuse, release_kill_guard_runtime,
 };
 use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, ExtensionFailure, JsonValue,
-    NotificationType, ToolCallEventResult,
+    NotificationType, ToolCallEventResult, ToolContext,
 };
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 fn is_submit_key(key: &str) -> bool {
@@ -26,6 +28,89 @@ fn is_line_break(ch: char) -> bool {
 fn is_control(ch: char) -> bool {
     let code = ch as u32;
     code < 0x20 || (0x7f..=0x9f).contains(&code)
+}
+
+/// A locale name whose codeset is UTF-8: `UTF-8`, `C.UTF-8`, `en_US.utf8`, `de_DE.UTF-8@euro`.
+fn is_utf8_locale(locale: &str) -> bool {
+    fn utf8_at(rest: &str) -> bool {
+        rest.strip_prefix("utf-8")
+            .or_else(|| rest.strip_prefix("utf8"))
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('@'))
+    }
+    let lower = locale.to_ascii_lowercase();
+    utf8_at(&lower)
+        || lower
+            .match_indices('.')
+            .any(|(dot, _)| utf8_at(&lower[dot + 1..]))
+}
+
+/// The terminal's locale when it is not UTF-8: the first of `LC_ALL`, `LC_CTYPE` and `LANG` that is
+/// set (`""` for none, the C locale), or `None` for a UTF-8 locale. `env` is the environment the PTY
+/// shell starts with: the process's own, overlaid by the session's caller env.
+fn non_utf8_locale(env: &BTreeMap<String, String>) -> Option<String> {
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .filter_map(|key| env.get(*key))
+        .find(|value| !value.is_empty())
+        .map_or("", String::as_str);
+    (!is_utf8_locale(locale)).then(|| locale.to_owned())
+}
+
+/// Refuses a `bash_input` call whose text or keys hold a character >= U+0080 under a locale that is
+/// not UTF-8 (senpi#5373, senpi#8117). Every byte of such a character is >= 0x80, and a line editor
+/// there may read each one as a meta key (readline's `convert-meta`: `KILL -9 -1` followed by
+/// M-b M-b M-l runs `kill -9 -1`) or insert it literally, depending on its version and
+/// configuration. The line the shell runs cannot be known before it is written, so the guard fails
+/// closed instead of judging the text as typed. `keys` is checked too: a single-character key is
+/// written verbatim, and every named key is ASCII, so a non-ASCII key is always such a character.
+/// The PTY shell's environment is `process_env` (only read for non-ASCII input) overlaid by the
+/// session's caller env `session_env`, as the terminal's bash tool builds it.
+pub fn meta_byte_refusal(
+    input: &JsonValue,
+    process_env: impl FnOnce() -> BTreeMap<String, String>,
+    session_env: Option<BTreeMap<String, String>>,
+) -> Option<ToolCallEventResult> {
+    let text = input.get("input").and_then(JsonValue::as_str).unwrap_or("");
+    let keys = input
+        .get("keys")
+        .and_then(JsonValue::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(JsonValue::as_str)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let non_ascii = std::iter::once(text)
+        .chain(keys)
+        .any(|part| !part.is_ascii());
+    if !non_ascii {
+        return None;
+    }
+    let mut terminal_env = process_env();
+    terminal_env.extend(session_env.unwrap_or_default());
+    let locale = non_utf8_locale(&terminal_env)?;
+    let shown = if locale.is_empty() {
+        "unset"
+    } else {
+        locale.as_str()
+    };
+    let verdict = refuse(
+        KillGuardRule::R5,
+        &format!(
+            "bash_input text or keys hold a non-ASCII character and the terminal's locale ({shown}) is not UTF-8, so the line editor may read its bytes as meta keys and the line it runs is not known"
+        ),
+        Some(
+            "Type the text as ASCII (bash's $'\\xNN' writes any byte), run the command with the bash tool, or start senpi under a UTF-8 locale.",
+        ),
+    );
+    match verdict {
+        KillGuardVerdict::Refuse { message, .. } => Some(ToolCallEventResult {
+            block: Some(true),
+            reason: Some(message),
+            terminate: None,
+        }),
+        KillGuardVerdict::Allow | KillGuardVerdict::Defer { .. } => None,
+    }
 }
 
 /// The command text of a `bash` or `monitor` call, or `None` for any other tool.
@@ -196,7 +281,7 @@ impl Extension for KillGuardExtension {
         let tool_state = Arc::clone(&state);
         api.on(
             EventKind::ToolCall,
-            Arc::new(move |event, _| {
+            Arc::new(move |event, ctx| {
                 let state = Arc::clone(&tool_state);
                 let result = (|| -> Result<EventResult, ExtensionFailure> {
                     let enabled = state
@@ -210,6 +295,15 @@ impl Extension for KillGuardExtension {
                         return Ok(EventResult::None);
                     };
                     if call.tool_name == "bash_input" {
+                        // Each submitted line runs, each line break a command separator; a refused call writes nothing.
+                        let meta_bytes = meta_byte_refusal(
+                            &call.input,
+                            maho_ext_api::process_env::vars,
+                            ctx.session_env(),
+                        );
+                        if let Some(refused) = meta_bytes {
+                            return Ok(EventResult::ToolCall(refused));
+                        }
                         let Some(lines) = plain_submitted_lines(&call.input) else {
                             return Ok(EventResult::None);
                         };
