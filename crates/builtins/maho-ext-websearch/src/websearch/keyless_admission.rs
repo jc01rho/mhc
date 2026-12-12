@@ -93,7 +93,7 @@ impl KeylessAdmission {
     /// Waits for an in-flight slot (one while the engine recovers from a block, else
     /// [KEYLESS_MAX_IN_FLIGHT]) and returns its release. `None` once the caller aborted while waiting.
     pub async fn acquire(&self, key: &str, signal: Option<&AbortSignal>) -> Option<SlotRelease> {
-        if signal.is_some_and(|signal| signal.aborted()) {
+        if signal.is_some_and(|signal| signal.is_aborted()) {
             return None;
         }
         let waiter = Arc::new(Notify::new());
@@ -115,7 +115,7 @@ impl KeylessAdmission {
             tokio::select! {
                 () = &mut notified => break,
                 () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
-                    if signal.is_some_and(|signal| signal.aborted()) {
+                    if signal.is_some_and(|signal| signal.is_aborted()) {
                         let mut engines = self.lock();
                         if let Some(state) = engines.get_mut(key) {
                             state.waiters.retain(|queued| !Arc::ptr_eq(queued, &waiter));
