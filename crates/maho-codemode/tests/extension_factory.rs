@@ -57,6 +57,7 @@ async fn completion_ignoring_abort_is_dropped_before_session_shutdown_returns() 
                 isolation: None,
             },
             env_passthrough: None,
+            kernel_shell_windows: None,
         },
     )
     .unwrap();
@@ -148,6 +149,7 @@ async fn native_factory_registers_baseline_eval_before_runtime_actions_are_bound
                 isolation: None,
             },
             env_passthrough: None,
+            kernel_shell_windows: None,
         },
     )
     .unwrap();
@@ -233,6 +235,7 @@ async fn registered_callable_enforces_configured_detached_capacity() {
                 isolation: None,
             },
             env_passthrough: None,
+            kernel_shell_windows: None,
         },
     )
     .unwrap();
@@ -323,6 +326,7 @@ async fn registered_callable_schema_uses_resolved_language_settings() {
                 isolation: None,
             },
             env_passthrough: None,
+            kernel_shell_windows: None,
         },
     )
     .unwrap();
@@ -422,6 +426,7 @@ async fn concurrent_completion_keeps_each_invocations_context() {
                 isolation: None,
             },
             env_passthrough: None,
+            kernel_shell_windows: None,
         },
     )
     .unwrap();
@@ -690,6 +695,7 @@ async fn completion_context_refreshes_for_same_model_id_without_reinstalling_eva
                 isolation: None,
             },
             env_passthrough: None,
+            kernel_shell_windows: None,
         },
     )
     .unwrap();
@@ -892,6 +898,7 @@ async fn native_session_registration_runs_real_worker_and_shutdown_rejects_stale
                 isolation: None,
             },
             env_passthrough: None,
+            kernel_shell_windows: None,
         },
     )
     .unwrap();
@@ -997,6 +1004,7 @@ async fn eval_cells_rpc_handlers_answer_before_session_start() {
                 isolation: None,
             },
             env_passthrough: None,
+            kernel_shell_windows: None,
         },
     )
     .unwrap();

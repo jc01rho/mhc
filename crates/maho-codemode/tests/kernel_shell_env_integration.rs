@@ -5,13 +5,11 @@
 //! The kernel shell entry computed through the real ExtensionContext / SessionStart path
 //! reaches a live cell. The shell resolution itself is forced win32 (as the unit tests do),
 //! so the same assertions hold on the Linux CI runner where the host is not win32.
-use maho_codemode::kernels::kernel_path_env::{
-    KERNEL_BASH_ENV, KernelShellEnvOptions, kernel_shell_env,
-};
+use maho_codemode::kernels::kernel_path_env::KERNEL_BASH_ENV;
 use maho_codemode::tool::image_resize::*;
 use maho_ext_api::*;
 use serde_json::{Value as JsonValue, json};
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 struct Images;
 impl EvalImageSdk for Images {
@@ -320,37 +318,27 @@ fn write_settings(dir: &Path, shell_path: &str) {
 /// JS cell through the registered eval tool and returns its JSON value. The cell code
 /// wraps its result in `JSON.stringify(...)`, mirroring extension_factory.rs's proof cell.
 async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
-    // The entry is seeded BEFORE SessionStart boots the kernel: kernel children inherit the
-    // process-env overlay at spawn, and lib.rs's own computation (windows: None) is inert on
-    // Linux, so the fixture supplies the entry the same way win32 would. The init frame then
-    // carries sessionEnv into the worker (worker-core applySessionEnvironment).
+    // lib.rs computes the sessionEnv frame at SessionStart from
+    // session_environment_from_extension_context_opts(context, options.kernel_shell_windows, ..).
+    // With kernel_shell_windows = Some(true) the win32 entry reaches the frame on any CI host;
+    // the overlay seed below covers the child process env, which inherits it at spawn.
     let root = tempfile::tempdir().expect("tempdir");
     let project = root.path().join("project");
     let agent = root.path().join("agent");
     std::fs::create_dir_all(project.join(".omo")).expect("project config dir");
     write_settings(&agent, r"C:\global\bash.exe");
     write_settings(&project.join(".omo"), r"C:\project\bash.exe");
-    let process_env: HashMap<String, String> =
-        maho_ext_api::process_env::vars().into_iter().collect();
-    let shell_entry = kernel_shell_env(&KernelShellEnvOptions {
-        read_shell_path: Some(&|| {
-            maho_codemode::kernels::kernel_path_env::session_shell_path(
-                &project,
-                &agent,
-                root.path(),
-                trusted,
-            )
-        }),
-        env: Some(&process_env),
-        // resolve_kernel_bash probes the configured path exists; on the Linux runner the
-        // fake Windows paths cannot exist, so accept any candidate (string logic only).
-        is_file: Some(&|_| true),
-        windows: Some(true),
-    });
-    let trusted_value = shell_entry.get(KERNEL_BASH_ENV).cloned();
-    if let Some(v) = &trusted_value {
-        maho_ext_api::process_env::set(KERNEL_BASH_ENV, v);
-    }
+    // Seed the child-process env with the same trusted value lib.rs will put in the frame,
+    // so inherited-state replacement is observable in the worker (applySessionEnvironment
+    // deletes session keys absent from the frame).
+    let expected = maho_codemode::kernels::kernel_path_env::session_shell_path(
+        &project,
+        &agent,
+        root.path(),
+        trusted,
+    )
+    .expect("fixture shell path");
+    maho_ext_api::process_env::set(KERNEL_BASH_ENV, &expected);
     std::fs::create_dir_all(root.path().join(".omo")).expect("codemode config dir");
     std::fs::write(
         root.path().join(".omo/codemode.json"),
@@ -381,6 +369,7 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
                 isolation: None,
             },
             env_passthrough: None,
+            kernel_shell_windows: Some(true),
         },
     )
     .expect("register codemode extension");

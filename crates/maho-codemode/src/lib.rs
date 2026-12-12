@@ -49,6 +49,9 @@ pub struct CodemodeExtensionOptions {
     pub js_runtime: tool::types::EvalRuntimeInfo,
     /// `Some(passthrough)` scrubs secret-looking variables from the eval kernel environment.
     pub env_passthrough: Option<Vec<String>>,
+    /// Forces the win32 kernel shell entry (senpi#3989) regardless of host; `None` follows
+    /// the compile-time target. Tests use it to exercise the win32 path on any CI host.
+    pub kernel_shell_windows: Option<bool>,
 }
 
 struct ExtensionState {
@@ -244,7 +247,11 @@ pub fn register(
                 let runtime_host = extension::runtime_factory::runtime_host_from_api_with_env(
                     runtime_api,
                     bridge_complete,
-                    kernels::session_env::session_environment_from_extension_context(&context),
+                    kernels::session_env::session_environment_from_extension_context_opts(
+                        &context,
+                        options.kernel_shell_windows,
+                        None,
+                    ),
                 )?;
                 let runtime = extension::runtime_factory::create_runtime(prepared, runtime_host)
                     .await
