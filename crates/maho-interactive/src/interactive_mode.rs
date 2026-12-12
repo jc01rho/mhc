@@ -16090,11 +16090,6 @@ impl InteractiveMode {
         lines
     }
 
-    /// Run the pended after-first-render effects (senpi#3499) and show any credential-notice
-    /// recording failures. Called by `render_split` after the frame lines were composed:
-    /// the TUI loop writes them before the next frame, so the notices are seen only once a
-    /// frame holding them exists. Showing a failure appends to the chat and marks the frame
-    /// dirty so the loop re-renders it.
     /// Run after the TUI loop has successfully written the frame lines composed by the
     /// last `render` (LOW 3): only then were the credential notices actually painted, so
     /// only then may they be recorded as seen (senpi#3499). The loop calls this after

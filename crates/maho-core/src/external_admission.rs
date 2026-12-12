@@ -256,8 +256,14 @@ impl ExternalAdmission {
         // between reservation and insertion refuses here, and the placeholder is dropped
         // so nothing is appended (senpi#6074).
         if l.pending.get(id).is_some_and(|lane| lane.is_empty()) {
-            let accepted = accept.is_none_or(|accept| accept());
-            if !accepted {
+            // Only the reservation owner (`accept` present) may replace its placeholder.
+            // A duplicate caller that fell back with `accept=None` must not deliver the
+            // first caller's payload unchecked (senpi#6074 hijack window): it is an
+            // in-progress duplicate.
+            let Some(accept) = accept else {
+                return Ok(result("already_admitted", l.epoch));
+            };
+            if !accept() {
                 l.pending.shift_remove(id);
                 return Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned());
             }
@@ -649,6 +655,49 @@ mod restored_tests {
             });
         assert_eq!(
             result,
+            Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned())
+        );
+        assert!(!delivered.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(admission.list()["pending"], json!([]));
+    }
+
+    #[test]
+    fn a_concurrent_duplicate_cannot_hijack_the_reservation_placeholder() {
+        // MEDIUM (confirm round): caller A reserves; caller B (same delivery id) reaches
+        // `admit_with_holds` with `accept=None` before A's insertion. B must get
+        // already_admitted and deliver nothing; A then faces the seal and is refused.
+        let admission = ExternalAdmission::default();
+        let sealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let input = json!({"delivery_id":"d1","text":"hi","deliverAs":"followUp"});
+        let predicate = {
+            let sealed = Arc::clone(&sealed);
+            move || !sealed.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert_eq!(
+            admission.reserve_admission("d1", predicate),
+            ReserveOutcome::Reserved
+        );
+        let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delivered_flag = Arc::clone(&delivered);
+        let dup = admission.admit_with_holds(&input, &json!({}), false, &[], None, |_, _| {
+            delivered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(dup.expect("duplicate")["kind"], "already_admitted");
+        assert!(!delivered.load(std::sync::atomic::Ordering::SeqCst));
+
+        sealed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let accept = {
+            let sealed = Arc::clone(&sealed);
+            move || !sealed.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let owner =
+            admission.admit_with_holds(&input, &json!({}), false, &[], Some(&accept), |_, _| {
+                delivered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+        assert_eq!(
+            owner,
             Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned())
         );
         assert!(!delivered.load(std::sync::atomic::Ordering::SeqCst));
