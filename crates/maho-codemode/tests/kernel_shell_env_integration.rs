@@ -322,7 +322,11 @@ fn write_settings(dir: &Path, shell_path: &str) {
 async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
     // The win32 shell entry (senpi#3989) is computed here with the win32 gate forced, exactly
     // as lib.rs computes it via session_environment_from_extension_context on win32, so both
-    // trusted and untrusted settings reach the live cell on any CI host.
+    // trusted and untrusted settings reach the live cell on any CI host. The entry is seeded
+    // into the process-env overlay BEFORE SessionStart boots the kernel, because kernel
+    // children inherit the overlay at spawn and the init frame carries sessionEnv into the
+    // worker (worker-core applySessionEnvironment); lib.rs's own computation is inert on
+    // Linux (windows gate), so the fixture supplies the entry the same way win32 would.
     let root = tempfile::tempdir().expect("tempdir");
     let project = root.path().join("project");
     let agent = root.path().join("agent");
@@ -341,14 +345,13 @@ async fn session_start_cell(trusted: bool, code: &str) -> JsonValue {
             )
         }),
         env: Some(&process_env),
-        is_file: None,
+        // resolve_kernel_bash probes the configured path exists; on the Linux runner the
+        // fake Windows paths cannot exist, so accept any candidate (string logic only).
+        is_file: Some(&|_| true),
         windows: Some(true),
     });
     let mut session_env: HashMap<String, String> = HashMap::new();
     session_env.extend(shell_entry);
-    // Kernel children spawn from the process environment, so the resolved name must also be
-    // in the overlay the child inherits (mirrors what apply_session_environment merges for
-    // the kernel's own env); the sessionEnv frame then carries it into the worker.
     if let Some(v) = session_env.get(KERNEL_BASH_ENV) {
         maho_ext_api::process_env::set(KERNEL_BASH_ENV, v);
     }
