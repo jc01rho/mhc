@@ -14,7 +14,7 @@ pub(crate) fn key_event(key: &str, down: bool) -> InputEvent {
 
 /// A call aimed at a window goes to that window in the background unless it asks for the
 /// foreground; a call with no target can only reach the foreground, and one that asks for the
-/// background without naming its window (no target, or `desktop`) is refused before anything is sent (row 21a, IS-2).
+/// background without naming its window (no target, `desktop` in any case, or a `display:<id>`) is refused before anything is sent (row 21a, IS-2).
 ///
 /// # Errors
 /// `BackgroundUnavailable{target_unknown}` (next call `computer.window(sel)`).
@@ -22,7 +22,12 @@ pub(crate) fn route_for(
     target: Option<&str>,
     delivery: Option<Delivery>,
 ) -> Result<Route, Refusal> {
-    match (TargetRef::read(target), delivery) {
+    let reference = if crate::grant::is_global_target(target) {
+        TargetRef::Desktop
+    } else {
+        TargetRef::read(target)
+    };
+    match (reference, delivery) {
         (TargetRef::Window(window), None | Some(Delivery::Background)) => {
             Ok(Route::BackgroundWindow {
                 window: window.to_owned(),

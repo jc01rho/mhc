@@ -107,6 +107,7 @@ impl Session {
                 (bytes, geometry)
             }
             None => {
+                self.admit_window_read(target)?;
                 // The window basis is read before the pixels, so a window replaced during the
                 // capture leaves a frame of the old basis that refuses.
                 let window = self.window(target);

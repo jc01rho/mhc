@@ -39,6 +39,8 @@ unsafe extern "C" {
     pub fn CFNumberGetValue(number: CfRef, kind: i32, out: *mut c_void) -> bool;
     pub fn CFBooleanGetValue(boolean: CfRef) -> bool;
     pub fn CFGetTypeID(value: CfRef) -> usize;
+    pub fn CFArrayGetTypeID() -> usize;
+    pub fn CFBooleanGetTypeID() -> usize;
     pub fn CFStringGetTypeID() -> usize;
     pub fn CFStringGetLength(string: CfRef) -> isize;
     pub fn CFStringGetCString(

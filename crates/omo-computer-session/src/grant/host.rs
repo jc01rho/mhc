@@ -12,7 +12,7 @@ use omo_computer_safety::gate::verdicts::LeaseRefusal;
 use super::state::{holder_detail, MachineClock};
 use omo_computer_safety::protected::Os;
 
-use crate::consent::{bind_scope, AppTarget, Consent, ConsentView, Part};
+use crate::consent::{bind_scope, AppTarget, BoundIdentity, Consent, ConsentView, Part};
 use crate::lease::{Holder, SessionToken};
 use crate::mutate::Refused;
 use crate::mutate::LOCAL_HAND;
@@ -394,6 +394,35 @@ impl Session {
         self.funnel.control.grant.revoke();
         self.end_lease(LeaseEnd::Stop);
         status
+    }
+
+    /// Consent for a read aimed at one window: the denied-app table and the scope refuse it as an
+    /// exec, before any pixel or accessibility tree is read. A window the listing does not name is
+    /// left to the read's own `WindowNotFound`; a listing that cannot be read refuses (fail closed).
+    ///
+    /// # Errors
+    /// The backend's window-listing refusal, or the consent refusal (`app_scope`, `denied_app`,
+    /// `user_stopped`, ...).
+    pub(crate) fn admit_window_read(&mut self, window: &str) -> Result<(), Refusal> {
+        let list = self
+            .backend
+            .windows(&omo_computer_core::backend::WindowFilter::default())?;
+        let Some(found) = list.windows.iter().find(|w| w.id == window) else {
+            return Ok(());
+        };
+        let app = AppTarget {
+            app_key: found.app_key.clone(),
+            bound: BoundIdentity::new(
+                self.backend.executable_path(found.identity.pid),
+                self.backend.code_identity(found.identity.pid),
+            ),
+        };
+        self.funnel
+            .control
+            .consent
+            .admit_read(Some(&app))
+            .map(|_| ())
+            .map_err(|denial| denial.refusal.refusal())
     }
 
     /// Session close: the lease, the reservations and the presence surface end.

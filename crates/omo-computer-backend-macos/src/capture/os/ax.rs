@@ -19,6 +19,8 @@ unsafe extern "C" {
     fn AXUIElementGetPid(element: CfRef, pid: *mut i32) -> i32;
     fn AXUIElementCopyAttributeValue(element: CfRef, attribute: CfRef, value: *mut CfRef) -> i32;
     fn AXValueGetValue(value: CfRef, kind: u32, out: *mut c_void) -> bool;
+    fn AXValueGetTypeID() -> usize;
+    fn AXUIElementGetTypeID() -> usize;
 }
 
 type GetWindow = unsafe extern "C" fn(CfRef, *mut u32) -> i32;
@@ -35,12 +37,23 @@ fn attribute(element: CfRef, name: &CStr) -> Option<Owned> {
     }
 }
 
+/// Whether `value` is a non-null CF object of the type `type_id`: an attribute's value is app-supplied,
+/// so its type is read before any call that assumes it.
+fn is_type(value: CfRef, type_id: usize) -> bool {
+    // SAFETY: a plain type-id read on a non-null CF object.
+    !value.is_null() && unsafe { cf::CFGetTypeID(value) } == type_id
+}
+
 fn frame_matches(element: CfRef, window: &CgWindow) -> bool {
     let mut point = CgPoint::default();
     let mut size = CgSize::default();
+    // SAFETY: a plain type-id read.
+    let value_type = unsafe { AXValueGetTypeID() };
     let read = |name: &CStr, kind: u32, out: *mut c_void| {
-        // SAFETY: `out` matches `kind`'s layout.
-        attribute(element, name).is_some_and(|v| unsafe { AXValueGetValue(v.get(), kind, out) })
+        attribute(element, name).is_some_and(|v| {
+            // SAFETY: `v` is checked to be an AXValue and `out` matches `kind`'s layout.
+            is_type(v.get(), value_type) && unsafe { AXValueGetValue(v.get(), kind, out) }
+        })
     };
     read(c"AXPosition", VALUE_CGPOINT, (&raw mut point).cast())
         && read(c"AXSize", VALUE_CGSIZE, (&raw mut size).cast())
@@ -81,14 +94,30 @@ pub fn facts(window: &CgWindow) -> Option<AxWindowFacts> {
     // SAFETY: plain call; the result is a +1 AXUIElement.
     let app = Owned::new(unsafe { AXUIElementCreateApplication(pid) })?;
     let windows = attribute(app.get(), c"AXWindows")?;
-    let focused = attribute(app.get(), c"AXFocusedWindow");
-    // SAFETY: `windows` is a CFArray of AXUIElements.
+    // SAFETY: plain type-id reads.
+    let (array_type, element_type, boolean_type) = unsafe {
+        (
+            cf::CFArrayGetTypeID(),
+            AXUIElementGetTypeID(),
+            cf::CFBooleanGetTypeID(),
+        )
+    };
+    if !is_type(windows.get(), array_type) {
+        return None;
+    }
+    let focused =
+        attribute(app.get(), c"AXFocusedWindow").filter(|f| is_type(f.get(), element_type));
+    // SAFETY: `windows` is a CFArray (checked above).
     let count = unsafe { cf::CFArrayGetCount(windows.get()) };
     (0..count).find_map(|index| {
         // SAFETY: `index` is in bounds; the element is owned by the array.
         let element = unsafe { cf::CFArrayGetValueAtIndex(windows.get(), index) };
+        if !is_type(element, element_type) {
+            return None;
+        }
         same_window(element, window).then(|| AxWindowFacts {
-            minimized: attribute(element, c"AXMinimized").is_some_and(|v| cf::boolean(v.get())),
+            minimized: attribute(element, c"AXMinimized")
+                .is_some_and(|v| is_type(v.get(), boolean_type) && cf::boolean(v.get())),
             // SAFETY: both are AXUIElements; AX hands out distinct references to one window.
             focused_in_app: focused
                 .as_ref()

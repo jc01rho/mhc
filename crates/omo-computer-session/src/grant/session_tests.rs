@@ -264,10 +264,39 @@ fn unbound_scope_name_refused_at_open() {
         (refused.code.wire(), refused.reason),
         ("InvalidTarget", Some(Reason::AppUnknown))
     );
+    let click = s.click(params(json!({ "target": "desktop", "x": 5, "y": 5 })));
+    assert_eq!(
+        click.err().map(|refused| refused.refusal),
+        Some(crate::session::NOT_OPEN),
+        "a refused open leaves no session that could act"
+    );
     let bound = FakeBackend::new(scenario(&json!({ "consent": { "scope": ["notes"] } })));
     let mut s = Session::new(Box::new(bound));
     assert!(s.open(params(json!({}))).is_ok());
     assert_eq!(s.consent().view().scope, Some(vec!["Notes".to_owned()]));
+}
+
+#[test]
+fn a_read_of_a_window_outside_the_consent_scope_is_refused_before_anything_is_read() {
+    let backend = FakeBackend::new(scenario(&json!({ "consent": { "scope": ["notes"] } })));
+    let mut s = Session::new(Box::new(backend));
+    s.open(params(json!({ "reportMode": "object" })))
+        .expect("open");
+    let outside = s.capture(params(json!({ "target": "2" })));
+    assert_eq!(
+        outside
+            .err()
+            .map(|refusal| (refusal.code.wire(), refusal.reason)),
+        Some(("ControlRequired", Some(Reason::AppScope))),
+        "Mail is not in the scope"
+    );
+    let observed = s.observe(params(json!({ "target": "2" })));
+    assert_eq!(
+        observed
+            .err()
+            .map(|unresolved| (unresolved.refusal.code.wire(), unresolved.refusal.reason)),
+        Some(("ControlRequired", Some(Reason::AppScope)))
+    );
 }
 
 #[test]

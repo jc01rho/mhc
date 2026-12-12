@@ -91,7 +91,13 @@ impl Session {
             .config
             .as_ref()
             .and_then(|config| config.stop.stop_hotkey.as_deref());
-        self.open_control(&resume_token[..16], stop_hotkey)?;
+        if let Err(refusal) = self.open_control(&resume_token[..16], stop_hotkey) {
+            // A refused open leaves no session: consent, the foreground lease and the window
+            // reservations may be half set, so every verb answers NOT_OPEN until a later open succeeds.
+            self.close_control();
+            self.opened = None;
+            return Err(refusal);
+        }
         self.funnel.sweep(SweepTrigger::Open);
         self.open_trace(request.trace, &resume_token[..16]);
         Ok(SessionOpened {

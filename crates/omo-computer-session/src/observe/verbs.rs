@@ -62,6 +62,7 @@ impl Session {
             return Err(NO_CAPTURE.into());
         }
         let request = Request::read(params);
+        self.admit_window_read(&request.target)?;
         let settled = self.settle_before_read(&request.target, request.settle, None);
         let reader = self.backend.ax_reader().ok_or(NO_READER)?;
         let mut packet = observe(&mut self.refs, reader, &request)?;

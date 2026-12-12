@@ -7,6 +7,7 @@ use std::fs;
 use serde_json::{json, Value};
 
 use super::{params, wire, Run};
+use crate::mutate::route::UNADDRESSED_BACKGROUND;
 use crate::mutate::route_for;
 use crate::session::NOT_OPEN;
 use crate::Session;
@@ -136,4 +137,16 @@ fn ta6_the_route_names_the_window_the_call_aims_at() {
         route_for(Some("desktop"), Some(Delivery::Background)).is_err(),
         "nor a background target"
     );
+    for global in ["DeskTop", "display:2"] {
+        assert_eq!(
+            route_for(Some(global), None),
+            Ok(Route::ForegroundHid),
+            "{global} is global input, never a window id"
+        );
+        assert_eq!(
+            route_for(Some(global), Some(Delivery::Background)),
+            Err(UNADDRESSED_BACKGROUND),
+            "{global} names no window to send to"
+        );
+    }
 }
