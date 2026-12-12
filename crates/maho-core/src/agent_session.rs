@@ -8939,24 +8939,27 @@ impl AgentSession {
         // divergence: inline path holds admission+work in the awaiting caller).
         // NOTE: finish tail must not call wait_for_idle itself while holding this —
         // barrier settle would deadlock on its own guard; it polls admission instead.
-        let work_guard = self.work_barrier.begin();
-        let session = self.clone();
-        let spawn_tail = |session: AgentSession| async move {
-            session.finish_keep_queued_abort(pending, had_run).await;
-            drop(work_guard);
-        };
         if let Some(runtime) = &self.runtime_handle {
-            runtime.spawn(spawn_tail(session));
+            let work_guard = self.work_barrier.begin();
+            let session = self.clone();
+            runtime.spawn(async move {
+                let _work_guard = work_guard;
+                session.finish_keep_queued_abort(pending, had_run).await;
+            });
             return;
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(spawn_tail(session));
+            let work_guard = self.work_barrier.begin();
+            let session = self.clone();
+            runtime.spawn(async move {
+                let _work_guard = work_guard;
+                session.finish_keep_queued_abort(pending, had_run).await;
+            });
             return;
         }
         // No handle anywhere: retain THIS pending for the next async entry (gate HIGH:
         // single-owner — the caller must not begin a second abort).
         *lock(&self.pending_user_abort_finish) = Some((pending, had_run));
-        drop(work_guard);
     }
 
     /// Finish + deliver tail of a keep-queued abort whose begin (and live-run sample)
@@ -9012,7 +9015,12 @@ impl AgentSession {
     async fn complete_pending_user_abort(&self) {
         let pending = lock(&self.pending_user_abort_finish).take();
         if let Some((should_emit, had_run)) = pending {
-            self.finish_keep_queued_abort(should_emit, had_run).await;
+            // Boxed (gate Send fix): finish_keep_queued_abort now reaches
+            // emit_agent_settled's spawn await chain; boxing keeps this future
+            // Send regardless of the callee's concrete state machine.
+            let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
+                Box::pin(self.finish_keep_queued_abort(should_emit, had_run));
+            fut.await;
         }
     }
 
@@ -9385,7 +9393,7 @@ impl AgentSession {
             tokio::spawn(async move {
                 if let Err(error) = session.continue_session_internal(Some(generation)).await {
                     session.emit(AgentSessionEvent::ContinuationError {
-                        error_message: error,
+                        error_message: error.to_string(),
                     });
                 }
                 drop(guard);
@@ -18134,7 +18142,7 @@ impl AgentSession {
         self.spawn_session_task(async move {
             if let Err(error) = session.continue_session_internal(Some(generation)).await {
                 session.emit(AgentSessionEvent::ContinuationError {
-                    error_message: error,
+                    error_message: error.to_string(),
                 });
             }
             drop(guard);
