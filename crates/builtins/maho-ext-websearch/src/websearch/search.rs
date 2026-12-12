@@ -1,7 +1,5 @@
 pub use super::keyless_admission::EngineCooldown;
-use super::keyless_admission::{
-    ENGINE_COOLDOWN_BASE_MS, ENGINE_COOLDOWN_MAX_MS, KeylessAdmission, KeylessOutcome,
-};
+use super::keyless_admission::{KeylessAdmission, KeylessOutcome};
 use super::providers::{
     DomainFilters, build_context, build_search_request, normalize_search_response,
     shared::{BuiltSearchRequest, FetchedPage, SearchResultItem, filter_result_domains},
@@ -14,7 +12,7 @@ use super::types::{
 };
 use maho_tools::definition::{AbortSignal, ToolError};
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tokio::time::Instant;
 /// Engines that need no key or account; a block on any of them puts it on a per-session cooldown.
 pub fn is_keyless_provider(provider: SearchProvider) -> bool {

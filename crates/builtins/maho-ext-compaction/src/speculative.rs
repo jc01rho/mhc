@@ -236,6 +236,7 @@ pub fn summary_failure(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_extension_compaction(
     snapshot: &SpeculativeCompactionSnapshot,
     api_key: Option<String>,

@@ -120,6 +120,7 @@ impl ModelRegistry for FixtureRegistry {
         Box::pin(async move {
             Ok(key.map(|api_key| maho_ai::models::AuthResolution {
                 ambient: false,
+                request_time_auth: false,
                 auth: maho_ai::models::ProviderAuthResult {
                     api_key: Some(api_key),
                     headers,
