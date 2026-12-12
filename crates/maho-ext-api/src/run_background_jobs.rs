@@ -405,7 +405,7 @@ mod tests {
             let follower = jobs.clone();
             let mut concurrent = Box::pin(async move { follower.stop("7").await });
             assert!(futures_poll_once(concurrent.as_mut()).is_none());
-            let concurrent = tokio::spawn(async move { concurrent.await });
+            let concurrent = tokio::spawn(concurrent);
             let sender = gate.lock().unwrap().pop().expect("pending stop");
             sender
                 .send(Err(ExtensionFailure::new("still running")))
