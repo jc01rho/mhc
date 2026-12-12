@@ -9,6 +9,11 @@ pub fn read_machine_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| platform_machine_id().unwrap_or_else(|| "no-platform-machine-id".into()))
 }
+/// The raw platform hardware id, or `None` where the platform has none (upstream
+/// `readHardwareId`); unlike [`read_machine_id`] it never invents a sentinel value.
+pub fn read_hardware_id() -> Option<String> {
+    platform_machine_id()
+}
 fn platform_machine_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {

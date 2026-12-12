@@ -221,17 +221,35 @@ impl MemoryIdentityRuntime {
         signal: Option<&maho_ext_api::AbortSignal>,
     ) -> Result<Vec<(String, String)>, String> {
         use crate::worker::run_liveness::{OBSERVATION_ABORTED, throw_if_aborted};
+        enum Joined {
+            Drive(u64, tokio::sync::watch::Sender<Option<ReconcileOutcome>>),
+            Join(
+                tokio::sync::watch::Receiver<Option<ReconcileOutcome>>,
+                Option<maho_ext_api::AbortSignal>,
+            ),
+        }
         let mut attempt = 0;
         loop {
             throw_if_aborted(signal)?;
-            // Join the flight in progress, or become its driver.
+            // Join the flight in progress, or become its driver. The first attempt joins; a
+            // foreign-abort retry takes the shared slot itself under the caller's OWN signal
+            // (upstream `attempt > 0` branch, #11277): it never joins a third caller's flight.
             let joined = {
                 let mut slot = self
                     .reconciliation
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match slot.as_ref() {
-                    Some(flight) => Err((flight.done.clone(), flight.signal.clone())),
+                    Some(flight) if attempt == 0 => {
+                        Joined::Join(flight.done.clone(), flight.signal.clone())
+                    }
+                    Some(flight) => {
+                        // A third caller opened this flight while the retry was waking up.
+                        // Never take a live flight out of the slot (that would let a new caller
+                        // drive a second concurrent pass): clone its done channel, wait for it
+                        // below, then loop and drive only once the slot is observed empty.
+                        Joined::Join(flight.done.clone(), flight.signal.clone())
+                    }
                     None => {
                         let (publish, done) = tokio::sync::watch::channel(None);
                         let id = NEXT_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -240,12 +258,12 @@ impl MemoryIdentityRuntime {
                             signal: signal.cloned(),
                             done,
                         });
-                        Ok((id, publish))
+                        Joined::Drive(id, publish)
                     }
                 }
             };
             let outcome = match joined {
-                Ok((id, publish)) => {
+                Joined::Drive(id, publish) => {
                     // Clears the flight even when the driver future is dropped mid-pass; joiners then
                     // see the closed channel as a cancelled flight.
                     let _clear = ClearFlight {
@@ -259,7 +277,7 @@ impl MemoryIdentityRuntime {
                     outcome.as_ref().map_err(Clone::clone)?;
                     outcome
                 }
-                Err((mut done, flight_signal)) => {
+                Joined::Join(mut done, flight_signal) => {
                     let outcome = match done.wait_for(Option::is_some).await {
                         Ok(value) => value
                             .clone()
@@ -267,7 +285,10 @@ impl MemoryIdentityRuntime {
                         // The driver was dropped before publishing: it was cancelled, not finished.
                         Err(_) => Err(OBSERVATION_ABORTED.to_owned()),
                     };
-                    // A foreign observer's abort is not this caller's: retry once as its own flight.
+                    // A foreign observer's abort is not this caller's: retry as its own flight.
+                    // The retry always runs under the joiner's OWN signal (#11277): it waits for
+                    // any flight a third caller opened meanwhile, then takes the shared slot
+                    // itself, so a third caller's abort can never fail it.
                     let foreign_abort = outcome
                         .as_ref()
                         .is_err_and(|error| error == OBSERVATION_ABORTED)
@@ -277,6 +298,27 @@ impl MemoryIdentityRuntime {
                         && signal.map(|own| own.is_aborted()) != Some(true);
                     if foreign_abort && attempt == 0 {
                         attempt += 1;
+                        // Wait for a free slot: a third caller may have opened the next flight
+                        // while this joiner was waking up; driving it under their signal would
+                        // let their abort fail this caller.
+                        let pending = {
+                            let slot = self
+                                .reconciliation
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            slot.as_ref().map(|flight| flight.done.clone())
+                        };
+                        if let Some(mut done) = pending {
+                            // The third flight's outcome is not ours; any completion (or a
+                            // dropped driver) frees the slot for the retry below.
+                            let _settled = done.wait_for(Option::is_some).await;
+                        }
+                        throw_if_aborted(signal)?;
+                        continue;
+                    }
+                    // A retry that waited on a third caller's flight still owes its own pass:
+                    // that flight's outcome is not this caller's result.
+                    if attempt > 0 {
                         continue;
                     }
                     outcome
@@ -1068,5 +1110,219 @@ mod tests {
                 "{kind:?} later pass"
             );
         }
+    }
+
+    /// #11277: a foreign-abort retry runs under its OWN signal even when a third caller's flight
+    /// also aborts underneath it: owner aborts flight 1, the claimer (joined) claims flight 2
+    /// and aborts too, and the late joiner must still complete its own pass.
+    #[tokio::test(flavor = "current_thread")]
+    async fn foreign_abort_retry_survives_a_third_callers_abort_under_its_own_signal() {
+        use crate::worker::run_liveness::OBSERVATION_ABORTED;
+        let root = tempfile::tempdir().unwrap();
+        let paths = memory_core::identity::layout::build_identity_paths(root.path(), "agent");
+        crate::engine_session::prepare_memory_engine_session("agent", &paths, Default::default())
+            .unwrap();
+        let run = paths.reflection.join("runs/run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        crate::worker::run_artifacts::write_run_json_atomic(
+            &run.join("ledger.json"),
+            &serde_json::json!({"version":1,"runId":"run-1","kind":"reflection","trigger":"manual","startedAt":"now","hardDeadlineAt":100,"terminationGraceMs":5,"deadlineAt":105,"mergePolicy":"auto","worktreeDir":"missing","worktreeBranch":"memory/run","baseSha":"sha","gitFilePath":"missing/.git","gitFileSnapshot":"gitdir: missing","commonConfigPath":"config","commonConfigSnapshot":null,"pid":42,"processStart":"supervisor","childPid":43,"childProcessStart":"child"}),
+            0o600,
+        )
+        .unwrap();
+        let context = MemoryIdentityContext::new(
+            "agent".into(),
+            paths,
+            crate::binding::MemorySessionBinding {
+                identity: "agent".into(),
+                repo_path_hash: "hash".into(),
+                bound_at: 0.0,
+            },
+        );
+        let runtime = create_identity_runtime(
+            context,
+            &crate::reflection_settings::resolve_memory_settings(None).unwrap(),
+        )
+        .unwrap();
+        // Two gated waits: flight 1 (owner) and flight 2 (claimer retry) park until released.
+        let recovery = GatedRecovery {
+            entered: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(None),
+            waits: Default::default(),
+        };
+        let (gate1_tx, gate1_rx) = tokio::sync::oneshot::channel();
+        *recovery.release.lock().unwrap() = Some(gate1_rx);
+        // Flight 2 (the claimer's retry) parks on gate2 until released below.
+        let (gate2_tx, gate2_rx) = tokio::sync::oneshot::channel();
+        let gate2_pending = std::sync::Arc::new(std::sync::Mutex::new(Some(gate2_rx)));
+        let owner = maho_ext_api::AbortSignal::default();
+        let claimer = maho_ext_api::AbortSignal::default();
+        let late = maho_ext_api::AbortSignal::default();
+
+        /// The claimer's retry gate: flight 2 parks here until the test releases it.
+        type SecondGate = std::sync::Arc<
+            std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>>,
+        >;
+        struct TwoGateRecovery {
+            inner: GatedRecovery,
+            second: SecondGate,
+        }
+        impl crate::worker::run_reconciliation::ReflectionRecoveryPort for TwoGateRecovery {
+            fn hostname(&self) -> String {
+                self.inner.hostname()
+            }
+            fn pid_liveness(&self, pid: u32) -> memory_core::locks::ProcessLiveness {
+                self.inner.pid_liveness(pid)
+            }
+            fn process_start(&self, pid: u32) -> Option<String> {
+                self.inner.process_start(pid)
+            }
+            fn classify(
+                &self,
+                pid: Option<u64>,
+                start: Option<Option<&str>>,
+            ) -> crate::worker::run_liveness::RunProcessVerdict {
+                self.inner.classify(pid, start)
+            }
+            fn wait_outcome<'a>(
+                &'a self,
+                _: &'a std::path::Path,
+                _: f64,
+                _: Option<&'a maho_ext_api::AbortSignal>,
+            ) -> crate::worker::run_reconciliation::ReconcileFuture<'a> {
+                let gate = self
+                    .inner
+                    .release
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .or_else(|| self.second.lock().unwrap().take());
+                self.inner
+                    .waits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    match gate {
+                        Some(gate) => gate.await.expect("released"),
+                        None => Ok(()),
+                    }
+                })
+            }
+            fn wait_until<'a>(
+                &'a self,
+                deadline: f64,
+                signal: Option<&'a maho_ext_api::AbortSignal>,
+            ) -> crate::worker::run_reconciliation::ReconcileFuture<'a> {
+                self.inner.wait_until(deadline, signal)
+            }
+            fn signal_group(&self, pid: u64, signal: &str) -> Result<(), String> {
+                self.inner.signal_group(pid, signal)
+            }
+            fn fail(
+                &self,
+                path: &std::path::Path,
+                ledger: &crate::worker::reservation_run_ledger::ReservationRunLedger,
+                a: bool,
+                b: bool,
+            ) -> Result<Option<crate::worker::run_finalization_types::ReservationRunResult>, String>
+            {
+                self.inner.fail(path, ledger, a, b)
+            }
+            fn abandon(
+                &self,
+                path: &std::path::Path,
+                ledger: &crate::worker::reservation_run_ledger::ReservationRunLedger,
+            ) -> Result<Option<crate::worker::run_finalization_types::ReservationRunResult>, String>
+            {
+                self.inner.abandon(path, ledger)
+            }
+        }
+        let port = TwoGateRecovery {
+            inner: recovery,
+            second: gate2_pending,
+        };
+        // Deterministic schedule: the three callers are polled by hand, in the upstream order,
+        // instead of racing as spawned tasks. Every await on this path goes through the test
+        // port (gate oneshots or immediate waits), so one poll always runs a caller up to its
+        // next gate or to completion. (As spawned tasks, the claimer and the late joiner both
+        // wake on flight 1's publish and either may drive flight 2 first — the late one then
+        // finishes on flight 2 and only two passes run, which made this test flaky.)
+        fn poll_once<F: std::future::Future>(
+            future: std::pin::Pin<&mut F>,
+        ) -> std::task::Poll<F::Output> {
+            future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        }
+        let waits = || port.inner.waits.load(std::sync::atomic::Ordering::SeqCst);
+        let flight_open = || runtime.reconciliation.lock().unwrap().is_some();
+        let now = || 200_i64;
+        let launch = |_: &memory_core::reflection::ReservedRun| {};
+        let mut first =
+            std::pin::pin!(runtime.reconcile_with_signal(&now, &port, &launch, Some(&owner)));
+        let mut second =
+            std::pin::pin!(runtime.reconcile_with_signal(&now, &port, &launch, Some(&claimer)));
+        let mut third =
+            std::pin::pin!(runtime.reconcile_with_signal(&now, &port, &launch, Some(&late)));
+
+        // The owner drives flight 1 and parks on gate1; the claimer, then the late caller, join it.
+        assert!(
+            poll_once(first.as_mut()).is_pending(),
+            "owner parks on gate1"
+        );
+        assert_eq!(waits(), 1);
+        assert!(
+            poll_once(second.as_mut()).is_pending(),
+            "claimer joins flight 1"
+        );
+        assert!(
+            poll_once(third.as_mut()).is_pending(),
+            "late joins flight 1"
+        );
+        assert_eq!(waits(), 1, "joiners do not drive their own pass");
+
+        // The owner aborts: flight 1 publishes its abort and the owner reports it.
+        owner.abort();
+        assert!(gate1_tx.send(Ok(())).is_ok());
+        let std::task::Poll::Ready(first) = poll_once(first.as_mut()) else {
+            panic!("owner finishes once gate1 opens");
+        };
+        assert_eq!(first, Err(OBSERVATION_ABORTED.to_owned()), "owner");
+        assert!(!flight_open(), "flight 1 cleared");
+
+        // The claimer sees a foreign abort and retries under its own signal: flight 2 on gate2.
+        assert!(
+            poll_once(second.as_mut()).is_pending(),
+            "claimer drives flight 2"
+        );
+        assert_eq!(waits(), 2);
+        // The late caller also sees the foreign abort, but must wait for flight 2 rather than
+        // join it or open a concurrent pass: the slot keeps flight 2, no third pass starts.
+        assert!(
+            poll_once(third.as_mut()).is_pending(),
+            "late waits for flight 2"
+        );
+        assert_eq!(waits(), 2, "no concurrent pass while flight 2 runs");
+        assert!(flight_open(), "flight 2 stays in the single-flight slot");
+
+        // The claimer aborts flight 2. Its abort fails only the claimer.
+        claimer.abort();
+        assert!(gate2_tx.send(Ok(())).is_ok());
+        let std::task::Poll::Ready(second) = poll_once(second.as_mut()) else {
+            panic!("claimer finishes once gate2 opens");
+        };
+        assert_eq!(second, Err(OBSERVATION_ABORTED.to_owned()), "claimer");
+
+        // The late caller then drives its own pass under its own signal and completes.
+        let std::task::Poll::Ready(third) = poll_once(third.as_mut()) else {
+            panic!("late caller runs its own pass once flight 2 settles");
+        };
+        assert!(
+            third.is_ok(),
+            "late joiner completes under its own signal: {third:?}"
+        );
+        assert_eq!(
+            waits(),
+            3,
+            "owner, claimer retry and late retry each drove exactly one pass"
+        );
+        assert!(!flight_open(), "flight cleared");
     }
 }

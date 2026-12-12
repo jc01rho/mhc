@@ -44,6 +44,22 @@ pub trait GatewayStoreApi: Send + Sync {
         delivery_id: &str,
         reason: RefusalReason,
     ) -> Result<bool, StoreError>;
+    /// The engine refused a follow-up's promised id because a run already took it: the follow-up is promised the
+    /// next free id, in one transaction (#15871).
+    fn rereserve_turn(
+        &self,
+        delivery_id: &str,
+        target_durable_id: &str,
+        issued: i64,
+    ) -> Result<i64, StoreError>;
+    /// A live receiver holds a follow-up in order behind its running turn or the question it waits on: the row
+    /// does not expire while it is held (#15871).
+    fn hold_queued(
+        &self,
+        now: i64,
+        delivery_id: &str,
+        wait_kind: Option<&str>,
+    ) -> Result<bool, StoreError>;
     /// A delivery its session took in and handed back unread at a graceful close (omo#14313); never an applied row.
     fn refuse_returned(
         &self,

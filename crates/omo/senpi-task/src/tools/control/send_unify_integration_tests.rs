@@ -35,6 +35,11 @@ fn given_a_completed_resident_child_when_task_send_sends_another_message_then_th
                 && is_resident(&format!("{:?}", record.residency_state))
         })
     });
+    // The completed record lands before the first watcher wakes its waiters with the record it read; wait for that
+    // watcher to finish, so its late wake cannot hand the first turn's record to the revived turn's waiter below.
+    crate::manager::outcome::test_barrier::wait_until_consumed(
+        std::sync::Arc::as_ptr(&fake) as usize
+    );
 
     let completed_resident = manager.get(&task_id).expect("record present");
     assert_eq!(completed_resident.status.as_str(), "completed");

@@ -67,6 +67,7 @@ pub mod tool_call_id;
 pub mod tool_choice_fallback;
 pub mod tool_pair_repair;
 pub mod tool_schema_compat;
+pub mod transport_keep_alive_routes;
 pub use crate::types::{tool_name_match, transcript};
 pub mod typebox_helpers;
 pub mod unavailable_tool_text;

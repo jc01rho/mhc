@@ -96,7 +96,8 @@ impl ChatGptAccountRoute {
 
 pub fn account_can_serve(account: &CredentialAccountSummary, model_id: &str, now: i64) -> bool {
     use crate::credential_pool::model_scope::{ModelBlock, active_model_block_until};
-    if account.blocked || account.signed_out {
+    // senpi#5107: an SIWC account without plan usage cannot authenticate.
+    if account.blocked || account.signed_out || account.plan_usage_enabled == Some(false) {
         return false;
     }
     let blocks = account

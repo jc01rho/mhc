@@ -35,6 +35,7 @@ pub fn diagnostic_from_transport(error: &(dyn Error + 'static)) -> Option<Provid
                 code: Some(code.to_owned()),
                 evidence: crate::types::ProviderDiagnosticEvidence::StructuredTransport,
                 resets_at: None,
+                account_pool: None,
             });
         }
         current = source.source();
@@ -170,6 +171,7 @@ mod tests {
             code: Some("subscription_sharing_usage_limit_exceeded".into()),
             evidence: crate::types::ProviderDiagnosticEvidence::StructuredCode,
             resets_at: None,
+            account_pool: None,
         };
         assert_eq!(
             siwc_recovery_from_diagnostic(Some(&code)),
@@ -183,6 +185,7 @@ mod tests {
             code: None,
             evidence: crate::types::ProviderDiagnosticEvidence::StructuredStatus,
             resets_at: None,
+            account_pool: None,
         };
         assert_eq!(siwc_recovery_from_diagnostic(Some(&status_only)), None);
         assert_eq!(
@@ -212,6 +215,7 @@ mod tests {
             code: None,
             evidence: ProviderDiagnosticEvidence::StructuredStatus,
             resets_at: None,
+            account_pool: None,
         };
         let error =
             attach_provider_diagnostic(std::io::Error::other("failure"), Some(diagnostic.clone()));

@@ -26,6 +26,7 @@ pub fn with_inbox_consumer_lease<T>(
         Some(&LockOptions {
             owner_tag: Some(format!("team-mailbox-consumer:{recipient}")),
             stale_after_ms: Some(options.stale_after_ms),
+            clock: None,
         }),
     )
 }

@@ -12,12 +12,49 @@ static BINDING: OnceLock<Option<HostWatchdogConfig>> = OnceLock::new();
 /// senpi `hostWatchdogBinding`: the supervisor binding, read once per process and removed from the snapshot as it
 /// is read (senpi#3815 review L4). The process environment itself is scrubbed by the CLI entry.
 pub fn host_watchdog_binding() -> Option<HostWatchdogConfig> {
+    // Outside the OnceLock: reading the supervisor's stdin must not happen while another caller waits on this
+    // initializer, and `init_internal_host_bootstrap` keeps its own OnceLock and never re-enters this getter.
+    let snapshot: HashMap<String, String> = std::env::vars().collect();
+    let candidate = !cfg!(windows)
+        && crate::host_watchdog::read_host_watchdog_config_from_brand_env(&snapshot).is_some();
+    if candidate {
+        let _ = crate::internal_bootstrap::init_internal_host_bootstrap(&snapshot);
+    }
     BINDING
         .get_or_init(|| {
-            let mut env: HashMap<String, String> = std::env::vars().collect();
-            crate::host_watchdog::consume_host_watchdog_env(&mut env)
+            resolve_binding(
+                snapshot.clone(),
+                candidate && crate::internal_bootstrap::get_internal_host_bootstrap().is_some(),
+            )
         })
         .clone()
+}
+
+/// The body of `hostWatchdogBinding` (senpi#4176 review): the watchdog variables are consumed from a copy so the
+/// bootstrap still sees them in the snapshot it reads, and a process that inherited no watchdog variable is not a
+/// supervised host, so it runs no stdin bootstrap at all - a caller that is not a host never reads the supervisor's
+/// stdin. The proof arrives as a flag so the whole path is exercised without touching the process environment.
+fn resolve_binding(
+    snapshot: HashMap<String, String>,
+    bootstrapped: bool,
+) -> Option<HostWatchdogConfig> {
+    let mut consumed = snapshot;
+    let inherited = crate::host_watchdog::consume_host_watchdog_env(&mut consumed);
+    supervisor_binding(inherited, bootstrapped)
+}
+
+/// senpi `supervisorBinding` (senpi#4176): on POSIX the binding belongs only to a host its supervisor bootstrapped
+/// with the internal key. A host without it inherited the variables from an ancestor that never removed them (one from
+/// before senpi#3815) and takes no public socket, handover target or watchdog from them. Windows has no stdin
+/// bootstrap to prove it by, so the variables stay its binding there.
+fn supervisor_binding(
+    inherited: Option<HostWatchdogConfig>,
+    bootstrapped: bool,
+) -> Option<HostWatchdogConfig> {
+    if cfg!(windows) || bootstrapped {
+        return inherited;
+    }
+    None
 }
 
 pub struct InternalHostTransport {
@@ -200,5 +237,47 @@ mod tests {
         let (hop, client) = tokio::join!(transport.admit(socket), client);
         assert!(hop.is_none());
         assert_eq!(client.err().expect("refused").0, "host_identity_unproven");
+    }
+
+    /// senpi#4176 review: the getter consumes the watchdog variables from a copy, so the stdin bootstrap still reads
+    /// them in its snapshot; and a process without them is not a host, so no bootstrap runs for it.
+    #[test]
+    fn the_watchdog_binding_needs_a_bootstrapped_host_and_its_own_variables() {
+        let mut snapshot = HashMap::new();
+        snapshot.insert(
+            crate::host_watchdog::HOST_WATCH_PPID_ENV.to_owned(),
+            "7".to_owned(),
+        );
+        assert_eq!(
+            resolve_binding(snapshot.clone(), true).and_then(|config| config.ppid),
+            Some(7)
+        );
+        let unproven = resolve_binding(snapshot, false);
+        if cfg!(windows) {
+            assert_eq!(unproven.and_then(|config| config.ppid), Some(7));
+        } else {
+            assert_eq!(unproven, None);
+        }
+        assert_eq!(resolve_binding(HashMap::new(), true), None);
+    }
+
+    /// senpi#4176: on POSIX only a host its supervisor bootstrapped with the internal key takes the
+    /// binding; inherited watch variables from an ancestor that never removed them are not one. Windows has no
+    /// stdin bootstrap to prove it by, so the variables stay its binding there.
+    #[test]
+    fn a_host_without_the_internal_key_takes_no_supervisor_binding() {
+        let inherited = HostWatchdogConfig {
+            ppid: Some(7),
+            ..HostWatchdogConfig::default()
+        };
+        let bound = supervisor_binding(Some(inherited.clone()), true);
+        assert_eq!(bound, Some(inherited.clone()));
+        let unproven = supervisor_binding(Some(inherited.clone()), false);
+        if cfg!(windows) {
+            assert_eq!(unproven, Some(inherited));
+        } else {
+            assert_eq!(unproven, None);
+        }
+        assert_eq!(supervisor_binding(None, true), None);
     }
 }

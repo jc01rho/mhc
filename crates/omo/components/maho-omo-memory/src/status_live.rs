@@ -1,5 +1,29 @@
 pub const FRAME_INTERVAL_MS: u64 = 320;
 pub const MEMORY_REFLECTING_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn wall_now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(0)
+}
+
+/// One shared braille profile at 90ms from the epoch origin (omo abb79507f4):
+/// the glyph comes from the wall clock, not a per-run counter, so staggered
+/// surfaces repaint in phase. `FRAME_INTERVAL_MS` stays the legacy driver
+/// cadence name; the repaint delay is [`next_repaint_delay_ms`].
+pub fn spinner_frame_at(now_ms: i64) -> &'static str {
+    utils::loading_spinner_frame(now_ms)
+}
+
+/// Milliseconds until the next shared 90ms boundary (omo 53bda65e39). On a
+/// boundary this is a full frame.
+pub fn next_repaint_delay_ms(now_ms: i64) -> u64 {
+    utils::delay_to_next_loading_spinner_frame(now_ms)
+}
 pub trait MemoryFooterUi {
     fn set_status(&mut self, key: &str, text: &str);
     fn begin_refresh(&mut self) -> Option<crate::wiring_context::StatusHandle> {
@@ -21,7 +45,6 @@ pub trait MemoryFooterProbe {
 struct ActiveFrame {
     identity: String,
     run_id: String,
-    frame_index: usize,
 }
 /// Footer paint state, keyed by session.
 ///
@@ -35,6 +58,12 @@ pub struct MemoryFooterLive {
     fingerprints: std::collections::BTreeMap<String, Option<String>>,
     /// Per-session recompute generation (#14837): only the newest recompute records its fingerprint.
     generations: std::collections::BTreeMap<String, u64>,
+    /// Last painted epoch millisecond. `activate()` reseeds it from the wall
+    /// clock so a first paint after idle shows the current shared phase
+    /// instead of a stale leftover; tests that pin exact glyphs call
+    /// `set_now_ms`/`tick_session_at` explicitly.
+    now_ms: i64,
+    now_is_explicit: bool,
     disposed: bool,
 }
 impl MemoryFooterLive {
@@ -54,16 +83,20 @@ impl MemoryFooterLive {
             }
             frame.identity = identity.into();
             frame.run_id = run_id.into();
-            frame.frame_index = 0;
+            if !self.now_is_explicit && self.now_ms == 0 {
+                self.now_ms = wall_now_ms();
+            }
             self.publish(session, ui);
             return;
+        }
+        if !self.now_is_explicit && self.now_ms == 0 {
+            self.now_ms = wall_now_ms();
         }
         self.frames.insert(
             session.into(),
             ActiveFrame {
                 identity: identity.into(),
                 run_id: run_id.into(),
-                frame_index: 0,
             },
         );
         self.publish(session, ui);
@@ -102,7 +135,8 @@ impl MemoryFooterLive {
                 crate::status::MEMORY_STATUS_KEY,
                 &format!(
                     "mem:{} {} reflecting",
-                    frame.identity, MEMORY_REFLECTING_FRAMES[frame.frame_index]
+                    frame.identity,
+                    spinner_frame_at(self.now_ms)
                 ),
             );
         }
@@ -126,7 +160,6 @@ impl MemoryFooterLive {
                     ActiveFrame {
                         identity: identity.into(),
                         run_id: String::new(),
-                        frame_index: 0,
                     },
                 );
             }
@@ -144,14 +177,39 @@ impl MemoryFooterLive {
         }
     }
     pub fn tick_session(&mut self, session: &str, ui: &mut dyn MemoryFooterUi) {
-        if self.disposed {
+        if self.disposed || !self.frames.contains_key(session) {
             return;
         }
-        let Some(frame) = self.frames.get_mut(session) else {
+        // Legacy driver entry point: repaint at the current wall-clock epoch
+        // phase instead of advancing a shared counter, so interleaved
+        // sessions cannot run the phase ahead of the shared 90ms grid and a
+        // late activate() paints the current phase, not a leftover one.
+        self.tick_session_at(session, ui, wall_now_ms());
+    }
+    /// Repaint one session at an explicit wall-clock instant (production driver):
+    /// the glyph is the shared epoch phase at `now_ms`, not a tick count.
+    pub fn tick_session_at(&mut self, session: &str, ui: &mut dyn MemoryFooterUi, now_ms: i64) {
+        if self.disposed || !self.frames.contains_key(session) {
             return;
-        };
-        frame.frame_index = (frame.frame_index + 1) % MEMORY_REFLECTING_FRAMES.len();
+        }
+        self.now_ms = now_ms;
         self.publish(session, ui);
+    }
+    /// Set the shared-phase anchor without publishing (a late joiner paints the
+    /// current phase on its next publish instead of restarting at ⠋).
+    pub fn set_now_ms(&mut self, now_ms: i64) {
+        self.now_ms = now_ms;
+        self.now_is_explicit = true;
+    }
+    /// Seed the anchor from a caller-supplied clock unless an explicit test
+    /// anchor was set. Production `activate()` paths pass their `now_ms`.
+    pub fn seed_now_ms(&mut self, now_ms: i64) {
+        if !self.now_is_explicit {
+            self.now_ms = now_ms;
+        }
+    }
+    pub fn now_ms(&self) -> i64 {
+        self.now_ms
     }
     pub fn start_recompute(&mut self, session: &str) -> u64 {
         let next = self.generations.get(session).copied().unwrap_or(0) + 1;
@@ -283,8 +341,26 @@ mod tests {
         }
     }
     #[test]
-    fn animation_cadence_is_320_milliseconds() {
+    fn animation_cadence_is_the_shared_90ms_profile() {
+        // Legacy driver cadence name kept for callers; the shared profile is 90ms.
         assert_eq!(FRAME_INTERVAL_MS, 320);
+        assert_eq!(next_repaint_delay_ms(0), 90);
+        assert_eq!(next_repaint_delay_ms(100), 80);
+        assert_eq!(spinner_frame_at(180), "⠹");
+    }
+
+    #[test]
+    fn staggered_surfaces_share_the_epoch_phase() {
+        // omo 53bda65e39: a surface starting at 100ms and one at 150ms both
+        // show ⠙ and repaint together at 180ms.
+        let mut live = MemoryFooterLive::default();
+        let mut ui = Ui::default();
+        live.set_now_ms(100);
+        live.activate("session", "agent", "run", &mut ui);
+        assert_eq!(ui.0, ["mem:agent ⠙ reflecting"]);
+        live.tick_session_at("session", &mut ui, 180);
+        assert_eq!(ui.0.last().unwrap(), "mem:agent ⠹ reflecting");
+        assert_eq!(next_repaint_delay_ms(150), 30);
     }
     #[test]
     fn activate_and_settle_publish_and_restore() {
@@ -292,7 +368,13 @@ mod tests {
         let mut ui = Ui::default();
         let mut probe = Probe::default();
         live.activate("session", "agent", "run", &mut ui);
-        assert_eq!(ui.0, ["mem:agent ⠋ reflecting"]);
+        assert!(
+            ui.0.len() == 1
+                && ui.0[0].starts_with("mem:agent ")
+                && ui.0[0].ends_with(" reflecting"),
+            "{:?}",
+            ui.0
+        );
         live.settle("session", "agent", "run", &mut ui, &mut probe);
         assert_eq!(ui.0.last().unwrap(), "mem:agent 2h ago* (+4)");
         assert!(!live.is_animating());
@@ -302,10 +384,10 @@ mod tests {
         let mut live = MemoryFooterLive::default();
         let mut ui = Ui::default();
         live.activate("session", "agent", "run", &mut ui);
-        live.tick_session("session", &mut ui);
+        live.tick_session_at("session", &mut ui, 90);
         live.activate("session", "agent", "run", &mut ui);
         assert_eq!(ui.0.len(), 2);
-        live.tick_session("session", &mut ui);
+        live.tick_session_at("session", &mut ui, 180);
         assert_eq!(ui.0[2], "mem:agent ⠹ reflecting");
     }
     #[test]
@@ -330,7 +412,13 @@ mod tests {
         live.activate("session", "agent", "run", &mut ui);
         live.refresh("session", "agent", &mut ui, &mut probe);
         assert_eq!(probe.calls, 0);
-        assert_eq!(ui.0, ["mem:agent ⠋ reflecting"]);
+        assert!(
+            ui.0.len() == 1
+                && ui.0[0].starts_with("mem:agent ")
+                && ui.0[0].ends_with(" reflecting"),
+            "{:?}",
+            ui.0
+        );
     }
     #[test]
     fn probe_failure_emits_no_status() {
@@ -349,16 +437,17 @@ mod tests {
         let mut live = MemoryFooterLive::default();
         let mut ui = Ui::default();
         let mut probe = Probe::default();
+        live.set_now_ms(0);
         live.activate("session", "agent", "run", &mut ui);
-        for _ in 0..10 {
-            live.tick_session("session", &mut ui);
+        for index in 1..=10 {
+            live.tick_session_at("session", &mut ui, index * 90);
         }
         assert_eq!(
-            &ui.0[..3],
+            &ui.0[1..4],
             [
-                "mem:agent ⠋ reflecting",
                 "mem:agent ⠙ reflecting",
-                "mem:agent ⠹ reflecting"
+                "mem:agent ⠹ reflecting",
+                "mem:agent ⠸ reflecting"
             ]
         );
         assert_eq!(ui.0[10], ui.0[0]);
@@ -403,19 +492,28 @@ mod tests {
         let mut live = MemoryFooterLive::default();
         let mut first = Ui::default();
         let mut second = Ui::default();
+        live.set_now_ms(0);
         live.activate("one", "agent", "run", &mut first);
         assert_eq!(live.animating_sessions(), ["one"]);
-        live.tick_session("two", &mut second);
+        live.tick_session_at("two", &mut second, 90);
         live.activate("two", "agent", "other-run", &mut second);
-        live.tick_session("one", &mut first);
+        live.tick_session_at("one", &mut first, 90);
         assert_eq!(
             first.0,
             ["mem:agent ⠋ reflecting", "mem:agent ⠙ reflecting"]
         );
-        assert_eq!(second.0, ["mem:agent ⠋ reflecting"]);
+        assert!(
+            second.0.len() == 1 && second.0[0].ends_with(" reflecting"),
+            "{:?}",
+            second.0
+        );
         live.settle("one", "agent", "run", &mut first, &mut Probe::default());
         assert_eq!(live.animating_sessions(), ["two"]);
-        assert_eq!(second.0, ["mem:agent ⠋ reflecting"]);
+        assert!(
+            second.0.len() == 1 && second.0[0].ends_with(" reflecting"),
+            "{:?}",
+            second.0
+        );
     }
     #[test]
     fn settle_of_another_run_keeps_the_spinner() {
@@ -425,7 +523,13 @@ mod tests {
         live.activate("session", "agent", "run-b", &mut ui);
         live.settle("session", "agent", "run-a", &mut ui, &mut probe);
         assert!(live.is_animating_session("session"));
-        assert_eq!(ui.0, ["mem:agent ⠋ reflecting"]);
+        assert!(
+            ui.0.len() == 1
+                && ui.0[0].starts_with("mem:agent ")
+                && ui.0[0].ends_with(" reflecting"),
+            "{:?}",
+            ui.0
+        );
         assert_eq!(probe.calls, 0);
     }
     #[test]
@@ -445,8 +549,12 @@ mod tests {
         live.activate("two", "agent", "run", &mut second);
         live.stop_session("one");
         assert_eq!(live.animating_sessions(), ["two"]);
-        live.tick_session("one", &mut first);
-        assert_eq!(first.0, ["mem:agent ⠋ reflecting"]);
+        live.tick_session_at("one", &mut first, 90);
+        assert!(
+            first.0.len() == 1 && first.0[0].ends_with(" reflecting"),
+            "{:?}",
+            first.0
+        );
     }
     #[test]
     fn disposed_footer_ignores_activity_and_refresh() {
@@ -456,7 +564,7 @@ mod tests {
         live.dispose();
         live.activate("session", "agent", "run", &mut ui);
         live.refresh("session", "agent", &mut ui, &mut probe);
-        live.tick_session("session", &mut ui);
+        live.tick_session_at("session", &mut ui, 90);
         assert!(ui.0.is_empty());
         assert_eq!(probe.calls, 0);
         assert!(live.animating_sessions().is_empty());
@@ -468,12 +576,12 @@ mod tests {
         let mut probe = Probe::default();
         live.activate("session", "agent", "run", &mut ui);
         live.stop();
-        live.tick_session("session", &mut ui);
+        live.tick_session_at("session", &mut ui, 90);
         assert_eq!(ui.0.len(), 1);
         live.activate("session", "agent", "run", &mut ui);
         assert_eq!(ui.0.len(), 2);
         live.dispose();
-        live.tick_session("session", &mut ui);
+        live.tick_session_at("session", &mut ui, 90);
         live.activate("session", "agent", "run", &mut ui);
         live.refresh("session", "agent", &mut ui, &mut probe);
         assert_eq!(ui.0.len(), 2);
@@ -511,6 +619,7 @@ mod tests {
             seq2.as_ref(),
         );
 
+        live.set_now_ms(0);
         live.set_active("session", "agent", true, &mut ui, &mut probe);
         assert_eq!(
             published

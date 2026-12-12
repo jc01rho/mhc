@@ -152,24 +152,41 @@ fn a_click_reply_that_arrives_after_a_stop_is_quarantined_as_unknown() {
         click(10),
         request(11, "stopPath.stop", json!({"source": "api"})),
     ]);
-    let seen = engine.until_reply(10);
-    // Then: the stop answered first, and the click resolves unknown/unknown
+    // Both replies are read with the hang guard: their order is the engine's
+    // (the stop is answered inline, the click on the dispatch task), so the
+    // test must not assume the stop reply is buffered ahead of the click.
+    let mut seen = engine.until_reply(10);
+    if !seen.iter().any(|message| message["id"] == json!(11)) {
+        seen.extend(engine.until_reply(11));
+    }
     let stopped = seen
         .iter()
         .find(|message| message["id"] == json!(11))
         .unwrap_or_else(|| panic!("the stop replied before the click: {seen:?}"));
     assert_eq!(stopped["result"]["suspended"], json!(true), "{stopped}");
-    let late = seen.last().expect("until_reply ends at the reply");
+    let late = seen
+        .iter()
+        .find(|message| message["id"] == json!(10))
+        .expect("the click replied");
     assert_eq!(error_code(late), &json!("Suspended"), "{late}");
-    assert_eq!(
-        late["error"]["data"]["disposition"],
-        json!({"delivery": "unknown", "retry": "unknown"}),
-        "{late}"
+    // The click was admitted before the stop latched, so its reply is
+    // quarantined (unknown/unknown, with the audit line). If the stop
+    // latched first, the session gate refuses it before anything was sent
+    // (not_delivered, no quarantine). Both are the contract; which one
+    // happens depends on the admission race, not on the reply order.
+    let quarantined =
+        late["error"]["data"]["disposition"] == json!({"delivery": "unknown", "retry": "unknown"});
+    let refused = late["error"]["data"]["disposition"]
+        == json!({"delivery": "not_delivered", "retry": "after_user"});
+    assert!(
+        quarantined || refused,
+        "unexpected click disposition: {late}"
     );
     let audit = engine.finish();
-    assert!(
+    assert_eq!(
         audit.iter().any(|line| line.contains(QUARANTINED)),
-        "no quarantine line in {audit:?}"
+        quarantined,
+        "quarantine audit must match the click disposition: {audit:?} ({late})"
     );
 }
 

@@ -8,6 +8,17 @@ use crate::shell_words::shell_segments;
 
 pub const MAX_DEPTH: usize = 3;
 
+/// What the session's project defines: Bun 1.4 runs a `check` script for a
+/// plain `bun check` instead of the type checker (omo aad1face3c, #11782).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectScripts {
+    pub has_check_script: bool,
+}
+
+pub const NO_CHECK_SCRIPT: ProjectScripts = ProjectScripts {
+    has_check_script: false,
+};
+
 /// The kinds of work a shell command line can invoke, including read-only lookups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InvokedKind {
@@ -183,7 +194,7 @@ fn github_kinds(rest: &[String]) -> Vec<InvokedKind> {
     Vec::new()
 }
 
-fn tool_kinds(exe: &str, rest: &[String]) -> Vec<InvokedKind> {
+fn tool_kinds(exe: &str, rest: &[String], project: ProjectScripts) -> Vec<InvokedKind> {
     let first = rest.first().map(String::as_str).unwrap_or("");
     let second = rest.get(1).map(String::as_str).unwrap_or("");
     if matches!(exe, "bun" | "node" | "tsx")
@@ -250,7 +261,13 @@ fn tool_kinds(exe: &str, rest: &[String]) -> Vec<InvokedKind> {
         let kinds = if exe == "bun" && first == "test" {
             vec![InvokedKind::Test]
         } else if exe == "bun" && first == "check" {
-            vec![InvokedKind::Typecheck]
+            // `--no-script` always reaches the type checker; a plain
+            // `bun check` runs the project's `check` script when it has one.
+            if rest.iter().any(|arg| arg == "--no-script") || !project.has_check_script {
+                vec![InvokedKind::Typecheck]
+            } else {
+                script_kinds(std::iter::once("check"))
+            }
         } else if exe == "bun" && first == "build" {
             vec![InvokedKind::Build]
         } else if first == "run" {
@@ -273,7 +290,12 @@ fn tool_kinds(exe: &str, rest: &[String]) -> Vec<InvokedKind> {
     Vec::new()
 }
 
-fn wrapped_kinds(exe: &str, rest: &[String], depth: usize) -> Option<Vec<InvokedKind>> {
+fn wrapped_kinds(
+    exe: &str,
+    rest: &[String],
+    depth: usize,
+    project: ProjectScripts,
+) -> Option<Vec<InvokedKind>> {
     if exe == "env" && rest.iter().any(|argument| argument == "-S") {
         let split = rest
             .iter()
@@ -282,21 +304,30 @@ fn wrapped_kinds(exe: &str, rest: &[String], depth: usize) -> Option<Vec<Invoked
         return Some(if depth >= MAX_DEPTH {
             Vec::new()
         } else {
-            invoked_kinds(&rest.get(split + 1..).unwrap_or(&[]).join(" "), depth + 1)
+            invoked_kinds_with(
+                &rest.get(split + 1..).unwrap_or(&[]).join(" "),
+                project,
+                depth + 1,
+            )
         });
     }
     if contains(&PASSTHROUGH, exe) {
         return Some(argv_kinds(
             skip_flags(rest, 1, wrapper_value_flags(exe)),
             depth,
+            project,
         ));
     }
     if contains(&PYTHON_RUNNERS, exe) && rest.get(1).map(String::as_str) == Some("run") {
-        return Some(argv_kinds(skip_flags(rest, 2, None), depth));
+        return Some(argv_kinds(skip_flags(rest, 2, None), depth, project));
     }
     if PYTHONS.is_match(exe) {
         if let Some(module) = rest.iter().position(|argument| argument == "-m") {
-            return Some(argv_kinds(rest.get(module + 1..).unwrap_or(&[]), depth));
+            return Some(argv_kinds(
+                rest.get(module + 1..).unwrap_or(&[]),
+                depth,
+                project,
+            ));
         }
         return Some(
             if rest.iter().any(|argument| QA_SCRIPT.is_match(argument)) {
@@ -307,7 +338,7 @@ fn wrapped_kinds(exe: &str, rest: &[String], depth: usize) -> Option<Vec<Invoked
         );
     }
     if exe == "timeout" {
-        return Some(argv_kinds(skip_timeout(rest), depth));
+        return Some(argv_kinds(skip_timeout(rest), depth, project));
     }
     if exe == "nice" {
         let tail = if rest.get(1).map(String::as_str) == Some("-n") {
@@ -315,7 +346,7 @@ fn wrapped_kinds(exe: &str, rest: &[String], depth: usize) -> Option<Vec<Invoked
         } else {
             rest.get(1..).unwrap_or(&[])
         };
-        return Some(argv_kinds(tail, depth));
+        return Some(argv_kinds(tail, depth, project));
     }
     if rest
         .first()
@@ -323,14 +354,18 @@ fn wrapped_kinds(exe: &str, rest: &[String], depth: usize) -> Option<Vec<Invoked
     {
         let separator = rest.iter().position(|argument| argument == "--");
         return Some(match separator {
-            Some(separator) => argv_kinds(rest.get(separator + 1..).unwrap_or(&[]), depth),
+            Some(separator) => argv_kinds(rest.get(separator + 1..).unwrap_or(&[]), depth, project),
             None => Vec::new(),
         });
     }
     if exe == "ssh" {
         let remote = ssh_remote_command(rest);
         return Some(match remote {
-            Some(remote) if depth < MAX_DEPTH => invoked_kinds(&remote, depth + 1),
+            // The remote host's project is unknown, so its `bun check` must
+            // not be classified by the local project's check script.
+            Some(remote) if depth < MAX_DEPTH => {
+                invoked_kinds_with(&remote, NO_CHECK_SCRIPT, depth + 1)
+            }
             _ => Vec::new(),
         });
     }
@@ -352,7 +387,7 @@ fn wrapped_kinds(exe: &str, rest: &[String], depth: usize) -> Option<Vec<Invoked
             );
         };
         return Some(match rest.get(flag_index + 1) {
-            Some(script) if depth < MAX_DEPTH => invoked_kinds(script, depth + 1),
+            Some(script) if depth < MAX_DEPTH => invoked_kinds_with(script, project, depth + 1),
             _ => Vec::new(),
         });
     }
@@ -364,18 +399,18 @@ fn wrapped_kinds(exe: &str, rest: &[String], depth: usize) -> Option<Vec<Invoked
             .filter(|argument| !argument.starts_with('-'))
             .cloned()
             .collect();
-        return Some(argv_kinds(&args, depth));
+        return Some(argv_kinds(&args, depth, project));
     }
     if exe == "bun" && rest.get(1).map(String::as_str) == Some("x") {
-        return Some(argv_kinds(rest.get(2..).unwrap_or(&[]), depth));
+        return Some(argv_kinds(rest.get(2..).unwrap_or(&[]), depth, project));
     }
     if exe == "pnpm" && rest.get(1).map(String::as_str) == Some("exec") {
-        return Some(argv_kinds(rest.get(2..).unwrap_or(&[]), depth));
+        return Some(argv_kinds(rest.get(2..).unwrap_or(&[]), depth, project));
     }
     None
 }
 
-fn argv_kinds(argv: &[String], depth: usize) -> Vec<InvokedKind> {
+fn argv_kinds(argv: &[String], depth: usize, project: ProjectScripts) -> Vec<InvokedKind> {
     let mut rest = argv;
     while let Some(head) = rest.first() {
         if ASSIGNMENT.is_match(head) || contains(&SHELL_KEYWORDS, head.as_str()) {
@@ -391,16 +426,26 @@ fn argv_kinds(argv: &[String], depth: usize) -> Vec<InvokedKind> {
         return vec![InvokedKind::Run];
     }
     let exe = basename(head);
-    wrapped_kinds(exe, rest, depth).unwrap_or_else(|| tool_kinds(exe, rest.get(1..).unwrap_or(&[])))
+    wrapped_kinds(exe, rest, depth, project)
+        .unwrap_or_else(|| tool_kinds(exe, rest.get(1..).unwrap_or(&[]), project))
 }
 
 /// Kinds of checks a shell command line actually invokes: the executable and its subcommand
-/// decide, never a mention.
+/// decide, never a mention. Without project knowledge a plain `bun check`
+/// counts as the type checker (the pre-#11782 behaviour).
 #[must_use]
 pub fn invoked_kinds(line: &str, depth: usize) -> Vec<InvokedKind> {
+    invoked_kinds_with(line, NO_CHECK_SCRIPT, depth)
+}
+
+/// [`invoked_kinds`] with the session project's script knowledge: a plain
+/// `bun check` is a typecheck only when the project has no `check` script
+/// (omo aad1face3c); `--no-script` always reaches the type checker.
+#[must_use]
+pub fn invoked_kinds_with(line: &str, project: ProjectScripts, depth: usize) -> Vec<InvokedKind> {
     let mut kinds: Vec<InvokedKind> = Vec::new();
     for argv in shell_segments(line) {
-        for kind in argv_kinds(&argv, depth) {
+        for kind in argv_kinds(&argv, depth, project) {
             if !kinds.contains(&kind) {
                 kinds.push(kind);
             }
