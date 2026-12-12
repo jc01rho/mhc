@@ -120,6 +120,11 @@ pub fn count_running_child_tasks(cwd: &Path, session: &str) -> u64 {
             records.remove(&name);
             continue;
         };
+        // A FIFO or device behind a `*.json` name would block `read` forever, with the directory table locked.
+        if !metadata.is_file() {
+            records.remove(&name);
+            continue;
+        }
         let modified = metadata.modified().ok();
         let size = metadata.len();
         let unchanged = records

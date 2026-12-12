@@ -50,6 +50,7 @@ fn parse_seen_record(raw: &str) -> SeenRecord {
             salt: record
                 .get("salt")
                 .and_then(Value::as_str)
+                .filter(|salt| !salt.is_empty())
                 .map(str::to_owned),
             ids: strings(record.get("ids")),
         },
@@ -88,6 +89,9 @@ fn random_salt() -> String {
 /// holds a random per-directory salt and HMAC digests of the notice material, never the material itself.
 pub struct SeenCredentialNotices {
     path: Option<PathBuf>,
+    /// Serializes `pending` and `mark`: each reads the whole record, may create the salt and writes it back, so
+    /// two concurrent calls would otherwise split the salt or overwrite each other's marks.
+    operation: Mutex<()>,
     memory: Mutex<SeenRecord>,
     /// Created by this store; kept so ids stay stable within the process even when it cannot be stored.
     created_salt: Mutex<Option<String>>,
@@ -98,6 +102,7 @@ impl SeenCredentialNotices {
     pub fn new(path: Option<PathBuf>) -> Self {
         Self {
             path,
+            operation: Mutex::new(()),
             memory: Mutex::new(SeenRecord::default()),
             created_salt: Mutex::new(None),
             write_failure_reported: AtomicBool::new(false),
@@ -110,6 +115,10 @@ impl SeenCredentialNotices {
         sources: &[AuthNoticeSource],
         record_error: &dyn Fn(String),
     ) -> Vec<AuthNotice> {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let record = self.read_record();
         self.resolve(sources, &record, record_error)
             .into_iter()
@@ -126,6 +135,10 @@ impl SeenCredentialNotices {
         ids: &[String],
         record_error: &dyn Fn(String),
     ) {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let record = self.read_record();
         let current: BTreeSet<String> = self
             .resolve(sources, &record, record_error)
