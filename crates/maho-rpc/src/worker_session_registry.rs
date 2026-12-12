@@ -234,6 +234,7 @@ impl WorkerSessionRegistry {
                 last_command_at: 0.,
                 requested_path_key: None,
                 context_overlay: None,
+                telemetry_consent: None,
                 failure: None,
             },
         );
