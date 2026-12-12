@@ -95,8 +95,9 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
     // senpi main.ts (#3521): print/json은 stdin을 모델·세션 생성 전에 읽고, stdin·positional·@file 어디에도
     // 프롬프트가 없으면 어떤 provider 설정보다 먼저 usage 오류로 끝낸다. TTY stdin은 read_piped_stdin이
-    // 곧바로 None을 돌려주므로 같은 판정을 탄다. `--print-prompt-sizes`는 턴을 열지 않아 프롬프트가 필요 없다.
-    let prompt_run = matches!(mode, AppMode::Print | AppMode::Json) && !parsed.print_prompt_sizes;
+    // 곧바로 None을 돌려주므로 같은 판정을 탄다. --print-prompt-sizes도 stdin을 읽어 크기 계산에 넣지만,
+    // 턴을 열지 않아 빈 프롬프트 가드만 면제한다.
+    let prompt_run = matches!(mode, AppMode::Print | AppMode::Json);
     let early_stdin = if prompt_run {
         // senpi main.ts `readPipedStdin`: skip a silent pipe after the grace window when a prompt
         // argument was given, unless `-` forces the read.
@@ -122,9 +123,9 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     } else {
         None
     };
-    // @file도 provider 설정 전에 확장해 판정한다. 확장 실패(파일 없음 등)는 기존 경로가 그대로 보고하게
-    // 두지만, 공백만 있는 파일은 프롬프트가 아니다. 확장한 텍스트는 실행 지점 가드와 prepare가 재사용한다.
-    let early_files = if prompt_run && !parsed.file_args.is_empty() {
+    // @file도 provider 설정 전에 확장해 판정한다. 확장 실패(파일 없음 등)는 조기 가드를 건너뛰어 기존 경로가
+    // 그 오류를 보고하게 둔다(sole @missing.txt에서 usage 오류가 파일 오류를 가리지 않는다).
+    let early_files = if prompt_run && !parsed.print_prompt_sizes && !parsed.file_args.is_empty() {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         super::file_processor::process_file_arguments(&parsed.file_args, &cwd, None)
             .await
@@ -132,13 +133,20 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     } else {
         None
     };
+    // 확장 실패 시 early_files가 None이라 가드를 건너뛴다. 이미지는 텍스트가 비어 있어도 프롬프트다.
+    let files_failed = prompt_run
+        && !parsed.print_prompt_sizes
+        && !parsed.file_args.is_empty()
+        && early_files.is_none();
     if prompt_run
+        && !parsed.print_prompt_sizes
+        && !files_failed
         && let Some(error) = startup::print_mode_empty_prompt_error(
             mode,
             startup::has_nonempty_prompt(early_stdin.as_deref(), &parsed.messages)
-                || early_files
-                    .as_ref()
-                    .is_some_and(|files| startup::has_nonempty_file_text(&files.text)),
+                || early_files.as_ref().is_some_and(|files| {
+                    startup::has_nonempty_file_text(&files.text) || !files.images.is_empty()
+                }),
         )
     {
         return Err(error);
@@ -1146,7 +1154,10 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                         startup::has_nonempty_prompt(
                             initial.initial_message.as_deref(),
                             &parsed.messages,
-                        ),
+                        ) || initial
+                            .initial_images
+                            .as_ref()
+                            .is_some_and(|images| !images.is_empty()),
                     )
                 {
                     return Err(error);

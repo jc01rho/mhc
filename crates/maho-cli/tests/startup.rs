@@ -307,6 +307,71 @@ fn empty_print_prompt_sizes_does_not_produce_the_usage_error() {
     assert!(!stderr.contains("Print mode requires a prompt"), "{stderr}");
 }
 #[test]
+fn print_prompt_sizes_reads_piped_stdin_into_the_report() {
+    // HIGH 1: --print-prompt-sizes도 파이프 stdin을 읽어 크기 계산에 넣는다(면제는 가드뿐).
+    use std::io::Write;
+    let home = tempfile::tempdir().expect("isolated home");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["--print-prompt-sizes", "--no-extensions", "--offline", "-p"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn print-prompt-sizes");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"Reply with OK.\n").expect("write stdin");
+    drop(stdin);
+    let output = child.wait_with_output().expect("process exits");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("systemPrompt"), "{stdout}");
+    assert!(!stdout.contains("Print mode requires a prompt"), "{stdout}");
+}
+#[test]
+fn missing_at_file_reports_the_file_error_not_the_usage_error() {
+    // MEDIUM: 확장 실패는 조기 가드를 건너뛰어 기존 파일 오류가 보고된다.
+    let home = tempfile::tempdir().expect("isolated home");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["-p", "--no-extensions", "--offline", "@missing.txt"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run missing @file print");
+    assert!(!output.status.success(), "missing @file must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Print mode requires a prompt"), "{stderr}");
+    assert!(stderr.contains("File not found"), "{stderr}");
+}
+#[test]
+fn image_only_at_file_counts_as_a_prompt_at_the_binary_level() {
+    // HIGH 2: 이미지만 있는 @image는 프롬프트다 — usage 오류가 아니라 모델 단계까지 간다.
+    let home = tempfile::tempdir().expect("isolated home");
+    let bytes = photon_rs::PhotonImage::new(vec![255; 4], 1, 1).get_bytes();
+    std::fs::write(home.path().join("image.png"), bytes).expect("write @image");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path())
+        .args(["-p", "--no-extensions", "--offline", "@image.png"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run @image print");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Print mode requires a prompt"), "{stderr}");
+}
+#[test]
 fn auto_title_preserves_context_and_session_override_precedence() {
     let parsed = Args::default();
     assert!(resolve_auto_title_sessions(
