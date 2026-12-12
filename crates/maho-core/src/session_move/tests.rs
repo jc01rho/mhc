@@ -362,6 +362,63 @@ async fn an_entry_without_a_session_id_does_not_count_as_held() {
     assert!(f.bundle.exists());
 }
 #[tokio::test]
+async fn finish_refuses_and_keeps_files_for_a_file_another_move_released() {
+    let f = Fixture::new().await;
+    let other = f._root.path().join("foreign/session.jsonl");
+    std::fs::create_dir_all(other.parent().expect("parent")).expect("dir");
+    std::fs::write(
+        &other,
+        format!("{}\n", json!({"type":"session","id":"s9","cwd":"/old"})),
+    )
+    .expect("session");
+    append_custom(
+        &other,
+        ownership::SESSION_RELEASED,
+        json!({"reason":"move","move_id":"m2","session_id":"s9","target":"t"}),
+    )
+    .await
+    .expect("release for another move");
+    let result = finish::finish_move(finish::FinishMoveOptions {
+        session_file: &other,
+        bundle_dir: &f.bundle,
+        move_id: "m1",
+        answer: &MoveStatus::Accepted,
+        guard: None,
+    })
+    .await;
+    assert!(result.expect_err("other move").contains("move_mismatch"));
+    assert!(f.bundle.exists());
+}
+#[tokio::test]
+async fn an_entry_without_a_session_id_does_not_count_as_held() {
+    let f = Fixture::new().await;
+    let legacy = f._root.path().join("legacy/session.jsonl");
+    std::fs::create_dir_all(legacy.parent().expect("parent")).expect("dir");
+    std::fs::write(
+        &legacy,
+        format!("{}\n", json!({"type":"session","id":"s7","cwd":"/old"})),
+    )
+    .expect("session");
+    append_custom(
+        &legacy,
+        ownership::SESSION_RECLAIMED,
+        json!({"move_id":"m1"}),
+    )
+    .await
+    .expect("legacy entry without session id");
+    let outcome = finish::finish_move(finish::FinishMoveOptions {
+        session_file: &legacy,
+        bundle_dir: &f.bundle,
+        move_id: "m1",
+        answer: &MoveStatus::Accepted,
+        guard: None,
+    })
+    .await
+    .expect("finish");
+    assert!(!outcome.held_this_move);
+    assert!(f.bundle.exists());
+}
+#[tokio::test]
 async fn payloads_are_verified_staged_and_redelivered_on_fresh_attempt_copies() {
     let f = Fixture::new().await;
     let state = f._root.path().join("state");

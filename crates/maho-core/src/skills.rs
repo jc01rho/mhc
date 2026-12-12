@@ -1235,6 +1235,33 @@ mod tests {
     }
 
     #[test]
+    fn a_non_scalar_parse_error_carries_no_repair_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_skill(dir.path(), "SKILL.md", "---\nname: [unclosed\n---\nbody\n");
+        let (_, diagnostics) =
+            load_skill_from_file(&dir.path().join("SKILL.md").to_string_lossy(), "test");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].kind,
+            Some(crate::diagnostics::ResourceDiagnosticKind::ParseError)
+        );
+        assert!(diagnostics[0].hint.is_none());
+    }
+
+    #[test]
+    fn a_missing_description_is_a_validation_diagnostic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_skill(dir.path(), "SKILL.md", "---\nname: no-desc\n---\nbody\n");
+        let (_, diagnostics) =
+            load_skill_from_file(&dir.path().join("SKILL.md").to_string_lossy(), "test");
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic.kind
+                == Some(crate::diagnostics::ResourceDiagnosticKind::Validation)),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
     fn defaults_scan_user_then_project_skills() {
         let dir = tempfile::tempdir().expect("tempdir");
         let agent_dir = dir.path().join("agent");

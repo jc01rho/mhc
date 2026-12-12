@@ -68,27 +68,29 @@ struct Registered {
     in_flight: BTreeMap<String, StopSlot>,
 }
 
+impl Registered {
+    fn receiver_for(
+        &self,
+        turn_id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<Option<RunBackgroundStopOutcome>>> {
+        self.in_flight
+            .get(turn_id)
+            .map(|slot| slot.sender.subscribe())
+    }
+}
+
 #[derive(Clone)]
 struct StopSlot {
     sender: tokio::sync::watch::Sender<Option<RunBackgroundStopOutcome>>,
 }
 
 impl StopSlot {
-    fn new() -> Self {
-        let (sender, _) = tokio::sync::watch::channel(None);
-        Self { sender }
-    }
-
-    async fn wait(&self) -> RunBackgroundStopOutcome {
-        let mut receiver = self.sender.subscribe();
-        loop {
-            if let Some(outcome) = receiver.borrow().clone() {
-                return outcome;
-            }
-            if receiver.changed().await.is_err() {
-                return RunBackgroundStopOutcome::default();
-            }
-        }
+    fn new() -> (
+        Self,
+        tokio::sync::watch::Receiver<Option<RunBackgroundStopOutcome>>,
+    ) {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        (Self { sender }, receiver)
     }
 
     fn publish(&self, outcome: RunBackgroundStopOutcome) {
@@ -96,14 +98,30 @@ impl StopSlot {
     }
 }
 
+async fn wait_for_outcome(
+    mut receiver: tokio::sync::watch::Receiver<Option<RunBackgroundStopOutcome>>,
+) -> RunBackgroundStopOutcome {
+    loop {
+        if let Some(outcome) = receiver.borrow().clone() {
+            return outcome;
+        }
+        if receiver.changed().await.is_err() {
+            return RunBackgroundStopOutcome::default();
+        }
+    }
+}
+
 /// Leaders remove their in-flight slot on drop, including a cancelled stop future, so a later stop can lead again.
+/// Dropping also publishes the empty outcome, waking followers that hold only the receiver.
 struct InFlightGuard {
     registered: Arc<Mutex<Registered>>,
     turn_id: String,
+    slot: StopSlot,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
+        self.slot.publish(RunBackgroundStopOutcome::default());
         let mut registered = lock(&self.registered);
         registered.in_flight.remove(&self.turn_id);
     }
@@ -193,16 +211,16 @@ impl RunBackgroundJobs {
     /// tell "nothing was running" from "still settling".
     pub async fn stop(&self, turn_id: &str) -> RunBackgroundStopOutcome {
         enum Decision {
-            Wait(StopSlot),
+            Wait(tokio::sync::watch::Receiver<Option<RunBackgroundStopOutcome>>),
             Lead(Vec<(u64, RunBackgroundJob)>, StopSlot),
             Empty,
         }
         let decision = {
             let mut registered = lock(&self.registered);
-            if let Some(slot) = registered.in_flight.get(turn_id).cloned() {
-                Decision::Wait(slot)
+            if let Some(receiver) = registered.receiver_for(turn_id) {
+                Decision::Wait(receiver)
             } else {
-                let slot = StopSlot::new();
+                let (slot, _) = StopSlot::new();
                 registered
                     .in_flight
                     .insert(turn_id.to_owned(), slot.clone());
@@ -225,8 +243,8 @@ impl RunBackgroundJobs {
             }
         };
         let (jobs, slot) = match decision {
-            Decision::Wait(slot) => {
-                return slot.wait().await;
+            Decision::Wait(receiver) => {
+                return wait_for_outcome(receiver).await;
             }
             Decision::Empty => return RunBackgroundStopOutcome::default(),
             Decision::Lead(jobs, slot) => (jobs, slot),
@@ -234,6 +252,7 @@ impl RunBackgroundJobs {
         let _in_flight = InFlightGuard {
             registered: Arc::clone(&self.registered),
             turn_id: turn_id.to_owned(),
+            slot: slot.clone(),
         };
         let mut outcome = RunBackgroundStopOutcome::default();
         let mut pending: Vec<StoppingGuard> = jobs
@@ -472,6 +491,45 @@ mod tests {
             );
             assert!(retry.failed.is_empty());
             assert_eq!(jobs.stop("7").await, RunBackgroundStopOutcome::default());
+        });
+    }
+
+    #[test]
+    fn a_follower_wakes_when_the_leader_stop_future_is_dropped() {
+        let jobs = RunBackgroundJobs::default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let seen = Arc::clone(&entered);
+        let _stuck = jobs.register(
+            "8",
+            RunBackgroundJob {
+                kind: RunBackgroundJobKind::Bash,
+                id: "slow".into(),
+                description: None,
+                stop: Arc::new(move |_turn: String| {
+                    let seen = Arc::clone(&seen);
+                    boxed(async move {
+                        seen.notify_one();
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    })
+                }),
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let leader_jobs = jobs.clone();
+            let mut leader = Box::pin(async move { leader_jobs.stop("8").await });
+            assert!(futures_poll_once(leader.as_mut()).is_none());
+            entered.notified().await;
+            let follower_jobs = jobs.clone();
+            let follower = tokio::spawn(async move { follower_jobs.stop("8").await });
+            tokio::task::yield_now().await;
+            drop(leader);
+            let shared = follower.await.expect("follower");
+            assert_eq!(shared, RunBackgroundStopOutcome::default());
         });
     }
 

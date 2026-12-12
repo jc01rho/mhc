@@ -69,6 +69,11 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<FinishOutcome, S
             owner.move_id
         ));
     }
+    if !held_by_move(&entries, move_id) {
+        return Ok(FinishOutcome {
+            held_this_move: false,
+        });
+    }
     if owner.state == RefusedState::Moved {
         if matches!(answer, MoveStatus::AcceptedRevoked) {
             return Err(format!(

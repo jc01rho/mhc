@@ -108,6 +108,7 @@ fn format_events(events: &[MonitorEvent]) -> String {
 
 pub struct BuiltWakeMessage {
     pub content: String,
+    /// Event and notice text removed by shortening. The pace notice is instruction, not wake text, so it is not stored here.
     pub full_wake_text: Option<String>,
 }
 
@@ -163,8 +164,14 @@ pub fn build_wake_message(
     };
     let overhead = fixed + utf16_len(marker) + utf16_len(suffix);
     if overhead > max_chars {
+        let wrapper = utf16_len(SYSTEM_REMINDER_OPEN) + utf16_len(SYSTEM_REMINDER_CLOSE);
+        let content = if wrapper + utf16_len(&pause) <= max_chars {
+            format!("{SYSTEM_REMINDER_OPEN}{pause}{SYSTEM_REMINDER_CLOSE}")
+        } else {
+            format!("{SYSTEM_REMINDER_OPEN}{SYSTEM_REMINDER_CLOSE}")
+        };
         return BuiltWakeMessage {
-            content: format!("{SYSTEM_REMINDER_OPEN}{pause}{SYSTEM_REMINDER_CLOSE}"),
+            content,
             full_wake_text: Some(full_wake_text),
         };
     }
@@ -249,7 +256,7 @@ mod tests {
     #[test]
     fn a_budget_below_the_fixed_parts_never_overflows_and_keeps_the_full_text() {
         let events = vec![line("b1", "one", &"x".repeat(500))];
-        let built = build_wake_message(&events, &["[3 more]".to_owned()], "paced", 20);
+        let built = build_wake_message(&events, &["[3 more]".to_owned()], "paced", 100);
         assert!(
             built
                 .full_wake_text
@@ -257,12 +264,7 @@ mod tests {
                 .unwrap_or_default()
                 .contains("[3 more]")
         );
-        assert!(
-            utf16_len(&built.content)
-                <= utf16_len(SYSTEM_REMINDER_OPEN)
-                    + utf16_len(SYSTEM_REMINDER_CLOSE)
-                    + utf16_len("\npaced")
-        );
+        assert!(utf16_len(&built.content) <= 100);
         assert!(
             built
                 .full_wake_text

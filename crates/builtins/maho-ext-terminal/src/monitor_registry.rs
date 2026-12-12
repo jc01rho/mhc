@@ -450,6 +450,8 @@ impl MonitorRegistry {
             .get_mut(&registered.0)
         {
             snapshot.expires_at = monitor.expires_at;
+            // Upstream restore gives a durable watch its first-registration age; an ephemeral watch resumes
+            // only with its remaining lifetime, so its displayed age restarts (senpi restore.ts).
             if ephemeral_time_left.is_none() {
                 snapshot.started_at_ms = monitor.created_at;
             }
