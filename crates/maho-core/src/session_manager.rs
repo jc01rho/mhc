@@ -1513,6 +1513,7 @@ impl SessionManager {
         let header = json!({
             "type": "session",
             "version": CURRENT_SESSION_VERSION,
+            "engineVersion": crate::engine_build_identity::engine_build_identity().text,
             "id": new_session_id,
             "timestamp": timestamp,
             "cwd": resolved_target_cwd,
@@ -1872,6 +1873,14 @@ impl SessionManager {
         let mut header = Map::new();
         header.insert("type".to_owned(), Value::from("session"));
         header.insert("version".to_owned(), Value::from(CURRENT_SESSION_VERSION));
+        header.insert(
+            "engineVersion".to_owned(),
+            Value::from(
+                crate::engine_build_identity::engine_build_identity()
+                    .text
+                    .clone(),
+            ),
+        );
         header.insert("id".to_owned(), Value::from(self.session_id.clone()));
         header.insert("timestamp".to_owned(), Value::from(timestamp.clone()));
         header.insert("cwd".to_owned(), Value::from(self.cwd.clone()));
@@ -3695,6 +3704,14 @@ impl SessionManager {
         let mut header = Map::new();
         header.insert("type".to_owned(), Value::from("session"));
         header.insert("version".to_owned(), Value::from(CURRENT_SESSION_VERSION));
+        header.insert(
+            "engineVersion".to_owned(),
+            Value::from(
+                crate::engine_build_identity::engine_build_identity()
+                    .text
+                    .clone(),
+            ),
+        );
         header.insert("id".to_owned(), Value::from(new_session_id.clone()));
         header.insert("timestamp".to_owned(), Value::from(timestamp));
         header.insert("cwd".to_owned(), Value::from(self.cwd.clone()));
@@ -4430,6 +4447,63 @@ mod tests {
             (3, 4, 5, 6)
         );
         assert!((totals.cost - 0.5).abs() < f64::EPSILON);
+    }
+
+    /// senpi#6626: a header names the engine build that minted it, apart from the format version, in new and forked
+    /// files; reopening an older file never attributes it to the engine that reopened it.
+    #[test]
+    fn headers_name_the_engine_that_minted_them_and_reopening_does_not_rewrite_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let identity = crate::engine_build_identity::engine_build_identity()
+            .text
+            .clone();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(json!({ "role": "user", "content": "hi", "timestamp": 1 }));
+        let leaf = manager.append_message(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "hello"}],
+            "usage": { "input": 3, "output": 4, "cacheRead": 5, "cacheWrite": 6, "cost": { "total": 0.5 } },
+            "stopReason": "stop",
+            "timestamp": 2,
+        }));
+        let source = manager.session_file().expect("session file").to_owned();
+        let branched = manager
+            .create_branched_session(leaf["id"].as_str().expect("leaf id"))
+            .expect("branch")
+            .expect("branch file");
+        let mut fork = SessionManager::fork_from(&source, &dir, Some(&dir), None).expect("fork");
+        let forked = fork.session_file().expect("fork file").to_owned();
+        for file in [source.as_str(), branched.as_str(), forked.as_str()] {
+            let header = load_entries_from_file(file)
+                .into_iter()
+                .next()
+                .expect("header");
+            assert_eq!(header["version"], json!(CURRENT_SESSION_VERSION), "{file}");
+            assert_eq!(header["engineVersion"], json!(identity), "{file}");
+        }
+        fork.dispose();
+        manager.dispose();
+
+        let old = header("old", Some(CURRENT_SESSION_VERSION), dir.as_str());
+        let path = tmp.path().join("old.jsonl");
+        std::fs::write(&path, format!("{}\n", serialize_entry(&old))).expect("write");
+        let path = path.to_string_lossy().into_owned();
+        let mut reopened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        reopened.append_message(json!({ "role": "user", "content": "continue", "timestamp": 3 }));
+        reopened.append_message(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "hello"}],
+            "usage": { "input": 3, "output": 4, "cacheRead": 5, "cacheWrite": 6, "cost": { "total": 0.5 } },
+            "stopReason": "stop",
+            "timestamp": 2,
+        }));
+        reopened.dispose();
+        let first = load_entries_from_file(&path)
+            .into_iter()
+            .next()
+            .expect("header");
+        assert!(first.get("engineVersion").is_none(), "{first}");
     }
 
     #[test]

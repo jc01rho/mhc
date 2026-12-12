@@ -1,4 +1,5 @@
 use super::{
+    collapse_novelty::ParagraphNovelty,
     collapse_scalars::{is_ascii_alphanumeric, is_box_drawing},
     repetitive_turns::normalize_turn_text,
 };
@@ -41,6 +42,7 @@ pub struct NearDuplicateState {
     retained: Vec<u16>,
     fenced: bool,
     inside_fence: bool,
+    novelty: ParagraphNovelty,
 }
 pub fn create_near_duplicate_state() -> NearDuplicateState {
     NearDuplicateState {
@@ -58,6 +60,7 @@ pub fn create_near_duplicate_state() -> NearDuplicateState {
         retained: Vec::new(),
         fenced: false,
         inside_fence: false,
+        novelty: ParagraphNovelty::default(),
     }
 }
 fn complete_paragraph(state: &mut NearDuplicateState) -> Option<DetectorMatch> {
@@ -66,11 +69,18 @@ fn complete_paragraph(state: &mut NearDuplicateState) -> Option<DetectorMatch> {
         && state.word_chars >= NEAR_DUPLICATE_MIN_WORD_CHARS;
     let text = std::mem::take(&mut state.retained);
     let start_offset = state.start_offset;
+    let prose = !state.fenced;
     state.length = 0;
     state.word_chars = 0;
     state.start_offset = 0;
     state.fenced = false;
     if !eligible {
+        // A short prose line the message never wrote before (a reply's own recipient or subject line) is new
+        // content between the echoes, so the run of echoes before it is a template restated, not a loop
+        // (omo#12213). A counter or a repeated interjection is not new and keeps the window.
+        if prose && state.novelty.observe(&String::from_utf16_lossy(&text)) {
+            state.window.clear();
+        }
         return None;
     }
     static WORDS: OnceLock<Regex> = OnceLock::new();
@@ -273,6 +283,31 @@ mod tests {
             .push(&input.encode_utf16().collect::<Vec<_>>())
             .iter()
             .find_map(|e| update_near_duplicates(&mut state, e))
+    }
+    /// omo#12213: a template restated under a new recipient line each time is not a loop.
+    #[test]
+    fn a_new_short_prose_line_clears_the_echo_window() {
+        let recipients = [
+            "Alice Moreau",
+            "Bob Tanaka",
+            "Carla Diaz",
+            "Dmitri Volkov",
+            "Esme Lindqvist",
+            "Farah Haddad",
+            "Gus Fring",
+            "Hana Kim",
+            "Ines Costa",
+            "Jon Snow",
+        ];
+        let templated = recipients
+            .iter()
+            .map(|name| format!("Reply to {name}:\n\n{PARAGRAPH}\n\n"))
+            .collect::<String>();
+        assert!(feed(&templated).is_none());
+        let counted = (1..=10)
+            .map(|n| format!("Attempt {n}:\n\n{PARAGRAPH}\n\n"))
+            .collect::<String>();
+        assert!(feed(&counted).is_some());
     }
     #[test]
     fn eight_echoes_trigger_at_ninth_paragraph() {
