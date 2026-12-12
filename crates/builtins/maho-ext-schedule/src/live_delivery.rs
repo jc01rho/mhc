@@ -24,7 +24,7 @@ use std::{
     future::Future,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, atomic::AtomicBool},
 };
 
 pub type PassFuture = Pin<Box<dyn Future<Output = ()> + Send>>;

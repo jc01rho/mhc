@@ -92,6 +92,8 @@ pub struct RelocationRequest {
 pub enum RelocationRunEvent {
     AgentEnd,
     AgentSettled,
+    SessionAbort,
+    AgentIdle,
     Other,
 }
 

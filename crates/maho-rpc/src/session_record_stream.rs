@@ -72,7 +72,7 @@ pub fn session_record_with(mut record: Value, facts: &TurnFacts) -> Value {
         }
         Some("message_end") => {
             let value = crate::json_event::with_handoffs(&record);
-            if let Value::Object(with) = value {
+            if let Value::Object(with) = value.into_owned() {
                 *object = with;
             }
         }
