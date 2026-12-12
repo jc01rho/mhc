@@ -503,10 +503,10 @@ async fn lists_and_validates_tools_that_declare_draft_07_draft_06_or_2019_09() {
     peer.close().await;
 }
 
-/// Tuple `items` (with `additionalItems`) and `dependencies` are draft-07/06 keywords: they compile and validate under
-/// a draft-07 or draft-06 declaration and are invalid under 2020-12, the default.
+/// Tuple `items` (with `additionalItems`) is read by 2019-09, draft-07 and draft-06; `dependencies` only by draft-07 and
+/// draft-06 (2019-09 split it into `dependentRequired`/`dependentSchemas`). Under 2020-12, the default, neither compiles.
 #[test]
-fn tuple_items_and_dependencies_compile_only_under_draft_07_or_06() {
+fn tuple_items_compile_under_2019_09_and_the_drafts_but_dependencies_only_under_the_drafts() {
     let tuple = json!({"type": "array", "items": [{"type": "integer"}], "additionalItems": false});
     let dependencies = json!({
         "type": "object",
@@ -514,19 +514,28 @@ fn tuple_items_and_dependencies_compile_only_under_draft_07_or_06() {
         "dependencies": {"card": ["billing"]},
     });
     for dialect in [
+        "https://json-schema.org/draft/2019-09/schema",
         "http://json-schema.org/draft-07/schema#",
         "http://json-schema.org/draft-06/schema#",
     ] {
         let mut declared = tuple.clone();
         declared["$schema"] = json!(dialect);
-        let validator = compile_modern_schema(&declared).expect("a draft tuple compiles");
+        let validator = compile_modern_schema(&declared).expect("a tuple compiles");
         assert!(validator.validate(&json!([1])), "{dialect}");
         assert!(!validator.validate(&json!(["x"])), "{dialect}");
         assert!(!validator.validate(&json!([1, 2])), "{dialect}");
+    }
+    for dialect in [
+        "http://json-schema.org/draft-07/schema#",
+        "http://json-schema.org/draft-06/schema#",
+    ] {
         let mut declared = dependencies.clone();
         declared["$schema"] = json!(dialect);
         assert!(compile_modern_schema(&declared).is_ok(), "{dialect}");
     }
+    let mut declared = dependencies.clone();
+    declared["$schema"] = json!("https://json-schema.org/draft/2019-09/schema");
+    assert!(compile_modern_schema(&declared).is_err());
     for schema in [&tuple, &dependencies] {
         let error = compile_modern_schema(schema).expect_err("2020-12 has neither");
         assert_eq!(error.code, SchemaErrorCode::Invalid, "{schema}");
