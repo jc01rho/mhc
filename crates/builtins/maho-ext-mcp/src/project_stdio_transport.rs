@@ -46,8 +46,9 @@ impl ProjectStdioTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Only a trusted project's skill reaches a transport (senpi#8433); its stdio declaration expands every reference.
     #[tokio::test]
-    async fn every_start_reloads_grants_and_rejects_changed_declaration() {
+    async fn every_start_rereads_the_declaration_and_rejects_a_changed_one() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("mcp.json");
         std::fs::write(
@@ -71,7 +72,7 @@ mod tests {
             &declaration,
             dir.path(),
             dir.path(),
-            false,
+            true,
             &env,
             None,
         )
@@ -83,27 +84,11 @@ mod tests {
         let transport = ProjectStdioTransport::new(authority.clone());
         assert_eq!(
             transport.start().await.unwrap().config.args.unwrap(),
-            ["${TOKEN}"]
+            ["secret"]
         );
-        crate::env_grants_store::add_grant(
-            &authority.store_path,
-            &authority.identity,
-            crate::env_grants_store::GrantLabel {
-                project: "p".into(),
-                skill: "s".into(),
-                server: "test".into(),
-            },
-            &["TOKEN".into()],
-        )
-        .unwrap();
         assert_eq!(
             transport.start().await.unwrap().config.args.unwrap(),
             ["secret"]
-        );
-        crate::env_grants_store::revoke(&authority.store_path, &authority.identity, None).unwrap();
-        assert_eq!(
-            transport.start().await.unwrap().config.args.unwrap(),
-            ["${TOKEN}"]
         );
         std::fs::write(
             &source,
