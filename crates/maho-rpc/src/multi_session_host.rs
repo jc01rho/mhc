@@ -9161,7 +9161,9 @@ mod tests {
     // Review MEDIUM 2: an explicit `"file"` claim takes the parked session; a bogus persistence is refused.
     #[tokio::test]
     async fn a_file_persistence_claim_takes_the_park_and_a_bogus_one_is_refused() {
-        let (core, _client, directory) = test_core();
+        // Parking opens a real (faux) session, which the session-less `test_core` host refuses.
+        let directory = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(directory.path());
         let cwd = directory.path().to_string_lossy().into_owned();
         core.park_speculative_session(Some(&cwd), None, None)
             .await

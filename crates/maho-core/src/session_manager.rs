@@ -5999,6 +5999,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_string_lossy().into_owned();
         let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        // A mirror is only trimmed once flushed; the header is persisted before any assistant message exists.
+        manager.persist_header_now().expect("persist header");
         manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
         let kept =
             manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
