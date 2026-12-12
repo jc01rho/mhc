@@ -17,7 +17,8 @@ const OPEN_IN_PROGRESS_WAIT_RETRY_MS: u64 = 2_000;
 
 /// The wait is read at call time so a test can shorten it via `<BRAND>_OPEN_IN_PROGRESS_WAIT_MS`.
 fn open_in_progress_wait_ms() -> u64 {
-    let env: std::collections::HashMap<String, String> = maho_ext_api::process_env::vars();
+    let env: std::collections::HashMap<String, String> =
+        maho_ext_api::process_env::vars().into_iter().collect();
     maho_core::brand::env_value("OPEN_IN_PROGRESS_WAIT_MS", &env)
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value > 0.)
