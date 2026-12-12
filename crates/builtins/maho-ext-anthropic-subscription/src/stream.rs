@@ -220,7 +220,8 @@ pub fn stream_anthropic_subscription(
                 crate::limit_recheck::accounts_for_turn(&deps.agent_dir, session, &context)
             });
         // senpi `residentAuthLaneMessages`: the account this session's SDK transcript lives under is preferred while
-        // it can serve (senpi#2891). Only the resident lane passes it; a one-shot turn has no transcript to follow.
+        // it can serve (senpi#2891). A non-main request (summary, compaction) belongs to the same session and follows
+        // the live session's account, or a restored binding's, too (senpi#2987).
         let resident_lane = options.as_ref().is_some_and(|options| {
             options.stream.request.stream_kind == Some(maho_ai::types::StreamKind::Main)
         }) && deps
@@ -232,7 +233,6 @@ pub fn stream_anthropic_subscription(
         let preferred_account = match options
             .as_ref()
             .and_then(|options| options.stream.session_id.as_deref())
-            .filter(|_| resident_lane)
         {
             Some(session) => {
                 let registry = deps.registry.lock().await;
