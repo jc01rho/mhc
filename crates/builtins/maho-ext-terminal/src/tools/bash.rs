@@ -208,11 +208,12 @@ pub async fn execute_configured_bash_with_launch(
     .map_err(|error| error.to_string())?;
     let id_command = options.command.clone();
     let mut options = options;
+    // spawn.ts (senpi#7120): a command attested to a session, or launched behind the tool child's barrier, starts
+    // gated: the PTY runs the go-line shim until the session-spawn record is written and the barrier admits the launch.
+    let gated = launch.is_some() || (call.context.is_some() && super::spawn::attesting_platform());
+    let go_line = gated.then(|| super::spawn::gate_options(&mut options));
     if let Some(launch) = launch {
-        // spawn.ts: `ctx.launchBarrier?.wrap(shell.shell, args)`; `env: { ...ctx.getEnv(), ...envOverrides }`.
-        let (wrapped, wrapped_args) = launch.barrier.wrap(&options.command, &options.args);
-        options.command = wrapped;
-        options.args = wrapped_args;
+        // spawn.ts: `env: { ...ctx.getEnv(), ...envOverrides }`.
         options.env = launch
             .env
             .iter()
@@ -250,15 +251,16 @@ pub async fn execute_configured_bash_with_launch(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = manager
-            .create_with_runtime_options(
+            .create_gated(
                 command,
                 &id_command,
                 options,
                 settings.redact_secrets_in_output,
+                go_line.as_deref(),
             )
             .map_err(|error| error.to_string())?;
         let runtime = manager.get(&id).ok_or("created terminal session missing")?;
-        if launch.is_none()
+        if go_line.is_none()
             && let Some(stdin) = &stdin
         {
             runtime
@@ -290,41 +292,37 @@ pub async fn execute_configured_bash_with_launch(
         id: id.clone(),
         armed: !background,
     };
-    if let Some(launch) = launch {
-        let writer_manager = manager.clone();
-        let writer_id = id.clone();
-        let released = launch
-            .barrier
-            .release(super::context::TerminalLaunchSession {
-                pid,
-                write: Arc::new(move |bytes| {
-                    writer_manager
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(&writer_id)
-                        .ok_or_else(|| "terminal session missing".to_owned())?
-                        .write(bytes)
-                        .map_err(|error| error.to_string())
-                }),
-                exit: exit.clone(),
-            })
-            .await;
-        if let Err(error) = released {
-            // The command never ran: its gated shim and its registration go with the refusal.
-            cleanup.armed = false;
-            if let Err(stop) = crate::manager::stop_shared(&manager, &id).await {
-                maho_ext_api::diagnostic(&format!("terminal launch cleanup failed: {stop}"));
+    if let Some(go_line) = &go_line {
+        if let Some(launch) = launch {
+            let admitted = launch
+                .barrier
+                .admit(super::context::TerminalLaunchSession {
+                    pid,
+                    exit: exit.clone(),
+                })
+                .await;
+            if let Err(error) = admitted {
+                // The command never ran: its gated shell and its registration go with the refusal.
+                cleanup.armed = false;
+                if let Err(stop) = crate::manager::stop_shared(&manager, &id).await {
+                    maho_ext_api::diagnostic(&format!("terminal launch cleanup failed: {stop}"));
+                }
+                return Err(error);
             }
-            return Err(error);
         }
-        if let Some(stdin) = &stdin {
-            manager
+        {
+            let manager = manager
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&id)
-                .ok_or("terminal session missing")?
-                .write(stdin.as_bytes())
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let runtime = manager.get(&id).ok_or("terminal session missing")?;
+            runtime
+                .write(format!("{go_line}\n").as_bytes())
                 .map_err(|error| error.to_string())?;
+            if let Some(stdin) = &stdin {
+                runtime
+                    .write(stdin.as_bytes())
+                    .map_err(|error| error.to_string())?;
+            }
         }
     }
     if background {
@@ -715,6 +713,65 @@ mod tests {
             .map(|part| part.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+    /// senpi#7120: a command attested to a session starts behind the go-line shim, and the go-line's echo is not
+    /// part of its output.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_attested_command_runs_gated_and_its_go_line_echo_is_not_output() {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let context = SessionContext(dir.path().to_path_buf());
+        let result = execute_bash(
+            manager.clone(),
+            ToolCall {
+                context: Some(&context),
+                ..call(json!({"command":"echo hello","timeout":10}))
+            },
+        )
+        .await
+        .unwrap();
+        let text = text_of(&result);
+        assert_eq!(text, "hello");
+        assert!(!text.contains("~senpi-go-"), "{text}");
+        crate::manager::teardown_shared(&manager).await.unwrap();
+    }
+    struct RefusingBarrier(Arc<Mutex<Option<u32>>>);
+    impl super::super::context::TerminalLaunchBarrier for RefusingBarrier {
+        fn admit(
+            &self,
+            session: super::super::context::TerminalLaunchSession,
+        ) -> super::super::context::TerminalBarrierFuture<'_> {
+            *self.0.lock().unwrap() = session.pid;
+            Box::pin(async { Err("launch refused".to_owned()) })
+        }
+    }
+    /// senpi#7061: a gated command runs only once the barrier admits it; a refused launch never runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_launch_stops_the_gated_shell_before_the_command_runs() {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let admitted = Arc::new(Mutex::new(None));
+        let launch = super::super::context::TerminalChildLaunch {
+            barrier: Arc::new(RefusingBarrier(admitted.clone())),
+            env: std::env::vars().collect(),
+            cwd: dir.path().to_path_buf(),
+        };
+        let outcome = execute_configured_bash_with_launch(
+            manager.clone(),
+            call(json!({"command": format!("touch '{}'", marker.display())})),
+            None,
+            &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
+            None,
+            Some(&launch),
+        )
+        .await;
+        assert_eq!(outcome.err().as_deref(), Some("launch refused"));
+        assert!(admitted.lock().unwrap().is_some());
+        assert!(!marker.exists());
+        crate::manager::teardown_shared(&manager).await.unwrap();
     }
     /// terminal-bash-tool-output.test.ts: foreground commands get the non-interactive environment.
     #[tokio::test]
