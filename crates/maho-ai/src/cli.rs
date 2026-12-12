@@ -86,7 +86,8 @@ fn read_device_id(path: &std::path::Path) -> Option<String> {
 
 /// The CLI's installation id under `directory`, created on first use. Everything after the first look runs under an
 /// exclusive lock on `device-id.lock`, so concurrent first runs and concurrent repairs of a corrupt id take turns:
-/// whoever holds the lock reads again, and publishes only if there is still no valid id. A new id is written whole to
+/// whoever holds the lock reads again, and publishes only if there is still no valid id (where locks are not supported
+/// a missing id is still linked in atomically, but a corrupt one is left alone and the call fails). A new id is written whole to
 /// a private temp file and then published, so no reader ever sees a half-written file: linked into place when no
 /// file exists, renamed over a file that is not a v4 UUID so a corrupt id is repaired instead of kept.
 pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result<String> {
@@ -108,12 +109,13 @@ pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result
         lock_options.mode(0o600);
     }
     let lock_file = lock_options.open(directory.join("device-id.lock"))?;
-    // A file system without locks (`Unsupported`) keeps the old behaviour: the publish below is still atomic.
-    if let Err(error) = lock_file.lock()
-        && error.kind() != std::io::ErrorKind::Unsupported
-    {
-        return Err(error.into());
-    }
+    // A file system without locks (`Unsupported`) cannot take turns: linking a first id in is still atomic there, but
+    // replacing a corrupt one is not, so that repair is refused below rather than risk overwriting a returned id.
+    let locked = match lock_file.lock() {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => false,
+        Err(error) => return Err(error.into()),
+    };
     // The lock is released when `lock_file` drops, after the id is published and read back.
     if let Some(existing) = read_device_id(&path) {
         return Ok(existing);
@@ -138,7 +140,15 @@ pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result
         return Err(error.into());
     }
     let published = if path.exists() {
-        std::fs::rename(&temp, &path)
+        if locked {
+            std::fs::rename(&temp, &path)
+        } else {
+            let _ = std::fs::remove_file(&temp);
+            return Err(anyhow::anyhow!(
+                "Cannot repair the corrupt device id at {} without file locking",
+                path.display()
+            ));
+        }
     } else {
         match std::fs::hard_link(&temp, &path) {
             Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),

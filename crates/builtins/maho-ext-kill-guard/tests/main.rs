@@ -566,8 +566,12 @@ fn a_utf8_name_the_host_does_not_provide_is_refused_like_a_non_utf8_locale() {
             "{charmap:?}"
         );
     }
-    // The host cannot be asked: the name's verdict stands.
-    assert!(meta_byte_refusal_with(&input, named, None, |_| None).is_none());
+    // The host cannot be asked: the guard cannot tell what the shell runs, so it fails closed.
+    let unverifiable = meta_byte_refusal_with(&input, named, None, |_| None)
+        .expect("an unreadable character map refuses");
+    let reason = unverifiable.reason.unwrap_or_default();
+    assert!(reason.contains("en_US.UTF-8"), "{reason}");
+    assert!(reason.contains("could not be read"), "{reason}");
     // ASCII input and a non-UTF-8 name never need the host's answer.
     assert!(
         meta_byte_refusal_with(

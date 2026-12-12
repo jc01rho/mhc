@@ -105,19 +105,25 @@ pub type WakeGeneration = Arc<std::sync::atomic::AtomicU64>;
 /// How often a publication re-reads the watches when newer events keep arriving; the last read stands.
 const WAKE_PUBLISH_ROUNDS: usize = 8;
 
-/// Publishes the monitor wake source from `read`, the watches as they are when it is called. A read that a newer
-/// state event overtook is dropped unpublished (that event publishes its own state), and one that is overtaken after
-/// it went out is read and published again, so the last state out is the latest one. No lock is held while the
-/// event is emitted.
-fn publish_latest_wake_state(
+/// Publishes the monitor wake source from `read`, the watches as they are when it is called, with the writer's
+/// durability as it is then too: both are read inside each round, after the generation, so a bind or a failed
+/// manifest write that bumped it is seen on the retry and the stale durability never goes out with a fresh snapshot.
+/// A round that a newer state event overtook is dropped unpublished (that event publishes its own state), and one
+/// that is overtaken after it went out is read and published again, so the last state out is the latest one. No
+/// monitor lock is held while the event is emitted.
+async fn publish_latest_wake_state(
     sender: &ExtensionApi,
     generation: &WakeGeneration,
-    durable: bool,
+    lifecycle: &Lifecycle,
     mut read: impl FnMut() -> Vec<MonitorSnapshotEntry>,
 ) {
     use std::sync::atomic::Ordering::SeqCst;
     for _ in 0..WAKE_PUBLISH_ROUNDS {
         let seen = generation.load(SeqCst);
+        let durable = {
+            let slot = lifecycle.lock().await;
+            writer_is_durable(&slot)
+        };
         let snapshot = read();
         if generation.load(SeqCst) != seen {
             continue;
@@ -284,16 +290,13 @@ pub fn publish_monitor_wake_state(
         generation.clone(),
     );
     handle.spawn(async move {
-        let durable = {
-            let slot = lifecycle.lock().await;
-            writer_is_durable(&slot)
-        };
-        publish_latest_wake_state(&sender, &generation, durable, || {
+        publish_latest_wake_state(&sender, &generation, &lifecycle, || {
             monitors
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .snapshot()
-        });
+        })
+        .await;
     });
 }
 
@@ -319,11 +322,7 @@ fn republish_wake_state_of(
         generation.clone(),
     );
     handle.spawn(async move {
-        let durable = {
-            let slot = lifecycle.lock().await;
-            writer_is_durable(&slot)
-        };
-        publish_latest_wake_state(&sender, &generation, durable, || {
+        publish_latest_wake_state(&sender, &generation, &lifecycle, || {
             let registry = monitors
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -335,7 +334,8 @@ fn republish_wake_state_of(
                     .snapshot(),
                 None => held.clone(),
             }
-        });
+        })
+        .await;
     });
 }
 
@@ -832,10 +832,22 @@ mod tests {
         );
         registry.lock().unwrap().dispose();
     }
+    /// A lifecycle that owns its lease and has no failed write: `writer_is_durable` says yes for it.
+    fn durable_lifecycle(dir: &std::path::Path) -> crate::terminal_state::TerminalStateLifecycle {
+        // The acquisition instant is real: the lease's start probe compares it with this process's start.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
+        let mut lifecycle = crate::terminal_state::TerminalStateLifecycle::new(dir, "durable");
+        lifecycle
+            .acquire(dir, "durable", f64::from(std::process::id()), now)
+            .expect("the lease is free");
+        lifecycle
+    }
     /// A snapshot read while a newer state event arrives is not published: the newer event publishes its own state,
     /// and the publication reads again, so the one state that goes out is the latest.
-    #[test]
-    fn a_snapshot_overtaken_by_a_newer_state_event_is_read_again_not_published() {
+    #[tokio::test]
+    async fn a_snapshot_overtaken_by_a_newer_state_event_is_read_again_not_published() {
         let dir = tempfile::tempdir().unwrap();
         let state = state(dir.path());
         let (seen, _subscriptions) = record(&state, &[crate::shared::WAKE_SOURCE_STATE_EVENT]);
@@ -844,22 +856,66 @@ mod tests {
             ..Default::default()
         };
         let mut reads = 0;
-        publish_latest_wake_state(&state.sender, &state.wake_generation, false, || {
-            reads += 1;
-            if reads == 1 {
-                // A newer state event lands while this read is in flight.
-                state
-                    .wake_generation
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                vec![watch("stale")]
-            } else {
-                vec![watch("a"), watch("b")]
-            }
-        });
+        publish_latest_wake_state(
+            &state.sender,
+            &state.wake_generation,
+            &state.lifecycle,
+            || {
+                reads += 1;
+                if reads == 1 {
+                    // A newer state event lands while this read is in flight.
+                    state
+                        .wake_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    vec![watch("stale")]
+                } else {
+                    vec![watch("a"), watch("b")]
+                }
+            },
+        )
+        .await;
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "the overtaken read is not published");
         assert_eq!(seen[0].1["activeCount"], 2);
         assert_eq!(reads, 2);
+    }
+
+    /// The writer's durability is read again in every round, not once before the loop: a watch that is persistent
+    /// counts as restorable only while the writer is durable, and a retry after the writer failed must say so.
+    #[tokio::test]
+    async fn durability_is_read_again_on_a_retry_not_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let (seen, _subscriptions) = record(&state, &[crate::shared::WAKE_SOURCE_STATE_EVENT]);
+        let persistent = MonitorSnapshotEntry {
+            id: "p".to_owned(),
+            persistent: Some(true),
+            ..Default::default()
+        };
+        let mut reads = 0;
+        publish_latest_wake_state(
+            &state.sender,
+            &state.wake_generation,
+            &state.lifecycle,
+            || {
+                reads += 1;
+                if reads == 1 {
+                    // The first round is overtaken, and a durable writer lands before the retry.
+                    state
+                        .wake_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *state.lifecycle.try_lock().unwrap() = Some(durable_lifecycle(dir.path()));
+                }
+                vec![persistent.clone()]
+            },
+        )
+        .await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].1["restorableCount"], 1,
+            "the retry sees the durable writer, not the durability the first round read"
+        );
     }
     /// senpi#3872: persistent watches are restorable only while a healthy manifest writer is bound.
     #[test]

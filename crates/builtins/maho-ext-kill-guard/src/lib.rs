@@ -75,7 +75,7 @@ fn is_utf8_charmap(charmap: &str) -> bool {
 /// The character map the PTY shell really gets for `env`, from `locale charmap` run with the same `LC_ALL`,
 /// `LC_CTYPE` and `LANG`: a UTF-8 locale that is named but not installed answers the C locale's map here, which
 /// the locale's name cannot show. Asked once per distinct triple. `None` when it cannot be asked (no `locale`
-/// program, or a platform without one), where the verdict stays the name's.
+/// program, or it failed): the caller then cannot tell what the shell runs and refuses.
 #[cfg(unix)]
 fn host_charmap(env: &BTreeMap<String, String>) -> Option<String> {
     use std::collections::HashMap;
@@ -107,16 +107,20 @@ fn host_charmap(env: &BTreeMap<String, String>) -> Option<String> {
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty());
-    asked
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(key, charmap.clone());
+    // Only an answer is remembered: a failure to ask may be transient and must not decide every later call.
+    if charmap.is_some() {
+        asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, charmap.clone());
+    }
     charmap
 }
 
+/// Windows has no `locale` program and no readline meta keys to guard against: the name's verdict stands.
 #[cfg(not(unix))]
 fn host_charmap(_env: &BTreeMap<String, String>) -> Option<String> {
-    None
+    Some("UTF-8".to_owned())
 }
 
 /// Refuses a `bash_input` call whose text or keys hold a character >= U+0080 under a locale that is
@@ -136,12 +140,15 @@ pub fn meta_byte_refusal(
     process_env: impl FnOnce() -> BTreeMap<String, String>,
     session_env: Option<BTreeMap<String, String>>,
 ) -> Option<ToolCallEventResult> {
-    meta_byte_refusal_with(input, process_env, session_env, |_| None)
+    meta_byte_refusal_with(input, process_env, session_env, |_| {
+        Some("UTF-8".to_owned())
+    })
 }
 
 /// [`meta_byte_refusal`] for a UTF-8 locale name the host may not provide: a name that passes is confirmed with
 /// [`host_charmap`], and one the shell would run as the C locale is refused like any other non-UTF-8 locale. When
-/// the host cannot be asked, the name's verdict stands.
+/// the host cannot be asked, the guard cannot tell what the shell runs and fails closed, as it does for any
+/// non-UTF-8 locale.
 pub fn meta_byte_refusal_on_host(
     input: &JsonValue,
     process_env: impl FnOnce() -> BTreeMap<String, String>,
@@ -151,7 +158,7 @@ pub fn meta_byte_refusal_on_host(
 }
 
 /// The verdict behind both, with the host's answer for `env` injected as `charmap` (asked only for non-ASCII input
-/// under a UTF-8 name).
+/// under a UTF-8 name): `None` means it could not be read, which refuses.
 pub fn meta_byte_refusal_with(
     input: &JsonValue,
     process_env: impl FnOnce() -> BTreeMap<String, String>,
@@ -178,13 +185,17 @@ pub fn meta_byte_refusal_with(
     terminal_env.extend(session_env.unwrap_or_default());
     let locale = match non_utf8_locale(&terminal_env) {
         Some(locale) => locale,
-        None => {
-            let actual = charmap(&terminal_env).filter(|map| !is_utf8_charmap(map))?;
-            format!(
+        None => match charmap(&terminal_env) {
+            Some(actual) if is_utf8_charmap(&actual) => return None,
+            Some(actual) => format!(
                 "{}, which this host does not provide, so the shell runs {actual}",
                 named_locale(&terminal_env)
-            )
-        }
+            ),
+            None => format!(
+                "{}, whose character map could not be read from this host",
+                named_locale(&terminal_env)
+            ),
+        },
     };
     let shown = if locale.is_empty() {
         "unset"
