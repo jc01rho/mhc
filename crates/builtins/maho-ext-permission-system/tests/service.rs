@@ -80,6 +80,7 @@ async fn once_resolves() {
     let future = s.ask(request("a", "s"));
     assert_eq!(s.list().len(), 1);
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "a".into(),
         reply: Reply::Once,
         message: None,
@@ -94,6 +95,7 @@ async fn always_covers_same_session() {
     let first = s.ask(request("a", "s"));
     let second = s.ask(request("b", "s"));
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "a".into(),
         reply: Reply::Always,
         message: None,
@@ -109,6 +111,7 @@ async fn reject_cascades_same_session() {
     let first = s.ask(request("a", "s"));
     let second = s.ask(request("b", "s"));
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "a".into(),
         reply: Reply::Reject,
         message: None,
@@ -122,6 +125,7 @@ async fn feedback_correction() {
     let mut s = PermissionService::new(vec![], vec![], PermissionEventEmitter::default());
     let future = s.ask(request("a", "s"));
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "a".into(),
         reply: Reply::Reject,
         message: Some("use status".into()),
@@ -135,6 +139,7 @@ async fn other_session_unaffected() {
     let first = s.ask(request("a", "s"));
     let second = s.ask(request("b", "other"));
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "a".into(),
         reply: Reply::Reject,
         message: None,
@@ -142,6 +147,7 @@ async fn other_session_unaffected() {
     });
     assert_eq!(s.list()[0].session_id, "other");
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "b".into(),
         reply: Reply::Once,
         message: None,
@@ -156,6 +162,7 @@ async fn generated_id() {
     let future = s.ask(request("", "s"));
     assert_eq!(s.list()[0].id, "permission-1");
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "permission-1".into(),
         reply: Reply::Once,
         message: None,
@@ -189,6 +196,7 @@ async fn generated_ids_increment() {
         let id = format!("permission-{index}");
         assert_eq!(s.list()[0].id, id);
         s.reply(ReplyInput {
+            refusal: None,
             request_id: id,
             reply: Reply::Once,
             message: None,
@@ -208,6 +216,7 @@ async fn pending_insertion_order() {
     );
     for id in ["first", "second"] {
         s.reply(ReplyInput {
+            refusal: None,
             request_id: id.into(),
             reply: Reply::Once,
             message: None,
@@ -232,6 +241,7 @@ fn approved_defensive_copy() {
 fn unknown_reply_ignored() {
     let mut s = PermissionService::new(vec![], vec![], PermissionEventEmitter::default());
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "unknown".into(),
         reply: Reply::Always,
         message: None,
@@ -248,6 +258,7 @@ async fn uncovered_pending_remains() {
     r.patterns = vec!["docker build".into()];
     let second = s.ask(r);
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "a".into(),
         reply: Reply::Always,
         message: None,
@@ -255,6 +266,7 @@ async fn uncovered_pending_remains() {
     });
     assert_eq!(s.list()[0].id, "b");
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "b".into(),
         reply: Reply::Once,
         message: None,
@@ -269,6 +281,7 @@ async fn always_other_session_remains() {
     let first = s.ask(request("a", "s"));
     let second = s.ask(request("b", "other"));
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "a".into(),
         reply: Reply::Always,
         message: None,
@@ -276,6 +289,7 @@ async fn always_other_session_remains() {
     });
     assert_eq!(s.list()[0].session_id, "other");
     s.reply(ReplyInput {
+        refusal: None,
         request_id: "b".into(),
         reply: Reply::Once,
         message: None,

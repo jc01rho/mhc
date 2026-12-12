@@ -269,10 +269,34 @@ pub fn durable_session_persona(
         SESSION_PERSONA_ENTRY_TYPE,
         Some(serde_json::json!({"persona": requested, "cwd": cwd})),
     );
+    // A failed entry write is reported on the manager rather than thrown to the appending caller: an unwritten
+    // record would run the session under the in-memory persona and lose it at the next open, so it refuses here.
+    if let Some(error) = manager.take_write_error() {
+        return Err(format!("persona_record_unwritten: {error}"));
+    }
     Ok(Some(requested.clone()))
 }
 
-fn same_folder(cwd: &str, recorded: &str) -> bool {
+/// The recorded persona of the session file at `session_path`: its first `session-persona` record, read from the
+/// file itself. `None` without a file or a record; `Some(Err)` for a record this engine cannot restore.
+pub fn recorded_session_persona_entries(
+    session_path: &str,
+) -> Option<Result<(SessionPersona, String), String>> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(session_path).ok()?;
+    let mut entries = Vec::new();
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { break };
+        if let Ok(entry) = serde_json::from_str::<Value>(line.trim()) {
+            entries.push(entry);
+        }
+    }
+    recorded_session_persona(&entries)
+}
+
+/// Whether two folders name the same place (senpi#7979 `sameFolder`): the recorded one is resolved through the
+/// moved-path walk, so a session whose folder the desktop moved is still its own folder.
+pub fn same_folder(cwd: &str, recorded: &str) -> bool {
     let normal = |path: &str| {
         std::path::Path::new(path)
             .components()

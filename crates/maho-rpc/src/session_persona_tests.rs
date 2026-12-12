@@ -169,3 +169,38 @@ fn the_first_persona_record_of_the_history_decides() {
     let no_folder = [record(json!({}), "")];
     assert!(recorded_session_persona(&no_folder).unwrap().is_err());
 }
+
+// Review LOW 3: a persona record whose entry write fails is refused `persona_record_unwritten`, never run in memory.
+#[test]
+fn a_persona_record_that_cannot_be_written_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing-subdir").join("s.jsonl");
+    let mut manager = maho_core::session_manager::SessionManager::open(
+        &path.to_string_lossy(),
+        None,
+        Some(dir.path().to_string_lossy().as_ref()),
+        None,
+    )
+    .unwrap_or_else(|_| {
+        maho_core::session_manager::SessionManager::open(&path.to_string_lossy(), None, None, None)
+            .expect("an open whose file cannot be created")
+    });
+    let persisted = manager.is_persisted();
+    let outcome = durable_session_persona(
+        &mut manager,
+        Some(&SessionPersona {
+            exclude_tools: names(&["write"]),
+            ..Default::default()
+        }),
+        dir.path().to_string_lossy().as_ref(),
+    );
+    let error = match outcome {
+        Err(error) => error,
+        Ok(recorded) => panic!(
+            "the record was accepted: {recorded:?} (persisted={persisted}, file_exists={}, parent_exists={})",
+            path.exists(),
+            path.parent().is_some_and(std::path::Path::exists)
+        ),
+    };
+    assert!(error.starts_with("persona_record_unwritten"), "{error}");
+}

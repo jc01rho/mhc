@@ -409,3 +409,49 @@ fn recovery_reaper_hands_back_replacement_without_overwriting_another_publisher(
         assert!(!tombstone.exists());
     }
 }
+
+#[test]
+fn posix_group_present_but_unreadable_keeps_slot_even_when_owner_dead() {
+    // Owner pid is dead, but the record carries a present-but-unreadable group: fail-closed.
+    let mut owner =
+        create_lock_record("reflection-run", CreateLockRecordOptions::default()).unwrap();
+    owner.pid = 2_000_000_000; // certainly dead
+    owner.posix_pgid = Some(None);
+    assert!(!is_lock_owner_proven_dead(&owner));
+}
+
+#[test]
+fn posix_group_absent_allows_pid_only_proof() {
+    let mut owner =
+        create_lock_record("reflection-run", CreateLockRecordOptions::default()).unwrap();
+    owner.pid = 2_000_000_000;
+    owner.posix_pgid = None;
+    assert!(is_lock_owner_proven_dead(&owner));
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_group_alive_keeps_slot_even_when_owner_dead() {
+    // The test process's own group (getpgid(0)) is alive by construction — unlike our pid,
+    // which is a group leader only under setsid. A record naming it cannot be reclaimed on
+    // PID proof alone.
+    #[allow(unsafe_code)]
+    let pgid = unsafe { libc::getpgid(0) };
+    assert!(pgid > 1, "test process group id must be valid: {pgid}");
+    let mut owner =
+        create_lock_record("reflection-run", CreateLockRecordOptions::default()).unwrap();
+    owner.pid = 2_000_000_000;
+    owner.posix_pgid = Some(Some(pgid as u32));
+    assert!(!is_lock_owner_proven_dead(&owner));
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_group_gone_allows_reclaim_after_owner_dead() {
+    // A pgid with no members (far-future pid that was never a group leader) is gone.
+    let mut owner =
+        create_lock_record("reflection-run", CreateLockRecordOptions::default()).unwrap();
+    owner.pid = 2_000_000_000;
+    owner.posix_pgid = Some(Some(2_147_483_000));
+    assert!(is_lock_owner_proven_dead(&owner));
+}

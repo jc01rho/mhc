@@ -503,6 +503,7 @@ fn with_recovery_probe<R>(
         base: memory_core::reflection::stale_holder_proof::ReflectionLockProbe {
             read_text: None,
             hostname: Some(&host),
+            machine_id: None,
             pid_liveness: Some(&liveness),
             process_start: Some(&start),
         },

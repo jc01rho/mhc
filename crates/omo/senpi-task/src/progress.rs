@@ -184,6 +184,7 @@ impl<C: Fn() -> u64> ChildProgress<C> {
             category: target.category.as_deref(),
             agent_type: target.agent_type.as_deref(),
             resolved_model: target.resolved_model.as_ref(),
+            effective_model: None,
             model: target.model.as_deref(),
             fallback_count: Some(self.fallback_count),
         });

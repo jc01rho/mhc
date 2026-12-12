@@ -188,6 +188,7 @@ pub async fn run_bootstrap(ctx: &RemoteContext, json_output: bool) -> i32 {
                 mhc_bin: mhc_bin.clone(),
                 agent_dir: ctx.agent_dir.to_string_lossy().into_owned(),
                 path: installed_path.or_else(|| std::env::var("PATH").ok()),
+                ..UnitLaunchOptions::default()
             };
             for (unit, name, launch) in [
                 (

@@ -91,6 +91,9 @@ pub fn commit(
     mutation.plan.brief = Some(brief);
 
     materialize_sync(&dir)?;
+    // After publication (omo fd7d1d8f2e): evidence-ignore setup must never
+    // block or fail the state save; it warns and continues instead.
+    crate::evidence_ignore::ensure_evidence_ignored(repo_root);
     Ok(())
 }
 

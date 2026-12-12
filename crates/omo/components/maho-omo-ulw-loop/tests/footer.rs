@@ -1,12 +1,13 @@
 use crate::support;
 use maho_omo_ulw_loop::footer_status::*;
 #[test]
-fn all_four_frames_publish_then_clear() -> Result<(), Box<dyn std::error::Error>> {
+fn shared_frames_publish_then_clear() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("goal.json");
     std::fs::write(&path, r#"{"version":1,"goal":{"status":"active"}}"#)?;
     let ui = std::sync::Arc::new(support::TestUi::default());
     let mut footer = FooterStatus::default();
+    footer.set_now_ms(0);
     footer.sync(
         Some(FooterRuntime {
             ui: ui.clone(),
@@ -14,15 +15,21 @@ fn all_four_frames_publish_then_clear() -> Result<(), Box<dyn std::error::Error>
         }),
         true,
     );
-    for _ in 0..3 {
-        footer.tick();
+    // Upstream contract (omo 53bda65e39 footer-status.test.ts): the fake clock
+    // starts at 0 and each tick advances it by one 90ms frame, so the glyphs
+    // walk the shared epoch cycle ⠋⠙⠹⠸. Driving tick_at with explicit
+    // instants is the deterministic form of the production wall-clock tick.
+    for tick in 1..=3 {
+        footer.tick_at(tick * 90);
     }
     footer.dispose();
     let calls = ui.0.lock().expect("status");
-    assert_eq!(
-        &calls[..4],
-        &ULW_LOOP_FOOTER_FRAMES.map(|s| Some(s.to_string()))
-    );
+    // omo abb79507f4: epoch-anchored braille cycle at 90ms, not dotted frames.
+    let expected: Vec<Option<String>> = (0..4)
+        .map(|tick| Some(footer_frame(i64::from(tick) * 90)))
+        .collect();
+    assert_eq!(&calls[..4], &expected[..]);
+    assert_eq!(calls[0], Some("⚡ ⠋ ultraworking".to_string()));
     assert_eq!(calls[4], None);
     Ok(())
 }

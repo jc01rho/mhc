@@ -43,6 +43,8 @@ pub type GetJournal =
 pub struct ReflectionLauncherIdentity {
     pub pid: u32,
     pub hostname: String,
+    /// Domain-separated machine hash (`launcher-host.ts`), or `None` on a platform with no id.
+    pub machine_id: Option<String>,
     pub process_start: Option<String>,
 }
 
@@ -585,6 +587,7 @@ impl ReflectionReservationStore {
         let launcher = (self.launcher_identity)();
         run.reserved_at = Some((self.now_iso)());
         run.launcher_pid = Some(launcher.pid);
+        run.launcher_machine_id = launcher.machine_id;
         run.launcher_hostname = Some(launcher.hostname);
         run.launcher_process_start = launcher.process_start;
     }
@@ -829,6 +832,7 @@ fn default_launcher_identity() -> ReflectionLauncherIdentity {
     ReflectionLauncherIdentity {
         pid,
         hostname: hostname(),
+        machine_id: super::launcher_host::current_launcher_machine_id(),
         process_start: get_process_start_identity(pid),
     }
 }

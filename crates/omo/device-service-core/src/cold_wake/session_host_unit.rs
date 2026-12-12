@@ -29,12 +29,48 @@ impl fmt::Display for ColdWakeUnitError {
 
 impl std::error::Error for ColdWakeUnitError {}
 
+/// Runtime lookup by name (upstream `findRuntime`).
+pub type RuntimeFinder = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// What a unit launches: the mhc binary, the agent dir and the PATH it runs with.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct UnitLaunchOptions {
     pub mhc_bin: String,
     pub agent_dir: String,
     pub path: Option<String>,
+    /// The caller process itself (`process.execPath` upstream): a `.js` launcher runs under it when it is bun or node.
+    pub exec_path: String,
+    /// `SENPI_RUNTIME` upstream: which runtime a compiled caller prefers for a `.js` launcher.
+    pub preferred_runtime: Option<String>,
+    /// When given, the runtime lookup a compiled caller uses instead of the unit PATH.
+    pub find_runtime: Option<RuntimeFinder>,
+}
+
+impl PartialEq for UnitLaunchOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.mhc_bin == other.mhc_bin
+            && self.agent_dir == other.agent_dir
+            && self.path == other.path
+            && self.exec_path == other.exec_path
+            && self.preferred_runtime == other.preferred_runtime
+            && self.find_runtime.is_some() == other.find_runtime.is_some()
+    }
+}
+
+impl Eq for UnitLaunchOptions {}
+
+impl std::fmt::Debug for UnitLaunchOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UnitLaunchOptions")
+            .field("mhc_bin", &self.mhc_bin)
+            .field("agent_dir", &self.agent_dir)
+            .field("path", &self.path)
+            .field("exec_path", &self.exec_path)
+            .field("preferred_runtime", &self.preferred_runtime)
+            .field("find_runtime", &self.find_runtime.is_some())
+            .finish()
+    }
 }
 
 fn has_control_character(value: &str) -> bool {
@@ -59,6 +95,89 @@ fn checked(name: &str, value: &str, absolute: bool) -> Result<String, ColdWakeUn
     Ok(value.to_owned())
 }
 
+fn executable_on_path(name: &str, path: Option<&str>) -> Option<String> {
+    let delimiter = if cfg!(windows) { ';' } else { ':' };
+    for directory in path.unwrap_or_default().split(delimiter) {
+        if directory.is_empty() || !Path::new(directory).is_absolute() {
+            continue;
+        }
+        // On Windows the binary carries an extension (bun.exe/node.exe); try it after the bare name.
+        let candidates: Vec<std::path::PathBuf> = if cfg!(windows) {
+            vec![
+                Path::new(directory).join(name),
+                Path::new(directory).join(format!("{name}.exe")),
+            ]
+        } else {
+            vec![Path::new(directory).join(name)]
+        };
+        for candidate in candidates {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if let Ok(metadata) = std::fs::metadata(&candidate)
+                    && metadata.is_file()
+                    && metadata.permissions().mode() & 0o111 != 0
+                {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn launcher_runtime(options: &UnitLaunchOptions) -> Result<String, ColdWakeUnitError> {
+    let basename = |value: &str| {
+        Path::new(value)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    // The caller's own executable is a candidate only when it is bun/node itself; an empty or
+    // relative exec_path (the default) is skipped, never an error, so PATH fallback still runs.
+    // On Windows the binary is bun.exe/node.exe: compare without the extension, case-insensitively.
+    if !options.exec_path.is_empty() {
+        // Lowercase first, then strip a trailing .exe: BUN.EXE / Bun.Exe must match too.
+        let lowered = basename(&options.exec_path).to_ascii_lowercase();
+        let name = lowered.strip_suffix(".exe").unwrap_or(lowered.as_str());
+        if (name == "bun" || name == "node")
+            && let Ok(current) = checked("runtime", &options.exec_path, true)
+        {
+            return Ok(current);
+        }
+    }
+    let first = if options.preferred_runtime.as_deref() == Some("node") {
+        "node"
+    } else {
+        "bun"
+    };
+    // Per name, try the finder candidate then the PATH candidate; a candidate that fails the
+    // absolute-path check does not abort the search, it falls through to the next candidate.
+    for runtime_name in [first, if first == "bun" { "node" } else { "bun" }] {
+        let finder_candidate = options
+            .find_runtime
+            .as_ref()
+            .and_then(|lookup| lookup(runtime_name));
+        let path_candidate = executable_on_path(runtime_name, options.path.as_deref());
+        for candidate in [finder_candidate, path_candidate] {
+            if let Some(runtime) = candidate
+                && let Ok(checked_runtime) = checked("runtime", &runtime, true)
+            {
+                return Ok(checked_runtime);
+            }
+        }
+    }
+    Err(ColdWakeUnitError(
+        "Cannot start the omo JavaScript launcher: no bun or node runtime on PATH".to_owned(),
+    ))
+}
+
 /// A checked launch: the argv and environment both unit renderers write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionHostLaunch {
@@ -77,7 +196,15 @@ impl SessionHostLaunch {
         if let Some(path) = options.path.as_deref().filter(|path| !path.is_empty()) {
             env.push(("PATH".to_owned(), checked("PATH", path, false)?));
         }
-        let mut argv = vec![program.clone()];
+        let argv_program = if program.ends_with(".js") {
+            launcher_runtime(options)?
+        } else {
+            program.clone()
+        };
+        let mut argv = vec![argv_program.clone()];
+        if argv_program != program {
+            argv.push(program.clone());
+        }
         argv.extend(tail.iter().map(|arg| (*arg).to_owned()));
         Ok(Self { program, argv, env })
     }

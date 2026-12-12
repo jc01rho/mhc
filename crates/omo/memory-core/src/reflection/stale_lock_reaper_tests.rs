@@ -93,6 +93,7 @@ fn probe_full<'a>(
         base: ReflectionLockProbe {
             read_text: None,
             hostname: Some(&HOST_FN),
+            machine_id: None,
             pid_liveness: Some(liveness),
             process_start: Some(start),
         },

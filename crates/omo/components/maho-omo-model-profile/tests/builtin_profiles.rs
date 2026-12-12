@@ -227,7 +227,7 @@ fn runs_daily_heavy_as_fable_5_2_at_high_then_fable_5_1_at_xhigh() {
 }
 
 #[test]
-fn runs_geeky_normal_as_gpt_6_2_astra_then_gpt_6_astra_then_the_sol_tiers_medium() {
+fn runs_geeky_normal_as_gpt_6_2_astra_then_the_sol_tiers_medium_with_no_gpt_6_astra_rung() {
     let models: Vec<(Vec<&str>, &str, Option<&str>)> = profiles()["geeky-normal"]
         .models
         .iter()
@@ -239,16 +239,6 @@ fn runs_geeky_normal_as_gpt_6_2_astra_then_gpt_6_astra_then_the_sol_tiers_medium
             (
                 vec!["chatgpt-subscription", "openai", "opencode"],
                 "gpt-6.2-astra",
-                Some("medium")
-            ),
-            (
-                vec![
-                    "chatgpt-subscription",
-                    "openai",
-                    "github-copilot",
-                    "opencode"
-                ],
-                "gpt-6-astra",
                 Some("medium")
             ),
             (
@@ -286,7 +276,7 @@ fn runs_geeky_normal_as_gpt_6_2_astra_then_gpt_6_astra_then_the_sol_tiers_medium
 }
 
 #[test]
-fn runs_geeky_heavy_as_gpt_6_2_astra_then_gpt_6_astra_high_like_deep_high() {
+fn runs_geeky_heavy_as_gpt_6_2_astra_high_only_like_deep_high() {
     let models: Vec<(Vec<&str>, &str, Option<&str>)> = profiles()["geeky-heavy"]
         .models
         .iter()
@@ -294,22 +284,11 @@ fn runs_geeky_heavy_as_gpt_6_2_astra_then_gpt_6_astra_high_like_deep_high() {
         .collect();
     assert_eq!(
         models,
-        [
-            (
-                vec!["chatgpt-subscription", "openai", "opencode"],
-                "gpt-6.2-astra",
-                Some("high")
-            ),
-            (
-                vec![
-                    "chatgpt-subscription",
-                    "openai",
-                    "github-copilot",
-                    "opencode"
-                ],
-                "gpt-6-astra",
-                Some("high")
-            ),
-        ]
+        [(
+            vec!["chatgpt-subscription", "openai", "opencode"],
+            "gpt-6.2-astra",
+            Some("high")
+        ),]
     );
+    assert!(models.iter().all(|(_, model, _)| *model != "gpt-6-astra"));
 }

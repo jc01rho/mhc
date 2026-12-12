@@ -658,6 +658,7 @@ pub async fn create_agent_session(
         thinking_budgets: settings.get_thinking_budgets(),
         timeout_ms: settings.get_agent_stream_idle_timeout_ms()?,
         stream_start_timeout_ms: settings.get_agent_stream_start_timeout_ms()?,
+        transport_silence_timeout_ms: settings.get_agent_transport_silence_timeout_ms()?,
         max_retry_delay_ms: Some(provider_retry_settings.max_retry_delay_ms),
         ..Default::default()
     });
@@ -895,6 +896,7 @@ fn api_key_from_auth(
                     code: Some(error.code.as_str().to_owned()),
                     evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredCode,
                     resets_at: None,
+                    account_pool: None,
                 },
             ),
             ModelsErrorCode::ModelSource

@@ -893,3 +893,103 @@ async fn a_managed_one_shot_prompt_marks_its_history_for_the_one_hour_cache() {
         [&serde_json::json!({"type":"ephemeral","ttl":"1h"})]
     );
 }
+
+/// senpi#5580: settings are read per turn, so the first turn admitted after `resumeMode` is turned off closes the
+/// resident process the lane left, instead of leaving it to the idle reaper.
+#[tokio::test]
+async fn turning_resume_mode_off_closes_the_resident_process() {
+    let directory = tempfile::tempdir().expect("directory");
+    let executable = directory.path().join("claude");
+    let script = "#!/usr/bin/python3\nimport json,sys\nf=json.loads(sys.stdin.readline())\nprint(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\nfor line in sys.stdin:\n f=json.loads(line)\n if f.get('uuid'): print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n print(json.dumps({'type':'result','subtype':'success','result':'ok','user_message_uuid':f.get('uuid'),'usage':{'input_tokens':1,'output_tokens':1},'stop_reason':'end_turn'}),flush=True)\n";
+    std::fs::write(&executable, script).expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let model = maho_ai::models_generated::MODELS["anthropic"]
+        .values()
+        .next()
+        .expect("model")
+        .clone();
+    let resume_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let settings = {
+        let resume_off = resume_off.clone();
+        Arc::new(move || {
+            let global = if resume_off.load(std::sync::atomic::Ordering::SeqCst) {
+                serde_json::json!({"anthropicSubscriptionProvider": {"resumeMode": "off"}})
+            } else {
+                serde_json::json!({})
+            };
+            maho_ext_anthropic_subscription::settings::load(
+                &global,
+                &serde_json::Value::Null,
+                &Default::default(),
+            )
+        })
+    };
+    let oauth = Arc::new(AnthropicSubscriptionOAuth::native(
+        Arc::new(maho_ai::auth::credential_store::InMemoryCredentialStore::new()),
+        settings,
+        executable.clone(),
+    ));
+    let extension = AnthropicSubscriptionExtension::native(
+        oauth,
+        executable,
+        None,
+        directory.path().into(),
+        directory.path().join("agent"),
+        BTreeMap::new(),
+    );
+    let context = Context {
+        messages: vec![Message::User(UserMessage {
+            content: UserContent::Text("hello".into()),
+            timestamp: 1,
+            client_message_id: None,
+        })],
+        ..Default::default()
+    };
+    let main_turn = || {
+        let mut options = maho_ai::types::SimpleStreamOptions::default();
+        options.stream.session_id = Some("resident".into());
+        options.stream.request.stream_kind = Some(maho_ai::types::StreamKind::Main);
+        Some(options)
+    };
+    let first = (extension.stream)(&model, &context, main_turn());
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), first.result())
+        .await
+        .expect("bounded resident turn")
+        .expect("output");
+    assert_eq!(
+        first.stop_reason,
+        StopReason::Stop,
+        "{:?}",
+        first.error_message
+    );
+    assert!(
+        extension
+            .registry
+            .lock()
+            .await
+            .entries
+            .contains_key("resident")
+    );
+
+    resume_off.store(true, std::sync::atomic::Ordering::SeqCst);
+    let second = (extension.stream)(&model, &context, main_turn());
+    let second = tokio::time::timeout(std::time::Duration::from_secs(10), second.result())
+        .await
+        .expect("bounded one-shot turn")
+        .expect("output");
+    assert_eq!(
+        second.stop_reason,
+        StopReason::Stop,
+        "{:?}",
+        second.error_message
+    );
+    assert!(extension.registry.lock().await.entries.is_empty());
+    extension
+        .registry
+        .lock()
+        .await
+        .close_all()
+        .await
+        .expect("cleanup");
+}

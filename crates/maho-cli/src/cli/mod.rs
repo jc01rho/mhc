@@ -27,6 +27,7 @@ pub mod doctor;
 #[cfg(not(feature = "omo"))]
 #[path = "doctor_mit.rs"]
 pub mod doctor;
+pub mod doctor_anthropic;
 #[cfg(feature = "omo")]
 pub mod doctor_memory_runtime;
 pub mod extension_providers;
@@ -125,6 +126,7 @@ pub mod user_extensions;
 #[cfg(not(feature = "omo"))]
 pub mod user_home;
 // ledger sync-5152 (cli-tui): modules ported at senpi pin 903b8336.
+pub mod command_words;
 pub mod continue_moved;
 pub mod cross_project_session;
 pub mod print_then_exit;

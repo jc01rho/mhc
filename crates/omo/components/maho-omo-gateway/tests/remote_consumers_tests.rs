@@ -720,6 +720,7 @@ fn build_component(dir: &Path, client: Arc<AgentdClient>) -> GatewayThreadCompon
                 turn_epoch: 1,
             }),
             admit_external_message: Arc::new(|_| Err("unused".to_owned())),
+            reserve_turns_through: None,
             list_admitted_deliveries: Arc::new(AdmissionLedger::default),
         },
         durable_id: CALLER.to_owned(),
@@ -746,6 +747,10 @@ fn build_component(dir: &Path, client: Arc<AgentdClient>) -> GatewayThreadCompon
         remote: Some(locator),
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
+
+        installed_engine_version: Some(Arc::new(|| {
+            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+        })),
     }))
 }
 

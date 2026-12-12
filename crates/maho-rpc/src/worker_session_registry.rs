@@ -179,6 +179,16 @@ impl WorkerSessionRegistry {
     pub fn size(&self) -> usize {
         lock(&self.state).entries.len()
     }
+    /// The live worker processes of this host (senpi `holderPids`). Upstream workers are threads of the
+    /// host process; here each is a child process that holds its session's lease, so a held-session
+    /// check must count these pids as this host's own family.
+    pub fn holder_pids(&self) -> Vec<u32> {
+        lock(&self.state)
+            .entries
+            .values()
+            .filter_map(|entry| entry.worker.pid())
+            .collect()
+    }
     /// senpi `onSizeChange`: told the entry count after every open admits and every worker exit removes one.
     pub fn set_on_size_change(&self, hook: crate::session_registry::SizeChangeHook) {
         lock(&self.state).on_size_change = Some(hook);
@@ -188,6 +198,71 @@ impl WorkerSessionRegistry {
     pub fn set_worker_admission(&self, _refusal: Option<(u64, u64)>) {}
     pub fn reservation_count(&self, handle: &str) -> usize {
         lock(&self.state).ownership.reservations.count(handle)
+    }
+    /// senpi#7979 `adoptRuntimePersona`, worker side: the persona the session's file records, recovered by the host
+    /// at admit, is the profile the entry carries, so the attach check and the host-side `bash` refusal see the
+    /// persona the worker session actually runs under even when the open named none of it.
+    /// Test-only entry insertion (review MEDIUM 2): a worker entry whose profile was built without a persona.
+    #[cfg(test)]
+    pub fn insert_worker_entry_for_test(
+        &self,
+        handle: &str,
+        profile: &RpcSessionLaunchProfile,
+        persona: bool,
+    ) {
+        let (worker, _outbox) =
+            crate::session_worker_client::SessionWorkerClient::detached_for_test();
+        let mut profile = profile.clone();
+        if !persona {
+            profile.persona = None;
+        }
+        lock(&self.state).entries.insert(
+            handle.to_owned(),
+            WorkerSessionEntry {
+                close: SessionCloseState {
+                    state: RpcSessionState::Open,
+                    attachments: 1,
+                    retain_on_disconnect: false,
+                    reservation_key: profile.session_path.clone(),
+                    writing: false,
+                },
+                identity: crate::session_registry::session_identity(&profile),
+                profile,
+                worker: std::sync::Arc::new(worker),
+                durable_session_id: None,
+                session_path: None,
+                cwd: String::new(),
+                last_command_at: 0.,
+                requested_path_key: None,
+                context_overlay: None,
+                failure: None,
+            },
+        );
+    }
+    #[cfg(test)]
+    pub fn set_durable_for_test(&self, handle: &str, durable: &str) {
+        if let Some(entry) = lock(&self.state).entries.get_mut(handle) {
+            entry.durable_session_id = Some(durable.to_owned());
+        }
+    }
+
+    pub fn adopt_recorded_persona(&self, handle: &str, profile: &RpcSessionLaunchProfile) {
+        let Some(session_path) = profile.session_path.as_deref() else {
+            return;
+        };
+        let Some(Ok((persona, recorded_cwd))) =
+            crate::session_persona::recorded_session_persona_entries(session_path)
+        else {
+            return;
+        };
+        if !crate::session_persona::same_folder(&recorded_cwd, &profile.runtime.cwd) {
+            return;
+        }
+        if let Some(entry) = lock(&self.state).entries.get_mut(handle)
+            && entry.profile.persona.is_none()
+        {
+            entry.profile.persona = Some(persona);
+        }
     }
     pub fn with_entry<R>(
         &self,
