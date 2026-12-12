@@ -59,6 +59,49 @@ impl SessionRegistry {
         }
         Ok(())
     }
+    /// Retire the entry's resident process as soon as it is idle: now when it already is, otherwise
+    /// through the reaper right after its in-flight turn goes idle. Never cuts a turn (senpi#5689).
+    pub async fn release_when_idle(&mut self, session: &str, reason: &str) -> anyhow::Result<()> {
+        let Some(entry) = self.entries.get_mut(session) else {
+            return Ok(());
+        };
+        entry.release_on_idle = Some(reason.to_owned());
+        if entry.evictable() {
+            self.close(session).await?;
+        }
+        Ok(())
+    }
+    /// Closes least-recently-used idle entries beyond the idle cap; in-use entries are never candidates.
+    pub async fn trim_idle(&mut self, max_idle: usize) {
+        let idle: Vec<String> = {
+            let mut entries: Vec<_> = self
+                .entries
+                .values()
+                .filter(|entry| entry.evictable())
+                .collect();
+            entries.sort_by_key(|entry| entry.last_used_at);
+            entries
+                .iter()
+                .map(|entry| entry.session_id.clone())
+                .collect()
+        };
+        let excess = idle.len().saturating_sub(max_idle);
+        for session in idle.into_iter().take(excess) {
+            let _ = self.close(&session).await;
+        }
+    }
+    /// Closes every idle-expired entry (including zero-TTL releases) (senpi#5689).
+    pub async fn evict_expired(&mut self, now: u64) {
+        let expired: Vec<String> = self
+            .entries
+            .values()
+            .filter(|entry| entry.evictable() && entry.idle_expired(now))
+            .map(|entry| entry.session_id.clone())
+            .collect();
+        for session in expired {
+            let _ = self.close(&session).await;
+        }
+    }
     pub async fn close_all(&mut self) -> anyhow::Result<()> {
         let sessions: Vec<_> = self.entries.keys().cloned().collect();
         for session in sessions {
@@ -170,6 +213,11 @@ impl SessionRegistry {
         };
         if !matches!(decision, Decision::Delta { .. }) {
             self.close(input.session).await?;
+            self.evict_expired(input.now).await;
+            let max_idle = crate::session_registry::resolve_max_idle_entries(
+                &std::env::vars().collect::<std::collections::BTreeMap<_, _>>(),
+            );
+            self.trim_idle(max_idle).await;
             if self.entries.len() >= SESSION_REGISTRY_MAX_ENTRIES {
                 let oldest = self
                     .entries
