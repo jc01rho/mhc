@@ -209,14 +209,7 @@ impl PermissionService {
         );
         let full_access =
             preset_name == Some(crate::types::PermissionPresetName::FullAccess) && user_chosen;
-        let mask = |decision: &Decision| match decision.action {
-            Action::Ask if options.auto_approve_ask => Decision {
-                action: Action::Allow,
-                rules: decision.rules.clone(),
-            },
-            _ => decision.clone(),
-        };
-        let decision = if ancestry.is_some() {
+        if ancestry.is_some() {
             // The external-spelling path keeps its configured decision (must not erase lexical ancestry).
             let decided = Decision {
                 action: configured.action,
@@ -304,8 +297,7 @@ impl PermissionService {
                 action,
                 rules: vec![decided_rule],
             }
-        };
-        mask(&decision)
+        }
     }
     /// Whether any rule this service decides with (settings, CLI, persisted and this run's answers)
     /// could deny one of `permissions`: a walk with none skips the per-entry check (senpi#7687).

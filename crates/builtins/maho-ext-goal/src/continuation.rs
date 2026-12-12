@@ -289,7 +289,7 @@ fn volatile_result_token() -> &'static regex::Regex {
     static CELL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static_regex(
         &CELL,
-        r"(?i)([0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?Z?)|([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?)|(?-u:\b)[0-9]+(?:\.[0-9]+)?(?:ns|µs|us|ms|s|m|h)(?-u:\b)|(?-u:\b)pid[ =:]?[0-9]+|(?-u:\b)[0-9]{10,}(?-u:\b)|(?-u:\b)[0-9a-f]{8,}(?-u:\b)",
+        r"(?i)([0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?Z?)|([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?)|(?-u:\b)[0-9]+(?:\.[0-9]+)?(?:ns|µs|us|ms|s|m|h)(?-u:\b)|(?-u:\b)pid[ =:]?[0-9]+|(?-u:\b)[0-9]{10,}(?-u:\b)|((?-u:\b)[0-9a-f]{8,}(?-u:\b))",
     )
 }
 /// Masks the noise [`volatile_result_token`] finds. Two of the alternatives need a guard the regex
@@ -304,7 +304,7 @@ fn mask_volatile_result_noise(text: &str) -> String {
             if captures.get(2).is_some() && !stands_alone(text, &token) {
                 return token.as_str().to_owned();
             }
-            if captures.get(6).is_some() && !mixes_digits_and_hex_letters(token.as_str()) {
+            if captures.get(3).is_some() && !mixes_digits_and_hex_letters(token.as_str()) {
                 return token.as_str().to_owned();
             }
             "#".to_owned()
