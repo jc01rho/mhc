@@ -359,7 +359,7 @@ fn transform_user_sources(
         profiles,
         &user_discovered,
         sources,
-        &not_imported,
+        not_imported,
     )
 }
 
@@ -376,13 +376,7 @@ fn transform_project_sources(
     let configs = loaded_configs(&discovered, input.sources);
     let not_imported = not_imported_diagnostics(configs.iter());
     let merged = merged_configs(&configs.iter().collect::<Vec<_>>());
-    document_with_history(
-        merged,
-        Map::new(),
-        &discovered,
-        input.sources,
-        &not_imported,
-    )
+    document_with_history(merged, Map::new(), &discovered, input.sources, not_imported)
 }
 
 pub fn transform_open_code_sources(
