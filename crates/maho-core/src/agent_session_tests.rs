@@ -2122,6 +2122,7 @@ impl maho_ext_api::ExtensionUi for AnsweringUi {
 struct SwitchTrustFixture {
     _dir: tempfile::TempDir,
     agent_dir: String,
+    start: String,
     other: String,
     other_session: String,
     session: AgentSession,
@@ -2175,6 +2176,7 @@ async fn switch_trust_fixture() -> SwitchTrustFixture {
     SwitchTrustFixture {
         _dir: dir,
         agent_dir,
+        start,
         other,
         other_session: other_session.to_string_lossy().into_owned(),
         session,
@@ -2217,6 +2219,13 @@ impl SwitchTrustFixture {
 
     fn store(&self) -> crate::trust_manager::ProjectTrustStore {
         crate::trust_manager::ProjectTrustStore::new(&self.agent_dir)
+    }
+
+    async fn refresh_trust(&self) -> bool {
+        let actions = self.session.extension_context_actions();
+        maho_ext_api::ExtensionContextActions::refresh_project_trust(actions.as_ref())
+            .await
+            .expect("fresh trust read")
     }
 }
 
@@ -2295,6 +2304,39 @@ async fn a_cached_decision_is_applied_without_asking() {
     assert!(lock(&asked).is_empty());
     assert!(fixture.trusted());
     assert!(fixture.has_other_skill());
+    fixture.session.dispose().await;
+}
+
+// senpi `createServices` opens the switched-into project's trust folder: after a switch the trust is read fresh for
+// that project, so a "Do not trust" saved for it withdraws the trust and one saved for the project left does not.
+#[tokio::test]
+async fn after_a_switch_the_trust_is_read_fresh_for_the_switched_into_project() {
+    let fixture = switch_trust_fixture().await;
+    let cache: crate::agent_session_runtime::ProjectTrustCache = Arc::default();
+    lock(&cache).insert(fixture.other.clone(), true);
+    fixture
+        .session
+        .set_switch_project_trust(Some(SwitchProjectTrust {
+            cache: Some(cache),
+            ..Default::default()
+        }));
+    fixture.switch_into_other().await;
+
+    fixture
+        .store()
+        .set(&fixture.start, Some(false))
+        .expect("save Do not trust for the project left");
+    let after_the_left_project = fixture.refresh_trust().await;
+    fixture
+        .store()
+        .set(&fixture.other, Some(false))
+        .expect("save Do not trust for the current project");
+    let after_the_current_project = fixture.refresh_trust().await;
+
+    assert_eq!(
+        (after_the_left_project, after_the_current_project),
+        (true, false)
+    );
     fixture.session.dispose().await;
 }
 
