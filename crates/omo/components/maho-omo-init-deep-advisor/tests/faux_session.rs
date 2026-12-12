@@ -4,6 +4,10 @@ use maho_omo_init_deep_advisor::component::InitDeepAdvisorComponent;
 use maho_test_support::{faux::load_script, faux_session::FauxSession};
 use std::sync::{Arc, Mutex};
 
+/// Deferred macrotasks captured by the test hook (type alias keeps clippy
+/// `type_complexity` quiet at both use sites).
+type DeferredQueue = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
+
 struct ObservedComponent<T> {
     component: T,
     events: Arc<Mutex<Vec<&'static str>>>,
@@ -291,8 +295,7 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
     };
     // Captured defer hook: drain runs the deferred preflight synchronously
     // so the marker count is observable right after dispatch (no sleeping).
-    let deferred: Arc<std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deferred: DeferredQueue = Arc::new(std::sync::Mutex::new(Vec::new()));
     let deferred_for_hook = Arc::clone(&deferred);
     let mut api = ExtensionApi::new(
         maho_ext_api::LoadedExtension::new("advisor", "/fixture".into(), SourceInfo::default()),
@@ -357,7 +360,7 @@ async fn advisor_registers_no_session_start_handler_and_arms_once_on_first_promp
             system_prompt_options: BuildSystemPromptOptions::default(),
         })
     };
-    let run_deferrals = |deferred: &Arc<std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>>| {
+    let run_deferrals = |deferred: &DeferredQueue| {
         let tasks: Vec<_> = std::mem::take(&mut *deferred.lock().expect("deferred"));
         for task in tasks {
             task();

@@ -109,6 +109,11 @@ fn goal_active_cached(runtime: &FooterRuntime, cache: &mut GoalJsonCache) -> boo
 pub struct FooterStatus {
     runtime: Option<FooterRuntime>,
     now_ms: i64,
+    /// Explicit anchor set via `set_now_ms` (tests driving the epoch clock).
+    /// `sync()` seeds the first frame from this anchor when present and from
+    /// the wall clock otherwise, so the production shared-origin contract
+    /// (omo 53bda65e39) is unchanged for unanchored footers.
+    anchored: bool,
     published: bool,
     active: bool,
     pub running: bool,
@@ -198,7 +203,9 @@ impl FooterStatus {
         if self.running {
             return;
         }
-        self.now_ms = wall_now_ms();
+        if !self.anchored {
+            self.now_ms = wall_now_ms();
+        }
         self.publish();
         self.running = true;
     }
@@ -221,6 +228,7 @@ impl FooterStatus {
     }
     pub fn set_now_ms(&mut self, now_ms: i64) {
         self.now_ms = now_ms;
+        self.anchored = true;
     }
     /// Number of goal files whose parsed JSON is cached (dispose empties it).
     pub fn cached_goal_count(&self) -> usize {
@@ -253,5 +261,6 @@ impl FooterStatus {
         }
         self.published = false;
         self.now_ms = 0;
+        self.anchored = false;
     }
 }
