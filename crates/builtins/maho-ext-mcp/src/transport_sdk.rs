@@ -74,6 +74,10 @@ pub struct ModernRoute {
     pub client_capabilities: Value,
     pub http: Option<crate::modern::transport::ModernHttpTransport>,
     pub subscriptions: Arc<crate::modern::subscriptions::ModernSubscriptions>,
+    /// stdio: the whole JSON-RPC ids (as serialized) of in-flight requests whose operation already sent a private
+    /// answer; their error replies keep no server text (the HTTP transport reads the mark per request). An id leaves
+    /// with its reply, or when its request settles without one.
+    private_requests: Mutex<std::collections::BTreeSet<String>>,
 }
 #[derive(Default)]
 struct ProbeSlot {
@@ -101,7 +105,15 @@ fn modern_incoming(route: &ModernRoute, value: Value) -> Option<Value> {
     if !route.subscriptions.incoming(&value) {
         return None;
     }
-    crate::modern::diagnostics::sanitize_modern_message(&value)
+    let private = value.get("method").is_none()
+        && value.get("id").is_some_and(|id| {
+            route
+                .private_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id.to_string())
+        });
+    crate::modern::diagnostics::sanitize_modern_message(&value, private)
         .ok()
         .flatten()
         .map(crate::modern::sdk_bridge::normalize_modern_result)
@@ -852,6 +864,7 @@ impl McpClient {
         }
         struct PendingRequest {
             pending: Arc<Mutex<BTreeMap<u64, Reply>>>,
+            modern: Arc<std::sync::OnceLock<ModernRoute>>,
             id: u64,
         }
         impl Drop for PendingRequest {
@@ -860,10 +873,19 @@ impl McpClient {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&self.id);
+                // A private mark outlives its reply only when the request settled without one (timeout, cancel).
+                if let Some(route) = self.modern.get() {
+                    route
+                        .private_requests
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&Value::from(self.id).to_string());
+                }
             }
         }
         let _pending = PendingRequest {
             pending: self.pending.clone(),
+            modern: self.modern.clone(),
             id,
         };
         let result = async {
@@ -965,6 +987,16 @@ impl McpClient {
         if let Some(guard) = guard {
             guard(None)?;
         }
+        let mut message = message.clone();
+        let private = crate::modern::diagnostics::take_modern_privacy(&mut message);
+        if let Some(id) = message.get("id").filter(|_| private) {
+            route
+                .private_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.to_string());
+        }
+        let message = &message;
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             self.write_line(message).await?;
             return Ok(None);
@@ -1331,8 +1363,10 @@ impl McpClient {
         if let Some(id) = session.read().await.as_ref() {
             request = request.header("mcp-session-id", id);
         }
-        request
-            .send()
+        // Transient failures before the server ran the request are resent here; a 401/403 is never retried, so
+        // the challenge handling of the caller still sees it.
+        let class = crate::http_retry::classify_mcp_request(None, value);
+        crate::http_retry::send_with_mcp_retry(request, Some(class))
             .await
             .map_err(|e| failure(&self.server, McpErrorKind::Connect, net_text(&e), "request"))
     }
@@ -1637,6 +1671,7 @@ impl McpClient {
                 capabilities,
                 completes,
             ),
+            private_requests: Mutex::new(std::collections::BTreeSet::new()),
         };
         if self.modern.set(route).is_err() {
             return Err(failure(
