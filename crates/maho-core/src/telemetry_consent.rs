@@ -193,7 +193,7 @@ mod tests {
             }
         );
         silent.leave("observer");
-        assert_eq!(silent.verdict().events, true);
+        assert!(silent.verdict().events);
         assert_eq!(silent.standing_consent(), Some(TelemetryConsent::Granted));
 
         let mut host_owned = SessionTelemetryCallers::new(TelemetryStanding::Host);

@@ -5839,7 +5839,7 @@ async fn abort_keep_queued_runs_the_follow_up_queued_behind_the_aborted_run() {
         let (idle_tx, mut idle) = tokio::sync::mpsc::unbounded_channel();
         let _subscription = session.subscribe(Arc::new(move |event| {
             if matches!(event, AgentSessionEvent::AgentIdle) {
-                drop(idle_tx.send(()));
+                let _sent = idle_tx.send(());
             }
         }));
         let drive = async {
