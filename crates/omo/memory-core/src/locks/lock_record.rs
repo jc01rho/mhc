@@ -17,8 +17,28 @@ pub struct LockRecord {
     pub purpose: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Detached reflection group. A present but unreadable group keeps the slot held: `Some(None)`
+    /// serializes as an absent key here only when the record predates the field, so parsing a
+    /// non-number (or null) value yields `Some(None)` and skips serialization below.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "ser_posix_pgid"
+    )]
+    pub posix_pgid: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_activity_lock: Option<bool>,
+}
+
+fn ser_posix_pgid<S: serde::Serializer>(
+    value: &Option<Option<u32>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(Some(pgid)) => serializer.serialize_u32(*pgid),
+        Some(None) => serializer.serialize_none(),
+        None => serializer.serialize_none(),
+    }
 }
 
 /// Optional configuration for creating a lock record.
@@ -92,6 +112,19 @@ pub fn parse_lock_record(content: &str) -> Option<LockRecord> {
         None => None,
     };
 
+    let posix_pgid = match obj.get("posix_pgid") {
+        None => None,
+        Some(serde_json::Value::Number(number)) => {
+            match number.as_u64().and_then(|value| u32::try_from(value).ok()) {
+                // A present-but-invalid number (negative, fractional, out of range) reads as
+                // `Some(None)`: the slot stays held instead of falling back to PID-only proof.
+                Some(pgid) => Some(Some(pgid)),
+                None => Some(None),
+            }
+        }
+        Some(_) => Some(None),
+    };
+
     Some(LockRecord {
         pid,
         process_start: process_start.to_string(),
@@ -100,6 +133,7 @@ pub fn parse_lock_record(content: &str) -> Option<LockRecord> {
         created_at: created_at.to_string(),
         purpose: purpose.to_string(),
         run_id,
+        posix_pgid,
         git_activity_lock: (obj.get("git_activity_lock") == Some(&serde_json::Value::Bool(true)))
             .then_some(true),
     })
@@ -129,6 +163,7 @@ pub fn create_lock_record(
         created_at,
         purpose: purpose.to_string(),
         run_id: options.run_id,
+        posix_pgid: None,
         git_activity_lock: super::os_file_lock::os_file_lock_available().then_some(true),
     })
 }

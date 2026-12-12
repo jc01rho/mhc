@@ -1561,6 +1561,30 @@ impl InteractiveMode {
             u16::try_from(rows).unwrap_or(u16::MAX),
         ));
     }
+    /// An aborted run may never emit `AgentEnd`; move the scrollback hold to `until-input`
+    /// there too so it cannot stay armed past the turn (#2836).
+    fn release_scrollback_hold_after_abort(&mut self) {
+        self.with_mounted_renderer(|renderer| {
+            renderer
+                .base_mut()
+                .set_scrollback_replay_hold(maho_tui::tui::ScrollbackReplayHold::UntilInput);
+        });
+    }
+
+    fn with_mounted_renderer(
+        &mut self,
+        apply: impl FnOnce(&mut crate::tui_renderer::InteractiveTui),
+    ) {
+        if let Some(renderer) = self
+            .mounted_renderer
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+            && let Ok(mut renderer) = renderer.try_borrow_mut()
+        {
+            apply(&mut renderer);
+        }
+    }
+
     pub(crate) fn set_mounted_renderer(
         &mut self,
         renderer: Rc<RefCell<crate::tui_renderer::InteractiveTui>>,
@@ -9098,6 +9122,7 @@ impl InteractiveMode {
             .is_some_and(|abort| abort.as_mut().poll(&mut context).is_ready());
         if abort_done {
             self.pending_abort = None;
+            self.release_scrollback_hold_after_abort();
         }
         let turn_result = if self.defer_turn_poll {
             None
@@ -9228,6 +9253,7 @@ impl InteractiveMode {
             });
             if abort_done {
                 self.pending_abort = None;
+                self.release_scrollback_hold_after_abort();
             }
             tokio::select! {
                 result = &mut turn => break result,
@@ -14798,6 +14824,13 @@ impl InteractiveMode {
             AgentEvent::AgentStart => {
                 self.provisional_working = false;
                 self.agent_idle = false;
+                // Keep a scrolled-up reader in place for this turn (#2836 review): no catch-up at
+                // agent_start — a turn nobody typed can start while the reader is still scrolled up.
+                self.with_mounted_renderer(|renderer| {
+                    renderer
+                        .base_mut()
+                        .set_scrollback_replay_hold(maho_tui::tui::ScrollbackReplayHold::On);
+                });
                 self.active_tool_executions.clear();
                 self.refresh_active_tool_execution_terminal_title();
                 self.pending_tools.clear();
@@ -14809,6 +14842,12 @@ impl InteractiveMode {
                 if self.theme_rebuild_pending {
                     self.rebuild_history_keeping_status();
                 }
+                // Keep holding until the next key press (#2836).
+                self.with_mounted_renderer(|renderer| {
+                    renderer.base_mut().set_scrollback_replay_hold(
+                        maho_tui::tui::ScrollbackReplayHold::UntilInput,
+                    );
+                });
                 self.agent_idle = true;
                 self.keyword_turn_glow = false;
                 // Clearing the glow changes the prompt's rendered border, so ask for the repaint

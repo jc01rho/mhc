@@ -119,6 +119,15 @@ pub struct ReservedRun {
         skip_serializing_if = "Option::is_none"
     )]
     pub launcher_pid: Option<u32>,
+    /// Hash of the launcher's platform machine id (`launcher-host.ts`); absent when the
+    /// platform has none. Written before `launcherHostname` so torn-lock readers that see a
+    /// complete hostname also see a complete machine id.
+    #[serde(
+        rename = "launcherMachineId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub launcher_machine_id: Option<String>,
     #[serde(
         rename = "launcherHostname",
         default,
@@ -334,6 +343,7 @@ pub fn reserve_transition(
             request,
             reserved_at: None,
             launcher_pid: None,
+            launcher_machine_id: None,
             launcher_hostname: None,
             launcher_process_start: None,
         });
@@ -346,6 +356,7 @@ pub fn reserve_transition(
             request: merge_requests(existing.request, request),
             reserved_at: existing.reserved_at,
             launcher_pid: existing.launcher_pid,
+            launcher_machine_id: existing.launcher_machine_id,
             launcher_hostname: existing.launcher_hostname,
             launcher_process_start: existing.launcher_process_start,
         },
@@ -354,6 +365,7 @@ pub fn reserve_transition(
             request,
             reserved_at: None,
             launcher_pid: None,
+            launcher_machine_id: None,
             launcher_hostname: None,
             launcher_process_start: None,
         },

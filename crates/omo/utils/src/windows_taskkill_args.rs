@@ -230,6 +230,11 @@ fn plan_tree_kill_args(
     // Upstream contract (windows-process-tree.mjs, 3c7923ff35): pids follow Set insertion order —
     // the root first, then descendants in the order the tree grew. A BTreeSet here sorted by PID
     // value put a small descendant PID (5001) before the root (2147480001); emit root-first instead.
+    // Upstream windows-process-tree.mjs (3c7923ff35): when anything in the tree is refused
+    // (protected image or self-ancestor) but the root itself is not, only the root is
+    // signalled — grandchildren of a refused member cannot be proven safe to reach. When
+    // the root itself is refused, nothing is signalled. The missing root is then filtered
+    // out as a kill target (its PID may already be recycled).
     let mut pids: Vec<u32> = if refused.is_empty() {
         let mut ordered = vec![root_pid];
         ordered.extend(tree.iter().copied().filter(|pid| *pid != root_pid));
@@ -321,6 +326,56 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn refused_descendant_limits_signalling_to_the_root() {
+        // Upstream contract (windows-process-tree.mjs): any refusal in the tree with an
+        // unrefused root signals only the root — descendants past a protected member
+        // cannot be proven safe to reach, so 5003 is not signalled alongside the root.
+        let rows = "100 4 200 node.exe\r\n5001 100 300 services.exe\r\n5003 100 400 bash.exe";
+        let args = windows_taskkill_args_with(100, false, &Rows(rows), 9999, None).unwrap();
+        assert_eq!(args, vec!["/PID", "100"]);
+        let forced = windows_taskkill_args_with(100, true, &Rows(rows), 9999, None).unwrap();
+        assert_eq!(forced, vec!["/F", "/PID", "100"]);
+    }
+
+    #[test]
+    fn refused_root_signals_nothing() {
+        // The root itself is protected: nothing in the tree may be signalled.
+        let rows = "100 4 200 services.exe\r\n5003 100 400 bash.exe";
+        assert!(
+            windows_taskkill_args_with(100, true, &Rows(rows), 9999, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn missing_root_still_signals_verified_descendants_root_first_excluded() {
+        // Root 100 is gone from the listing but its spawn-time bound is known: the verified
+        // descendant 5003 is signalled and the missing root itself is never a kill target.
+        let rows = "5003 100 400 bash.exe";
+        let args = windows_taskkill_args_with(100, true, &Rows(rows), 9999, Some(50)).unwrap();
+        assert_eq!(args, vec!["/F", "/PID", "5003"]);
+    }
+
+    #[test]
+    fn self_ancestor_chain_reaching_the_root_refuses_everything() {
+        // Upstream windows-process-tree.mjs (3c7923ff35) walks the ancestors set from self
+        // (9999) up through 5003 to the root 100 itself, so the root is refused and
+        // `refused.includes(rootPid) ? []` signals nothing. A self-ancestor inside the tree
+        // always pulls the root in too (tree and ancestor walks share the created_at order),
+        // so the root-only path is reached through a protected descendant instead — see
+        // refused_descendant_limits_signalling_to_the_root.
+        let rows = "100 4 200 node.exe\r\n5003 100 300 bash.exe\r\n9999 5003 400 node.exe";
+        let args = windows_taskkill_args_with(100, false, &Rows(rows), 9999, None).unwrap();
+        assert!(
+            args.is_empty(),
+            "root in the self-ancestor chain must refuse the tree: {args:?}"
+        );
+        let forced = windows_taskkill_args_with(100, true, &Rows(rows), 9999, None).unwrap();
+        assert!(forced.is_empty());
     }
 }
 
