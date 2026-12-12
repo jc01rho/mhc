@@ -1308,6 +1308,8 @@ pub struct AgentSessionInner {
         Mutex<BTreeMap<String, crate::tool_dispatch::tool_dispatcher::ToolPlacementInfo>>,
     /// Per parent tool call: the recorder and the counter that give each nested host call its `<parent>/<n>` id.
     nested_host_calls: Mutex<BTreeMap<String, NestedHostCallSlot>>,
+    /// Last `<parent>/<n>` id handed out per caller, kept after the caller's slot is gone so a late nested call never reuses an id (senpi#4278). Bounded by the number of distinct top-level tool-call ids in the session; cleared on dispose.
+    nested_last_ids: Mutex<BTreeMap<String, u64>>,
     html_theme_resolver: Mutex<Option<HtmlThemeResolver>>,
     /// senpi `getToolDefinition` over `_baseToolDefinitions`: the built-in tool definitions carry
     /// renderers (`grep`, `find`) that `/export` uses when no extension registered the tool.
@@ -4960,6 +4962,7 @@ impl AgentSession {
                 tool_child_closed: Mutex::new(None),
                 tool_placements: Mutex::new(BTreeMap::new()),
                 nested_host_calls: Mutex::new(BTreeMap::new()),
+                nested_last_ids: Mutex::new(BTreeMap::new()),
                 html_theme_resolver: Mutex::new(None),
                 html_built_in_tool_renderers: Mutex::new(None),
                 runtime_handle: tokio::runtime::Handle::try_current().ok(),
@@ -16634,12 +16637,18 @@ impl AgentSession {
         signal: maho_ext_api::AbortSignal,
     ) -> Result<maho_agent::types::AgentToolCallOutcome, crate::tool_dispatch::offload::BoxError>
     {
-        let (recorder, sequence) = {
+        let sequence = {
+            let mut lasts = lock(&self.nested_last_ids);
+            let last = lasts.entry(parent_tool_call_id.to_owned()).or_insert(0);
+            *last += 1;
+            *last
+        };
+        let (recorder, _counter) = {
             let mut calls = lock(&self.nested_host_calls);
             let (recorder, counter) = calls
                 .entry(parent_tool_call_id.to_owned())
                 .or_insert_with(|| (Arc::default(), Arc::new(AtomicU64::new(1))));
-            (Arc::clone(recorder), counter.fetch_add(1, Ordering::SeqCst))
+            (Arc::clone(recorder), Arc::clone(counter))
         };
         let id = format!("{parent_tool_call_id}/{sequence}");
         let controller = maho_ai::utils::abort::AbortController::new();
@@ -19790,6 +19799,8 @@ impl AgentSession {
             crate::diagnostics::ResourceDiagnostic {
                 category: None,
                 diagnostic_type: crate::diagnostics::ResourceDiagnosticType::Collision,
+                kind: Some(crate::diagnostics::ResourceDiagnosticKind::Collision),
+                hint: None,
                 message,
                 path: Some(loser.to_owned()),
                 collision: Some(crate::diagnostics::ResourceCollision {
@@ -21455,6 +21466,7 @@ impl AgentSession {
             unregister();
         }
         lock(&self.inner.nested_host_calls).clear();
+        lock(&self.inner.nested_last_ids).clear();
         let disposers = std::mem::take(&mut *lock(&self.inner.tool_context_disposers));
         for dispose in disposers {
             dispose();
