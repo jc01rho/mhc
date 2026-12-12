@@ -92,11 +92,11 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
                 ambient: false,
                 auth: ModelAuth {
                     api_key: Some(key.clone()),
-                    request_time_auth: false,
                     ..Default::default()
                 },
                 env: credential.env.clone(),
                 source: Some("stored credential".into()),
+                request_time_auth: false,
             }));
         }
 
@@ -111,11 +111,11 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
                 ambient: false,
                 auth: ModelAuth {
                     headers: Some(headers),
-                    request_time_auth: false,
                     ..Default::default()
                 },
                 env: None,
                 source: Some(ANTHROPIC_AUTH_TOKEN_ENV.into()),
+                request_time_auth: false,
             }));
         }
 
@@ -129,11 +129,11 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
                     ambient: false,
                     auth: ModelAuth {
                         api_key: Some(api_key),
-                        request_time_auth: false,
                         ..Default::default()
                     },
                     env: None,
                     source: Some(env_var.into()),
+                    request_time_auth: false,
                 }));
             }
         }

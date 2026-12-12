@@ -77,11 +77,11 @@ impl ApiKeyAuth for EnvApiKeyAuth {
                 ambient: false,
                 auth: ModelAuth {
                     api_key: Some(key.clone()),
-                    request_time_auth: false,
                     ..Default::default()
                 },
                 env: credential.env.clone(),
                 source: Some("stored credential".into()),
+                request_time_auth: false,
             }));
         }
         for env_var in &self.env_vars {
@@ -96,11 +96,11 @@ impl ApiKeyAuth for EnvApiKeyAuth {
                     ambient: false,
                     auth: ModelAuth {
                         api_key: Some(value),
-                        request_time_auth: false,
                         ..Default::default()
                     },
                     env: None,
                     source: Some(env_var.clone()),
+                    request_time_auth: false,
                 }));
             }
         }

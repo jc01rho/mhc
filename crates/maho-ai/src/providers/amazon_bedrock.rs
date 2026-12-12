@@ -165,11 +165,11 @@ impl ApiKeyAuth for BedrockAuth {
                 ambient: false,
                 auth: ModelAuth {
                     api_key: Some(key.clone()),
-                    request_time_auth: false,
                     ..Default::default()
                 },
                 env: credential.env.clone(),
                 source: Some("stored credential".into()),
+                request_time_auth: false,
             }));
         }
         if env_value(ctx, "AWS_BEARER_TOKEN_BEDROCK", signal)

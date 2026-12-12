@@ -191,11 +191,11 @@ impl ApiKeyAuth for VertexAuth {
                 ambient: false,
                 auth: ModelAuth {
                     api_key: Some(key),
-                    request_time_auth: false,
                     ..Default::default()
                 },
                 env: None,
                 source: Some(source.into()),
+                request_time_auth: false,
             }));
         }
 

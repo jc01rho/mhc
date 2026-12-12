@@ -122,9 +122,9 @@ impl ApiKeyAuth for TestKey {
         Ok(key.map(|key| AuthResult {
             auth: ModelAuth {
                 api_key: Some(key),
-                request_time_auth: false,
                 ..Default::default()
             },
+            request_time_auth: false,
             ..Default::default()
         }))
     }
@@ -158,12 +158,12 @@ impl ApiKeyAuth for FixedAuth {
         Ok(Some(AuthResult {
             auth: ModelAuth {
                 api_key: Some("provider-key".into()),
-                request_time_auth: false,
                 ..Default::default()
             },
             env: Some(env),
             source: None,
             ambient: false,
+            request_time_auth: false,
         }))
     }
 }
