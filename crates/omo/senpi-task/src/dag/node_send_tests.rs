@@ -402,3 +402,52 @@ fn given_the_dag_send_gate_when_task_send_targets_a_gated_workflow_child_then_no
     );
     assert!(fake.follow_up_calls().is_empty());
 }
+
+/// `manager.ts` (#15292): a finished workflow child that starts a turn on its own after its node
+/// moved on is stopped; one the gate does not refuse is left running.
+#[test]
+fn given_a_finished_workflow_child_when_it_resumes_on_its_own_then_it_is_stopped_only_when_the_gate_refuses()
+ {
+    use crate::manager::manager_tests::fakes::{
+        HarnessOptions, base_spec, make_manager, wait_terminal, wait_until,
+    };
+
+    for refused in [false, true] {
+        let harness = make_manager(HarnessOptions::default());
+        let crate::manager::types::OwnedStartResult::Started { task, .. } =
+            harness.manager.start_owned(
+                &base_spec(),
+                &owner_stamp(if refused { "gone" } else { "node" }),
+            )
+        else {
+            panic!("the owned child did not start");
+        };
+        let fake = harness.in_process.wait_handle(&task.task_id);
+        fake.complete("first turn");
+        wait_terminal(&harness.manager, &task.task_id);
+        harness.manager.set_dag_send_gate(Arc::new(
+            move |_owner: &crate::dag::owner::DagTaskOwner, _task_id: &str| {
+                refused.then(|| "its node was removed".to_string())
+            },
+        ));
+
+        fake.publish_self_resumed();
+
+        if refused {
+            wait_until("the self-resumed child to be stopped", || {
+                harness
+                    .manager
+                    .get(&task.task_id)
+                    .is_some_and(|record| record.status == TaskStatus::Cancelled)
+            });
+        } else {
+            assert_eq!(
+                harness
+                    .manager
+                    .get(&task.task_id)
+                    .map(|record| record.status),
+                Some(TaskStatus::Running)
+            );
+        }
+    }
+}

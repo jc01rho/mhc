@@ -4946,6 +4946,37 @@ impl Inner {
             }
             drop(publication);
             inner.reacquire_for_revive(&resumed_id, record.notification.run_epoch);
+            // A finished workflow child that starts work on its own after its node moved to a newer
+            // attempt, its node was removed or its run was cancelled is stopped.
+            let gate = lock(&inner.dag_send_gate).clone();
+            if let (Some(owner), Some(gate)) = (record.owner.as_ref(), gate)
+                && gate(owner, &resumed_id).is_some()
+            {
+                let epoch = record.notification.run_epoch;
+                let stop_id = resumed_id.clone();
+                let stopping = TaskManager { inner };
+                let spawned = std::thread::Builder::new()
+                    .name("dag-self-resume-stop".into())
+                    .spawn(move || {
+                        let options = CancelOptions {
+                            expected_run_epoch: Some(epoch),
+                            ..CancelOptions::default()
+                        };
+                        if let Err(error) = stopping.cancel_task(
+                            &stop_id,
+                            Some("the child resumed after its workflow node moved on"),
+                            options,
+                        ) {
+                            log("senpi-task self-resumed stop failed", &stop_id, &error);
+                        }
+                    });
+                if let Err(error) = spawned {
+                    utils::logger::log(
+                        "senpi-task could not start the self-resumed stop",
+                        Some(&json!({ "error": error.to_string() })),
+                    );
+                }
+            }
         }));
         let liveness = self.subscribe_liveness(handle, task_id);
         Box::new(move || {

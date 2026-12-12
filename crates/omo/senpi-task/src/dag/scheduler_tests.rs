@@ -1658,7 +1658,7 @@ fn given_a_cancelled_run_that_owns_an_unattached_child_then_that_child_is_stoppe
     use crate::manager::manager_tests::fakes::{base_spec, wait_terminal};
 
     let fixture = fixture(definition(vec![node("a", &[]), node("b", &["a"])]), 5);
-    let owner = owner_of(&fixture.scheduler.snapshot(), "a");
+    let owner = owner_of(&fixture.scheduler.snapshot(), &"a".into());
     let manager = Arc::clone(&fixture.scheduler.options.task_manager);
     let OwnedStartResult::Started { task, .. } = manager.start_owned(&base_spec(), &owner) else {
         panic!("the owned child did not start");
