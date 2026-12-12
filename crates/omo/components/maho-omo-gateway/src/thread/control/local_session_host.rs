@@ -425,6 +425,7 @@ mod tests {
             turn_id: None,
             waiting_on: None,
             engine_version: None,
+            engine_outdated: None,
             backlog: None,
             as_of: None,
             machine: None,

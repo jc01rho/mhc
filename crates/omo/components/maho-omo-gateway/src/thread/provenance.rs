@@ -198,6 +198,7 @@ mod tests {
             verbatim_text: None,
             verbatim_display_text: None,
             collapse_key: None,
+            reserved_turn_epoch: None,
         }
     }
 

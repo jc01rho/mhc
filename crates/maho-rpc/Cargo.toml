@@ -43,6 +43,10 @@ tokio = { workspace = true, features = ["io-util", "io-std", "sync", "rt", "macr
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "=0.14.11"
 
+# win32 host-child observation (parent pid + creation time) for `host status` rows (senpi#7925).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 maho-ext-host = { path = "../maho-ext-host" }

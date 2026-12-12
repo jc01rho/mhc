@@ -79,6 +79,11 @@ impl FakeHost {
                 { "provider": "anthropic", "id": "opus" },
                 { "provider": "openai", "id": "gpt-6" },
             ] })),
+            // The switch's outcome is read back from this state (#14939): the reviewer runs gpt-6 at a low level.
+            "get_state" => ok(json!({
+                "model": { "provider": "openai", "id": "gpt-6" },
+                "thinkingLevel": "low",
+            })),
             "set_model" => ok(json!({ "provider": command["provider"], "id": command["modelId"] })),
             _ => {
                 json!({ "type": "response", "command": kind, "success": false, "error": "unsupported" })
@@ -136,6 +141,7 @@ fn runtime(phase: RuntimePhase, admitted: Arc<Mutex<Vec<Value>>>) -> SessionRunt
                 turn_epoch: 7,
             })
         }),
+        reserve_turns_through: None,
         list_admitted_deliveries: Arc::new(AdmissionLedger::default),
     }
 }
@@ -172,6 +178,10 @@ fn component(
         remote: None,
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
+
+        installed_engine_version: Some(Arc::new(|| {
+            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+        })),
     }))
 }
 
@@ -313,6 +323,17 @@ fn controls_reach_the_thread_through_its_own_endpoint() {
         json!({ "provider": "openai", "id": "gpt-6" }),
         "{switched}"
     );
+    assert_eq!(switched["model_switch"], "applied", "{switched}");
+    assert_eq!(
+        switched["in_effect"],
+        json!({
+            "model": { "provider": "openai", "id": "gpt-6" },
+            "thinking_level": "low",
+        }),
+        "{switched}"
+    );
+    assert!(!_host.sent("get_state").is_empty(), "{switched}");
+    assert!(_host.sent("set_thinking_level").is_empty(), "{switched}");
     let taken = run(&component, "thread_rename", json!({ "name": "reviewer" }));
     assert_eq!(taken["error"]["code"], "name_conflict", "{taken}");
     let missing = run(&component, "thread_read", json!({ "thread": "nobody" }));
@@ -622,9 +643,8 @@ fn graceful_close_and_thinking_suffix_rollback_run_through_live_surface() {
     use maho_omo_gateway::thread::control::locate::{
         LocatedControl, ThreadCall, book_of, locate_control,
     };
-    use maho_omo_gateway::thread::control::operations::{
-        close_options, close_thread_with_options, set_model_on,
-    };
+    use maho_omo_gateway::thread::control::operations::{close_options, close_thread_with_options};
+    use maho_omo_gateway::thread::control::set_model::set_model_on;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let cwd = dir.path().to_string_lossy().into_owned();
@@ -927,6 +947,10 @@ fn thread_list_reports_engine_version_waiting_on_unnamed_archived_incomplete_and
         remote: None,
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
+
+        installed_engine_version: Some(Arc::new(|| {
+            Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
+        })),
     }));
 
     let listed = run(&comp, "thread_list", json!({}));

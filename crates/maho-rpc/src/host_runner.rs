@@ -194,7 +194,19 @@ pub async fn ensure_outcome(
     agent_dir: &std::path::Path,
     request: EnsureRequest,
 ) -> std::io::Result<HostOutcome> {
-    let before = crate::host_probe::probe_protocol_info(socket, 10000).await;
+    // Where the ensure's time went (senpi#7818): its own steps, each one of a second or more named on stderr the
+    // moment it finishes (senpi#7898), and the phases of a generation it started.
+    let origin = std::time::Instant::now();
+    let mut timer = crate::host_startup_timeline::StepTimer::new(
+        move || origin.elapsed().as_secs_f64() * 1000.0,
+        |line: &str| crate::host_supervisor_log::write_stderr_line(line),
+    );
+    let before = timer
+        .step(
+            "probe_before",
+            crate::host_probe::probe_protocol_info(socket, 10000),
+        )
+        .await;
     if request.policy == crate::host_decision::HostDecisionPolicy::Fallback
         && let crate::host_decision::HostDecision::Fallback { reason, .. } =
             crate::host_decision::decide_host_action(
@@ -213,22 +225,31 @@ pub async fn ensure_outcome(
             serde_json::Map::from_iter([
                 ("reason".into(), reason.into()),
                 ("socket".into(), socket.into()),
+                ("startup".into(), startup_answer(&timer, &[])),
             ]),
         ));
     }
-    let prepared =
-        crate::host_ensure::prepare_ensure_host(socket, agent_dir, request.client, request.policy)
+    let EnsureRequest {
+        client,
+        policy,
+        launch,
+        start,
+        handoff,
+        env_keys,
+    } = request;
+    let ensured = timer
+        .step("ensure", async {
+            let prepared =
+                crate::host_ensure::prepare_ensure_host(socket, agent_dir, client, policy)
+                    .await
+                    .map_err(std::io::Error::other)?;
+            crate::host_ensure::ensure_prepared_host(
+                prepared, socket, agent_dir, &launch, start, handoff,
+            )
             .await
-            .map_err(std::io::Error::other)?;
-    let ensured = crate::host_ensure::ensure_prepared_host(
-        prepared,
-        socket,
-        agent_dir,
-        &request.launch,
-        request.start,
-        request.handoff,
-    )
-    .await?;
+        })
+        .await?;
+    let mut startup = Vec::new();
     let (pid, reused) = match ensured {
         crate::host_ensure::EnsuredHost::Refused(reason) => {
             return Ok(refusal(
@@ -237,6 +258,7 @@ pub async fn ensure_outcome(
                 serde_json::Map::from_iter([
                     ("reason".into(), reason.into()),
                     ("socket".into(), socket.into()),
+                    ("startup".into(), startup_answer(&timer, &[])),
                 ]),
             ));
         }
@@ -262,17 +284,21 @@ pub async fn ensure_outcome(
                 None,
             )
             .with_holder(holder);
-            return Ok(refusal(
-                false,
-                before.as_ref(),
-                ensure_refusal_body(socket, &error),
-            ));
+            return Ok(refusal(false, before.as_ref(), {
+                let mut body = ensure_refusal_body(socket, &error);
+                body.insert("startup".into(), startup_answer(&timer, &[]));
+                body
+            }));
         }
         crate::host_ensure::EnsuredHost::Reused { pid } => (pid, true),
         crate::host_ensure::EnsuredHost::Started(host) => {
+            startup = started_startup(host.startup);
             (host.child.id().unwrap_or_default(), false)
         }
         crate::host_ensure::EnsuredHost::HandedOff(host) => {
+            // A handoff started a generation too: its phases are reported and named exactly as a fresh start's
+            // (senpi#7818), so a long install_gone replacement does not vanish from `startup`.
+            startup = started_startup(host.startup);
             (host.child.id().unwrap_or_default(), false)
         }
     };
@@ -280,15 +306,26 @@ pub async fn ensure_outcome(
     crate::host_gc_pass::schedule_opportunistic_host_gc(
         crate::host_gc_pass::OpportunisticGcOptions::new(agent_dir, socket),
     );
-    let host = crate::host_probe::probe_protocol_info(socket, 10000).await;
+    let host = timer
+        .step(
+            "probe_after",
+            crate::host_probe::probe_protocol_info(socket, 10000),
+        )
+        .await;
+    // Only a spawn grants an environment; a reuse inherited whatever the client that started it did.
     if !reused {
-        let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
-        crate::host_daemon_env::write_daemon_env_keys(&paths, &request.env_keys)
-            .map_err(|error| error.source)?;
+        timer
+            .step("env_scope", async {
+                let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
+                crate::host_daemon_env::write_daemon_env_keys(&paths, &env_keys)
+                    .map_err(|error| error.source)
+            })
+            .await?;
     }
     let mut payload = identity_payload(socket, pid, host.as_ref());
     payload["action"] = ensure_action(reused, before.as_ref(), host.as_ref()).into();
     payload["reused"] = reused.into();
+    payload["startup"] = startup_answer(&timer, &startup);
     Ok(HostOutcome {
         exit_code: HOST_EXIT_OK,
         payload,
@@ -405,8 +442,62 @@ pub fn identity_payload(
             crate::host_protocol_info::HostLifecycle::Ready => "ready",
             crate::host_protocol_info::HostLifecycle::Stopping => "stopping",
         });
-    serde_json::json!({"socket":socket,"pid":pid,"lifecycle":lifecycle,"instanceId":host.and_then(|host|host.instance_id.as_ref()),"generation":host.and_then(|host|host.generation),"engineVersion":host.and_then(|host|host.engine_version.as_ref()),"engineOrdinal":host.and_then(|host|host.engine_ordinal),"capabilities":host.map_or(&[][..],|host|host.capabilities.as_slice()),"launchProfileId":host.and_then(|host|host.launch_profile.as_ref()).map(|profile|&profile.profile_id),"upgradeable":decision["upgradeable"]})
+    let mut payload = serde_json::json!({"socket":socket,"pid":pid,"lifecycle":lifecycle,"instanceId":host.and_then(|host|host.instance_id.as_ref()),"generation":host.and_then(|host|host.generation),"engineVersion":host.and_then(|host|host.engine_version.as_ref()),"engineOrdinal":host.and_then(|host|host.engine_ordinal),"capabilities":host.map_or(&[][..],|host|host.capabilities.as_slice()),"launchProfileId":host.and_then(|host|host.launch_profile.as_ref()).map(|profile|&profile.profile_id),"upgradeable":decision["upgradeable"]});
+    // omo b9a4f146d5 (#14375): an ensure that reused a host serving another runtime build names both
+    // builds, so the daemon layer can hand the idle stale host over to the installed build.
+    if let Some(host) = host {
+        payload["runtimeBuildId"] = host
+            .runtime_build_id
+            .clone()
+            .map(serde_json::Value::from)
+            .unwrap_or(serde_json::Value::Null);
+        payload["clientRuntimeBuildId"] = crate::runtime_build_id::client_runtime_build_id()
+            .map_or_else(|| serde_json::Value::Null, serde_json::Value::from);
+        payload["handover"] = host.handover.clone().unwrap_or(serde_json::Value::Null);
+    }
+    payload
 }
+/// A runtime build id as a line shows it: `sha256:` and the first 12 hex digits (omo b9a4f146d5).
+pub fn short_build(id: &str) -> String {
+    let trimmed = id.strip_prefix("sha256:").unwrap_or(id);
+    let hex_prefix: String = trimmed.chars().take(12).collect();
+    format!("sha256:{hex_prefix}")
+}
+
+/// The stale-install detail of a busy host holding an idle handover to the installed build
+/// (`handover_pending` / `handover_switching` / `handover_blocked`), or `None`.
+fn sanitize_reason(raw: Option<&str>) -> String {
+    let token: String = raw
+        .unwrap_or("unknown")
+        .chars()
+        .filter(|char| char.is_ascii_alphanumeric() || matches!(char, '_' | '-' | '.'))
+        .take(64)
+        .collect();
+    if token.is_empty() {
+        "unknown".to_owned()
+    } else {
+        token
+    }
+}
+
+pub fn stale_install_detail(handover: &serde_json::Value) -> Option<String> {
+    let target_value = handover
+        .get("targetRuntimeBuildId")
+        .or_else(|| handover.get("target_runtime_build_id"))?;
+    let target = crate::runtime_build_id::parse_runtime_build_id(target_value)?;
+    match handover.get("state").and_then(serde_json::Value::as_str) {
+        Some("handover_pending") | Some("handover_switching") => Some(format!(
+            "stale install: hands over to {} when idle",
+            short_build(target)
+        )),
+        Some("handover_blocked") => Some(format!(
+            "stale install: handover blocked ({})",
+            sanitize_reason(handover.get("reason").and_then(serde_json::Value::as_str))
+        )),
+        _ => None,
+    }
+}
+
 pub async fn status_outcome(
     socket: &str,
     agent_dir: &std::path::Path,
@@ -586,6 +677,32 @@ pub async fn stop_outcome_with(
         ]),
     ))
 }
+/// A start this ensure performed, whether fresh or a handoff replacement: name each completed phase on stderr as
+/// it completes (senpi#7898) and hand the marks to the answer's `startup.phases` (senpi#7818).
+fn started_startup(
+    startup: Vec<crate::host_startup_timeline::StartupMark>,
+) -> Vec<crate::host_startup_timeline::StartupMark> {
+    for mark in &startup {
+        crate::host_supervisor_log::write_stderr_line(
+            &crate::host_startup_timeline::startup_mark_line(mark),
+        );
+    }
+    startup
+}
+
+/// The `startup` object every ensure answer carries (senpi#7818): the steps the command itself took, and the
+/// phases of a generation it started (none when it started nothing). Refusals and fallbacks carry it too, so the
+/// ensure answer's schema does not depend on its verdict.
+fn startup_answer<N: Fn() -> f64, W: FnMut(&str)>(
+    timer: &crate::host_startup_timeline::StepTimer<N, W>,
+    phases: &[crate::host_startup_timeline::StartupMark],
+) -> serde_json::Value {
+    serde_json::json!({
+        "steps_ms": timer.steps_ms(),
+        "phases": crate::host_startup_timeline::startup_phase_spans(phases),
+    })
+}
+
 pub fn ensure_action(
     reused: bool,
     before: Option<&HostProtocolInfo>,
@@ -664,6 +781,27 @@ mod tests {
         assert_eq!(one.payload["endpoints"].as_array().map(Vec::len), Some(2));
     }
     #[test]
+    fn identity_payload_carries_runtime_build_ids_and_handover() {
+        let build = format!("sha256:{}", "a".repeat(64));
+        let host = crate::host_protocol_info::parse_host_protocol_info(&serde_json::json!({
+            "serverVersion":"1","capabilities":[],"instanceId":"i","generation":3,
+            "runtimeBuildId": build,
+            "handover": {"state": "handover_pending", "targetRuntimeBuildId": "sha256:bbb"},
+        }))
+        .unwrap();
+        let payload = identity_payload("s", 7, Some(&host));
+        assert_eq!(payload["runtimeBuildId"], build);
+        assert_eq!(payload["handover"]["state"], "handover_pending");
+        // clientRuntimeBuildId is this process's own id (or null when unreadable): present as a key.
+        assert!(
+            payload
+                .as_object()
+                .is_some_and(|object| object.contains_key("clientRuntimeBuildId"))
+        );
+        let without = identity_payload("s", 7, None);
+        assert!(without.get("runtimeBuildId").is_none());
+    }
+    #[test]
     fn identity_payload_names_the_host_lifecycle() {
         let host = crate::host_protocol_info::parse_host_protocol_info(
             &serde_json::json!({"serverVersion":"1","capabilities":[],"lifecycle":"stopping","instanceId":"i"}),
@@ -686,6 +824,42 @@ mod tests {
         assert_eq!(ensure_action(false, Some(&before), None), "handoff");
         assert_eq!(ensure_action(true, Some(&before), None), "reuse");
         assert_eq!(ensure_action(false, Some(&before), Some(&before)), "start");
+    }
+    // senpi#7818/#7898 review: a started generation's phases reach the answer (and its stderr line) whether the
+    // ensure started it fresh or handed off to it - the install_gone replacement is a start like any other.
+    #[test]
+    fn a_started_generation_reports_its_phases_in_the_answer() {
+        use crate::host_startup_timeline::{
+            PUBLIC_VERIFIED, StartupMark, startup_mark_line, startup_phase_spans,
+        };
+        let marks = vec![StartupMark {
+            phase: PUBLIC_VERIFIED,
+            at_ms: 1_250.0,
+        }];
+        let spans = startup_phase_spans(&marks);
+        assert_eq!(
+            spans,
+            vec![crate::host_startup_timeline::StartupPhaseSpan {
+                phase: PUBLIC_VERIFIED,
+                at_ms: 1_250,
+                took_ms: 1_250,
+            }]
+        );
+        assert_eq!(
+            startup_mark_line(&marks[0]),
+            "senpi host ensure: startup phase public_verified done at 1250 ms"
+        );
+        // The collection both Started and HandedOff go through keeps the marks for the answer.
+        assert_eq!(started_startup(marks.clone()), marks);
+    }
+    // senpi#7818 review: refusal and fallback answers carry the same `startup` object (steps taken, no phases), so
+    // the ensure answer's schema does not depend on its verdict.
+    #[tokio::test]
+    async fn refusal_and_fallback_answers_carry_startup() {
+        let timer = crate::host_startup_timeline::StepTimer::new(|| 0.0, |_: &str| {});
+        let answer = startup_answer(&timer, &[]);
+        assert_eq!(answer["steps_ms"], serde_json::json!({}));
+        assert_eq!(answer["phases"], serde_json::json!([]));
     }
     #[test]
     fn stop_binding_compares_instance_generation_pid_and_start_time() {
@@ -831,5 +1005,85 @@ mod tests {
             outcome.payload["detail"],
             "immediate is for a hard stop, not drain"
         );
+    }
+}
+
+#[cfg(test)]
+mod stale_install_tests {
+    use super::*;
+
+    #[test]
+    fn a_pending_handover_reads_as_hands_over_when_idle() {
+        let handover = serde_json::json!({
+            "state": "handover_pending",
+            "targetRuntimeBuildId": format!("sha256:{}", "b".repeat(64)),
+        });
+        assert_eq!(
+            stale_install_detail(&handover).as_deref(),
+            Some("stale install: hands over to sha256:bbbbbbbbbbbb when idle")
+        );
+    }
+
+    #[test]
+    fn a_blocked_handover_names_its_reason() {
+        let handover = serde_json::json!({
+            "state": "handover_blocked",
+            "targetRuntimeBuildId": format!("sha256:{}", "b".repeat(64)),
+            "reason": "idle_wait_expired",
+        });
+        assert_eq!(
+            stale_install_detail(&handover).as_deref(),
+            Some("stale install: handover blocked (idle_wait_expired)")
+        );
+    }
+
+    #[test]
+    fn short_build_never_slices_mid_character() {
+        // 11 ascii bytes then a multibyte char straddling byte 12: must not panic.
+        let id = format!("sha256:{}éééééééé", "a".repeat(11));
+        let shown = short_build(&id);
+        assert!(shown.starts_with("sha256:"));
+        assert_eq!(shown.chars().count(), "sha256:".len() + 12);
+    }
+
+    #[test]
+    fn an_invalid_target_names_nothing() {
+        let handover = serde_json::json!({
+            "state": "handover_pending",
+            "targetRuntimeBuildId": "not-a-build-id with spaces\nand\ttabs",
+        });
+        assert_eq!(stale_install_detail(&handover), None);
+    }
+
+    #[test]
+    fn a_blocked_reason_is_sanitized_to_a_token() {
+        let handover = serde_json::json!({
+            "state": "handover_blocked",
+            "targetRuntimeBuildId": format!("sha256:{}", "b".repeat(64)),
+            "reason": "bad\nreason with spaces and a very long tail tail tail tail tail tail tail",
+        });
+        let detail = stale_install_detail(&handover).expect("detail");
+        let prefix = "stale install: handover blocked (";
+        assert!(detail.starts_with(prefix), "{detail}");
+        assert!(detail.ends_with(')'), "{detail}");
+        let token = &detail[prefix.len()..detail.len() - 1];
+        assert!(!token.contains('\n'), "{detail}");
+        assert!(
+            token
+                .chars()
+                .all(|char| char.is_ascii_alphanumeric() || matches!(char, '_' | '-' | '.')),
+            "{detail}"
+        );
+        assert!(token.len() <= 64, "{detail}");
+    }
+
+    #[test]
+    fn an_unrelated_handover_state_names_nothing() {
+        let handover = serde_json::json!({
+            "state": "handover_completed",
+            "targetRuntimeBuildId": format!("sha256:{}", "b".repeat(64)),
+        });
+        assert_eq!(stale_install_detail(&handover), None);
+        assert_eq!(stale_install_detail(&serde_json::json!({})), None);
     }
 }

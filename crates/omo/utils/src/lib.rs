@@ -37,6 +37,7 @@ pub mod shell_command_escape;
 pub mod skill_path_resolver;
 pub mod snake_case;
 pub mod tool_name;
+pub mod windows_taskkill_args;
 pub mod xdg_data_dir;
 pub mod zip_entry_listing;
 

@@ -27,6 +27,8 @@ use super::interrupt::InterruptOutcome;
 pub struct SessionModelState {
     pub model: ThreadModel,
     pub thinking_level: String,
+    /// The model the holder keeps until its next compaction (#14939); `None` when nothing is held.
+    pub pending_model: Option<ThreadModel>,
 }
 
 pub fn session_model_state(state: &Value) -> Option<SessionModelState> {
@@ -35,7 +37,15 @@ pub fn session_model_state(state: &Value) -> Option<SessionModelState> {
     Some(SessionModelState {
         model,
         thinking_level,
+        pending_model: state
+            .get("pendingModelSwitch")
+            .and_then(|value| thread_model(Some(value))),
     })
+}
+
+/// The approval mode a session runs in, from its `get_state` (senpi `permissionModeOf`); `None` when it reports none.
+pub fn session_permission_preset(state: &Value) -> Option<String> {
+    state.get("permissionPreset")?.as_str().map(str::to_owned)
 }
 
 /// The engine's `set_thinking_level` scope that changes only the addressed session. Any other scope also rewrites the
@@ -137,6 +147,12 @@ pub trait SessionControl: Send + Sync {
     fn get_available_models(&self, fresh: bool) -> BoxFuture<ControlResult<ModelCatalog>>;
     /// Fresh `get_state` snapshot for restoring a refused compound `model:level` switch.
     fn get_model_state(&self) -> BoxFuture<ControlResult<Option<SessionModelState>>>;
+    /// The approval mode the session runs in now (FAP: the thread's preset in use), from a fresh `get_state`
+    /// (default: `None`, a leg that cannot say — only this device's own leg reads it in-process).
+    fn get_permission_preset(&self) -> BoxFuture<ControlResult<Option<String>>> {
+        let none = Ok(None);
+        Box::pin(async move { none })
+    }
     fn set_model(&self, provider: String, id: String) -> BoxFuture<ControlResult<ThreadModel>>;
     fn get_available_thinking_levels(&self) -> BoxFuture<ControlResult<Vec<String>>>;
     /// Changes only this session's level ([`SESSION_ONLY_THINKING_SCOPE`]); refuses `thinking_level_unsupported` for a
@@ -246,6 +262,7 @@ mod tests {
                     id: "gpt-6".into(),
                 },
                 thinking_level: "high".into(),
+                pending_model: None,
             })
         );
         assert_eq!(
@@ -263,6 +280,28 @@ mod tests {
                 &json!({ "model": { "provider": "openai", "id": "gpt-6" }, "thinkingLevel": 3 })
             ),
             None
+        );
+        // The engine names the held switch `pendingModelSwitch`; the internal-only `pendingModel` carries nothing.
+        let held = json!({
+            "model": { "provider": "openai", "id": "gpt-6" },
+            "thinkingLevel": "high",
+            "pendingModelSwitch": { "provider": "openai", "id": "gpt-7" },
+        });
+        assert_eq!(
+            session_model_state(&held).map(|state| state.pending_model),
+            Some(Some(ThreadModel {
+                provider: "openai".into(),
+                id: "gpt-7".into(),
+            }))
+        );
+        let internal_only = json!({
+            "model": { "provider": "openai", "id": "gpt-6" },
+            "thinkingLevel": "high",
+            "pendingModel": { "provider": "openai", "id": "gpt-7" },
+        });
+        assert_eq!(
+            session_model_state(&internal_only).map(|state| state.pending_model),
+            Some(None)
         );
     }
 }
