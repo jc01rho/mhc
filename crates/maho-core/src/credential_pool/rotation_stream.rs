@@ -212,7 +212,10 @@ pub async fn list_rotation_slots(
         // A slot of the other kind cannot project, so a session must never be handed it (senpi#3486).
         for slot in slots_of_own_kind(credential) {
             // senpi v2026.11.19-5 rotation-slots.ts: a signed-out registration keeps its metadata but never serves.
-            if slot.extra.get("signedOut") == Some(&serde_json::Value::Bool(true)) {
+            // senpi#5107: an account without plan usage cannot authenticate either.
+            if slot.extra.get("signedOut") == Some(&serde_json::Value::Bool(true))
+                || slot.extra.get("planUsageEnabled") == Some(&serde_json::Value::Bool(false))
+            {
                 continue;
             }
             let revisions = repository
@@ -508,6 +511,7 @@ fn with_pool_retry_at_event(
                 let diagnostic = match own {
                     Some(own) if limit => sanitize_provider_diagnostic(&ProviderDiagnostic {
                         resets_at: own.resets_at.or(resets_at),
+                        account_pool: None,
                         ..own.clone()
                     })
                     .or(Some(own)),
@@ -871,6 +875,7 @@ mod tests {
             code: Some(code.to_owned()),
             evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredCode,
             resets_at,
+            account_pool: None,
         }
     }
 
@@ -894,6 +899,7 @@ mod tests {
             code: None,
             evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredStatus,
             resets_at: None,
+            account_pool: None,
         };
         let diagnostic = diagnostic_of(with_pool_retry_at_event(
             error_event(Some(unclassified)),
