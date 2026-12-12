@@ -76,6 +76,18 @@ fn save_auth(auth: &Map<String, Value>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The installation id stored at `path` when it is a v4 UUID.
+fn read_device_id(path: &std::path::Path) -> Option<String> {
+    let id = std::fs::read_to_string(path).ok()?.trim().to_owned();
+    let uuid = uuid::Uuid::parse_str(&id).ok()?;
+    (id.len() == 36 && uuid.get_version_num() == 4 && uuid.get_variant() == uuid::Variant::RFC4122)
+        .then_some(id)
+}
+
+/// The CLI's installation id under `directory`, created on first use. A new id is written whole to a private temp
+/// file and then published: linked into place when no file exists, so concurrent first runs agree on whichever link
+/// landed first and no reader ever sees a half-written file; renamed over a file that is not a v4 UUID, so a corrupt
+/// id is repaired instead of kept.
 pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result<String> {
     std::fs::create_dir_all(directory)?;
     #[cfg(unix)]
@@ -84,23 +96,35 @@ pub fn get_or_create_device_id_in(directory: &std::path::Path) -> anyhow::Result
         let _ = std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
     }
     let path = directory.join("device-id");
-    if !path.exists() {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&path) {
-            Ok(mut file) => {
-                file.write_all(uuid::Uuid::new_v4().to_string().as_bytes())?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
+    if let Some(existing) = read_device_id(&path) {
+        return Ok(existing);
     }
-    Ok(std::fs::read_to_string(&path)?.trim().to_owned())
+    let temp = directory.join(format!(
+        "device-id.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&temp)?
+        .write_all(uuid::Uuid::new_v4().to_string().as_bytes())?;
+    let published = if path.exists() {
+        std::fs::rename(&temp, &path)
+    } else {
+        match std::fs::hard_link(&temp, &path) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+            _ => Ok(()),
+        }
+    };
+    let _ = std::fs::remove_file(&temp);
+    published?;
+    read_device_id(&path)
+        .ok_or_else(|| anyhow::anyhow!("Could not create a device id at {}", path.display()))
 }
 
 fn get_or_create_device_id() -> anyhow::Result<String> {
@@ -279,6 +303,26 @@ mod tests {
         let second = get_or_create_device_id_in(&dir).expect("reuse device id");
         assert_eq!(first, second);
         assert_eq!(first.len(), 36);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// senpi#5107: a corrupt id is repaired rather than kept, and publishing leaves no temp file behind.
+    #[test]
+    fn a_corrupt_installation_device_id_is_repaired_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("maho-ai-device-id-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        for corrupt in ["", "not-a-uuid", "00000000-0000-1000-8000-000000000000"] {
+            std::fs::write(dir.join("device-id"), corrupt).expect("corrupt");
+            let repaired = get_or_create_device_id_in(&dir).expect("repair");
+            assert_eq!(repaired.len(), 36, "{corrupt:?}");
+            assert_eq!(get_or_create_device_id_in(&dir).expect("stable"), repaired);
+            let leftovers = std::fs::read_dir(&dir)
+                .expect("read dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .count();
+            assert_eq!(leftovers, 0);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
