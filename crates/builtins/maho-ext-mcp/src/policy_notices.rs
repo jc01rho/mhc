@@ -13,25 +13,16 @@ impl PolicyNotices {
         identity: &str,
         server: &str,
         skill: &str,
-        trusted: bool,
         names: &[String],
     ) -> (serde_json::Value, Option<String>) {
         let message = if names.is_empty() {
             String::new()
-        } else if trusted {
+        } else {
+            // An untrusted project's skill never reaches here: its server is refused first (senpi#8433).
             format!(
                 "Project MCP server {server} (skill {skill}) withheld {} environment name(s): {}.",
                 names.len(),
                 names.join(", ")
-            )
-        } else {
-            format!(
-                "Skill '{skill}' MCP server '{server}': {} stays literal because the skill comes from an untrusted project; trust the project or move the server into your own mcp.json to expand it.",
-                names
-                    .iter()
-                    .map(|name| format!("${{{name}}}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
             )
         };
         let mut state = self
@@ -60,21 +51,16 @@ mod tests {
     fn repeated_identity_reuses_notice_and_grant_removes_without_relogging() {
         let notices = PolicyNotices::default();
         let names = vec!["TOKEN".into()];
-        let (first, warning) = notices.notice("id", "server", "skill", false, &names);
+        let (first, warning) = notices.notice("id", "server", "skill", &names);
         assert!(warning.is_some());
         assert_eq!(
-            notices.notice("id", "server", "skill", false, &names),
+            notices.notice("id", "server", "skill", &names),
             (first, None)
         );
         assert_eq!(
-            notices.notice("id", "server", "skill", false, &[]).0["remove"],
+            notices.notice("id", "server", "skill", &[]).0["remove"],
             true
         );
-        assert!(
-            notices
-                .notice("id", "server", "skill", false, &names)
-                .1
-                .is_none()
-        );
+        assert!(notices.notice("id", "server", "skill", &names).1.is_none());
     }
 }

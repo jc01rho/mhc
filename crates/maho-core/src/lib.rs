@@ -274,6 +274,8 @@ pub mod session_resident_store_size;
 pub mod session_summary_index;
 pub mod session_summary_index_file;
 pub mod session_title_reasoning;
+pub mod settings_misplaced_keys;
+pub mod settings_resource_lists;
 pub mod settings_retired_keys;
 pub mod skills_prompt;
 pub mod stale_extension_containment;
