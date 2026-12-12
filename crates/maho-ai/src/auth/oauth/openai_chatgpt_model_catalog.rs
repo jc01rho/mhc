@@ -292,7 +292,7 @@ impl OpenAIChatGptModelCatalog {
             // Switching the active account invalidates any fetch still in flight for it: bump the
             // generation so a late-finishing prior refresh cannot re-publish its stale list.
             let generation = state.generations.get(&key).copied().unwrap_or(0) + 1;
-            state.generations.insert(key, generation);
+            state.generations.insert(key.clone(), generation);
         }
         let models = self.refresh(account, signal).await?;
         let mut state = self.state();
