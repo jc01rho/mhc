@@ -12,9 +12,7 @@ use std::sync::Arc;
 
 use omo_config_core::loader::paths::{process_env, resolve_home_dir};
 use omo_config_core::loader::types::{DIAGNOSTIC_PARSE, LoadOmoConfigOptions};
-use omo_config_core::writer::types::{
-    FsError, FsErrorKind, OmoConfigEdit, OmoConfigWriteFileSystem, StdWriteFileSystem,
-};
+use omo_config_core::writer::types::{OmoConfigEdit, OmoConfigWriteFileSystem, StdWriteFileSystem};
 use omo_config_core::writer::writer::update_omo_config;
 use omo_config_core::{OmoConfigEnv, PathSegment, UpdateOmoConfigOptions, load_omo_config};
 use serde_json::{Value, json};
@@ -282,6 +280,8 @@ fn set_project_model_profile_with_fs(
 
 #[cfg(test)]
 mod tests {
+    use omo_config_core::writer::types::FsError;
+
     use super::*;
 
     fn folder(content: Option<&str>) -> (tempfile::TempDir, PathBuf) {
