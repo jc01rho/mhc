@@ -2643,6 +2643,31 @@ async fn claimed_held_input_does_not_ride_two_turns() {
     assert_eq!(session.held_inputs().len(), 1);
 }
 
+/// senpi#7104: a peer's guarded resume asks its guard again where the turn carrying held input is finally admitted.
+/// A guard that passes at the start of the delivery and refuses at that final admission leaves the input held.
+#[tokio::test]
+async fn a_guard_refusing_at_final_admission_keeps_the_held_input_held() {
+    let session = test_session();
+    session
+        .hold_input(json!({"inputId":"held-a","revision":0,"text":"first"}))
+        .expect("hold");
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let guard: ResumeGuard = {
+        let asked = asked.clone();
+        Arc::new(move || asked.fetch_add(1, Ordering::SeqCst) == 0)
+    };
+    session
+        .deliver_held_inputs_guarded(Some(guard))
+        .await
+        .expect("a refused admission is not an error");
+    assert!(
+        asked.load(Ordering::SeqCst) >= 2,
+        "the guard is asked again at the final admission, not only at the start"
+    );
+    assert_eq!(session.held_inputs().len(), 1);
+    assert!(lock(&session.delivered_held_inputs).is_empty());
+    assert!(session.state().held_input_resume_guard.is_none());
+}
 #[tokio::test]
 async fn concurrent_held_preparations_reserve_each_input_once() {
     let session = test_session();

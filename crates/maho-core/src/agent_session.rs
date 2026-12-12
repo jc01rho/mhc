@@ -772,6 +772,9 @@ struct AgentSessionState {
     queued_input_order: Vec<QueuedInput>,
     queued_input_ages: crate::queued_input_age::QueuedInputAges,
     next_queued_input_order: u64,
+    /// While a peer's guarded resume delivers held input (senpi#7104): asked again where that turn is finally
+    /// admitted, so a Stop or pause that landed during the release refuses it and the input stays held.
+    held_input_resume_guard: Option<ResumeGuard>,
     /// senpi `_nextQueuedId`.
     next_queued_id: u64,
     /// senpi `_queuedMessages`: the message queued for each `queuedId`, so removal and edits hit the native queue.
@@ -4799,6 +4802,7 @@ impl AgentSession {
             queued_input_order: Vec::new(),
             queued_input_ages: Default::default(),
             next_queued_input_order: 0,
+            held_input_resume_guard: None,
             next_queued_id: 0,
             queued_messages: Vec::new(),
             delivered_queued_ids: std::collections::VecDeque::new(),
@@ -6725,7 +6729,8 @@ impl AgentSession {
         if guard.as_ref().is_some_and(|guard| !guard()) {
             return Ok(());
         }
-        Box::pin(self.send_custom_message_content(
+        self.state().held_input_resume_guard = guard;
+        let sent = Box::pin(self.send_custom_message_content(
             crate::manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE.into(),
             maho_agent::harness::messages::CustomMessageContent::Text(
                 crate::manual_continue::MANUAL_CONTINUE_DIRECTIVE.into(),
@@ -6737,7 +6742,9 @@ impl AgentSession {
                 deliver_as: None,
             },
         ))
-        .await
+        .await;
+        self.state().held_input_resume_guard = None;
+        sent
     }
 
     pub fn hold_input(&self, input: Value) -> Result<Value, String> {
@@ -21533,6 +21540,13 @@ impl AgentSession {
             lock(&self.delivered_held_inputs)
                 .extend(held_ids.into_iter().map(|id| (id, user_abort_generation)));
             return Err(INTERRUPTED_RUN_REFUSAL.to_owned());
+        }
+        // A peer's guarded resume asks its guard again at this final admission (senpi#7104); the held input stays held.
+        if message.custom_type == crate::manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE {
+            let guard = self.state().held_input_resume_guard.clone();
+            if guard.is_some_and(|guard| !guard()) {
+                return Ok(false);
+            }
         }
         if let Some(claim) = &released
             && !claim()
