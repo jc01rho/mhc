@@ -83,13 +83,13 @@ impl MemoryFooterLive {
             }
             frame.identity = identity.into();
             frame.run_id = run_id.into();
-            if !self.now_is_explicit {
+            if !self.now_is_explicit && self.now_ms == 0 {
                 self.now_ms = wall_now_ms();
             }
             self.publish(session, ui);
             return;
         }
-        if !self.now_is_explicit {
+        if !self.now_is_explicit && self.now_ms == 0 {
             self.now_ms = wall_now_ms();
         }
         self.frames.insert(
@@ -200,6 +200,13 @@ impl MemoryFooterLive {
     pub fn set_now_ms(&mut self, now_ms: i64) {
         self.now_ms = now_ms;
         self.now_is_explicit = true;
+    }
+    /// Seed the anchor from a caller-supplied clock unless an explicit test
+    /// anchor was set. Production `activate()` paths pass their `now_ms`.
+    pub fn seed_now_ms(&mut self, now_ms: i64) {
+        if !self.now_is_explicit {
+            self.now_ms = now_ms;
+        }
     }
     pub fn now_ms(&self) -> i64 {
         self.now_ms
@@ -430,6 +437,7 @@ mod tests {
         let mut live = MemoryFooterLive::default();
         let mut ui = Ui::default();
         let mut probe = Probe::default();
+        live.set_now_ms(0);
         live.activate("session", "agent", "run", &mut ui);
         for index in 1..=10 {
             live.tick_session_at("session", &mut ui, index * 90);

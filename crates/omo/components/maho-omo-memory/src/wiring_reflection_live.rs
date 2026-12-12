@@ -794,7 +794,11 @@ mod tests {
             )
             .unwrap();
         assert!(wiring.footer.is_animating());
-        assert_eq!(ui.0.last().unwrap(), "mem:agent ⠋ reflecting");
+        assert!(
+            ui.0.last().unwrap().ends_with(" reflecting"),
+            "{:?}",
+            ui.0.last()
+        );
         wiring.footer.tick_session_at("two", &mut ui, 90);
         assert_eq!(ui.0.last().unwrap(), "mem:agent ⠙ reflecting");
     }
@@ -852,7 +856,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(wiring.footer.animating_sessions(), ["busy"]);
-        assert_eq!(busy.0.last().unwrap(), "mem:agent ⠋ reflecting");
+        assert!(
+            busy.0.last().unwrap().ends_with(" reflecting"),
+            "{:?}",
+            busy.0.last()
+        );
         assert!(!idle.0.iter().any(|line| line.ends_with("reflecting")));
         wiring
             .on_live_reflection_completed("agent", "run", &api, now, Some(&mut busy))

@@ -210,13 +210,14 @@ async fn monotonic_schedule_ignores_wall_clock_steps() {
     indicator.advance(now + Duration::from_millis(120));
     assert_eq!(writes.lock().unwrap().len(), 1);
     // First repaint at wall 180ms (start+160), then every 90ms: 270, 360.
-    let mut previous: usize = 120;
+    // Writes: 1 initial frame + one per repaint deadline reached.
+    let mut expected_writes = 1usize;
     for expected_ms in [160usize, 250, 340] {
         indicator.advance(now + Duration::from_millis(u64::try_from(expected_ms - 1).expect("ms")));
-        assert_eq!(writes.lock().unwrap().len(), (previous - 120) / 90 + 1);
+        assert_eq!(writes.lock().unwrap().len(), expected_writes);
         indicator.advance(now + Duration::from_millis(u64::try_from(expected_ms).expect("ms")));
-        assert_eq!(writes.lock().unwrap().len(), (expected_ms - 120) / 90 + 1);
-        previous = expected_ms;
+        expected_writes += 1;
+        assert_eq!(writes.lock().unwrap().len(), expected_writes);
     }
 }
 

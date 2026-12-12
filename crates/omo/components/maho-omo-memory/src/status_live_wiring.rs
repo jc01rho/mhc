@@ -122,13 +122,17 @@ impl MemoryFooterStatusLive {
         context: Option<&MemoryIdentityContext>,
         session_id: Option<&str>,
         run_id: &str,
-        _now_ms: i64,
+        now_ms: i64,
         ui: Option<&mut dyn MemoryFooterUi>,
     ) {
         let (Some(context), Some(session_id), Some(ui)) = (context, session_id, ui) else {
             return;
         };
         let identity = context.identity.clone();
+        // Seed the shared-phase anchor from the caller's clock so the first
+        // paint shows the current epoch phase; explicit test anchors set via
+        // set_now_ms on the inner live are honored by activate()'s guard.
+        self.live.seed_now_ms(now_ms);
         self.live.activate(session_id, &identity, run_id, ui);
     }
     /// Ends this session's spinner for `run_id` and restores its `mem:` line.
