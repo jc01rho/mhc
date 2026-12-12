@@ -374,6 +374,14 @@ pub fn release_kill_guard_runtime(holder: KillGuardHolder) {
 static UNRESTORED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// Agent directories whose refused runtime layer was already reported.
 static REFUSED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Counts finished restore checks, so a caller can await one instead of polling the file system.
+static RESTORE_SETTLED: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
+/// A receiver that sees a change each time a shim-directory restore check finishes (it restored the directory,
+/// found nothing missing, or reported that it could not). Subscribe before the hand-out that starts the check.
+pub fn subscribe_restore_settled() -> tokio::sync::watch::Receiver<u64> {
+    RESTORE_SETTLED.subscribe()
+}
 /// The restore check running per shim directory: at most one at a time.
 static RESTORING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -504,6 +512,7 @@ fn with_shims_present(runtime: KillGuardRuntime) -> KillGuardRuntime {
         handle.spawn(async move {
             let _guard = RestoringGuard(dir);
             restore_shims(&restore_runtime).await;
+            RESTORE_SETTLED.send_modify(|settled| *settled += 1);
         });
     } else if should_restore {
         RESTORING

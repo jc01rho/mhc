@@ -355,37 +355,62 @@ async fn runtime_delivery_holder_stack_and_user_vs_agent_bash() {
 }
 
 #[cfg(unix)]
+fn installed_shim_dir(agent_dir: &Path) -> PathBuf {
+    std::fs::read_dir(agent_dir.join("kill-guard"))
+        .expect("kill-guard root")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir() && path.join(".senpi-kill-guard").exists())
+        .expect("installed shim directory")
+}
+/// Waits for the restore check a hand-out started: its completion signal, never a poll of the file system.
+#[cfg(unix)]
+async fn restored(version_dir: &Path, mut settled: tokio::sync::watch::Receiver<u64>) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !version_dir.join(".senpi-kill-guard").exists() {
+            settled.changed().await.expect("restore signal");
+        }
+    })
+    .await
+    .expect("shim directory was not restored within the deadline");
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn deleted_shim_directory_is_restored_off_the_hand_out_path() {
     let _turn = REGISTRY_TURN.lock().await;
     let agent_dir = tempfile::tempdir().expect("agent dir");
     let _guard = HolderGuard::new(agent_dir.path());
-    let runtime_home = agent_dir.path().join("kill-guard");
-    let version_dir = std::fs::read_dir(&runtime_home)
-        .expect("kill-guard root")
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .find(|path| path.is_dir() && path.join(".senpi-kill-guard").exists())
-        .expect("installed shim directory");
+    let version_dir = installed_shim_dir(agent_dir.path());
     std::fs::remove_dir_all(&version_dir).expect("delete shim directory");
     assert!(!version_dir.exists());
+    let settled = maho_core::kill_guard::subscribe_restore_settled();
     let env = active_kill_guard_environment(&BTreeMap::new());
     assert!(
         env.get("PATH")
             .is_some_and(|path| path.contains("kill-guard")),
         "hand-out still names the layer before the restore lands: {env:?}"
     );
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        if version_dir.join(".senpi-kill-guard").exists() {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "shim directory was not restored within the deadline"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    restored(&version_dir, settled).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deleted_shim_directory_is_restored_for_the_session_dir_layer_too() {
+    let _turn = REGISTRY_TURN.lock().await;
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let _guard = HolderGuard::new(agent_dir.path());
+    let version_dir = installed_shim_dir(agent_dir.path());
+    std::fs::remove_dir_all(&version_dir).expect("delete shim directory");
+    let settled = maho_core::kill_guard::subscribe_restore_settled();
+    let env = active_kill_guard_environment_for(&BTreeMap::new(), agent_dir.path())
+        .expect("the session's own layer");
+    assert!(
+        env.get("PATH")
+            .is_some_and(|path| path.contains(&shim_root(agent_dir.path()))),
+        "the hand-out names the session's own layer: {env:?}"
+    );
+    restored(&version_dir, settled).await;
 }
 
 #[test]
