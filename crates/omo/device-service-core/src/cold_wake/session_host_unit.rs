@@ -98,24 +98,34 @@ fn checked(name: &str, value: &str, absolute: bool) -> Result<String, ColdWakeUn
 fn executable_on_path(name: &str, path: Option<&str>) -> Option<String> {
     let delimiter = if cfg!(windows) { ';' } else { ':' };
     for directory in path.unwrap_or_default().split(delimiter) {
-        if directory.is_empty() {
+        if directory.is_empty() || !Path::new(directory).is_absolute() {
             continue;
         }
-        let candidate = Path::new(directory).join(name);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            if let Ok(metadata) = std::fs::metadata(&candidate)
-                && metadata.is_file()
-                && metadata.permissions().mode() & 0o111 != 0
+        // On Windows the binary carries an extension (bun.exe/node.exe); try it after the bare name.
+        let candidates: Vec<std::path::PathBuf> = if cfg!(windows) {
+            vec![
+                Path::new(directory).join(name),
+                Path::new(directory).join(format!("{name}.exe")),
+            ]
+        } else {
+            vec![Path::new(directory).join(name)]
+        };
+        for candidate in candidates {
+            #[cfg(unix)]
             {
-                return Some(candidate.to_string_lossy().into_owned());
+                use std::os::unix::fs::PermissionsExt as _;
+                if let Ok(metadata) = std::fs::metadata(&candidate)
+                    && metadata.is_file()
+                    && metadata.permissions().mode() & 0o111 != 0
+                {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
             }
-        }
-        #[cfg(not(unix))]
-        {
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().into_owned());
+            #[cfg(not(unix))]
+            {
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
             }
         }
     }
@@ -131,8 +141,11 @@ fn launcher_runtime(options: &UnitLaunchOptions) -> Result<String, ColdWakeUnitE
     };
     // The caller's own executable is a candidate only when it is bun/node itself; an empty or
     // relative exec_path (the default) is skipped, never an error, so PATH fallback still runs.
+    // On Windows the binary is bun.exe/node.exe: compare without the extension, case-insensitively.
     if !options.exec_path.is_empty() {
-        let name = basename(&options.exec_path);
+        // Lowercase first, then strip a trailing .exe: BUN.EXE / Bun.Exe must match too.
+        let lowered = basename(&options.exec_path).to_ascii_lowercase();
+        let name = lowered.strip_suffix(".exe").unwrap_or(lowered.as_str());
         if (name == "bun" || name == "node")
             && let Ok(current) = checked("runtime", &options.exec_path, true)
         {

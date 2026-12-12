@@ -462,6 +462,218 @@ fn terminate_process_tree(
     }
 }
 
+/// How a taskkill plan attempt maps to an outcome: listing failure, an empty (refused/gone)
+/// plan, or the arguments to send. Extracted so the mapping is unit-testable without a process.
+#[cfg(any(not(unix), test))]
+fn taskkill_plan(
+    pid: u32,
+    plan: &Result<Vec<String>, String>,
+) -> Result<Vec<String>, ProcessTreeSignalAttempt> {
+    match plan {
+        Ok(args) if !args.is_empty() => Ok(args.clone()),
+        Ok(_) => Err(ProcessTreeSignalAttempt {
+            error: Some(
+                "Windows process tree signalled nothing (gone, protected, or an ancestor)"
+                    .to_string(),
+            ),
+            outcome: ProcessTreeSignalOutcome::Missing,
+            pid,
+            signal: TreeSignal::Term,
+            target: ProcessTreeSignalTarget::ProcessTree,
+        }),
+        Err(listing_error) => Err(ProcessTreeSignalAttempt {
+            error: Some(format!(
+                "Windows process listing failed ({listing_error}); nothing was signalled"
+            )),
+            outcome: ProcessTreeSignalOutcome::Failed,
+            pid,
+            signal: TreeSignal::Term,
+            target: ProcessTreeSignalTarget::ProcessTree,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod taskkill_plan_tests {
+    use super::*;
+
+    #[test]
+    fn empty_plan_is_missing_not_listing_failed() {
+        let plan: Result<Vec<String>, String> = Ok(Vec::new());
+        let attempt = taskkill_plan(4242, &plan).unwrap_err();
+        assert_eq!(attempt.outcome, ProcessTreeSignalOutcome::Missing);
+        assert!(
+            attempt
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("signalled nothing"))
+        );
+    }
+
+    #[test]
+    fn listing_failure_is_failed_with_the_reason() {
+        let plan: Result<Vec<String>, String> = Err("listing unavailable".to_string());
+        let attempt = taskkill_plan(4242, &plan).unwrap_err();
+        assert_eq!(attempt.outcome, ProcessTreeSignalOutcome::Failed);
+        assert!(
+            attempt
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("listing unavailable"))
+        );
+    }
+
+    #[test]
+    fn nonempty_plan_passes_through() {
+        let expected = vec!["/PID".to_string(), "4242".to_string()];
+        assert_eq!(
+            taskkill_plan(4242, &Ok(expected.clone())).expect("args"),
+            expected
+        );
+    }
+}
+
+/// One Windows tree signal: plan (creation-checked `/PID` list, never a bare `/T`), then run
+/// taskkill. Upstream 62d945611f `attemptWindowsTreeSignal` awaits the listing with no caller
+/// budget on top: each pass lists afresh, bounded only by the listing's own `LISTING_TIMEOUT`
+/// (5 s). The injected planner/runner keep the pass logic testable off Windows.
+#[cfg(any(not(unix), test))]
+fn windows_tree_signal(
+    pid: u32,
+    signal: TreeSignal,
+    planner: &dyn Fn(u32, bool) -> Result<Vec<String>, String>,
+    runner: &dyn Fn(&[String]) -> Result<(), String>,
+) -> ProcessTreeSignalAttempt {
+    let plan = planner(pid, matches!(signal, TreeSignal::Kill));
+    let args = match taskkill_plan(pid, &plan) {
+        Ok(args) => args,
+        Err(mut attempt) => {
+            attempt.signal = signal;
+            return attempt;
+        }
+    };
+    match runner(&args) {
+        Ok(()) => ProcessTreeSignalAttempt {
+            error: None,
+            outcome: ProcessTreeSignalOutcome::Sent,
+            pid,
+            signal,
+            target: ProcessTreeSignalTarget::ProcessTree,
+        },
+        Err(error) => ProcessTreeSignalAttempt {
+            error: Some(error),
+            outcome: ProcessTreeSignalOutcome::Failed,
+            pid,
+            signal,
+            target: ProcessTreeSignalTarget::ProcessTree,
+        },
+    }
+}
+
+/// The two Windows passes (upstream `terminateWindowsProcessTree`): Term, wait the grace, then
+/// Kill while the root is alive. Each pass gets its own listing and there is no shared deadline,
+/// so a zero grace/wait still lists once per pass and the Kill pass never inherits a spent budget.
+#[cfg(any(not(unix), test))]
+fn windows_signal_passes(
+    pid: u32,
+    planner: &dyn Fn(u32, bool) -> Result<Vec<String>, String>,
+    runner: &dyn Fn(&[String]) -> Result<(), String>,
+    alive: &dyn Fn(u32) -> bool,
+    wait_grace: &mut dyn FnMut(),
+) -> Vec<ProcessTreeSignalAttempt> {
+    let mut attempts = vec![windows_tree_signal(pid, TreeSignal::Term, planner, runner)];
+    wait_grace();
+    if alive(pid) {
+        attempts.push(windows_tree_signal(pid, TreeSignal::Kill, planner, runner));
+    }
+    attempts
+}
+
+#[cfg(test)]
+mod windows_pass_tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    fn recording_planner(
+        calls: &RefCell<Vec<bool>>,
+    ) -> impl Fn(u32, bool) -> Result<Vec<String>, String> + '_ {
+        move |pid, force| {
+            calls.borrow_mut().push(force);
+            let mut args = Vec::new();
+            if force {
+                args.push("/F".to_string());
+            }
+            args.extend(["/PID".to_string(), pid.to_string()]);
+            Ok(args)
+        }
+    }
+
+    #[test]
+    fn a_zero_budget_still_lists_once_per_pass() {
+        let calls = RefCell::new(Vec::new());
+        let planner = recording_planner(&calls);
+        let attempts =
+            windows_signal_passes(4242, &planner, &|_args| Ok(()), &|_pid| true, &mut || {});
+        assert_eq!(
+            *calls.borrow(),
+            [false, true],
+            "Term lists unforced, Kill forced"
+        );
+        assert_eq!(
+            attempts
+                .iter()
+                .map(|attempt| attempt.outcome)
+                .collect::<Vec<_>>(),
+            [
+                ProcessTreeSignalOutcome::Sent,
+                ProcessTreeSignalOutcome::Sent
+            ]
+        );
+        assert_eq!(attempts[1].signal, TreeSignal::Kill);
+    }
+
+    #[test]
+    fn the_kill_pass_lists_even_after_a_failed_term_pass() {
+        let calls = RefCell::new(0_u32);
+        let planner = |pid: u32, force: bool| {
+            *calls.borrow_mut() += 1;
+            if force {
+                Ok(vec!["/F".to_string(), "/PID".to_string(), pid.to_string()])
+            } else {
+                Err("listing unavailable".to_string())
+            }
+        };
+        let attempts =
+            windows_signal_passes(4242, &planner, &|_args| Ok(()), &|_pid| true, &mut || {});
+        assert_eq!(*calls.borrow(), 2, "the Kill pass plans independently");
+        assert_eq!(attempts[0].outcome, ProcessTreeSignalOutcome::Failed);
+        assert_eq!(attempts[0].signal, TreeSignal::Term);
+        assert_eq!(attempts[1].outcome, ProcessTreeSignalOutcome::Sent);
+    }
+
+    #[test]
+    fn a_dead_root_after_the_grace_skips_the_kill_pass() {
+        let calls = RefCell::new(Vec::new());
+        let planner = recording_planner(&calls);
+        let attempts =
+            windows_signal_passes(4242, &planner, &|_args| Ok(()), &|_pid| false, &mut || {});
+        assert_eq!(*calls.borrow(), [false]);
+        assert_eq!(attempts.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_taskkill_is_reported_with_its_error() {
+        let calls = RefCell::new(Vec::new());
+        let planner = recording_planner(&calls);
+        let attempt = windows_tree_signal(4242, TreeSignal::Term, &planner, &|_args| {
+            Err("access denied".to_string())
+        });
+        assert_eq!(attempt.outcome, ProcessTreeSignalOutcome::Failed);
+        assert_eq!(attempt.error.as_deref(), Some("access denied"));
+    }
+}
+
 #[cfg(not(unix))]
 fn terminate_process_tree(
     pid: u32,
@@ -469,64 +681,18 @@ fn terminate_process_tree(
     grace_ms: u64,
     wait_ms: u64,
 ) -> ProcessTreeTerminationReport {
-    let taskkill = |signal: TreeSignal| {
-        // Creation-checked descendant PIDs only (#11006): a bare `/T` would also end an older
-        // unrelated process naming a recycled parent PID. A listing that cannot be read
-        // plans nothing and reports Failed, never a guessed tree kill.
-        let args =
-            crate::windows_taskkill_args::windows_taskkill_args(pid, signal == TreeSignal::Kill);
-        let planned = match args {
-            Ok(planned) if !planned.is_empty() => planned,
-            Ok(_) => {
-                return ProcessTreeSignalAttempt {
-                    error: Some(format!(
-                        "pid {pid} was not signalled: its process tree could not be listed or is protected"
-                    )),
-                    outcome: ProcessTreeSignalOutcome::Failed,
-                    pid,
-                    signal,
-                    target: ProcessTreeSignalTarget::ProcessTree,
-                };
-            }
-            Err(error) => {
-                return ProcessTreeSignalAttempt {
-                    error: Some(error),
-                    outcome: ProcessTreeSignalOutcome::Failed,
-                    pid,
-                    signal,
-                    target: ProcessTreeSignalTarget::ProcessTree,
-                };
-            }
-        };
-        match Command::new("taskkill.exe").args(&planned).output() {
-            Ok(output) if output.status.success() => ProcessTreeSignalAttempt {
-                error: None,
-                outcome: ProcessTreeSignalOutcome::Sent,
-                pid,
-                signal,
-                target: ProcessTreeSignalTarget::ProcessTree,
-            },
-            Ok(output) => ProcessTreeSignalAttempt {
-                error: Some(String::from_utf8_lossy(&output.stderr).into_owned()),
-                outcome: ProcessTreeSignalOutcome::Failed,
-                pid,
-                signal,
-                target: ProcessTreeSignalTarget::ProcessTree,
-            },
-            Err(error) => ProcessTreeSignalAttempt {
-                error: Some(error.to_string()),
-                outcome: ProcessTreeSignalOutcome::Failed,
-                pid,
-                signal,
-                target: ProcessTreeSignalTarget::ProcessTree,
-            },
-        }
+    let runner = |args: &[String]| match Command::new("taskkill.exe").args(args).output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
+        Err(error) => Err(error.to_string()),
     };
-    let mut attempts = vec![taskkill(TreeSignal::Term)];
-    wait_closed(closed, Duration::from_millis(grace_ms));
-    if is_process_alive(pid) {
-        attempts.push(taskkill(TreeSignal::Kill));
-    }
+    let attempts = windows_signal_passes(
+        pid,
+        &crate::windows_taskkill_args::windows_taskkill_args,
+        &runner,
+        &is_process_alive,
+        &mut || wait_closed(closed, Duration::from_millis(grace_ms)),
+    );
     let survivor_pids = wait_for_survivors(&[pid], wait_ms);
     wait_closed(closed, Duration::from_millis(wait_ms));
     ProcessTreeTerminationReport {
