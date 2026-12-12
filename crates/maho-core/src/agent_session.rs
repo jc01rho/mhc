@@ -7715,6 +7715,20 @@ impl AgentSession {
         self.refresh_lifecycle();
     }
 
+    /// Opening a session is not explicit Resume: whether binding finds the interruption or the recovery during
+    /// binding does, the hold is installed quietly, and the pause footer names it (senpi#4800).
+    fn hold_interrupted_open(&self) {
+        if self.is_streaming() || !self.requires_human_continuation() {
+            return;
+        }
+        if lock(&self.engine_turn_hold)
+            .get_hold(crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
+            .is_none()
+        {
+            self.add_interrupted_run_hold();
+        }
+    }
+
     fn add_interrupted_run_hold(&self) {
         let branch = self.with_session_manager(|manager| manager.current_branch());
         let data = crate::host_restart_continuation::restart_hold_data(
@@ -19696,10 +19710,8 @@ impl AgentSession {
         }
         self.apply_extension_bindings().await;
         // Opening a session is not explicit Resume. Install the same hold used by Stop before session_start producers
-        // run, so automatic work waits quietly in notice custody (senpi#4204).
-        if self.opening_hold_key().is_some() {
-            self.add_interrupted_run_hold();
-        }
+        // run, so automatic work waits in notice custody.
+        self.hold_interrupted_open();
         lock(&self.engine_turn_hold).start();
         let event = {
             let state = self.state();
