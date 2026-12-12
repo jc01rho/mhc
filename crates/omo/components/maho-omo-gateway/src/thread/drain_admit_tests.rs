@@ -23,6 +23,12 @@ struct World {
     calls: Vec<(&'static str, String)>,
     pending: Vec<String>,
     when_idle: Vec<(String, Option<WhenIdle>)>,
+    /// Scripted admission answers, one per admit call, before the default behaviour.
+    scripted: std::collections::VecDeque<ExternalAdmissionKind>,
+    /// The `start_turn_epoch` seats the drain asked the engine to open at, in call order.
+    seats: Vec<Option<i64>>,
+    /// The `reserve_turns_through` floors the drain told a seat-taking engine, in call order.
+    floors: Vec<i64>,
 }
 
 fn world() -> Arc<Mutex<World>> {
@@ -34,6 +40,9 @@ fn world() -> Arc<Mutex<World>> {
         calls: Vec::new(),
         pending: Vec::new(),
         when_idle: Vec::new(),
+        scripted: std::collections::VecDeque::new(),
+        seats: Vec::new(),
+        floors: Vec::new(),
     }))
 }
 
@@ -50,6 +59,10 @@ fn admit_into(world: &mut World, input: &AdmitExternalMessageInput) -> Result<Ad
     if world.conflicts > 0 {
         world.conflicts -= 1;
         return answer(ExternalAdmissionKind::TurnConflict);
+    }
+    world.seats.push(input.start_turn_epoch);
+    if let Some(kind) = world.scripted.pop_front() {
+        return answer(kind);
     }
     let id = input.delivery_id.clone();
     if world.pending.contains(&id) {
@@ -68,6 +81,14 @@ fn admit_into(world: &mut World, input: &AdmitExternalMessageInput) -> Result<Ad
         world.calls.push(("start", id));
         world.starting = true;
         world.phase = RuntimePhase::MidTurn;
+        // A promised follow-up opens its turn at the seat the drain names (`start_turn_epoch`).
+        if let Some(seat) = input.start_turn_epoch {
+            world.epoch = seat + 1;
+            return Ok(AdmitResult {
+                kind: ExternalAdmissionKind::Started,
+                turn_epoch: seat,
+            });
+        }
         world.epoch += 1;
         return answer(ExternalAdmissionKind::Started);
     }
@@ -92,11 +113,18 @@ fn admit_into(world: &mut World, input: &AdmitExternalMessageInput) -> Result<Ad
     answer(ExternalAdmissionKind::Queued)
 }
 
-fn port(world: &Arc<Mutex<World>>) -> SessionRuntimePort {
+/// `takes_seats`: the engine opens a promised follow-up at its own turn (upstream `reserveTurnsThrough`); the
+/// default engine takes none, as this fork's engine does.
+fn port(world: &Arc<Mutex<World>>, takes_seats: bool) -> SessionRuntimePort {
     let phase = Arc::clone(world);
     let gate = Arc::clone(world);
     let admit = Arc::clone(world);
     let ledger = Arc::clone(world);
+    let floors = Arc::clone(world);
+    let reserve_turns_through: Option<Arc<dyn Fn(i64) + Send + Sync>> = takes_seats.then(|| {
+        Arc::new(move |through: i64| floors.lock().expect("world").floors.push(through))
+            as Arc<dyn Fn(i64) + Send + Sync>
+    });
     SessionRuntimePort {
         phase: Arc::new(move || phase.lock().expect("world").phase),
         admission_gate: Arc::new(move || SessionAdmissionGate {
@@ -108,6 +136,7 @@ fn port(world: &Arc<Mutex<World>>) -> SessionRuntimePort {
         admit_external_message: Arc::new(move |input| {
             admit_into(&mut admit.lock().expect("world"), &input)
         }),
+        reserve_turns_through,
         list_admitted_deliveries: Arc::new(move || AdmissionLedger {
             pending: ledger.lock().expect("world").pending.clone(),
             emitted: Vec::new(),
@@ -123,6 +152,15 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(false)
+}
+
+/// A drain over an engine that takes promised seats (upstream `reservedTurns`).
+fn seating_fixture() -> Fixture {
+    fixture_with(true)
+}
+
+fn fixture_with(takes_seats: bool) -> Fixture {
     let dir = tempfile::tempdir().expect("temp dir");
     let store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
         dir.path().to_string_lossy().into_owned(),
@@ -131,7 +169,7 @@ fn fixture() -> Fixture {
     let world = world();
     let drain = InboxDrain::new(InboxDrainOptions {
         store: store.clone(),
-        runtime: port(&world),
+        runtime: port(&world, takes_seats),
         durable_id: "receiver".into(),
         session_path: Arc::new(|| None),
         now: Some(Arc::new(|| 1_001)),
@@ -549,4 +587,276 @@ fn a_turn_pinned_steer_whose_turn_ended_never_joins_a_new_turn_and_is_refused() 
     let refused = row(&fixture.store, "d-1");
     assert_eq!(refused.state, DeliveryState::Refused);
     assert_eq!(refused.reason.as_deref(), Some("not_steerable"));
+}
+
+#[test]
+fn a_reserved_follow_up_starts_at_its_promised_turn() {
+    let fixture = seating_fixture();
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let promised = queued.reserved_turn_epoch.expect("promised at enqueue");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(world.seats, vec![Some(promised)]);
+    assert_eq!(world.calls, vec![("start", "d-1".to_owned())]);
+    assert_eq!(
+        out.outcomes,
+        vec![("d-1".to_owned(), GatewayAdmissionKind::Started)]
+    );
+}
+
+#[test]
+fn a_reserved_follow_up_the_engine_answers_busy_waits_held_not_admitted() {
+    let fixture = seating_fixture();
+    fixture.world.lock().expect("world").scripted =
+        std::collections::VecDeque::from([ExternalAdmissionKind::Busy]);
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let held = row(&fixture.store, "d-1");
+    assert_eq!(
+        held.state,
+        DeliveryState::Queued,
+        "busy retry never records admitted"
+    );
+    assert_eq!(held.reserved_turn_epoch, queued.reserved_turn_epoch);
+    assert_eq!(
+        out.admitted,
+        vec![Admission {
+            delivery_id: "d-1".to_owned(),
+            kind: ExternalAdmissionKind::Queued,
+        }]
+    );
+    assert!(
+        out.outcomes.is_empty(),
+        "nothing was admitted: {:?}",
+        out.outcomes
+    );
+}
+
+#[test]
+fn a_reserved_follow_up_rereserved_after_a_conflict_starting_busy_waits_held() {
+    let fixture = seating_fixture();
+    fixture.world.lock().expect("world").scripted = std::collections::VecDeque::from([
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::Busy,
+    ]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let held = row(&fixture.store, "d-1");
+    assert_eq!(
+        held.state,
+        DeliveryState::Queued,
+        "retry-Busy must hold, never admit"
+    );
+    assert!(
+        held.reserved_turn_epoch.expect("re-promised")
+            > queued.reserved_turn_epoch.expect("promised")
+    );
+    assert!(
+        out.outcomes.is_empty(),
+        "nothing admitted: {:?}",
+        out.outcomes
+    );
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.seats.len(),
+        2,
+        "first attempt plus the rereserved retry"
+    );
+    assert_eq!(world.seats[1], held.reserved_turn_epoch);
+}
+
+#[test]
+fn a_reserved_follow_up_rereserved_after_a_conflict_and_held_is_recorded_held_not_requeued() {
+    // `held` is not `busy`: the engine took the delivery under a hold (it was delivered), so it is recorded
+    // admitted as held, never requeued to be delivered a second time.
+    let fixture = seating_fixture();
+    fixture.world.lock().expect("world").scripted = std::collections::VecDeque::from([
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::Held,
+    ]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let recorded = row(&fixture.store, "d-1");
+    assert_eq!(recorded.state, DeliveryState::Admitted);
+    assert_eq!(recorded.admission_kind.as_deref(), Some("held"));
+    assert_eq!(
+        out.outcomes,
+        vec![("d-1".to_owned(), GatewayAdmissionKind::Held)]
+    );
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.floors,
+        vec![recorded.reserved_turn_epoch.expect("re-promised")],
+        "the engine learned the new promise before the retry"
+    );
+}
+
+#[test]
+fn two_follow_ups_are_promised_distinct_turns_in_enqueue_order() {
+    let fixture = fixture();
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    send(&fixture.store, "d-2", GatewayDeliveryMode::FollowUp, None);
+    let first = row(&fixture.store, "d-1")
+        .reserved_turn_epoch
+        .expect("first promised");
+    let second = row(&fixture.store, "d-2")
+        .reserved_turn_epoch
+        .expect("second promised");
+    assert_eq!(second, first + 1, "two senders never promise one id");
+}
+
+#[test]
+fn a_reserved_follow_up_conflicted_then_rereserved_starts_at_the_new_seat() {
+    let fixture = seating_fixture();
+    // First admit conflicts (a run took the promised id); the rereserved retry then starts normally.
+    fixture.world.lock().expect("world").scripted =
+        std::collections::VecDeque::from([ExternalAdmissionKind::TurnConflict]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let promised = queued.reserved_turn_epoch.expect("promised");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.seats.len(),
+        2,
+        "first attempt plus the rereserved retry"
+    );
+    assert_eq!(world.seats[0], Some(promised));
+    let reseated = world.seats[1].expect("retry seat");
+    assert!(
+        reseated > promised,
+        "rereserve promises a fresh id past the taken one"
+    );
+    assert_eq!(world.calls, vec![("start", "d-1".to_owned())]);
+    assert_eq!(
+        out.outcomes,
+        vec![("d-1".to_owned(), GatewayAdmissionKind::Started)]
+    );
+    let stored = row(&fixture.store, "d-1");
+    assert_eq!(
+        stored.reserved_turn_epoch,
+        Some(reseated),
+        "the store keeps the re-reserved id"
+    );
+    assert_eq!(
+        stored.turn_epoch,
+        Some(reseated),
+        "the receipt's turn id is the re-reserved seat"
+    );
+    assert_eq!(
+        world.floors,
+        vec![reseated],
+        "the engine learned the new promise"
+    );
+}
+
+#[test]
+fn a_reserved_follow_up_conflicting_past_the_cap_waits_held() {
+    let fixture = seating_fixture();
+    // The engine keeps answering turn_conflict: the drain must stop re-promising after the cap.
+    fixture.world.lock().expect("world").scripted = std::collections::VecDeque::from([
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+        ExternalAdmissionKind::TurnConflict,
+    ]);
+    fixture.world.lock().expect("world").epoch = 5;
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.seats.len(),
+        4,
+        "first attempt plus three capped rereserves"
+    );
+    let held = row(&fixture.store, "d-1");
+    assert_eq!(
+        held.state,
+        DeliveryState::Queued,
+        "past the cap the row waits held"
+    );
+    assert!(
+        out.outcomes.is_empty(),
+        "nothing admitted: {:?}",
+        out.outcomes
+    );
+}
+
+#[test]
+fn a_follow_up_on_an_engine_that_takes_no_seat_is_admitted_as_before() {
+    // upstream `reservedTurns`: without the engine's seat the promised id is only a receipt; the follow-up is
+    // decided by the live table and no `start_turn_epoch` is sent.
+    let fixture = fixture();
+    send(&fixture.store, "d-1", GatewayDeliveryMode::FollowUp, None);
+    let queued = row(&fixture.store, "d-1");
+    assert!(
+        queued.reserved_turn_epoch.is_some(),
+        "the store still promises an id"
+    );
+    let claimed = claim(&fixture.store, "d-1", EffectiveLane::Start);
+
+    let mut out = DrainOutputs::default();
+    fixture
+        .drain
+        .admit_claimed(&mut out, &queued, &claimed, false)
+        .expect("admit");
+
+    let world = fixture.world.lock().expect("world");
+    assert_eq!(
+        world.seats,
+        vec![None],
+        "no seat is sent to an engine that takes none"
+    );
+    assert!(world.floors.is_empty());
 }
