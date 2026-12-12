@@ -1068,8 +1068,8 @@ async fn a_handled_session_control_delivery_is_settled_out_of_the_queue() {
             Box::pin(async move {
                 if let maho_ext_api::ExtensionEvent::Input(input) = event {
                     lock(&recorded).push((
-                        input.source.clone(),
-                        input.streaming_behavior.clone(),
+                        input.source,
+                        input.streaming_behavior,
                         input.text.clone(),
                     ));
                 }

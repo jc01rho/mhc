@@ -613,18 +613,15 @@ async fn a_typed_message_with_an_image_settles_the_blocking_question_and_reaches
         .await
         .expect("the tool call settles once the typed message lands")
         .expect("the tool call succeeds");
-    let (status, texts, images) = result.content.iter().fold(
-        (None, Vec::new(), Vec::new()),
-        |(status, mut texts, mut images), block| {
-            match block {
-                maho_ai::types::ContentBlock::Text(text) => texts.push(text.text.clone()),
-                maho_ai::types::ContentBlock::Image(image) => images.push(image.clone()),
-                _ => {}
-            }
-            (status, texts, images)
-        },
-    );
-    let _ = status;
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    for block in &result.content {
+        match block {
+            maho_ai::types::ContentBlock::Text(text) => texts.push(text.text.clone()),
+            maho_ai::types::ContentBlock::Image(image) => images.push(image.clone()),
+            _ => {}
+        }
+    }
     assert!(
         texts.iter().any(|text| text.contains("ship it")),
         "the typed comment reaches the tool result: {texts:?}"
