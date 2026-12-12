@@ -371,10 +371,7 @@ mod tests {
                 generation: 1.,
                 runtime_build_id: None,
             }),
-            is_idle: Box::new(|| false),
             perform: Box::new(|_| Box::pin(async { Err("never".to_owned()) })),
-            poll_ms: Some(3_600_000),
-            wait_limit_ms: None,
             log: None,
         });
         let endpoint = HostEndpoint {
