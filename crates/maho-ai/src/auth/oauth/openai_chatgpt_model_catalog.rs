@@ -813,6 +813,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fetch_invalidated_by_re_activation_never_publishes_even_when_nothing_newer_did() {
+        // Gate LOW (generation guard, complete-during-invalidate): re-activating the account bumps its
+        // generation; the in-flight fetch finishes after the replacement fetch FAILED, so no newer list was
+        // published and only the generation-equality check keeps the stale list out.
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let transport = TestTransport::new(vec![
+            Reply::Json(body(vec![listed("initial")])),
+            Reply::Gated {
+                started: Some(started_tx),
+                release: release_rx,
+            },
+            Reply::Json(body(vec![listed("other-account")])),
+            Reply::Status(503),
+        ]);
+        let signal = AbortController::new().signal();
+        let catalog = Arc::new(OpenAIChatGptModelCatalog::new(transport));
+        let account = account_a();
+        catalog.activate(&account, &signal).await.unwrap();
+
+        let in_flight = tokio::spawn({
+            let catalog = catalog.clone();
+            let account = account.clone();
+            let signal = signal.clone();
+            async move { catalog.refresh(&account, &signal).await }
+        });
+        started_rx
+            .await
+            .expect("in-flight refresh reached the endpoint");
+        catalog.activate(&account_b(), &signal).await.unwrap();
+        assert!(catalog.activate(&account, &signal).await.is_err());
+        release_tx
+            .send(body(vec![listed("stale")]))
+            .expect("in-flight refresh still waiting");
+        // The caller still gets the list it fetched; the stored catalog does not move to it.
+        assert_eq!(ids(&in_flight.await.unwrap().unwrap()), vec!["stale"]);
+        assert_eq!(
+            ids(&catalog.get_models(Some(&account.identity()))),
+            vec!["initial"]
+        );
+    }
+
+    #[tokio::test]
     async fn does_not_publish_an_aborted_refresh_even_if_the_endpoint_completes() {
         let controller = AbortController::new();
         let transport = TestTransport::new(vec![
