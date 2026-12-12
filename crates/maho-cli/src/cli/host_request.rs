@@ -725,12 +725,17 @@ mod run_handover_wiring_tests {
         Box<dyn std::future::Future<Output = std::io::Result<HostOutcome>> + Send + 'static>,
     >;
 
+    type RecordedCalls = Arc<Mutex<Vec<&'static str>>>;
+
+    struct RecordedTransport<F> {
+        transport: F,
+        calls: RecordedCalls,
+    }
+
     fn recording_transport(
         outcomes: Vec<std::io::Result<HostOutcome>>,
-    ) -> (
-        impl Clone + FnMut(HostRequest, RunHostRequestOptions) -> TransportFuture,
-        Arc<Mutex<Vec<&'static str>>>,
-    ) {
+    ) -> RecordedTransport<impl Clone + FnMut(HostRequest, RunHostRequestOptions) -> TransportFuture>
+    {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::new((Arc::clone(&calls), Mutex::new(outcomes)));
         let transport = {
@@ -772,7 +777,7 @@ mod run_handover_wiring_tests {
                 pinned
             }
         };
-        (transport, calls)
+        RecordedTransport { transport, calls }
     }
 
     fn parsed(args: &[&str]) -> ParsedHostArgs {
@@ -786,7 +791,7 @@ mod run_handover_wiring_tests {
             exit_code: HOST_EXIT_OK,
             payload: reuse_payload(),
         };
-        let (transport, calls) = recording_transport(vec![
+        let RecordedTransport { transport, calls } = recording_transport(vec![
             Ok(HostOutcome {
                 exit_code: HOST_EXIT_OK,
                 payload: ensure.payload.clone(),
@@ -815,7 +820,7 @@ mod run_handover_wiring_tests {
             exit_code: HOST_EXIT_OK,
             payload: reuse_payload(),
         };
-        let (transport, calls) = recording_transport(vec![
+        let RecordedTransport { transport, calls } = recording_transport(vec![
             Ok(HostOutcome {
                 exit_code: HOST_EXIT_OK,
                 payload: ensure.payload.clone(),
@@ -846,10 +851,11 @@ mod run_handover_wiring_tests {
                 exit_code,
                 payload: reuse_payload(),
             };
-            let (transport, calls) = recording_transport(vec![Ok(HostOutcome {
-                exit_code,
-                payload: ensure.payload.clone(),
-            })]);
+            let RecordedTransport { transport, calls } =
+                recording_transport(vec![Ok(HostOutcome {
+                    exit_code,
+                    payload: ensure.payload.clone(),
+                })]);
             let outcome = run_with(
                 &parsed(args),
                 "/s.sock",
