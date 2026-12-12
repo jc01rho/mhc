@@ -18,6 +18,7 @@
 //!   hot loop.
 use crate::host_lifecycle_proxy::BoxedHop;
 use futures::future::BoxFuture;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
@@ -28,6 +29,10 @@ pub const SPARE_RETRY_DELAYS_MS: [u64; 4] = [250, 500, 1000, 2000];
 
 /// A spare that is ready to hand over: its idle discard is running until told to stop.
 struct ReadySpare {
+    /// Which spare this is, so a loss reported for it never clears a newer one.
+    id: u64,
+    /// Set by whichever side reports this spare lost first: a loss counts once.
+    lost_counted: Arc<AtomicBool>,
     reader: Arc<tokio::sync::Mutex<Option<tokio::io::ReadHalf<BoxedHop>>>>,
     writer: Arc<tokio::sync::Mutex<Option<tokio::io::WriteHalf<BoxedHop>>>>,
     stop: tokio::sync::watch::Sender<bool>,
@@ -62,6 +67,7 @@ pub struct SpareHop {
 
 #[derive(Default)]
 struct SpareState {
+    next_id: u64,
     spare: Option<Arc<ReadySpare>>,
     refilling: Option<tokio::task::AbortHandle>,
     failures: usize,
@@ -83,17 +89,12 @@ impl SpareHop {
 
     /// The spare, ready or still opening, for one client; `None` sends the client down its own hop as before.
     pub async fn take(self: &Arc<Self>) -> Option<BoxedHop> {
-        let (spare, exhausted) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let spare = state.spare.take();
-            let exhausted =
-                state.refilling.is_none() && state.failures > SPARE_RETRY_DELAYS_MS.len();
-            if exhausted {
-                state.failures = 0;
-            }
-            (spare, exhausted)
-        };
-        let _ = exhausted;
+        let spare = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .spare
+            .take();
         self.arm(0);
         let spare = spare?;
         match spare.hand_over().await {
@@ -103,7 +104,7 @@ impl SpareHop {
                 Some(hop)
             }
             None => {
-                self.lost();
+                self.spare_lost(spare.id, &spare.lost_counted);
                 None
             }
         }
@@ -159,20 +160,40 @@ impl SpareHop {
             Some(spare) => state.spare = Some(spare),
             None => {
                 drop(state);
-                self.lost();
+                self.open_failed();
             }
         }
     }
 
-    /// A spare was lost (open failed, died idle, or was discarded mid-record): back off, then give up.
-    fn lost(self: &Arc<Self>) {
-        let delay = {
+    /// The next backoff after one more failure; `None` once the refill gives up.
+    fn next_delay(state: &mut SpareState) -> Option<u64> {
+        let delay = SPARE_RETRY_DELAYS_MS.get(state.failures).copied();
+        state.failures += 1;
+        delay
+    }
+
+    /// A refill's open failed: back off, then give up.
+    fn open_failed(self: &Arc<Self>) {
+        let delay = Self::next_delay(&mut self.state.lock().unwrap_or_else(|p| p.into_inner()));
+        if let Some(delay) = delay {
+            self.arm(delay);
+        }
+    }
+
+    /// The spare `id` died idle or was discarded mid-record: it is removed (and torn down) only when it is still the
+    /// spare held, so a newer refill is never cleared, and a loss counts once however many sides report it.
+    fn spare_lost(self: &Arc<Self>, id: u64, counted: &AtomicBool) {
+        if counted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (stale, delay) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.spare = None;
-            let delay = SPARE_RETRY_DELAYS_MS.get(state.failures).copied();
-            state.failures += 1;
-            delay
+            let stale = state.spare.take_if(|spare| spare.id == id);
+            (stale, Self::next_delay(&mut state))
         };
+        if let Some(stale) = stale {
+            stale.destroy();
+        }
         if let Some(delay) = delay {
             self.arm(delay);
         }
@@ -206,6 +227,13 @@ impl SpareHop {
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         let pump_reader = holder_reader.clone();
         let owner = self.clone();
+        let id = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.next_id += 1;
+            state.next_id
+        };
+        let lost_counted = Arc::new(AtomicBool::new(false));
+        let idle_counted = lost_counted.clone();
         let idle = tokio::spawn(async move {
             let mut reader = match pump_reader.lock().await.take() {
                 Some(reader) => reader,
@@ -231,12 +259,14 @@ impl SpareHop {
             // A spare that died idle (or was caught mid-record) is lost here, exactly as upstream's idle
             // `lostWhileIdle` does; a clean handover stop is not a loss.
             if !clean {
-                owner.lost();
+                owner.spare_lost(id, &idle_counted);
             }
             clean
         });
         let idle_abort = idle.abort_handle();
         Some(Arc::new(ReadySpare {
+            id,
+            lost_counted,
             reader: holder_reader,
             writer: holder_writer,
             stop: stop_tx,

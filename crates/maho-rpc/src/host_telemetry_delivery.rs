@@ -77,6 +77,10 @@ impl TelemetryDelivery for HostTelemetryDelivery {
         })
     }
 
+    fn has_worker(&self, session_id: &str) -> bool {
+        self.worker(session_id).is_some()
+    }
+
     fn end_worker(&self, session_id: &str, reason: &'static str) -> BoxFuture<'static, bool> {
         let worker = self.worker(session_id);
         Box::pin(async move {

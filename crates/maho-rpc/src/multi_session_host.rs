@@ -243,7 +243,12 @@ pub struct HostCore {
     inherited_handover: std::sync::Mutex<Option<crate::host_handover_reopen::InheritedHandover>>,
     /// Each session's callers and their telemetry answers (senpi `RpcSessionEntry.telemetry`, senpi#7446).
     telemetry_states: std::sync::Mutex<
-        std::collections::BTreeMap<String, crate::session_router_telemetry::SessionTelemetryState>,
+        std::collections::BTreeMap<
+            String,
+            std::sync::Arc<
+                tokio::sync::Mutex<crate::session_router_telemetry::SessionTelemetryState>,
+            >,
+        >,
     >,
     /// How this host hands telemetry verdicts to its sessions, built once (senpi#7446).
     telemetry_delivery_once:
@@ -3239,6 +3244,11 @@ impl HostCore {
             }
             None => None,
         };
+        // An older peer sends no answer: a connection that opens without one is `unanswered`, which never exports
+        // events. Only a launch with no connection at all (stdio) leaves the session to the host's own policy.
+        let opener_consent = opener_consent.or_else(|| {
+            connection.map(|_| maho_core::telemetry_consent::TelemetryConsent::Unanswered)
+        });
         // senpi#7577: a retired session is not restored - ordinary opens (including by-reference reads) refuse
         // it `session_retired`, an unreadable store refuses restore and explicit reopen alike, and only an
         // explicit `reopenRetired: true` admits it (the marker is consumed once the open succeeds, below).
@@ -4142,33 +4152,36 @@ impl HostCore {
         }
         let delivery: std::sync::Arc<dyn crate::session_router_telemetry::TelemetryDelivery> =
             self.telemetry_delivery();
+        // A classic launch (no connection, no answer) has no caller but the host: its own policy decides.
+        if connection.is_none() && consent.is_none() {
+            return TelemetryOutcome::Confirmed;
+        }
         let standing = self.profile_telemetry_consent(session_id).await;
-        let mut state = {
-            let mut states = self
-                .telemetry_states
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            states.remove(session_id).unwrap_or_else(|| {
-                crate::session_router_telemetry::SessionTelemetryState::new(standing)
+        // One state per session, locked for the whole transition and never taken out of the map: a concurrent
+        // declaration or a leaving caller waits its turn instead of starting from a fresh state.
+        let state = self
+            .telemetry_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(session_id.to_owned())
+            .or_insert_with(|| {
+                std::sync::Arc::new(tokio::sync::Mutex::new(
+                    crate::session_router_telemetry::SessionTelemetryState::new(standing),
+                ))
             })
-        };
+            .clone();
+        let mut state = state.lock().await;
         let applied = state
             .declare(&delivery, session_id, connection, consent, kind)
             .await;
         if let Some(keep) = applied.keep_standing {
             self.keep_telemetry_standing(session_id, keep).await;
         }
-        let outcome = applied.outcome;
-        self.telemetry_states
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session_id.to_owned(), state);
-        outcome
+        applied.outcome
     }
 
     /// senpi `telemetryCallerLeft` (senpi#7446): a leaving connection takes its live answer with it.
     async fn telemetry_caller_left(&self, session_id: &str, connection: &str) {
-        use crate::session_router_telemetry::TelemetryOutcome;
         if !self.session_open(session_id).await {
             return;
         }
@@ -4176,41 +4189,36 @@ impl HostCore {
         let Some(delivery) = self.telemetry_delivery_once.get().cloned() else {
             return;
         };
-        let Some(mut state) = self
+        let Some(state) = self
             .telemetry_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(session_id)
+            .get(session_id)
+            .cloned()
         else {
             return;
         };
+        let mut state = state.lock().await;
         let applied = state.leave(&delivery, session_id, connection).await;
         if let Some(keep) = applied.keep_standing {
             self.keep_telemetry_standing(session_id, keep).await;
         }
-        self.telemetry_states
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session_id.to_owned(), state);
-        let _ = TelemetryOutcome::Confirmed;
     }
 
     /// The standing telemetry answer a session's profile carries (senpi `profile.telemetryConsent`).
     async fn profile_telemetry_consent(
         &self,
         session_id: &str,
-    ) -> maho_core::telemetry_consent::TelemetryConsent {
+    ) -> Option<maho_core::telemetry_consent::TelemetryConsent> {
         if let Some(workers) = &self.workers {
             return workers
                 .with_entry(session_id, |entry| entry.telemetry_consent)
-                .flatten()
-                .unwrap_or(maho_core::telemetry_consent::TelemetryConsent::Unanswered);
+                .flatten();
         }
         let registry = self.registry.lock().await;
         registry
             .get(session_id)
             .and_then(|entry| entry.profile.telemetry_consent)
-            .unwrap_or(maho_core::telemetry_consent::TelemetryConsent::Unanswered)
     }
 
     /// Keeps a changed standing answer on the session's launch profile, so a restart or a handover reopens the
@@ -5656,20 +5664,21 @@ impl HostCore {
         session_id: String,
         consent: &Option<serde_json::Value>,
     ) {
-        let invalid = consent
-            .as_ref()
-            .and_then(crate::rpc_input_validation::session_telemetry_consent_error);
-        if let Some(reason) = invalid {
-            self.refuse(
-                connection,
-                id,
-                "set_telemetry_consent",
-                crate::session_router_telemetry::RPC_ERROR_INVALID_TELEMETRY_CONSENT,
-                serde_json::json!({"reason": reason}),
-                Some(session_id),
-            );
-            return;
-        }
+        let answer =
+            match crate::rpc_input_validation::set_telemetry_consent_answer(consent.as_ref()) {
+                Ok(answer) => answer,
+                Err(reason) => {
+                    self.refuse(
+                        connection,
+                        id,
+                        "set_telemetry_consent",
+                        crate::session_router_telemetry::RPC_ERROR_INVALID_TELEMETRY_CONSENT,
+                        serde_json::json!({"reason": reason}),
+                        Some(session_id),
+                    );
+                    return;
+                }
+            };
         let attached = connection.is_none()
             || self
                 .attachments
@@ -5700,12 +5709,11 @@ impl HostCore {
             );
             return;
         }
-        let answer = crate::rpc_input_validation::telemetry_consent_of(consent.as_ref());
         let outcome = self
             .declare_telemetry(
                 &session_id,
                 connection,
-                answer,
+                Some(answer),
                 crate::session_router_telemetry::TelemetryDeclarationKind::Answer,
             )
             .await;
@@ -9412,11 +9420,11 @@ fn endpoint_superseded(
         None => crate::socket_ownership::socket_entry_replaced(own_path, *own, platform),
     }
 }
-/// One accepted connection's lifetime: register its writer, pump its commands, release it.
-#[cfg(any(unix, windows))]
 /// How long a connection may still take, after its peer's FIN, to answer and flush what the peer asked before it
 /// (senpi `PEER_END_REPLY_GRACE_MS`, senpi#7354).
 pub const PEER_END_REPLY_GRACE_MS: u64 = 30_000;
+/// One accepted connection's lifetime: register its writer, pump its commands, release it.
+#[cfg(any(unix, windows))]
 async fn serve_socket_connection(
     core: std::sync::Arc<HostCore>,
     connection: String,

@@ -128,6 +128,10 @@ pub fn read_session_retirement(
     agent_dir: &Path,
     id: &str,
 ) -> Result<Option<SessionRetirement>, RetirementFault> {
+    // A malformed id names no marker (senpi `validId`): a path-shaped id never reaches the filesystem.
+    if !is_valid_session_id(id) {
+        return Ok(None);
+    }
     read_marker(agent_dir, id)
 }
 
@@ -390,7 +394,8 @@ pub fn session_id_from_file(session_path: &str) -> Option<String> {
         if entry["type"] != "session" {
             continue;
         }
-        return entry["id"].as_str().map(str::to_owned);
+        // The header is untrusted text: only a well-formed id names a marker.
+        return valid_id(entry["id"].as_str());
     }
     None
 }
@@ -453,13 +458,13 @@ impl RetirementAdmission {
     }
 
     /// The opened session is still the identity this admission locked.
-    pub fn check(&self, actual_id: Option<&str>) {
+    pub fn check(&self, actual_id: Option<&str>) -> Result<(), String> {
         let expected = self.lock.as_ref().and_then(|lock| valid_id(Some(&lock.id)));
-        if let (Some(actual), Some(expected)) = (actual_id, expected) {
-            assert_eq!(
-                actual, expected,
-                "session identity changed during retirement admission"
-            );
+        match (actual_id, expected) {
+            (Some(actual), Some(expected)) if actual != expected => Err(format!(
+                "session identity changed during retirement admission: {actual} is not {expected}"
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -555,6 +560,24 @@ mod tests {
         );
     }
 
+    /// A transcript whose header id is path-shaped names no marker, so a retirement can never reach outside the store.
+    #[test]
+    fn a_path_shaped_header_id_names_no_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let hostile = temp.path().join("hostile.jsonl");
+        std::fs::write(
+            &hostile,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"../escape\",\"timestamp\":\"1970-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n",
+        )
+        .unwrap();
+        assert_eq!(session_id_from_file(&hostile.to_string_lossy()), None);
+        assert_eq!(
+            read_session_retirement(temp.path(), "../escape").unwrap(),
+            None
+        );
+        assert_eq!(read_session_retirement(temp.path(), "a/b").unwrap(), None);
+    }
+
     /// 7577 "keeps retirement through ordinary and failed opens; only an explicit successful reopen consumes it":
     /// the store half - a plain admission is refused `session_retired`, an explicit one consumes on success and
     /// rolls back on failure.
@@ -599,7 +622,7 @@ mod tests {
             .await
             .unwrap()
             .expect("admitted");
-        admitted.check(Some("retirement-control"));
+        admitted.check(Some("retirement-control")).unwrap();
         admitted.consume().unwrap();
         // The successful open only releases its lock: a rollback would put the consumed marker back.
         admitted.release().unwrap();

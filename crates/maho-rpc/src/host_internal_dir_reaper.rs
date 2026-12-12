@@ -233,10 +233,21 @@ mod tests {
             serde_json::json!({"pid":2_147_483_000,"processStartTime":"2000-01-01T00:00:00Z","createdAt":now_ms().saturating_sub(120_000)}).to_string(),
         )
         .unwrap();
-        reap_orphaned_internal_host_dirs(&[temp.path()]);
+        // Only this test's own directory is scanned: the real temp roots are never touched.
+        reap_orphaned_internal_host_dirs_in_served(
+            temp.path(),
+            now_ms(),
+            &owner_is_gone,
+            &listening_unix_socket_paths(),
+        );
         assert!(hop.join(".owner").exists(), "the serving hop is kept");
         drop(listener);
-        reap_orphaned_internal_host_dirs(&[temp.path()]);
+        reap_orphaned_internal_host_dirs_in_served(
+            temp.path(),
+            now_ms(),
+            &owner_is_gone,
+            &listening_unix_socket_paths(),
+        );
         assert!(
             !hop.join(".owner").exists() || !hop.exists(),
             "the unserved hop is reaped"

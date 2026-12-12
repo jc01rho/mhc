@@ -8,8 +8,8 @@
 //! nothing it still holds is collected or delivered.
 use futures::future::BoxFuture;
 use maho_core::telemetry_consent::{
-    SessionTelemetryCallers, TelemetryCallersVerdict, TelemetryConsent, TelemetryStanding,
-    opening_callers_verdict,
+    HOST_ONLY_VERDICT, SessionTelemetryCallers, TelemetryCallersVerdict, TelemetryConsent,
+    TelemetryStanding, opening_callers_verdict,
 };
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -83,6 +83,9 @@ pub trait TelemetryDelivery: Send + Sync {
         session_id: &str,
         verdict: TelemetryCallersVerdict,
     ) -> BoxFuture<'static, bool>;
+    /// Whether the named session runs in a worker process of its own: the only thing that can keep collecting or
+    /// exporting outside the host's reach after a verdict it did not acknowledge.
+    fn has_worker(&self, session_id: &str) -> bool;
     /// Ends the named session's worker (senpi `failClosed`) and settles `true` only once its exit was observed.
     fn end_worker(&self, session_id: &str, reason: &'static str) -> BoxFuture<'static, bool>;
     /// The record every client is told before the host gives up on ending the worker alone.
@@ -91,9 +94,9 @@ pub trait TelemetryDelivery: Send + Sync {
     fn on_containment_lost(&self, session_id: &str);
 }
 
-/// The containment timers of one stricter verdict pushed to a worker: at the bound minus the notify lead every
-/// client is told why (best effort, never awaited); at the bound the last resort runs, whatever happened. An
-/// acknowledgement or an observed exit cancels both.
+/// The containment timers of one worker the host asked to stop: at the confirm window minus the notify lead every
+/// client is told why (best effort, never awaited); at the end of the window the last resort runs, whatever
+/// happened. An observed exit cancels both. They are armed only for a worker that exists and was told to stop.
 struct Containment {
     notify: tokio::task::AbortHandle,
     exit: tokio::task::JoinHandle<()>,
@@ -104,7 +107,7 @@ fn arm_containment(host: &Arc<dyn TelemetryDelivery>, session_id: &str) -> Conta
     let notify_id = session_id.to_owned();
     let notify = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(
-            TELEMETRY_CONTAINMENT_BOUND_MS - TELEMETRY_CONTAINMENT_NOTIFY_MS,
+            TELEMETRY_END_CONFIRM_MS - TELEMETRY_CONTAINMENT_NOTIFY_MS,
         ))
         .await;
         notify_host.broadcast_containment(&notify_id);
@@ -112,10 +115,7 @@ fn arm_containment(host: &Arc<dyn TelemetryDelivery>, session_id: &str) -> Conta
     let exit_host = host.clone();
     let exit_id = session_id.to_owned();
     let exit = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(
-            TELEMETRY_CONTAINMENT_BOUND_MS,
-        ))
-        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(TELEMETRY_END_CONFIRM_MS)).await;
         exit_host.on_containment_lost(&exit_id);
     });
     Containment {
@@ -148,12 +148,22 @@ pub struct SessionTelemetryState {
 }
 
 impl SessionTelemetryState {
-    /// A session opened with this standing answer (senpi `new SessionTelemetryState(standing)`).
-    pub fn new(standing: TelemetryConsent) -> Self {
-        Self {
-            callers: SessionTelemetryCallers::new(TelemetryStanding::Consent(standing)),
-            confirmed: opening_callers_verdict(Some(standing)),
-            queue: Mutex::new(()),
+    /// A session opened with this standing answer (senpi `new SessionTelemetryState(standing)`); `None` is a
+    /// host-owned session, which starts on the host's own policy. What a fresh session runs is exactly what it was
+    /// created with (its opener's answer applied at creation), so the first declaration only pushes a verdict that
+    /// differs from it.
+    pub fn new(standing: Option<TelemetryConsent>) -> Self {
+        match standing {
+            Some(consent) => Self {
+                callers: SessionTelemetryCallers::new(TelemetryStanding::Consent(consent)),
+                confirmed: opening_callers_verdict(Some(consent)),
+                queue: Mutex::new(()),
+            },
+            None => Self {
+                callers: SessionTelemetryCallers::new(TelemetryStanding::Host),
+                confirmed: HOST_ONLY_VERDICT,
+                queue: Mutex::new(()),
+            },
         }
     }
 
@@ -255,9 +265,11 @@ pub struct AppliedTelemetry {
     pub keep_standing: Option<Option<TelemetryConsent>>,
 }
 
-/// Hands the session `verdict`. An in-process session takes it synchronously. A worker must acknowledge it. For a
-/// STRICTER verdict the containment timers run from the push: a worker that refuses, fails or misses
-/// `TELEMETRY_REVOKE_ACK_MS` is ended, and unless its exit is observed first, the last resort runs at the bound.
+/// Hands the session `verdict`. An in-process session takes it synchronously. A worker must acknowledge it within
+/// `TELEMETRY_REVOKE_ACK_MS`, whatever the verdict. For a STRICTER verdict one that does not is dealt with by what it
+/// is: a session with no worker of its own (in-process, still opening, already closed) has nothing outside the host's
+/// reach, so the change is only unconfirmed; a worker is ended, and unless its exit is observed within
+/// `TELEMETRY_END_CONFIRM_MS` the last resort runs.
 async fn deliver(
     host: &Arc<dyn TelemetryDelivery>,
     session_id: &str,
@@ -265,23 +277,18 @@ async fn deliver(
     verdict: TelemetryCallersVerdict,
 ) -> TelemetryOutcome {
     let acknowledged = host.deliver(session_id, verdict);
-    if !tightens(confirmed, verdict) {
-        return if acknowledged.await {
-            TelemetryOutcome::Confirmed
-        } else {
-            TelemetryOutcome::Unconfirmed
-        };
-    }
-    let containment = arm_containment(host, session_id);
     let accepted = tokio::time::timeout(
         std::time::Duration::from_millis(TELEMETRY_REVOKE_ACK_MS),
         acknowledged,
     )
     .await;
     if matches!(accepted, Ok(true)) {
-        containment.cancel();
         return TelemetryOutcome::Confirmed;
     }
+    if !tightens(confirmed, verdict) || !host.has_worker(session_id) {
+        return TelemetryOutcome::Unconfirmed;
+    }
+    let containment = arm_containment(host, session_id);
     let ended = host
         .end_worker(session_id, RPC_ERROR_TELEMETRY_UPDATE_UNCONFIRMED)
         .await;
@@ -326,6 +333,8 @@ mod tests {
     struct StandIn {
         mode: std::sync::Mutex<&'static str>,
         ended: Arc<AtomicBool>,
+        /// Whether the session runs in a worker process of its own.
+        worker: AtomicBool,
         ends: Arc<AtomicUsize>,
         seen: std::sync::Mutex<Vec<TelemetryCallersVerdict>>,
         contained: Arc<std::sync::Mutex<Vec<String>>>,
@@ -337,6 +346,7 @@ mod tests {
             Arc::new(Self {
                 mode: std::sync::Mutex::new(mode),
                 ended: Arc::new(AtomicBool::new(false)),
+                worker: AtomicBool::new(true),
                 ends: Arc::new(AtomicUsize::new(0)),
                 seen: std::sync::Mutex::new(Vec::new()),
                 contained: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -345,6 +355,9 @@ mod tests {
         }
         fn set_mode(&self, mode: &'static str) {
             *self.mode.lock().unwrap() = mode;
+        }
+        fn set_worker(&self, worker: bool) {
+            self.worker.store(worker, Ordering::SeqCst);
         }
         fn ended_by(&self) -> bool {
             self.ended.load(Ordering::SeqCst)
@@ -375,6 +388,9 @@ mod tests {
                 "silent" | "never" => Box::pin(std::future::pending()),
                 _ => Box::pin(async { true }),
             }
+        }
+        fn has_worker(&self, _session_id: &str) -> bool {
+            self.worker.load(Ordering::SeqCst)
         }
         fn end_worker(&self, _session_id: &str, _reason: &'static str) -> BoxFuture<'static, bool> {
             self.ends.fetch_add(1, Ordering::SeqCst);
@@ -410,7 +426,7 @@ mod tests {
     async fn a_refusing_worker_is_ended_and_an_unconfirmed_grant_stays_off() {
         let stand_in = StandIn::new("refuse");
         let delivery = host(&stand_in);
-        let mut state = SessionTelemetryState::new(TelemetryConsent::Granted);
+        let mut state = SessionTelemetryState::new(Some(TelemetryConsent::Granted));
         let opened = state
             .declare(
                 &delivery,
@@ -444,7 +460,7 @@ mod tests {
         // A grant the worker did not confirm stays off; once confirmed it applies.
         let granting = StandIn::new("refuse");
         let delivery = host(&granting);
-        let mut declined = SessionTelemetryState::new(TelemetryConsent::Declined);
+        let mut declined = SessionTelemetryState::new(Some(TelemetryConsent::Declined));
         assert_eq!(declined.confirmed(), OFF);
         let refused = declined
             .declare(
@@ -477,7 +493,7 @@ mod tests {
     async fn a_silent_worker_is_ended_at_the_ack_deadline_not_before() {
         let stand_in = StandIn::new("silent");
         let delivery = host(&stand_in);
-        let mut state = SessionTelemetryState::new(TelemetryConsent::Granted);
+        let mut state = SessionTelemetryState::new(Some(TelemetryConsent::Granted));
         let task = tokio::spawn(async move {
             state
                 .declare(
@@ -517,6 +533,9 @@ mod tests {
             ) -> BoxFuture<'static, bool> {
                 self.0.deliver(session_id, verdict)
             }
+            fn has_worker(&self, session_id: &str) -> bool {
+                self.0.has_worker(session_id)
+            }
             fn end_worker(
                 &self,
                 _session_id: &str,
@@ -536,7 +555,7 @@ mod tests {
         }
         let stand_in = StandIn::new("never");
         let delivery: Arc<dyn TelemetryDelivery> = Arc::new(NeverStops(stand_in.clone()));
-        let mut state = SessionTelemetryState::new(TelemetryConsent::Granted);
+        let mut state = SessionTelemetryState::new(Some(TelemetryConsent::Granted));
         let task = tokio::spawn(async move {
             state
                 .declare(
@@ -571,6 +590,83 @@ mod tests {
         settle().await;
         assert_eq!(stand_in.lost(), ["s9"]);
         task.abort();
+    }
+
+    /// A fresh session runs what it was created with: a host-owned one the host's own policy (nothing is pushed for an
+    /// answer that leaves it unchanged), an unanswered opener no events. Only a stricter answer is pushed.
+    #[tokio::test]
+    async fn a_fresh_session_confirms_what_it_was_created_with() {
+        assert_eq!(
+            SessionTelemetryState::new(Some(TelemetryConsent::Unanswered)).confirmed(),
+            TelemetryCallersVerdict {
+                events: false,
+                attribution: true
+            }
+        );
+        let stand_in = StandIn::new("acknowledge");
+        let delivery = host(&stand_in);
+        let mut state = SessionTelemetryState::new(None);
+        assert_eq!(state.confirmed(), HOST_ONLY_VERDICT);
+        let granted = state
+            .declare(
+                &delivery,
+                "s1",
+                Some("desktop"),
+                Some(TelemetryConsent::Granted),
+                TelemetryDeclarationKind::Answer,
+            )
+            .await;
+        assert_eq!(granted.outcome, TelemetryOutcome::Confirmed);
+        assert!(
+            stand_in.verdicts().is_empty(),
+            "nothing moved, nothing pushed"
+        );
+        let silent = state
+            .declare(
+                &delivery,
+                "s1",
+                Some("observer"),
+                None,
+                TelemetryDeclarationKind::Attach,
+            )
+            .await;
+        assert_eq!(silent.outcome, TelemetryOutcome::Confirmed);
+        assert_eq!(
+            stand_in.verdicts(),
+            [TelemetryCallersVerdict {
+                events: false,
+                attribution: true
+            }]
+        );
+    }
+
+    /// A revocation for a session with no worker of its own (still opening, closing, in-process) that does not
+    /// confirm is only unconfirmed: nothing is ended and the host is never contained (it used to exit 79 four
+    /// seconds later).
+    #[tokio::test(start_paused = true)]
+    async fn a_revocation_for_a_session_with_no_worker_never_contains_the_host() {
+        let stand_in = StandIn::new("refuse");
+        stand_in.set_worker(false);
+        let delivery = host(&stand_in);
+        let mut state = SessionTelemetryState::new(Some(TelemetryConsent::Granted));
+        let applied = state
+            .declare(
+                &delivery,
+                "s1",
+                Some("desktop"),
+                Some(TelemetryConsent::Declined),
+                TelemetryDeclarationKind::Answer,
+            )
+            .await;
+        assert_eq!(applied.outcome, TelemetryOutcome::Unconfirmed);
+        assert_eq!(stand_in.ends.load(Ordering::SeqCst), 0);
+        tokio::time::advance(std::time::Duration::from_millis(
+            2 * TELEMETRY_CONTAINMENT_BOUND_MS,
+        ))
+        .await;
+        settle().await;
+        assert!(stand_in.contained().is_empty());
+        assert!(stand_in.lost().is_empty());
     }
 
     /// 7446 "never reaches the containment last resort on an in-process host: the session takes a revocation at

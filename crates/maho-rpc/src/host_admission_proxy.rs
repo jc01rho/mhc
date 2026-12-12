@@ -110,13 +110,13 @@ fn filter_replies(batch: &[u8], state: &Mutex<Admitted>, admission: &HostAdmissi
     output
 }
 
-/// senpi `proxyWithAdmission`. Returns when the internal side ends (or, without one, when the client does), or as
-/// soon as either side fails outside a stop.
 /// How long the proxy keeps a client whose FIN it forwarded, waiting for the host side to end (senpi
 /// `PROXY_CLIENT_END_GRACE_MS`, senpi#7354). Longer than the host's own bound on its last replies
 /// (`multi_session_host::PEER_END_REPLY_GRACE_MS`, 30 s), so a working host always ends first.
 pub const PROXY_CLIENT_END_GRACE_MS: u64 = 35_000;
 
+/// senpi `proxyWithAdmission`. Returns when the internal side ends (or, without one, when the client does), or as
+/// soon as either side fails outside a stop.
 pub async fn proxy_with_admission<C, I>(
     client: C,
     internal: Option<I>,

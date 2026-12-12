@@ -217,6 +217,19 @@ pub fn session_telemetry_consent_error(value: &serde_json::Value) -> Option<&'st
 }
 
 /// The answer a telemetry declaration carries, when it is a well-formed one (senpi#7446).
+/// The answer a `set_telemetry_consent` carries: the answer string itself (`"declined"`). The nested form
+/// `{ "consent": "declined" }` of `open_session.telemetry` is tolerated; an absent or unknown answer is refused, never
+/// recorded as `unanswered`.
+pub fn set_telemetry_consent_answer(
+    value: Option<&serde_json::Value>,
+) -> Result<maho_core::telemetry_consent::TelemetryConsent, &'static str> {
+    const REFUSAL: &str = "telemetry.consent must be granted, declined or unanswered.";
+    let value = value.ok_or(REFUSAL)?;
+    let answer = value.get("consent").unwrap_or(value);
+    serde_json::from_value::<maho_core::telemetry_consent::TelemetryConsent>(answer.clone())
+        .map_err(|_| REFUSAL)
+}
+
 pub fn telemetry_consent_of(
     value: Option<&serde_json::Value>,
 ) -> Option<maho_core::telemetry_consent::TelemetryConsent> {
@@ -445,6 +458,31 @@ pub fn retry_fallback_error(value: Option<&Value>) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    /// senpi#7446: `set_telemetry_consent` carries the answer string itself; an absent or unknown answer is refused,
+    /// never recorded as `unanswered`.
+    #[test]
+    fn a_set_telemetry_consent_answer_is_the_string_itself() {
+        use maho_core::telemetry_consent::TelemetryConsent;
+        assert_eq!(
+            set_telemetry_consent_answer(Some(&json!("declined"))),
+            Ok(TelemetryConsent::Declined)
+        );
+        assert_eq!(
+            set_telemetry_consent_answer(Some(&json!({"consent": "granted"}))),
+            Ok(TelemetryConsent::Granted)
+        );
+        for refused in [
+            None,
+            Some(json!("maybe")),
+            Some(json!({"x": 1})),
+            Some(json!(42)),
+        ] {
+            assert!(
+                set_telemetry_consent_answer(refused.as_ref()).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
     #[test]
     fn context_limits_struct_matches_the_constants() {
         assert_eq!(

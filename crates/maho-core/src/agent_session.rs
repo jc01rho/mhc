@@ -14895,23 +14895,31 @@ impl AgentSession {
         self.state().telemetry_callers = verdict;
     }
 
+    /// The callers' half of this session's telemetry decision, as it runs now.
+    pub fn telemetry_callers_verdict(&self) -> crate::telemetry_consent::TelemetryCallersVerdict {
+        self.state().telemetry_callers
+    }
+
     /// Whether this session's telemetry events may be collected or delivered right now; read at each use
     /// (senpi#7446): the host permits it AND every caller granted it.
     pub fn telemetry_permitted(&self) -> bool {
+        // The verdict is copied before settings are read: no state lock is held under the settings lock.
+        let events = self.telemetry_callers_verdict().events;
         self.with_settings_manager(|manager| {
             crate::telemetry_consent::telemetry_permitted(
                 crate::telemetry::is_install_telemetry_enabled(manager, None),
-                self.state().telemetry_callers.events,
+                events,
             )
         })
     }
 
     /// Whether this session's next provider request may carry the provider attribution headers (senpi#7446).
     pub fn attribution_permitted(&self) -> bool {
+        let attribution = self.telemetry_callers_verdict().attribution;
         self.with_settings_manager(|manager| {
             crate::telemetry_consent::telemetry_permitted(
                 crate::telemetry::is_install_telemetry_enabled(manager, None),
-                self.state().telemetry_callers.attribution,
+                attribution,
             )
         })
     }

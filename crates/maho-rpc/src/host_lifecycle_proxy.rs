@@ -131,6 +131,19 @@ pub async fn proxy_public_client_with_spare(
     Ok(())
 }
 
+/// Disposes the spare hop when the proxy loop ends, on every path.
+#[cfg(unix)]
+struct DisposeSpareOnDrop(Option<Arc<crate::host_spare_hop::SpareHop>>);
+
+#[cfg(unix)]
+impl Drop for DisposeSpareOnDrop {
+    fn drop(&mut self) {
+        if let Some(spare) = &self.0 {
+            spare.dispose();
+        }
+    }
+}
+
 /// senpi `createPublicProxy` + its listener: accepts until draining, then waits for the clients it holds.
 #[cfg(unix)]
 pub async fn run_public_proxy(
@@ -147,6 +160,8 @@ pub async fn run_public_proxy(
             Box::pin(async move { open_sealed_hop(&opener_options).await })
         })
     });
+    // The spare goes with this loop however it ends (an accept error returns early).
+    let _spare_guard = DisposeSpareOnDrop(spare.clone());
     let mut clients = tokio::task::JoinSet::new();
     let address = listener
         .local_addr()

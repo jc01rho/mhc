@@ -457,24 +457,35 @@ where
         );
         tokio::pin!(deadline);
         let mut deadline_done = false;
-        // The challenge budget: armed when a challenge is issued, cancelled when its answer lands (senpi#7055).
+        // The challenge budget: armed when a challenge is in flight, cancelled when its answer lands (senpi#7055). It
+        // is built once for the pin and set again when it is armed, so it counts from the challenge and not from
+        // the connection.
         let budget = crate::socket_transport::pre_auth_deadline(std::time::Duration::from_millis(
             challenge_budget_ms.unwrap_or_default(),
         ));
         tokio::pin!(budget);
-        let budget_done = challenge_budget_ms.is_none();
+        let mut budget_armed = false;
         let mut input_open = true;
         let mut outgoing: Vec<u8> = Vec::new();
         let mut chunk = vec![0u8; 16 * 1024];
         let mut back = vec![0u8; 16 * 1024];
         'pump: loop {
+            if let Some(budget_ms) = challenge_budget_ms
+                && !budget_armed
+                && auth.challenge_pending()
+            {
+                budget.set(crate::socket_transport::pre_auth_deadline(
+                    std::time::Duration::from_millis(budget_ms),
+                ));
+                budget_armed = true;
+            }
             tokio::select! {
                 () = &mut deadline, if !deadline_done => {
                     deadline_done = true;
                     if auth.active { continue; }
                     if let Err(reason) = auth.deadline() { auth.drop_connection(reason); break 'pump; }
                 }
-                () = &mut budget, if !budget_done && auth.challenge_pending() => {
+                () = &mut budget, if budget_armed && auth.challenge_pending() => {
                     if let Some(PublicLine::Reply(reply)) = auth.overloaded()
                         && socket_output.try_send(reply.into_bytes()).is_err() { break 'pump; }
                     break 'pump;

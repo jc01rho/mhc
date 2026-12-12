@@ -268,6 +268,19 @@ pub struct AgentSessionLaunchProfile {
         Option<std::sync::Arc<dyn crate::prompt_size_inventory::PromptSizeInventory>>,
 }
 
+impl AgentSessionLaunchProfile {
+    /// The telemetry verdict a session of this profile starts with (senpi#7446): the verdict its callers last
+    /// confirmed, else its opener's answer alone. `None` for a host-owned launch, whose own settings decide.
+    pub fn opening_telemetry_verdict(
+        &self,
+    ) -> Option<crate::telemetry_consent::TelemetryCallersVerdict> {
+        self.telemetry_callers.or_else(|| {
+            self.telemetry_consent
+                .map(|consent| crate::telemetry_consent::opening_callers_verdict(Some(consent)))
+        })
+    }
+}
+
 impl PartialEq for AgentSessionLaunchProfile {
     fn eq(&self, other: &Self) -> bool {
         self.cwd == other.cwd
@@ -1239,6 +1252,8 @@ impl AgentSessionRuntime {
         };
         let command_gate = self.session.extension_command_gate();
         let user_bash_denied = self.session.user_bash_denied();
+        // The verdict the replaced session ran, whoever set it, so a revocation never reverts at a replacement.
+        let telemetry_callers = self.session.telemetry_callers_verdict();
         self.session.abort().await;
         self.session
             .runtime_shutdown_to(reason, target_session_file)
@@ -1272,13 +1287,7 @@ impl AgentSessionRuntime {
             created.session.set_session_env(env.clone());
         }
         // senpi `apply`: the callers' telemetry verdict follows the session replacement (senpi#7446).
-        if let Some(verdict) = self
-            .launch_profile
-            .as_ref()
-            .and_then(|profile| profile.telemetry_callers)
-        {
-            created.session.set_telemetry_callers(verdict);
-        }
+        created.session.set_telemetry_callers(telemetry_callers);
         created.session.set_extension_command_gate(command_gate);
         created.session.set_user_bash_denied(user_bash_denied);
         for (custom_type, data) in &self.replacement_entries {
