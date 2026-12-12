@@ -6180,11 +6180,6 @@ fn write_presenter_reply(
         presenters.reply_failed(connection);
     }
 }
-/// Routes one session record (senpi `SessionEventWriter.enqueue`): responses, bash updates and
-/// blocking UI requests go to their requester only; content goes to the connections attached to
-/// the session and is remembered for late joiners; lifecycle records follow their visibility
-/// rule. With no registered connection the record takes the shared stdio lane.
-
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -6255,6 +6250,10 @@ impl Drop for AnsweredWatch<'_> {
     }
 }
 
+/// Routes one session record (senpi `SessionEventWriter.enqueue`): responses, bash updates and
+/// blocking UI requests go to their requester only; content goes to the connections attached to
+/// the session and is remembered for late joiners; lifecycle records follow their visibility
+/// rule. With no registered connection the record takes the shared stdio lane.
 fn route_session_record(
     fanout: &std::sync::Mutex<crate::session_event_fanout::SessionEventFanout>,
     writer: &crate::session_event_writer::SessionWriterActor,
