@@ -2616,24 +2616,21 @@ impl TuiAltScreen {
             self.pending_copy_results.push(receiver);
             return true;
         }
-        let opened_tty = terminal.open_osc52_tty();
+        // The terminal decides the tty route: `None` (virtual terminals) must keep the frame on
+        // `terminal.write`, never fall back to the process's real `/dev/tty`.
+        let mut opened_tty = terminal.open_osc52_tty();
         crate::clipboard::write_clipboard_osc52(
             &text,
             crate::clipboard::ClipboardOsc52Options {
                 write: Some(Box::new(|data: &str| terminal.write(data))),
-                open_tty: opened_tty.map(|tty| {
-                    let mut held = Some(tty);
-                    Box::new(move || match held.take() {
-                        Some(tty) => Ok(tty),
-                        None => Err(std::io::Error::new(
+                open_tty: Some(Box::new(move || {
+                    opened_tty.take().ok_or_else(|| {
+                        std::io::Error::new(
                             std::io::ErrorKind::NotFound,
-                            "tty already opened",
-                        )),
+                            "terminal has no controlling tty",
+                        )
                     })
-                        as Box<
-                            dyn FnMut() -> std::io::Result<Box<dyn crate::clipboard::ClipboardTty>>,
-                        >
-                }),
+                })),
                 ..Default::default()
             },
         );
