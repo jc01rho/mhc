@@ -25,16 +25,16 @@ const MOJEEK: &str = include_str!("fixtures/websearch/mojeek-results.html");
 const TYPESCRIPT_URL: &str =
     "https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-9.html";
 
-pub(crate) type Reply = Option<(u16, String)>;
+type Reply = Option<(u16, String)>;
 
-pub(crate) struct Fake {
+struct Fake {
     address: std::net::SocketAddr,
     hits: Arc<Mutex<Vec<String>>>,
     count: watch::Receiver<usize>,
 }
 
 impl Fake {
-    pub(crate) async fn start(answer: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Self {
+    async fn start(answer: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fixture listener");
@@ -106,7 +106,7 @@ impl Fake {
         self.hits.lock().expect("fixture hits").clone()
     }
 
-    pub(crate) fn paths(&self) -> Vec<String> {
+    fn paths(&self) -> Vec<String> {
         let mut paths = self
             .hits()
             .iter()
@@ -116,7 +116,7 @@ impl Fake {
         paths
     }
 
-    pub(crate) fn endpoint(&self, path: &str) -> String {
+    fn endpoint(&self, path: &str) -> String {
         format!("http://{}{path}", self.address)
     }
 }
