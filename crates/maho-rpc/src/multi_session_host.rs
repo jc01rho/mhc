@@ -6956,6 +6956,37 @@ mod handoff_tests {
             .join()
             .unwrap();
     }
+    // Review LOW 6: a claim naming a persona never takes a speculative park; a claim without one does.
+    #[tokio::test]
+    async fn a_claim_naming_a_persona_misses_a_parked_session() {
+        // Parking opens a real (faux) session, which the session-less `test_core` host refuses.
+        let directory = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(directory.path());
+        let cwd = directory.path().to_string_lossy().into_owned();
+        let parked = core
+            .park_speculative_session(Some(&cwd), None, None)
+            .await
+            .expect("a parked session");
+        assert_eq!(parked, crate::host_park_ledger::ParkOutcome::Parked);
+        let claim = |persona: Option<serde_json::Value>| {
+            let body = serde_json::json!({"id":"claim","type":"claim_session","cwd":cwd,"persona":persona});
+            body
+        };
+        let with_persona: crate::rpc_types::RpcCommand =
+            serde_json::from_value(claim(Some(serde_json::json!({"excludeTools":["write"]}))))
+                .unwrap();
+        let refused = core
+            .claim_speculative_session(None, &with_persona, &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(refused["claimed"], false);
+        let without: crate::rpc_types::RpcCommand = serde_json::from_value(claim(None)).unwrap();
+        let claimed = core
+            .claim_speculative_session(None, &without, &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(claimed["sessionId"].is_string());
+    }
     // senpi session-router-routing.ts `unload_session`: the router answers through `unloadSession`; a session with
     // no file yet is refused (nothing to reopen it by) and stays open.
     #[tokio::test]
@@ -9003,37 +9034,6 @@ mod tests {
                 .message
                 .starts_with(crate::rpc_types::RPC_ERROR_INVALID_LAUNCH_PROFILE)
         );
-    }
-    // Review LOW 6: a claim naming a persona never takes a speculative park; a claim without one does.
-    #[tokio::test]
-    async fn a_claim_naming_a_persona_misses_a_parked_session() {
-        // Parking opens a real (faux) session, which the session-less `test_core` host refuses.
-        let directory = tempfile::tempdir().unwrap();
-        let (core, _gate, _calls, _disposed) = gated_core(directory.path());
-        let cwd = directory.path().to_string_lossy().into_owned();
-        let parked = core
-            .park_speculative_session(Some(&cwd), None, None)
-            .await
-            .expect("a parked session");
-        assert_eq!(parked, crate::host_park_ledger::ParkOutcome::Parked);
-        let claim = |persona: Option<serde_json::Value>| {
-            let body = serde_json::json!({"id":"claim","type":"claim_session","cwd":cwd,"persona":persona});
-            body
-        };
-        let with_persona: crate::rpc_types::RpcCommand =
-            serde_json::from_value(claim(Some(serde_json::json!({"excludeTools":["write"]}))))
-                .unwrap();
-        let refused = core
-            .claim_speculative_session(None, &with_persona, &serde_json::json!({}))
-            .await
-            .unwrap();
-        assert_eq!(refused["claimed"], false);
-        let without: crate::rpc_types::RpcCommand = serde_json::from_value(claim(None)).unwrap();
-        let claimed = core
-            .claim_speculative_session(None, &without, &serde_json::json!({}))
-            .await
-            .unwrap();
-        assert!(claimed["sessionId"].is_string());
     }
 
     #[tokio::test]
