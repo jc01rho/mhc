@@ -175,17 +175,18 @@ fn the_first_persona_record_of_the_history_decides() {
 fn a_persona_record_that_cannot_be_written_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     // The header write creates a missing parent folder, so a merely missing folder is no write failure. A session
-    // path that is a non-empty directory cannot be replaced by a file on any platform.
+    // path taken by a non-empty directory cannot be replaced by a file on any platform.
     let path = dir.path().join("s.jsonl");
-    std::fs::create_dir(&path).unwrap();
-    std::fs::write(path.join("occupant"), b"x").unwrap();
     let mut manager = maho_core::session_manager::SessionManager::open(
         &path.to_string_lossy(),
         None,
         Some(dir.path().to_string_lossy().as_ref()),
         None,
     )
-    .unwrap_or_else(|error| panic!("the open of a directory path failed first: {error}"));
+    .unwrap_or_else(|error| panic!("the open of a not-yet-written session failed: {error}"));
+    // The open of a directory path is refused, so the directory takes the path only after the session was opened.
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("occupant"), b"x").unwrap();
     let persisted = manager.is_persisted();
     let outcome = durable_session_persona(
         &mut manager,
