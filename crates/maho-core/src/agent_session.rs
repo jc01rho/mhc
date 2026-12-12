@@ -23169,7 +23169,7 @@ impl AgentSession {
         // read a spent provider as usable while another task holds the lock.
         let spent = self.state().spent_accounts.clone();
         let now = self.fallback_now();
-        let usable = |model: &Model| !spent.is_spent(&model.provider, now);
+        let usable = |model: &Model| !spent.is_model_spent(model, now);
         // Preserve the explicit override and original-model geometry on healthy sessions.
         // A held downswitch uses its target only when the original account cannot serve.
         if usable(session_model) {
@@ -23239,7 +23239,8 @@ impl AgentSession {
         }) {
             return Ok(available);
         }
-        let raw = spent.account_error(&session_model.provider, now);
+        // The account hold, or a gateway upstream hold on this model's vendor (senpi#4577).
+        let raw = spent.spent_error(session_model, now);
         Err(
             crate::retry_fallback::usage_limit::account_usage_limit_error(
                 &session_model.provider,

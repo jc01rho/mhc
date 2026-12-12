@@ -376,10 +376,15 @@ pub fn format_progress(label: &str, progress: &Value) -> String {
         .get("message")
         .and_then(Value::as_str)
         .map_or_else(String::new, |message| format!(" {message}"));
-    format!(
-        "{label} progress {}{total}{message}",
-        progress.get("progress").unwrap_or(&Value::Null)
-    )
-    .trim()
-    .to_owned()
+    let counter = progress.get("progress").unwrap_or(&Value::Null);
+    // A status-only update (an MCP task's status line, senpi#4376) carries no counter worth showing.
+    let status_only = counter.as_f64() == Some(0.0)
+        && progress.get("total").is_none()
+        && progress.get("message").is_some();
+    let counter = if status_only {
+        String::new()
+    } else {
+        format!(" progress {counter}{total}")
+    };
+    format!("{label}{counter}{message}").trim().to_owned()
 }
