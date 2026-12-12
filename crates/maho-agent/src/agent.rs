@@ -2128,6 +2128,7 @@ mod queue_ownership_tests {
         let agent = Agent::new(options());
         let diagnostic = maho_ai::types::ProviderDiagnostic {
             resets_at: None,
+            account_pool: None,
             category: maho_ai::types::ProviderDiagnosticCategory::Quota,
             http_status: Some(429),
             code: Some("insufficient_quota".into()),

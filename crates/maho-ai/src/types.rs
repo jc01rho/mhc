@@ -1065,6 +1065,9 @@ pub struct ProviderDiagnostic {
     pub evidence: ProviderDiagnosticEvidence,
     /// When a `quota` or `rate_limit` failure resets (epoch ms), when the provider named it.
     pub resets_at: Option<i64>,
+    /// Only on a local account-pool refusal (`account_pool_*` codes): every account with its block
+    /// reason and until when, plus the typed next step (senpi#8286).
+    pub account_pool: Option<crate::provider_diagnostic_account_pool::AccountPoolDiagnostic>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1080,6 +1083,8 @@ struct ProviderDiagnosticWire {
     route: Option<ProviderDiagnosticRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resets_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_pool: Option<crate::provider_diagnostic_account_pool::AccountPoolDiagnostic>,
 }
 
 impl ProviderDiagnostic {
@@ -1113,6 +1118,7 @@ impl From<ProviderDiagnostic> for ProviderDiagnosticWire {
                 evidence => evidence,
             },
             resets_at: diagnostic.resets_at,
+            account_pool: diagnostic.account_pool,
         }
     }
 }
@@ -1125,6 +1131,7 @@ impl From<ProviderDiagnosticWire> for ProviderDiagnostic {
             code: wire.code,
             evidence: wire.evidence,
             resets_at: wire.resets_at,
+            account_pool: wire.account_pool,
         };
         if wire.route == Some(ProviderDiagnosticRoute::Siwc) {
             diagnostic.mark_siwc();
@@ -1221,7 +1228,9 @@ pub fn sanitize_provider_diagnostic(value: &ProviderDiagnostic) -> Option<Provid
                     Category::ProviderUnavailable,
                     status.is_none_or(|s| (500..=599).contains(&s)),
                 ),
-                "billing_error" => (Category::Unknown, status.is_none_or(|s| s == 402)),
+                "billing_error" | "account_pool_unavailable" => {
+                    (Category::Unknown, status.is_none_or(|s| s == 402))
+                }
                 "permission_error" => (Category::Unknown, status.is_none_or(|s| s == 403)),
                 "not_found_error" => (Category::Unknown, status.is_none_or(|s| s == 404)),
                 _ => return None,
@@ -1237,6 +1246,20 @@ pub fn sanitize_provider_diagnostic(value: &ProviderDiagnostic) -> Option<Provid
 
 fn finish_provider_diagnostic(value: &ProviderDiagnostic) -> Option<ProviderDiagnostic> {
     let mut value = value.clone();
+    // senpi#8286: `accountPool` rides only pool codes, revalidated through its bounded parser. An
+    // invalid detail is dropped on its own (an over-limit producer list must not kill `resets_at` too);
+    // a pool detail on a non-pool code is the one case that drops the whole diagnostic.
+    if let Some(pool) = &value.account_pool {
+        let code_ok = value.code.as_deref().is_some_and(|code| {
+            crate::provider_diagnostic_account_pool::is_account_pool_code(code)
+        });
+        if !code_ok {
+            return None;
+        }
+        value.account_pool = serde_json::to_value(pool).ok().and_then(|wire| {
+            crate::provider_diagnostic_account_pool::parse_account_pool_diagnostic(&wire)
+        });
+    }
     // A reset instant is only meaningful on a limit, and never rides a transport diagnostic.
     let limit = matches!(
         value.category,

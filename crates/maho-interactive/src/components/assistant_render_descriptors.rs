@@ -18,7 +18,7 @@ pub enum DescriptorKind {
     ProviderNativeSummary,
     ProviderNativeBody,
     ErrorText,
-    StatusText,
+    NoticeText,
     HandoffLine,
     HandoffBody,
 }
@@ -303,6 +303,21 @@ pub fn create_assistant_render_descriptors(
         }
         index += 1;
     }
+    // senpi#8286: a refused account pool is a wait, not a fault, so it reads as a muted notice.
+    if let Some(pool) = maho_ai::provider_diagnostic_account_pool::parse_account_pool_diagnostic(
+        &message["providerDiagnostic"]["accountPool"],
+    )
+    .as_ref()
+    .and_then(|pool| super::account_pool_notice::account_pool_notice_text(Some(pool)))
+    {
+        descriptors.push(spacer());
+        descriptors.push(descriptor(
+            DescriptorKind::NoticeText,
+            theme.fg(ThemeColor::Muted, &pool),
+            None,
+        ));
+        return descriptors;
+    }
     let error_message = message["errorMessage"].as_str();
     if message["stopReason"].as_str() == Some("aborted")
         && message["abortSource"].as_str() == Some("compaction")
@@ -311,7 +326,7 @@ pub fn create_assistant_render_descriptors(
     {
         descriptors.push(spacer());
         descriptors.push(descriptor(
-            DescriptorKind::StatusText,
+            DescriptorKind::NoticeText,
             theme.fg(
                 ThemeColor::Muted,
                 error_message

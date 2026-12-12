@@ -23,7 +23,7 @@ pub struct StreamError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamErrorKind {
     Other,
-    ProviderFailure(crate::types::ProviderDiagnostic),
+    ProviderFailure(Box<crate::types::ProviderDiagnostic>),
     OAuthRefreshUnavailable,
 }
 
@@ -44,6 +44,7 @@ impl StreamError {
             code: None,
             evidence: ProviderDiagnosticEvidence::StructuredStatus,
             resets_at: None,
+            account_pool: None,
         })
     }
 
@@ -60,7 +61,7 @@ impl StreamError {
     ) -> Self {
         Self {
             message: message.into(),
-            kind: StreamErrorKind::ProviderFailure(diagnostic),
+            kind: StreamErrorKind::ProviderFailure(Box::new(diagnostic)),
         }
     }
 

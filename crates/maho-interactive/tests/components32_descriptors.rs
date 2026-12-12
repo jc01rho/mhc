@@ -39,7 +39,7 @@ fn kind_name(kind: DescriptorKind) -> &'static str {
         DescriptorKind::ProviderNativeSummary => "provider-native-summary",
         DescriptorKind::ProviderNativeBody => "provider-native-body",
         DescriptorKind::ErrorText => "error-text",
-        DescriptorKind::StatusText => "status-text",
+        DescriptorKind::NoticeText => "notice-text",
         DescriptorKind::HandoffLine => "handoff-line",
         DescriptorKind::HandoffBody => "handoff-body",
     }
@@ -92,4 +92,74 @@ fn assistant_render_descriptors_match_pinned_senpi_for_every_branch() {
         let expected = case["descriptors"].as_array().expect("descriptors").clone();
         assert_eq!(actual, expected, "descriptors for {name}");
     }
+}
+
+fn render_turn(message: &Value) -> Vec<(DescriptorKind, String)> {
+    let none: BTreeMap<usize, bool> = BTreeMap::new();
+    create_assistant_render_descriptors(
+        message,
+        &AssistantRenderDescriptorOptions {
+            expanded: false,
+            provider_error_owned: false,
+            hidden_thinking_label: "",
+            hide_thinking_block: false,
+            thinking_visibility_overrides: &none,
+            handoff_open_overrides: &none,
+            has_tool_calls: false,
+            owns_turn_notice: false,
+        },
+        &theme(),
+    )
+    .into_iter()
+    .map(|descriptor| (descriptor.kind, descriptor.text))
+    .collect()
+}
+
+#[test]
+fn a_refused_account_pool_renders_a_calm_notice_and_an_invalid_pool_falls_back_to_the_error() {
+    // senpi#8286: only a pool that passes the bounded parser reaches the terminal, and as a notice.
+    let turn = |name: &str| {
+        serde_json::json!({
+            "role": "assistant",
+            "content": [],
+            "stopReason": "error",
+            "errorMessage": "All Cursor CLI OAuth accounts are blocked until re-login.",
+            "providerDiagnostic": {
+                "category": "auth",
+                "code": "account_pool_auth_blocked",
+                "evidence": "structured_code",
+                "accountPool": {
+                    "accounts": [{ "name": name, "reason": "auth_error" }],
+                    "nextStep": { "kind": "relogin", "accounts": [name] }
+                }
+            }
+        })
+    };
+    let rendered = render_turn(&turn("work"));
+    assert!(
+        rendered
+            .iter()
+            .all(|(kind, _)| *kind != DescriptorKind::ErrorText)
+    );
+    let notice = rendered
+        .iter()
+        .find(|(kind, _)| *kind == DescriptorKind::NoticeText)
+        .expect("notice descriptor");
+    assert!(
+        notice.1.contains("Sign in again with /login for work."),
+        "{}",
+        notice.1
+    );
+
+    let rendered = render_turn(&turn("work\u{1b}[31m"));
+    assert!(
+        rendered
+            .iter()
+            .all(|(kind, _)| *kind != DescriptorKind::NoticeText)
+    );
+    assert!(
+        rendered
+            .iter()
+            .any(|(kind, _)| *kind == DescriptorKind::ErrorText)
+    );
 }

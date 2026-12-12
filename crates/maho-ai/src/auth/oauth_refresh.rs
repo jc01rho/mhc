@@ -31,6 +31,9 @@ use tokio::sync::Notify;
 
 pub const DEFAULT_OAUTH_REFRESH_TIMEOUT_MS: u64 = 15_000;
 
+/// How a provider names the account a credential belongs to (senpi `OAuthAuth.accountIdentity`).
+pub type AccountIdentityFn<'a> = dyn Fn(&str) -> Option<String> + Send + Sync + 'a;
+
 pub struct OAuthRefreshRequest {
     pub credentials: Arc<dyn CredentialStore>,
     pub provider_id: String,
@@ -52,6 +55,10 @@ pub enum RefreshError {
     Exchange(String),
     #[error("Credential store operation failed: {0}")]
     Store(String),
+    /// senpi#3407: the stored credential now names a different account than the one being refreshed;
+    /// adopting its tokens on identity alone would link two sign-ins. Fails closed before any exchange.
+    #[error("OAuth credential for {0} changed account during refresh")]
+    AccountChanged(String),
     #[error("{0}")]
     Aborted(String),
 }
@@ -319,6 +326,152 @@ fn refresh_slot_name(credential: &OAuthCredential, slot_name: Option<&str>) -> S
         .map_or_else(|| DEFAULT_SLOT_NAME.to_owned(), |slot| slot.name)
 }
 
+/// Whether two OAuth credentials name the same sign-in (senpi#3407). A provider identity names a
+/// person, not a grant: the legacy Codex route and Sign in with ChatGPT, and SIWC registrations with
+/// different client IDs, hold separate grants for one person, so a route change is always a different
+/// account and SIWC compares its registration, never the identity. `Unknown` means only a hash binding
+/// or token continuity can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthAccountComparison {
+    Same,
+    Changed,
+    Unknown,
+}
+
+const SIWC_REGISTRATION_FIELDS: [&str; 3] = ["issuer", "subject", "clientId"];
+
+fn recorded_field(credential: &OAuthCredential, field: &str) -> bool {
+    credential
+        .get_extra_str(field)
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+/// The port of senpi `compareOAuthAccounts` (oauth-refresh-continuity.ts).
+pub fn compare_oauth_accounts(
+    original: &OAuthCredential,
+    current: &OAuthCredential,
+    account_identity: Option<&AccountIdentityFn<'_>>,
+) -> OAuthAccountComparison {
+    let original_route = original.get_extra_str("route").unwrap_or("codex");
+    let current_route = current.get_extra_str("route").unwrap_or("codex");
+    if original_route != current_route {
+        return OAuthAccountComparison::Changed;
+    }
+    if current_route == "siwc" {
+        if !SIWC_REGISTRATION_FIELDS
+            .iter()
+            .all(|field| recorded_field(original, field) && recorded_field(current, field))
+        {
+            return OAuthAccountComparison::Unknown;
+        }
+        return if SIWC_REGISTRATION_FIELDS
+            .iter()
+            .all(|field| original.get_extra_str(field) == current.get_extra_str(field))
+        {
+            OAuthAccountComparison::Same
+        } else {
+            OAuthAccountComparison::Changed
+        };
+    }
+    let Some(identity) = account_identity else {
+        return OAuthAccountComparison::Unknown;
+    };
+    match (identity(&original.access), identity(&current.access)) {
+        (Some(a), Some(b)) if a == b => OAuthAccountComparison::Same,
+        (Some(_), Some(_)) => OAuthAccountComparison::Changed,
+        _ => OAuthAccountComparison::Unknown,
+    }
+}
+
+/// Fail closed when the stored credential is a different sign-in than the one being refreshed, even
+/// when the provider identity matches (senpi#3407).
+fn assert_account_continuity(
+    provider_id: &str,
+    original: &OAuthCredential,
+    current: &OAuthCredential,
+    account_identity: Option<&AccountIdentityFn<'_>>,
+) -> Result<(), RefreshError> {
+    if compare_oauth_accounts(original, current, account_identity)
+        == OAuthAccountComparison::Changed
+    {
+        return Err(RefreshError::AccountChanged(provider_id.to_owned()));
+    }
+    Ok(())
+}
+
+/// Whether `error` is senpi's permanent reauthorization verdict (senpi#5033). Accepts the unified
+/// utils error and the OpenAI file-local one so both refresh paths clear alike.
+fn is_reauthorization_required(error: &anyhow::Error) -> bool {
+    if error.is::<crate::utils::oauth_refresh_error::OAuthReauthorizationRequiredError>() {
+        return true;
+    }
+    if error.is::<crate::auth::oauth::openai_chatgpt::OAuthReauthorizationRequiredError>() {
+        return true;
+    }
+    // Cursor wraps the unified error in its own variant; the source chain carries it.
+    if error.chain().any(|cause| {
+        cause.is::<crate::utils::oauth_refresh_error::OAuthReauthorizationRequiredError>()
+    }) {
+        return true;
+    }
+    // A token-endpoint refusal the adapter itself marked `credentialRefused` is the same verdict
+    // (senpi#5033): the dead token is cleared, not resent.
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::utils::oauth_refresh_error::OAuthTokenEndpointError>()
+            .is_some_and(|endpoint| endpoint.credential_refused)
+    })
+}
+
+/// When the token endpoint refuses the refresh grant, remove that dead refresh token from storage so
+/// it is never sent again (senpi#5033). The write compares on the refused token: a slot another writer
+/// rotated meanwhile keeps what it holds now. Any other failure leaves storage untouched.
+async fn forget_refused_refresh(
+    credentials: &Arc<dyn CredentialStore>,
+    provider_id: &str,
+    slot_name: Option<&str>,
+    refused: &OAuthCredential,
+) -> Result<(), String> {
+    let refused_refresh = refused.refresh.clone();
+    let slot_name_owned = slot_name.map(str::to_owned);
+    let result = credentials
+        .modify(
+            provider_id,
+            Box::new(move |stored| {
+                Box::pin(async move {
+                    let Some(stored) = stored else {
+                        return Ok(None);
+                    };
+                    let pooled: PooledCredential = stored.into();
+                    let view = match &slot_name_owned {
+                        None => pooled.to_stored_credential().into_oauth(),
+                        Some(name) => project_oauth_slot(&pooled, name),
+                    };
+                    let Some(account) = view else {
+                        return Ok(None);
+                    };
+                    if account.refresh != refused_refresh {
+                        return Ok(None);
+                    }
+                    let mut cleared = account.clone();
+                    cleared.refresh = String::new();
+                    let merged = match &slot_name_owned {
+                        None => merge_refreshed(&pooled, &Credential::OAuth(cleared)),
+                        Some(name) => {
+                            merge_refreshed_slot(&pooled, name, &Credential::OAuth(cleared))
+                        }
+                    };
+                    Ok(Some(merged.to_stored_credential()))
+                })
+            }),
+            None,
+        )
+        .await;
+    result.map(|_| ()).map_err(|error| {
+        format!("OAuth refused refresh token not cleared for {provider_id}: {error}")
+    })
+}
+
 async fn serialize_exchange(
     request: &OAuthRefreshRequest,
     signal: AbortSignal,
@@ -333,6 +486,7 @@ async fn serialize_exchange(
         let next_identity = Arc::new(Mutex::new(None));
         let retry = next_identity.clone();
         let locked_identity = identity.clone();
+        let stale_owned = request.stale.clone();
         let result = request
             .credentials
             .with_refresh_lock(
@@ -350,6 +504,21 @@ async fn serialize_exchange(
                             .await
                             .map_err(|error| RefreshError::Store(error.to_string()))?;
                         if let Some(current) = latest.as_ref().and_then(Credential::as_oauth) {
+                            // senpi#3407: never adopt another sign-in on provider identity alone. Runs for
+                            // named slots too, and BEFORE the identity-moved early return below, so a fresh
+                            // credential stored by another sign-in during the wait fails closed here instead
+                            // of being cached and adopted by the retry loop. Compare against the credential
+                            // this refresh would actually spend (the named slot's projection when named).
+                            if let Some(subject) =
+                                refresh_view(latest.as_ref(), slot_name.as_deref())
+                            {
+                                assert_account_continuity(
+                                    &provider_id,
+                                    &stale_owned,
+                                    &subject,
+                                    Some(&|access| oauth.account_identity(access)),
+                                )?;
+                            }
                             let current_identity = refresh_slot_name(current, slot_name.as_deref());
                             if locked_identity != current_identity {
                                 // A flat mirror moved while waiting. Release before locking its new slot.
@@ -358,15 +527,16 @@ async fn serialize_exchange(
                                 return Ok(None);
                             }
                         }
-                        exchange_and_store(
-                            &credentials,
-                            &provider_id,
-                            &oauth,
-                            slot_name.as_deref(),
-                            &is_stale,
-                            &lock_signal,
+                        exchange_and_store(ExchangeArgs {
+                            credentials: credentials.clone(),
+                            provider_id: provider_id.clone(),
+                            oauth: oauth.clone(),
+                            slot_name: slot_name.clone(),
+                            is_stale: is_stale.clone(),
+                            signal: lock_signal.clone(),
                             latest,
-                        )
+                            stale: stale_owned.clone(),
+                        })
                         .await
                     })
                 }),
@@ -400,21 +570,39 @@ fn refresh_view(
         .then_some(projected)
 }
 
-async fn exchange_and_store(
-    credentials: &Arc<dyn CredentialStore>,
-    provider_id: &str,
-    oauth: &Arc<dyn OAuthAuth>,
-    slot_name: Option<&str>,
-    is_stale: &Arc<dyn Fn(&OAuthCredential) -> bool + Send + Sync>,
-    signal: &AbortSignal,
+/// Everything one exchange-and-store round needs, grouped from the values `serialize_exchange`
+/// already owns under the refresh lock.
+struct ExchangeArgs {
+    credentials: Arc<dyn CredentialStore>,
+    provider_id: String,
+    oauth: Arc<dyn OAuthAuth>,
+    slot_name: Option<String>,
+    is_stale: Arc<dyn Fn(&OAuthCredential) -> bool + Send + Sync>,
+    signal: AbortSignal,
     latest: Option<Credential>,
-) -> Result<Option<Credential>, RefreshError> {
+    stale: OAuthCredential,
+}
+
+async fn exchange_and_store(args: ExchangeArgs) -> Result<Option<Credential>, RefreshError> {
+    let ExchangeArgs {
+        credentials,
+        provider_id,
+        oauth,
+        slot_name,
+        is_stale,
+        signal,
+        latest,
+        stale,
+    } = &args;
+    let provider_id: &str = provider_id;
+    let slot_name: Option<&str> = slot_name.as_deref();
+    let stale: &OAuthCredential = stale;
     let current = match refresh_view(latest.as_ref(), slot_name) {
         Some(current) => current,
         None => return Ok(None),
     };
     if !is_stale(&current) {
-        return Ok(latest);
+        return Ok(latest.clone());
     }
 
     let exchange_signal = signal.clone();
@@ -424,16 +612,30 @@ async fn exchange_and_store(
     )
     .await;
     let refreshed = match exchanged {
-        Ok(result) => result.map_err(|e| RefreshError::Exchange(e.to_string()))?,
+        Ok(result) => match result {
+            Ok(refreshed) => refreshed,
+            Err(error) => {
+                // senpi#5033: a refused grant's dead refresh token is removed from storage, never resent.
+                let mut detail = error.to_string();
+                if is_reauthorization_required(&error)
+                    && let Err(clear_error) =
+                        forget_refused_refresh(credentials, provider_id, slot_name, &current).await
+                {
+                    // The refusal stays the headline; the failed clear rides along so it is never silent.
+                    detail.push_str(&format!(
+                        " (refused refresh token not cleared: {clear_error})"
+                    ));
+                }
+                return Err(RefreshError::Exchange(detail));
+            }
+        },
         Err(_elapsed) => return Err(RefreshError::Exchange("timed out".into())),
     };
     let can_revoke = oauth.has_revoke();
-    if !can_revoke {
-        signal
-            .throw_if_aborted()
-            .map_err(|reason| RefreshError::Aborted(reason.to_string()))?;
-    }
+    // senpi#5107: the exchange spent `current.refresh`, so its replacement is stored even when the
+    // caller left; the CAS below still refuses it after a sign-out or a concurrent rotation.
     let discarded = Arc::new(AtomicBool::new(false));
+    let account_changed = Arc::new(AtomicBool::new(false));
     let stored = credentials
         .modify(
             provider_id,
@@ -442,14 +644,27 @@ async fn exchange_and_store(
                 let current_refresh = current.refresh.clone();
                 let refreshed_credential = Credential::OAuth(refreshed.clone());
                 let discarded = discarded.clone();
-                let signal = signal.clone();
+                let account_changed = account_changed.clone();
+                let stale_for_compare = stale.clone();
+                let oauth_for_identity = oauth.clone();
+                let identity_fn = move |access: &str| oauth_for_identity.account_identity(access);
                 move |stored: Option<Credential>| {
                     Box::pin(async move {
                         let slot = refresh_view(stored.as_ref(), slot_name.as_deref());
+                        // senpi#3407: a concurrent replacement that changed account is never adopted. `slot`
+                        // is the named slot's projection for a named refresh, so a slot swapped to another
+                        // account mid-exchange fails closed like the flat case.
+                        let changed_account = slot.as_ref().is_some_and(|slot| {
+                            compare_oauth_accounts(&stale_for_compare, slot, Some(&identity_fn))
+                                == OAuthAccountComparison::Changed
+                        });
                         if slot.is_none_or(|slot| slot.refresh != current_refresh)
-                            || (can_revoke && signal.aborted())
+                            || changed_account
                         {
                             discarded.store(true, Ordering::Relaxed);
+                            if changed_account {
+                                account_changed.store(true, Ordering::Relaxed);
+                            }
                             return Ok(None);
                         }
                         let Some(stored) = stored else {
@@ -470,6 +685,9 @@ async fn exchange_and_store(
         )
         .await
         .map_err(|e| RefreshError::Store(e.to_string()))?;
+    if account_changed.load(Ordering::Relaxed) {
+        return Err(RefreshError::AccountChanged(provider_id.to_owned()));
+    }
     let view = refresh_view(stored.as_ref(), slot_name);
     if discarded.load(Ordering::Relaxed)
         && can_revoke
@@ -612,6 +830,7 @@ mod tests {
         release: Option<Notify>,
         release_revoke: Option<Notify>,
         unconfirmed: bool,
+        refuse: bool,
     }
 
     #[async_trait]
@@ -633,6 +852,15 @@ mod tests {
             self.started.notify_one();
             if let Some(release) = &self.release {
                 release.notified().await;
+            }
+            if self.refuse {
+                return Err(
+                    crate::utils::oauth_refresh_error::OAuthReauthorizationRequiredError::new(
+                        "refresh_token_reused",
+                        401,
+                    )
+                    .into(),
+                );
             }
             let mut next = credential.clone();
             next.access = "rotated-a".into();
@@ -708,6 +936,61 @@ mod tests {
             signal: AbortController::new().signal(),
             owning: true,
         }
+    }
+
+    fn oauth_with_extra(
+        access: &str,
+        refresh: &str,
+        extra: &[(&str, serde_json::Value)],
+    ) -> OAuthCredential {
+        let mut credential = OAuthCredential::new(access, refresh, 0.0);
+        for &(key, ref value) in extra {
+            credential = credential.with_extra(key, value.clone());
+        }
+        credential
+    }
+
+    #[test]
+    fn compare_oauth_accounts_never_adopts_another_sign_in_on_identity_alone() {
+        // senpi#3407: route change and SIWC registration change are a different account even with one identity.
+        let identity = |access: &str| Some(access.to_owned());
+        let legacy = oauth_with_extra("a", "r", &[]);
+        let siwc = oauth_with_extra(
+            "a",
+            "r",
+            &[
+                ("route", serde_json::json!("siwc")),
+                ("issuer", serde_json::json!("issuer")),
+                ("subject", serde_json::json!("member")),
+                ("clientId", serde_json::json!("client-a")),
+            ],
+        );
+        assert_eq!(
+            compare_oauth_accounts(&legacy, &siwc, Some(&identity)),
+            OAuthAccountComparison::Changed
+        );
+        let other_client = oauth_with_extra(
+            "a",
+            "r",
+            &[
+                ("route", serde_json::json!("siwc")),
+                ("issuer", serde_json::json!("issuer")),
+                ("subject", serde_json::json!("member")),
+                ("clientId", serde_json::json!("client-b")),
+            ],
+        );
+        assert_eq!(
+            compare_oauth_accounts(&siwc, &other_client, Some(&identity)),
+            OAuthAccountComparison::Changed
+        );
+        assert_eq!(
+            compare_oauth_accounts(&siwc, &siwc, Some(&identity)),
+            OAuthAccountComparison::Same
+        );
+        assert_eq!(
+            compare_oauth_accounts(&legacy, &legacy, Some(&identity)),
+            OAuthAccountComparison::Same
+        );
     }
 
     #[tokio::test]
@@ -945,6 +1228,94 @@ mod tests {
         assert!(oauth.revoked.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn a_named_slot_swapped_to_another_account_mid_exchange_fails_closed() {
+        // Gate M2: mirrors the flat case for a named refresh. The slot is replaced by a different SIWC
+        // registration while the exchange runs; the CAS refuses it with AccountChanged and keeps the
+        // replacement instead of returning or overwriting it.
+        let store = Arc::new(GateStore::default());
+        let oauth = Arc::new(ControlledOAuth {
+            release: Some(Notify::new()),
+            ..Default::default()
+        });
+        let pool = |login_2: serde_json::Value| {
+            serde_json::json!({
+                "type": "oauth", "access": "first-a", "refresh": "first-r", "expires": 800.0,
+                "accounts": [
+                    { "name": "default", "access": "first-a", "refresh": "first-r", "expires": 800.0 },
+                    login_2
+                ]
+            })
+        };
+        let original = seed(
+            store.as_ref(),
+            pool(serde_json::json!({
+                "name": "login-2", "access": "second-a", "refresh": "second-r", "expires": 0.0,
+                "route": "siwc", "issuer": "issuer", "subject": "member", "clientId": "client-a"
+            })),
+        )
+        .await;
+        let stale = project_oauth_slot(&original.into(), "login-2").unwrap();
+        let refresh = tokio::spawn(refresh_oauth_credential(request(
+            store.clone(),
+            oauth.clone(),
+            stale,
+            Some("login-2"),
+        )));
+        bounded(oauth.started.notified()).await;
+        seed(
+            store.as_ref(),
+            pool(serde_json::json!({
+                "name": "login-2", "access": "other-a", "refresh": "other-r", "expires": 800.0,
+                "route": "siwc", "issuer": "issuer", "subject": "member", "clientId": "client-b"
+            })),
+        )
+        .await;
+        oauth.release.as_ref().unwrap().notify_one();
+        let result = bounded(refresh).await.unwrap();
+        assert!(matches!(result, Err(RefreshError::AccountChanged(_))));
+        let stored = store.read("p", None).await.unwrap().unwrap();
+        let login_2 = project_oauth_slot(&stored.into(), "login-2").unwrap();
+        assert_eq!(login_2.refresh, "other-r");
+        assert_eq!(login_2.get_extra_str("clientId"), Some("client-b"));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_other_siwc_registration_already_stored_is_not_adopted_without_an_exchange() {
+        // Gate re-review: the stored credential was already replaced by another sign-in AND is fresh, so
+        // the exchange is skipped as not stale. The continuity check must still refuse it before the
+        // cached value is adopted; `oauth.seen` proves no exchange ran.
+        let store = Arc::new(GateStore::default());
+        let oauth = Arc::new(ControlledOAuth::default());
+        seed(store.as_ref(), serde_json::json!({
+            "type": "oauth", "access": "fresh-other-a", "refresh": "fresh-other-r", "expires": 800.0,
+            "route": "siwc", "issuer": "issuer", "subject": "member", "clientId": "client-b"
+        }))
+        .await;
+        let stale = oauth_with_extra(
+            "stale-a",
+            "stale-r",
+            &[
+                ("route", serde_json::json!("siwc")),
+                ("issuer", serde_json::json!("issuer")),
+                ("subject", serde_json::json!("member")),
+                ("clientId", serde_json::json!("client-a")),
+            ],
+        );
+        let result =
+            refresh_oauth_credential(request(store.clone(), oauth.clone(), stale, None)).await;
+        assert!(matches!(result, Err(RefreshError::AccountChanged(_))));
+        assert!(oauth.seen.lock().unwrap().is_empty(), "no exchange may run");
+        let stored = store
+            .read("p", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_oauth()
+            .unwrap();
+        assert_eq!(stored.refresh, "fresh-other-r");
+    }
+
     struct FauxOAuth {
         calls: Arc<AtomicUsize>,
     }
@@ -1161,18 +1532,189 @@ mod tests {
         let captured = capture.pending.lock().unwrap().len();
         drop(capture);
         oauth.release.as_ref().unwrap().notify_one();
-        if attempt.is_ok() {
-            bounded(oauth.started.notified()).await;
-            oauth.release.as_ref().unwrap().notify_one();
-        }
         let result = bounded(second).await.unwrap();
         assert!(attempt.is_ok(), "a new exchange was admitted");
         assert_eq!(
             captured, 2,
             "logout captures both old and replacement exchanges"
         );
-        assert!(result.is_ok());
-        assert_eq!(oauth.seen.lock().unwrap().len(), 2);
+        // senpi#5107: the aborted exchange spent `r1`, so its rotation is stored even though its caller
+        // left; the new owner finds it fresh and adopts it without spending a second exchange.
+        let stored = result.unwrap().unwrap().into_oauth().unwrap();
+        assert_eq!(stored.refresh, "rotated-r");
+        assert_eq!(oauth.seen.lock().unwrap().len(), 1);
+        assert!(oauth.revoked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn compare_oauth_accounts_distinguishes_siwc_registrations() {
+        // senpi#3407: same person, different SIWC client = different account.
+        let base = oauth_with_extra(
+            "a",
+            "r",
+            &[
+                ("route", serde_json::json!("siwc")),
+                ("issuer", serde_json::json!("issuer")),
+                ("subject", serde_json::json!("member")),
+                ("clientId", serde_json::json!("client-a")),
+            ],
+        );
+        let same = base.clone();
+        assert_eq!(
+            compare_oauth_accounts(&base, &same, None),
+            OAuthAccountComparison::Same
+        );
+        let other_client = oauth_with_extra(
+            "a",
+            "r",
+            &[
+                ("route", serde_json::json!("siwc")),
+                ("issuer", serde_json::json!("issuer")),
+                ("subject", serde_json::json!("member")),
+                ("clientId", serde_json::json!("client-b")),
+            ],
+        );
+        assert_eq!(
+            compare_oauth_accounts(&base, &other_client, None),
+            OAuthAccountComparison::Changed
+        );
+        let legacy = OAuthCredential::new("a", "r", 0.0);
+        assert_eq!(
+            compare_oauth_accounts(&legacy, &base, None),
+            OAuthAccountComparison::Changed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_different_siwc_registration_stored_is_never_exchanged() {
+        // MEDIUM 2 / senpi#3407: another account's stored token must not be spent by this refresh.
+        let store = Arc::new(GateStore::default());
+        let oauth = Arc::new(ControlledOAuth::default());
+        seed(
+            store.as_ref(),
+            serde_json::json!({
+                "type": "oauth", "access": "other-a", "refresh": "other-r", "expires": 0.0,
+                "route": "siwc", "issuer": "issuer", "subject": "member", "clientId": "client-b"
+            }),
+        )
+        .await;
+        let stale = oauth_with_extra(
+            "stale-a",
+            "stale-r",
+            &[
+                ("route", serde_json::json!("siwc")),
+                ("issuer", serde_json::json!("issuer")),
+                ("subject", serde_json::json!("member")),
+                ("clientId", serde_json::json!("client-a")),
+            ],
+        );
+        let result =
+            refresh_oauth_credential(request(store.clone(), oauth.clone(), stale, None)).await;
+        assert!(matches!(result, Err(RefreshError::AccountChanged(_))));
+        assert!(oauth.seen.lock().unwrap().is_empty(), "no exchange may run");
+        let stored = store
+            .read("p", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_oauth()
+            .unwrap();
+        assert_eq!(stored.refresh, "other-r");
+    }
+
+    #[tokio::test]
+    async fn a_credential_refused_endpoint_error_also_clears_the_dead_token() {
+        // MEDIUM 3: `credentialRefused` endpoint errors are refusals too, not just reauthorization ones.
+        struct RefusingEndpoint;
+        #[async_trait::async_trait]
+        impl OAuthAuth for RefusingEndpoint {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            async fn login(
+                &self,
+                _: &crate::auth::types::ProviderAuthInteraction,
+            ) -> anyhow::Result<OAuthCredential> {
+                unreachable!()
+            }
+            async fn refresh(
+                &self,
+                _: &OAuthCredential,
+                _: &crate::utils::abort::AbortSignal,
+            ) -> anyhow::Result<OAuthCredential> {
+                Err(
+                    crate::utils::oauth_refresh_error::OAuthTokenEndpointError::with_facts(
+                        "refused",
+                        401,
+                        Some("invalid_grant".into()),
+                        true,
+                    )
+                    .into(),
+                )
+            }
+            async fn to_auth(
+                &self,
+                _: &OAuthCredential,
+            ) -> anyhow::Result<crate::auth::types::ModelAuth> {
+                unreachable!()
+            }
+        }
+        let store = Arc::new(GateStore::default());
+        seed(
+            store.as_ref(),
+            serde_json::json!({
+                "type": "oauth", "access": "stale-a", "refresh": "refused-r", "expires": 0.0
+            }),
+        )
+        .await;
+        let result = refresh_oauth_credential(request(
+            store.clone(),
+            Arc::new(RefusingEndpoint),
+            OAuthCredential::new("stale-a", "refused-r", 0.0),
+            None,
+        ))
+        .await;
+        assert!(matches!(result, Err(RefreshError::Exchange(_))));
+        let stored = store
+            .read("p", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_oauth()
+            .unwrap();
+        assert_eq!(stored.refresh, "", "dead token cleared");
+    }
+
+    #[tokio::test]
+    async fn refused_refresh_clears_the_dead_token_and_keeps_the_registration() {
+        // senpi#5033: the endpoint refusal removes the dead refresh token; a concurrent rotation survives.
+        let store = Arc::new(GateStore::default());
+        let oauth = Arc::new(ControlledOAuth {
+            refuse: true,
+            ..Default::default()
+        });
+        let original = seed(
+            store.as_ref(),
+            serde_json::json!({
+                "type": "oauth", "access": "stale-a", "refresh": "refused-r", "expires": 0.0,
+                "clientId": "oaiapp_synthetic"
+            }),
+        )
+        .await
+        .into_oauth()
+        .unwrap();
+        let result =
+            refresh_oauth_credential(request(store.clone(), oauth.clone(), original, None)).await;
+        assert!(matches!(result, Err(RefreshError::Exchange(_))));
+        let stored = store
+            .read("p", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_oauth()
+            .unwrap();
+        assert_eq!(stored.refresh, "");
+        assert_eq!(stored.get_extra_str("clientId"), Some("oaiapp_synthetic"));
     }
 
     #[test]

@@ -1695,7 +1695,7 @@ fn stream_error(error: StreamError) -> AgentStreamError {
         },
         StreamErrorKind::ProviderFailure(diagnostic) => AgentStreamError::ProviderFailure {
             message: error.message,
-            diagnostic,
+            diagnostic: *diagnostic,
         },
         StreamErrorKind::OAuthRefreshUnavailable => AgentStreamError::OAuthRefreshUnavailable {
             message: error.message,

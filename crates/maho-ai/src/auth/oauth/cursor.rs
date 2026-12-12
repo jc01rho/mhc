@@ -6,8 +6,8 @@
 //! loopback-callback grant: the CLI opens `https://cursor.com/loginDeepControl` with a PKCE S256
 //! challenge and a request uuid, the user approves the login in the browser, and the CLI polls
 //! `https://api2.cursor.sh/auth/poll` with the uuid and PKCE verifier until the tokens are
-//! released. Refresh exchanges the stored refresh token (or a dashboard user API key) at
-//! `auth/exchange_user_api_key` for a fresh session JWT.
+//! released. Refresh renews the login session the way the Cursor CLI does (`refresh_token` grant to
+//! `oauth/token`); a dashboard user API key (`crsr_...`) still trades at `auth/exchange_user_api_key`.
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -19,6 +19,7 @@ use std::time::Duration;
 use url::Url;
 
 use crate::utils::abort::AbortSignal;
+use crate::utils::oauth_refresh_error::OAuthReauthorizationRequiredError;
 
 use crate::auth::oauth::pkce::generate_pkce;
 use crate::auth::types::{
@@ -30,6 +31,12 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 const CURSOR_LOGIN_URL: &str = "https://cursor.com/loginDeepControl";
 const CURSOR_POLL_URL: &str = "https://api2.cursor.sh/auth/poll";
 const CURSOR_REFRESH_URL: &str = "https://api2.cursor.sh/auth/exchange_user_api_key";
+const CURSOR_TOKEN_URL: &str = "https://api2.cursor.sh/oauth/token";
+/// OAuth client the Cursor CLI renews its login session with (senpi#2919): this provider logs in through the
+/// CLI's deep-control flow (`redirectTarget=cli`), so a refresh must present the client the token was issued to.
+const CURSOR_CLIENT_ID: &str = "cli";
+/// A DPoP-bound refresh token from a newer CLI login: it renews only with that CLI's DPoP signer, never plain.
+const DPOP_BOUND_REFRESH_PREFIX: &str = "session_rt_";
 
 const POLL_INITIAL_INTERVAL_MS: f64 = 1000.0;
 const POLL_MAX_INTERVAL_MS: f64 = 10_000.0;
@@ -46,20 +53,34 @@ const CANCEL_MESSAGE: &str = "Login cancelled";
 
 /// A Cursor OAuth failure. `Display` is the port of the TS `Error` message text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
-pub struct CursorOAuthError {
-    message: String,
+pub enum CursorOAuthError {
+    #[error("{message}")]
+    Message { message: String },
+    #[error("{0}")]
+    TokenEndpoint(#[from] crate::utils::oauth_refresh_error::OAuthTokenEndpointError),
+    #[error("{0}")]
+    ReauthorizationRequired(#[from] OAuthReauthorizationRequiredError),
 }
 
 impl CursorOAuthError {
     pub fn new(message: impl Into<String>) -> Self {
-        Self {
+        Self::Message {
             message: message.into(),
         }
     }
 
     pub fn message(&self) -> &str {
-        &self.message
+        match self {
+            Self::Message { message } => message,
+            Self::TokenEndpoint(error) => &error.message,
+            Self::ReauthorizationRequired(error) => {
+                if error.code == "invalid_grant" {
+                    "OAuth refresh requires reauthorization (invalid_grant)"
+                } else {
+                    "OAuth refresh requires reauthorization"
+                }
+            }
+        }
     }
 }
 
@@ -387,9 +408,35 @@ async fn login_cursor(
     .await
 }
 
-/// Exchanges the stored refresh token (Cursor also accepts a dashboard user API key here) for a
-/// fresh session JWT. Cursor may omit or rotate the refresh token in the response; an omitted
-/// token keeps the previous one so a non-rotating server cannot strand the credential.
+/// A refused refresh from either Cursor endpoint, typed so the pool and refused-token clearing read it without
+/// parsing text (senpi#5033): `invalid_grant` is the permanent re-login verdict; any other failure keeps its
+/// status, which decides transient (408/429/5xx) versus permanent.
+fn token_endpoint_failure(status: u16, body: Option<&Map<String, Value>>) -> CursorOAuthError {
+    if body
+        .and_then(|body| body.get("error"))
+        .and_then(Value::as_str)
+        == Some("invalid_grant")
+    {
+        return CursorOAuthError::ReauthorizationRequired(OAuthReauthorizationRequiredError::new(
+            "invalid_grant",
+            status,
+        ));
+    }
+    CursorOAuthError::TokenEndpoint(
+        crate::utils::oauth_refresh_error::OAuthTokenEndpointError::new(
+            format!(
+                "Cursor token refresh failed ({})",
+                describe_failure(status, body)
+            ),
+            status,
+        ),
+    )
+}
+
+/// Renews the stored credential. A login session renews through the CLI's `refresh_token` grant; a
+/// dashboard user API key (`crsr_...`) is a different credential and still trades at the key exchange.
+/// Cursor may omit or rotate the refresh token in the response; an omitted token keeps the previous one
+/// so a non-rotating server cannot strand the credential.
 async fn refresh_cursor_credential(
     flow: &CursorOAuth,
     credential: &OAuthCredential,
@@ -401,7 +448,87 @@ async fn refresh_cursor_credential(
             "Cursor token refresh failed: no refresh token stored; run login again",
         ));
     }
+    if refresh_token.starts_with("crsr_") {
+        return refresh_cursor_dashboard_key(flow, &refresh_token, signal).await;
+    }
+    // senpi#2919: this provider's login issues plain refresh tokens; a DPoP-bound one cannot renew plain.
+    if refresh_token.starts_with(DPOP_BOUND_REFRESH_PREFIX) {
+        return Err(CursorOAuthError::ReauthorizationRequired(
+            OAuthReauthorizationRequiredError::new("invalid_grant", 400),
+        ));
+    }
+    refresh_cursor_session(flow, &refresh_token, signal).await
+}
 
+/// Renews a login session the way the Cursor CLI does: a `refresh_token` grant to `oauth/token` with the
+/// CLI's OAuth client id (`cli`). The renewed session token is both the access and the refresh credential
+/// unless the response rotates the refresh token. Cursor answers a session it will not renew with 200 and
+/// `shouldLogout: true`; that is a permanent re-login failure (`invalid_grant`), never a transient one.
+async fn refresh_cursor_session(
+    flow: &CursorOAuth,
+    refresh_token: &str,
+    signal: &AbortSignal,
+) -> Result<OAuthCredential, CursorOAuthError> {
+    let body = serde_json::json!({
+        "grant_type": "refresh_token",
+        "client_id": CURSOR_CLIENT_ID,
+        "refresh_token": refresh_token,
+    })
+    .to_string();
+    let request = CursorRequest {
+        url: CURSOR_TOKEN_URL.to_owned(),
+        method: "POST".to_owned(),
+        headers: vec![
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ],
+        body: Some(body),
+    };
+    let response = match flow.transport.fetch(request, signal).await {
+        Ok(response) => response,
+        Err(error) => {
+            if signal.aborted() {
+                return Err(CursorOAuthError::new("Cursor token refresh cancelled"));
+            }
+            return Err(CursorOAuthError::new(error));
+        }
+    };
+
+    let body = read_json_body(&response);
+    if !is_ok(response.status) {
+        return Err(token_endpoint_failure(response.status, body.as_ref()));
+    }
+
+    // Cursor answers a session it will not renew with 200, an empty token and `shouldLogout`.
+    if body.as_ref().and_then(|body| body.get("shouldLogout")) == Some(&Value::Bool(true)) {
+        return Err(CursorOAuthError::ReauthorizationRequired(
+            OAuthReauthorizationRequiredError::new("invalid_grant", response.status),
+        ));
+    }
+
+    let empty = Map::new();
+    let body = body.as_ref().unwrap_or(&empty);
+    let access = required_string(body, "access_token")?;
+    let rotated = body
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let expires = access_token_expiry(&access, flow.transport.now_ms());
+    Ok(OAuthCredential::new(
+        access,
+        rotated.unwrap_or_else(|| refresh_token.to_owned()),
+        expires,
+    ))
+}
+
+/// Exchanges a dashboard user API key for a fresh session JWT. The key exchange answers camelCase
+/// tokens, unlike the session token endpoint.
+async fn refresh_cursor_dashboard_key(
+    flow: &CursorOAuth,
+    refresh_token: &str,
+    signal: &AbortSignal,
+) -> Result<OAuthCredential, CursorOAuthError> {
     let request = CursorRequest {
         url: CURSOR_REFRESH_URL.to_owned(),
         method: "POST".to_owned(),
@@ -427,10 +554,7 @@ async fn refresh_cursor_credential(
 
     let body = read_json_body(&response);
     if !is_ok(response.status) {
-        return Err(CursorOAuthError::new(format!(
-            "Cursor token refresh failed ({})",
-            describe_failure(response.status, body.as_ref())
-        )));
+        return Err(token_endpoint_failure(response.status, body.as_ref()));
     }
 
     let empty = Map::new();
@@ -444,7 +568,7 @@ async fn refresh_cursor_credential(
     let expires = access_token_expiry(&access, flow.transport.now_ms());
     Ok(OAuthCredential::new(
         access,
-        rotated.unwrap_or(refresh_token),
+        rotated.unwrap_or_else(|| refresh_token.to_owned()),
         expires,
     ))
 }
@@ -510,9 +634,16 @@ impl OAuthAuth for CursorOAuth {
         credential: &OAuthCredential,
         signal: &AbortSignal,
     ) -> anyhow::Result<OAuthCredential> {
+        // senpi throws `OAuthReauthorizationRequiredError` / `OAuthTokenEndpointError` themselves. `anyhow`'s
+        // `downcast_ref`/`is` see only the outermost type, so the typed failure crosses the boundary unwrapped:
+        // the pool and refused-refresh clearing read it directly (senpi#2919, senpi#5033).
         refresh_cursor_credential(self, credential, signal)
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(|error| match error {
+                CursorOAuthError::ReauthorizationRequired(error) => anyhow::Error::new(error),
+                CursorOAuthError::TokenEndpoint(error) => anyhow::Error::new(error),
+                error @ CursorOAuthError::Message { .. } => anyhow::Error::new(error),
+            })
     }
 
     async fn to_auth(&self, credential: &OAuthCredential) -> anyhow::Result<ModelAuth> {
@@ -541,6 +672,7 @@ mod tests {
 
     const POLL_URL: &str = CURSOR_POLL_URL;
     const REFRESH_URL: &str = CURSOR_REFRESH_URL;
+    const TOKEN_URL: &str = CURSOR_TOKEN_URL;
     /// 2026-08-16T12:00:00Z, the clock the TS suite pins.
     const TEST_START_MS: i64 = 1_786_881_600_000;
 
@@ -1035,13 +1167,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exchanges_the_refresh_token_as_a_bearer_and_applies_the_rotated_pair() {
+    async fn renews_the_session_with_the_refresh_grant_and_applies_the_rotated_pair() {
+        // senpi#2919: a login session renews through the CLI refresh grant, never the bearer key exchange.
         let now = crate::utils::diagnostics::now_ms();
         let access_jwt = fake_jwt(json!({ "exp": now / 1000 + 7200 }));
         let transport = Arc::new(FakeTransport::new(TEST_START_MS));
         transport.push_response(
             200,
-            json!({ "accessToken": access_jwt, "refreshToken": "rotated-refresh" }).to_string(),
+            json!({ "access_token": access_jwt, "refresh_token": "rotated-refresh" }).to_string(),
         );
 
         let flow = flow(&transport);
@@ -1052,14 +1185,121 @@ mod tests {
             .unwrap();
 
         let request = transport.requests().first().cloned().unwrap();
+        assert_eq!(request.url, TOKEN_URL);
+        assert_eq!(request.method, "POST");
+        let body: Value =
+            serde_json::from_str(request.body.as_deref().expect("body")).expect("json");
+        assert_eq!(
+            body,
+            json!({"grant_type": "refresh_token", "client_id": "cli", "refresh_token": "old-refresh"})
+        );
+        assert!(
+            !request
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        );
+        assert_eq!(credential.access, access_jwt);
+        assert_eq!(credential.refresh, "rotated-refresh");
+        assert!(credential.expires > now as f64);
+    }
+
+    #[tokio::test]
+    async fn maps_should_logout_to_a_permanent_relogin_failure() {
+        let transport = Arc::new(FakeTransport::new(TEST_START_MS));
+        transport.push_response(
+            200,
+            json!({ "access_token": "", "shouldLogout": true }).to_string(),
+        );
+        let flow = flow(&transport);
+        let error = flow
+            .refresh(
+                &old_credential("old-refresh"),
+                &AbortController::new().signal(),
+            )
+            .await
+            .unwrap_err();
+        let reauth = error
+            .downcast_ref::<OAuthReauthorizationRequiredError>()
+            .expect("reauth required");
+        assert_eq!(reauth.code, "invalid_grant");
+        assert_eq!(
+            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(error.as_ref()),
+            crate::utils::oauth_refresh_error::OAuthRefreshFailureClass::Permanent
+        );
+    }
+
+    #[tokio::test]
+    async fn treats_a_5xx_session_refresh_failure_as_transient() {
+        let transport = Arc::new(FakeTransport::new(TEST_START_MS));
+        transport.push_response(500, json!({ "error": "internal" }).to_string());
+        let flow = flow(&transport);
+        let error = flow
+            .refresh(
+                &old_credential("old-refresh"),
+                &AbortController::new().signal(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::utils::oauth_refresh_error::OAuthTokenEndpointError>()
+                .is_some()
+        );
+        assert_eq!(
+            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(error.as_ref()),
+            crate::utils::oauth_refresh_error::OAuthRefreshFailureClass::Transient
+        );
+    }
+
+    #[tokio::test]
+    async fn never_sends_a_dpop_bound_session_rt_token_through_the_plain_grant() {
+        let transport = Arc::new(FakeTransport::new(TEST_START_MS));
+        let flow = flow(&transport);
+        let error = flow
+            .refresh(
+                &old_credential("session_rt_dpop_bound"),
+                &AbortController::new().signal(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<OAuthReauthorizationRequiredError>()
+                .is_some()
+        );
+        assert_eq!(
+            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(error.as_ref()),
+            crate::utils::oauth_refresh_error::OAuthRefreshFailureClass::Permanent
+        );
+        assert!(transport.requests().is_empty(), "no request may be sent");
+    }
+
+    #[tokio::test]
+    async fn still_exchanges_a_dashboard_api_key_at_the_key_exchange() {
+        let now = crate::utils::diagnostics::now_ms();
+        let access_jwt = fake_jwt(json!({ "exp": now / 1000 + 7200 }));
+        let transport = Arc::new(FakeTransport::new(TEST_START_MS));
+        transport.push_response(
+            200,
+            json!({ "accessToken": access_jwt, "refreshToken": "rotated-refresh" }).to_string(),
+        );
+        let flow = flow(&transport);
+        let credential = flow
+            .refresh(
+                &old_credential("crsr_dashboard_key"),
+                &AbortController::new().signal(),
+            )
+            .await
+            .unwrap();
+        let request = transport.requests().first().cloned().unwrap();
         assert_eq!(request.url, REFRESH_URL);
         assert_eq!(request.method, "POST");
         assert_eq!(request.body.as_deref(), Some("{}"));
-        assert!(
-            request
-                .headers
-                .contains(&("Authorization".to_owned(), "Bearer old-refresh".to_owned()))
-        );
+        assert!(request.headers.contains(&(
+            "Authorization".to_owned(),
+            "Bearer crsr_dashboard_key".to_owned()
+        )));
         assert_eq!(credential.access, access_jwt);
         assert_eq!(credential.refresh, "rotated-refresh");
         assert!(credential.expires > now as f64);
@@ -1071,9 +1311,9 @@ mod tests {
             fake_jwt(json!({ "exp": crate::utils::diagnostics::now_ms() / 1000 + 7200 }));
         for refresh_field in [None, Some("")] {
             let transport = Arc::new(FakeTransport::new(TEST_START_MS));
-            let mut body = json!({ "accessToken": access_jwt });
+            let mut body = json!({ "access_token": access_jwt });
             if let Some(value) = refresh_field {
-                body["refreshToken"] = json!(value);
+                body["refresh_token"] = json!(value);
             }
             transport.push_response(200, body.to_string());
 
@@ -1102,11 +1342,65 @@ mod tests {
             .await
             .unwrap_err();
 
+        // senpi#5033: `invalid_grant` from the token endpoint is the typed permanent verdict, and its
+        // text never echoes the stored token.
         assert_eq!(
-            error.to_string(),
-            "Cursor token refresh failed (HTTP 401: invalid_grant)"
+            error
+                .downcast_ref::<OAuthReauthorizationRequiredError>()
+                .map(|e| e.code.as_str()),
+            Some("invalid_grant")
         );
         assert!(!error.to_string().contains("secret-refresh-token"));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_dashboard_key_is_the_typed_permanent_relogin_verdict() {
+        // Gate M3: the crsr_ key exchange maps `invalid_grant` like the session grant, so the pool's
+        // permanent classification and refused-token clearing recognize it without parsing text.
+        let transport = Arc::new(FakeTransport::new(TEST_START_MS));
+        transport.push_response(401, json!({ "error": "invalid_grant" }).to_string());
+        let error = flow(&transport)
+            .refresh(
+                &old_credential("crsr_revoked_key"),
+                &AbortController::new().signal(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(transport.requests()[0].url, REFRESH_URL);
+        assert_eq!(
+            error
+                .downcast_ref::<OAuthReauthorizationRequiredError>()
+                .map(|error| error.code.as_str()),
+            Some("invalid_grant")
+        );
+        assert_eq!(
+            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(error.as_ref()),
+            crate::utils::oauth_refresh_error::OAuthRefreshFailureClass::Permanent
+        );
+        assert!(!error.to_string().contains("crsr_revoked_key"));
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_key_exchange_outage_stays_a_transient_typed_endpoint_error() {
+        let transport = Arc::new(FakeTransport::new(TEST_START_MS));
+        transport.push_response(503, json!({ "error": "unavailable" }).to_string());
+        let error = flow(&transport)
+            .refresh(
+                &old_credential("crsr_dashboard_key"),
+                &AbortController::new().signal(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::utils::oauth_refresh_error::OAuthTokenEndpointError>()
+                .map(|error| error.status),
+            Some(503)
+        );
+        assert_eq!(
+            crate::utils::oauth_refresh_error::classify_oauth_refresh_failure(error.as_ref()),
+            crate::utils::oauth_refresh_error::OAuthRefreshFailureClass::Transient
+        );
     }
 
     #[tokio::test]
@@ -1146,7 +1440,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_a_refresh_response_with_a_missing_access_token() {
         let transport = Arc::new(FakeTransport::new(TEST_START_MS));
-        transport.push_response(200, json!({ "refreshToken": "rotated" }).to_string());
+        transport.push_response(200, json!({ "refresh_token": "rotated" }).to_string());
 
         let flow = flow(&transport);
         let error = flow
@@ -1159,7 +1453,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "Invalid Cursor OAuth response field: accessToken"
+            "Invalid Cursor OAuth response field: access_token"
         );
     }
 
