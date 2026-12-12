@@ -77,6 +77,11 @@ pub struct FailoverOptions<'a> {
     pub model: Option<&'a str>,
     /// The session this turn belongs to: blocks that bind only this session are remembered under it.
     pub session_key: Option<&'a str>,
+    /// The account that holds this session's prompt cache. Every other account is cold: an attempt there
+    /// re-sends the whole conversation uncached, so a turn may try at most one of them (oh-my-openagent#10304).
+    pub warm_account: Option<&'a str>,
+    /// Identifies the turn across the session's own retries of it, so they share its one cold attempt.
+    pub turn_key: Option<&'a str>,
     pub signal: Option<&'a maho_ai::utils::abort::AbortSignal>,
     pub sleep: Option<&'a RetrySleep>,
     /// Connection probes report the outcome without saving or clearing blocks.
@@ -610,6 +615,8 @@ pub struct FailoverTurnOptions<'a> {
     pub provider: &'a str,
     pub model: Option<&'a str>,
     pub session_key: Option<&'a str>,
+    pub warm_account: Option<&'a str>,
+    pub turn_key: Option<&'a str>,
     pub account_fallback: Option<bool>,
     pub base_block_ms: f64,
     pub now: f64,
@@ -628,6 +635,9 @@ pub struct FailoverTurn<'a> {
     provider: &'a str,
     model: Option<&'a str>,
     session_key: Option<&'a str>,
+    warm_account: Option<&'a str>,
+    turn_key: Option<&'a str>,
+    cold_seat: Option<String>,
     base_block_ms: f64,
     attempt_limit: usize,
     attempt: usize,
@@ -658,6 +668,9 @@ impl<'a> FailoverTurn<'a> {
             provider: options.provider,
             model: options.model,
             session_key: options.session_key,
+            warm_account: options.warm_account,
+            turn_key: options.turn_key,
+            cold_seat: None,
             base_block_ms: options.base_block_ms,
             attempt_limit,
             attempt: 0,
@@ -669,6 +682,106 @@ impl<'a> FailoverTurn<'a> {
             agent_dir: options.agent_dir,
             rechecked_accounts: options.rechecked_accounts,
             rechecking: false,
+        }
+    }
+    /// The warm seat: the account holding this session's prompt cache, when it is still in the pool and
+    /// fallback is on. A warm account that left the pool names no seat (oh-my-openagent#10304).
+    fn warm_seat(&self) -> Option<String> {
+        let warm = self.warm_account.filter(|_| self.attempt_limit > 1)?;
+        self.accounts
+            .iter()
+            .any(|slot| slot.name == warm)
+            .then(|| warm.to_owned())
+    }
+    fn warm_usable(&self, now: f64) -> bool {
+        let Some(warm) = self.warm_seat() else {
+            return false;
+        };
+        self.accounts
+            .iter()
+            .find(|candidate| candidate.name == warm)
+            .is_some_and(|slot| usable(slot, now, self.model))
+    }
+    /// When the warm or tried cold seat is due back; `None` when any account can serve the next turn now
+    /// (goal recovery starts a new turn, which may use an untried seat immediately).
+    fn cold_due_back(&self, cold: &str, now: f64) -> Option<f64> {
+        if self
+            .accounts
+            .iter()
+            .any(|slot| usable(slot, now, self.model))
+        {
+            return None;
+        }
+        let warm = self.warm_seat().unwrap_or_else(|| cold.to_owned());
+        let mut earliest: Option<f64> = None;
+        for name in [warm.as_str(), cold] {
+            if let Some(slot) = self.accounts.iter().find(|slot| slot.name == name) {
+                let account_until = slot.blocked_until.filter(|until| *until > now);
+                let model_until = crate::model_blocks::active_model_block_until(
+                    slot.model_blocks.as_ref(),
+                    self.model,
+                    now,
+                );
+                let until = match (account_until, model_until) {
+                    (Some(a), Some(m)) => Some(a.max(m)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(m)) => Some(m),
+                    (None, None) => None,
+                };
+                earliest = match (earliest, until) {
+                    (None, until) => until,
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                };
+            }
+        }
+        earliest
+    }
+    /// The one cold seat a turn may use; spent once the warm seat cannot serve. Errors when a further
+    /// cold seat is asked (oh-my-openagent#10304).
+    pub fn admit_cold_seat(&mut self, account: &AccountSlot, now: f64) -> anyhow::Result<bool> {
+        let Some(warm) = self.warm_seat() else {
+            return Ok(false);
+        };
+        if account.name == warm || self.warm_usable(now) {
+            return Ok(account.name != warm);
+        }
+        if self.cold_seat.as_deref() == Some(account.name.as_str()) {
+            return Ok(true);
+        }
+        if let Some(spent) = self.cold_seat.clone().or_else(|| {
+            crate::cold_seat_budget::spent_cold_seat(self.session_key, self.turn_key, now)
+        }) {
+            return Err(crate::cold_seat_budget::ColdSeedLimitError::new(
+                warm.clone(),
+                spent,
+                self.cold_due_back(&spent, now),
+            )
+            .into());
+        }
+        self.cold_seat = Some(account.name.clone());
+        crate::cold_seat_budget::record_cold_seat(
+            self.session_key,
+            self.turn_key,
+            &account.name,
+            now,
+        );
+        Ok(true)
+    }
+    /// Whether a failed cold attempt must stop the turn instead of seeding a further seat.
+    pub fn cold_stop(&self, account: &AccountSlot, now: f64) -> Option<anyhow::Error> {
+        let warm = self.warm_seat()?;
+        if account.name != warm && !self.warm_usable(now) {
+            Some(
+                crate::cold_seat_budget::ColdSeedLimitError::new(
+                    warm,
+                    account.name.clone(),
+                    self.cold_due_back(&account.name, now),
+                )
+                .into(),
+            )
+        } else {
+            None
         }
     }
     pub fn attempts_left(&self) -> bool {
@@ -868,6 +981,9 @@ impl<'a> FailoverTurn<'a> {
     /// A finished turn: the account's session block is dropped and a stale stored limit block cleared. Clearing is
     /// best-effort hygiene, so a store failure is logged and never fails the turn.
     pub async fn on_success(&self, name: &str, started_at: f64) {
+        if let Some(session_key) = self.session_key {
+            crate::cold_seat_budget::forget_cold_seat(Some(session_key));
+        }
         if !self.persist_blocks {
             return;
         }
@@ -918,6 +1034,8 @@ pub async fn run_failover(
             provider: options.provider,
             model: options.model,
             session_key: options.session_key,
+            warm_account: options.warm_account,
+            turn_key: options.turn_key,
             account_fallback: options.account_fallback,
             base_block_ms: options.base_block_ms,
             now: (options.now)(),
@@ -933,6 +1051,8 @@ pub async fn run_failover(
             Some(account) => account,
             None => turn.select((options.now)(), |accounts| boundary.select(accounts))?,
         };
+        // The one cold seat this turn may use (oh-my-openagent#10304).
+        turn.admit_cold_seat(&account, (options.now)())?;
         let started_at = (options.now)();
         let mut visible = false;
         let failure = match boundary.run_attempt(account.clone()).await {
@@ -1114,6 +1234,8 @@ mod tests {
             };
             let result = run_failover(
                 FailoverOptions {
+                    warm_account: None,
+                    turn_key: None,
                     accounts: &accounts,
                     store: &store,
                     provider: "provider",
@@ -1122,6 +1244,8 @@ mod tests {
                     account_fallback: None,
                     model: None,
                     session_key: None,
+                    warm_account: None,
+                    turn_key: None,
                     signal: None,
                     sleep: None,
                     persist_blocks: true,
@@ -1460,7 +1584,11 @@ mod tests {
                 store: &store,
                 provider: "provider",
                 model: None,
+                warm_account: None,
+                turn_key: None,
                 session_key: None,
+                warm_account: None,
+                turn_key: None,
                 account_fallback: Some(false),
                 base_block_ms: DEFAULT_RATE_LIMIT_BLOCK_MS,
                 now: 0.0,
@@ -1494,7 +1622,11 @@ mod tests {
                 store: &store,
                 provider: "provider",
                 model: None,
+                warm_account: None,
+                turn_key: None,
                 session_key: None,
+                warm_account: None,
+                turn_key: None,
                 account_fallback: Some(false),
                 base_block_ms: DEFAULT_RATE_LIMIT_BLOCK_MS,
                 now: 2.0,
@@ -1555,6 +1687,8 @@ mod tests {
             );
             let result = run_failover(
                 FailoverOptions {
+                    warm_account: None,
+                    turn_key: None,
                     accounts: &accounts,
                     store: &store,
                     provider: "provider",
@@ -1563,6 +1697,8 @@ mod tests {
                     account_fallback: None,
                     model: None,
                     session_key: None,
+                    warm_account: None,
+                    turn_key: None,
                     signal: None,
                     sleep: None,
                     persist_blocks: true,
@@ -1598,6 +1734,8 @@ mod tests {
         };
         let result = run_failover(
             FailoverOptions {
+                warm_account: None,
+                turn_key: None,
                 accounts: &accounts,
                 store: &store,
                 provider: "provider",
@@ -1606,6 +1744,8 @@ mod tests {
                 account_fallback: None,
                 model: None,
                 session_key: None,
+                warm_account: None,
+                turn_key: None,
                 signal: None,
                 sleep: None,
                 persist_blocks: true,

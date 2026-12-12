@@ -271,6 +271,8 @@ pub fn stream_anthropic_subscription(
                     provider: crate::auth_lane::PROVIDER_ID,
                     model: Some(&model.id),
                     session_key: session,
+                    warm_account: None,
+                    turn_key: None,
                     account_fallback: Some(account_fallback),
                     base_block_ms: crate::failover::DEFAULT_RATE_LIMIT_BLOCK_MS,
                     now: (deps.now)() as f64,
