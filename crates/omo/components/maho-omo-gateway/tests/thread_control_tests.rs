@@ -332,7 +332,7 @@ fn controls_reach_the_thread_through_its_own_endpoint() {
         }),
         "{switched}"
     );
-    assert!(_host.sent("get_state").len() >= 1, "{switched}");
+    assert!(!_host.sent("get_state").is_empty(), "{switched}");
     assert!(_host.sent("set_thinking_level").is_empty(), "{switched}");
     let taken = run(&component, "thread_rename", json!({ "name": "reviewer" }));
     assert_eq!(taken["error"]["code"], "name_conflict", "{taken}");
