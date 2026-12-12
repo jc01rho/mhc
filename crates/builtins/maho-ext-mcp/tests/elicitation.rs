@@ -41,14 +41,41 @@ fn scripted(input: Answer, select: Answer) -> Arc<ScriptedUi> {
 fn ui(input: Answer, select: Answer) -> Arc<dyn ExtensionUi> {
     scripted(input, select)
 }
+/// The shared collector walks fixed steps around every field (Continue, a field action, Submit) and offers enum
+/// values as numbered labels. A scripted answer that is one of the offered choices is taken as it is; any other answer
+/// is the legacy per-field answer, so the human's forward step is taken instead: Continue, Submit or Enter value, the
+/// enum label for that value, or true/false for yes/no. A dismissal (none) stays a dismissal.
+fn walk(choices: &[String], answer: Option<String>) -> Option<String> {
+    let answer = answer?;
+    if choices.contains(&answer) {
+        return Some(answer);
+    }
+    for step in ["Continue", "Submit", "Enter value"] {
+        if choices.iter().any(|choice| choice == step) {
+            return Some(step.to_owned());
+        }
+    }
+    if let Some(label) = choices
+        .iter()
+        .find(|label| label.ends_with(&format!(". {answer}")))
+    {
+        return Some(label.clone());
+    }
+    let flag = match answer.to_lowercase().as_str() {
+        "yes" => "true".to_owned(),
+        "no" => "false".to_owned(),
+        _ => answer,
+    };
+    Some(flag)
+}
 impl ExtensionUi for ScriptedUi {
     fn select<'a>(
         &'a self,
         title: &'a str,
-        _: &'a [String],
+        choices: &'a [String],
         _: ExtensionUiDialogOptions,
     ) -> UiFuture<'a, Option<String>> {
-        Box::pin(async move { (self.select)(title) })
+        Box::pin(async move { walk(choices, (self.select)(title)) })
     }
     fn confirm<'a>(
         &'a self,
@@ -91,10 +118,10 @@ impl ExtensionUi for ScriptedUi {
     }
 }
 fn schema() -> JsonValue {
-    json!({"properties":{"confirmed":{"type":"boolean"},"count":{"type":"integer"},"mode":{"enum":["alpha","beta"],"type":"string"},"name":{"type":"string"}},"required":["name"]})
+    json!({"type":"object","properties":{"confirmed":{"type":"boolean"},"count":{"type":"integer"},"mode":{"enum":["alpha","beta"],"type":"string"},"name":{"type":"string"}},"required":["name"]})
 }
 fn bool_schema() -> JsonValue {
-    json!({"properties":{"confirmed":{"type":"boolean"}},"required":["confirmed"]})
+    json!({"type":"object","properties":{"confirmed":{"type":"boolean"}},"required":["confirmed"]})
 }
 async fn run(
     ui: &Arc<dyn ExtensionUi>,
@@ -174,8 +201,8 @@ async fn the_shared_form_names_the_server_and_offers_decline() {
 #[tokio::test]
 async fn cancels_a_dismissed_dialog_even_without_required_fields() {
     for schema in [
-        json!({"properties":{"name":{"type":"string"}}}),
-        json!({"properties":{}}),
+        json!({"type":"object","properties":{"name":{"type":"string"}}}),
+        json!({"type":"object","properties":{}}),
     ] {
         assert_eq!(
             run(&ui(|_| None, |_| None), &schema).await.unwrap(),
@@ -186,14 +213,14 @@ async fn cancels_a_dismissed_dialog_even_without_required_fields() {
 }
 #[tokio::test]
 async fn cancels_a_dismissed_enum_dialog_without_returning_earlier_field_values() {
-    let response=run_elicitation_form(&ui(default_input,|_|None),"fx","Ask",&json!({"properties":{"name":{"type":"string"},"mode":{"type":"string","enum":["alpha","beta"]}}}),Duration::from_secs(5)).await;
+    let response=run_elicitation_form(&ui(default_input,|_|None),"fx","Ask",&json!({"type":"object","properties":{"name":{"type":"string"},"mode":{"type":"string","enum":["alpha","beta"]}}}),Duration::from_secs(5)).await;
     assert_eq!(response.unwrap(), cancel());
 }
 #[tokio::test]
 async fn accepts_a_humans_explicit_submission_of_a_form_with_no_field_values() {
     let response = run(
         &ui(default_input, |_| Some("Submit".into())),
-        &json!({"properties":{}}),
+        &json!({"type":"object","properties":{}}),
     )
     .await
     .unwrap();
@@ -227,7 +254,7 @@ async fn numeric_answers_accept_javascript_radix_forms() {
                 |_| ANSWER.with(|cell| Some(cell.borrow().clone())),
                 default_select,
             ),
-            &json!({"properties":{"count":{"type":"number"}}}),
+            &json!({"type":"object","properties":{"count":{"type":"number"}}}),
         )
         .await
         .unwrap();
@@ -236,7 +263,7 @@ async fn numeric_answers_accept_javascript_radix_forms() {
     }
 }
 #[tokio::test]
-async fn cancels_when_a_required_dialog_is_dismissed_and_rejects_invalid_numbers() {
+async fn cancels_when_a_required_dialog_is_dismissed_and_when_a_number_is_not_retried() {
     assert_eq!(
         run_elicitation_form(
             &ui(|_| None, default_select),
@@ -249,7 +276,8 @@ async fn cancels_when_a_required_dialog_is_dismissed_and_rejects_invalid_numbers
         .unwrap(),
         cancel()
     );
-    assert_processing_error(
+    // An invalid number asks Try again or Cancel; the scripted answer is neither, so the form cancels.
+    assert_eq!(
         run_elicitation_form(
             &ui(
                 |title| {
@@ -266,21 +294,24 @@ async fn cancels_when_a_required_dialog_is_dismissed_and_rejects_invalid_numbers
             &schema(),
             Duration::from_secs(5),
         )
-        .await,
+        .await
+        .unwrap(),
+        cancel()
     );
 }
 #[tokio::test]
-async fn rejects_an_empty_required_answer_rather_than_fabricating_a_refusal() {
-    assert_processing_error(
-        run_elicitation_form(
-            &ui(|_| Some(String::new()), default_select),
-            "fx",
-            "Ask",
-            &json!({"properties":{"name":{"type":"string"}},"required":["name"]}),
-            Duration::from_secs(5),
-        )
-        .await,
-    );
+async fn an_empty_required_string_is_submitted_as_given_not_turned_into_a_refusal() {
+    let response = run_elicitation_form(
+        &ui(|_| Some(String::new()), default_select),
+        "fx",
+        "Ask",
+        &json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.action, ElicitationAction::Accept);
+    assert_eq!(response.content.unwrap()["name"], "");
 }
 #[tokio::test(start_paused = true)]
 async fn cancels_via_the_bounded_timeout_without_wedging() {
