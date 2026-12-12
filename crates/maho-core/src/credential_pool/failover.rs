@@ -65,33 +65,91 @@ pub fn is_available(slot: &RunSlot, now: u64) -> bool {
     true
 }
 
-pub fn no_slots_message(slots: &[RunSlot], now: u64) -> String {
+/// How far away a rate-limit block may end and still get the all-cooling probe (senpi#5963). A per-minute cooldown is
+/// worth one request to learn it lifted; a reset hours away (a weekly or 5-hour limit) is not, or a loop that restarts
+/// processes would send one request per restart (senpi#3131).
+pub const COOLING_PROBE_HORIZON_MS: u64 = 60 * 60_000;
+
+fn soonest_cooling(slots: &[RunSlot], within: u64) -> Option<&RunSlot> {
+    slots
+        .iter()
+        .filter(|slot| slot.block_reason.as_deref() == Some("rate_limit"))
+        .filter(|slot| slot.blocked_until.is_some_and(|until| until <= within))
+        .min_by_key(|slot| slot.blocked_until.unwrap_or(u64::MAX))
+}
+
+/// A time as the reader's local clock shows it (`Dec 12, 2026, 4:05 PM UTC`).
+fn local_time(epoch_ms: u64) -> String {
+    i64::try_from(epoch_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%b %-d, %Y, %-I:%M %p %Z")
+                .to_string()
+        })
+        .unwrap_or_else(|| epoch_ms.to_string())
+}
+
+/// A slot's due-back time as the reader's local clock shows it, followed by the ISO instant that the goal
+/// provider-retry scan and turn-end liveness read from this text (senpi#4329).
+fn due_back(epoch_ms: u64) -> String {
+    let iso = i64::try_from(epoch_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(|| epoch_ms.to_string());
+    format!("{} ({iso})", local_time(epoch_ms))
+}
+
+fn early_lift_step(slots: &[RunSlot], now: u64, provider_id: Option<&str>) -> String {
+    let (Some(provider_id), Some(withheld)) = (provider_id, soonest_cooling(slots, u64::MAX))
+    else {
+        return String::new();
+    };
+    match withheld.blocked_until {
+        Some(until) if until > now + COOLING_PROBE_HORIZON_MS => format!(
+            " If the limit was lifted early, run /account {provider_id} reset {} to try that account now.",
+            withheld.name
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Why the request had nowhere to go: each slot it could not use, with its reason and the time it is due back, so a
+/// refusal is never a bare "no slots" that only a re-login seemed to fix (senpi#2081). It ends with the one step that
+/// works: wait for the first slot due back, or reconnect when none is due back on its own (senpi#4329), plus the
+/// explicit reset when a far-off limit was not probed (senpi#5963).
+pub fn no_slots_message(slots: &[RunSlot], now: u64, provider_id: Option<&str>) -> String {
     let blocked: Vec<String> = slots
         .iter()
         .map(|slot| {
             let reason = slot.block_reason.as_deref().unwrap_or("blocked");
-            if let Some(until) = slot.blocked_until.filter(|until| *until > now)
-                && let Some(date) = i64::try_from(until)
-                    .ok()
-                    .and_then(chrono::DateTime::from_timestamp_millis)
-            {
-                return format!(
-                    "{} ({reason} until {})",
-                    slot.name,
-                    date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-                );
-            }
-            if reason == "account_disabled" {
-                format!("{} (account_disabled until re-login)", slot.name)
-            } else {
-                format!("{} ({reason})", slot.name)
+            match slot.blocked_until.filter(|until| *until > now) {
+                Some(until) => format!("{} ({reason} until {})", slot.name, due_back(until)),
+                None if reason == "account_disabled" => {
+                    format!("{} (account_disabled until re-login)", slot.name)
+                }
+                None => format!("{} ({reason})", slot.name),
             }
         })
         .collect();
+    let step = match soonest_retry_at(slots, now) {
+        None => "Sign in again or add a new API key for this provider, or choose another model."
+            .to_owned(),
+        Some(first_back) => format!(
+            "Wait until {}, or choose another model.{}",
+            local_time(first_back),
+            early_lift_step(slots, now, provider_id)
+        ),
+    };
     if blocked.is_empty() {
-        "No credential slots available".to_owned()
+        format!("No credential slots available. {step}")
     } else {
-        format!("No credential slots available: {}", blocked.join(", "))
+        format!(
+            "No credential slots available: {}. {step}",
+            blocked.join(", ")
+        )
     }
 }
 
@@ -171,6 +229,9 @@ pub trait FailoverHost {
     }
     /// Called once when the pool is exhausted and waits only on rate limits, with the soonest reset (senpi#3975).
     fn pool_limited(&mut self, _retry_at: u64) {}
+    /// Hands back what a listing reserved for a slot the request did not select, such as a half-open probe lease: a
+    /// slot this request never tries must not stay reserved (senpi#5894).
+    async fn release_slot(&mut self, _slot: &RunSlot) {}
     /// Delivers one event to the caller.
     fn emit(&mut self, event: Self::Event);
 }
@@ -205,18 +266,15 @@ fn limited_until(slots: &[RunSlot], now: u64) -> Option<u64> {
     resets.into_iter().min()
 }
 
-/// When every slot is cooling and this request has tried none, the rate-limited slot due back first
-/// still gets the request: a provider can lift a limit before its predicted expiry.
-fn cooling_probe(slots: &[RunSlot], attempted: &[String]) -> Vec<RunSlot> {
+/// When every slot is cooling and this request has tried none, the rate-limited slot due back first still gets the
+/// request if its block ends within [`COOLING_PROBE_HORIZON_MS`] (senpi#3771): a provider can lift a limit before its
+/// predicted expiry. A block ending further away is not probed; a limit lifted early is redeemed by the user's explicit
+/// `/account <provider> reset <id>`, which the refusal names.
+fn cooling_probe(slots: &[RunSlot], attempted: &[String], now: u64) -> Vec<RunSlot> {
     if !attempted.is_empty() {
         return Vec::new();
     }
-    slots
-        .iter()
-        .filter(|slot| {
-            slot.block_reason.as_deref() == Some("rate_limit") && slot.blocked_until.is_some()
-        })
-        .min_by_key(|slot| slot.blocked_until.unwrap_or(u64::MAX))
+    soonest_cooling(slots, now + COOLING_PROBE_HORIZON_MS)
         .cloned()
         .into_iter()
         .collect()
@@ -265,7 +323,7 @@ pub async fn run_credential_failover<H: FailoverHost>(
             .cloned()
             .collect();
         let candidates: Vec<RunSlot> = if available.is_empty() {
-            let probe = cooling_probe(&slots, &attempted);
+            let probe = cooling_probe(&slots, &attempted, now);
             if let Some(ref p) = pinned_or_first {
                 probe.into_iter().filter(|slot| &slot.name == p).collect()
             } else {
@@ -300,7 +358,19 @@ pub async fn run_credential_failover<H: FailoverHost>(
             let (action, detail) = match (last_error, last_original) {
                 (Some(error), _) => (error.action, error.detail),
                 (None, Some(original)) => (CredentialAction::FailRequest, original.to_string()),
-                (None, None) => (CredentialAction::FailRequest, no_slots_message(&slots, now)),
+                (None, None) => {
+                    // A pool waiting only on rate limits names its reset as the retry-after marker the session's retry
+                    // reads, so a reset hours away ends the turn or falls back at once (senpi#5963, as senpi#6727).
+                    let message = no_slots_message(&slots, now, host.provider_id());
+                    let message = match limited_until(&slots, now) {
+                        Some(limited) => maho_ai::utils::retry_hint::append_retry_after_ms_marker(
+                            &message,
+                            limited - now,
+                        ),
+                        None => message,
+                    };
+                    (CredentialAction::FailRequest, message)
+                }
             };
             return Err(CredentialFailoverError {
                 action,
@@ -315,6 +385,10 @@ pub async fn run_credential_failover<H: FailoverHost>(
                 retry_at: None,
             });
         };
+
+        for listed in slots.iter().filter(|listed| listed.name != slot.name) {
+            host.release_slot(listed).await;
+        }
 
         let mut committed_output = false;
         let mut terminal_event: Option<H::Event> = None;
@@ -505,6 +579,7 @@ mod tests {
         consented: Option<bool>,
         pool_retry_at: std::cell::Cell<Option<u64>>,
         pool_limited: Option<u64>,
+        released: Vec<String>,
     }
 
     impl FailoverHost for FakeHost {
@@ -568,6 +643,10 @@ mod tests {
 
         async fn on_rotate(&mut self, _event: CredentialFailoverEvent) {
             self.rotations += 1;
+        }
+
+        async fn release_slot(&mut self, slot: &RunSlot) {
+            self.released.push(slot.name.clone());
         }
 
         async fn on_success(&mut self, slot: &RunSlot) -> Result<(), String> {
@@ -747,10 +826,15 @@ mod tests {
         };
         let error = run_credential_failover(&mut host).await.expect_err("error");
         assert_eq!(error.retry_at, Some(500));
-        assert_eq!(
-            error.detail,
-            "No credential slots available: a (blocked until 1970-01-01T00:00:00.500Z)"
+        assert!(
+            error
+                .detail
+                .starts_with("No credential slots available: a (blocked until "),
+            "{}",
+            error.detail
         );
+        assert!(error.detail.contains("(1970-01-01T00:00:00.500Z)"));
+        assert!(error.detail.contains(", or choose another model."));
     }
 
     #[tokio::test]
@@ -940,6 +1024,66 @@ mod tests {
             .await
             .expect_err("refused");
         assert_eq!(rejected.pool_limited, None);
+    }
+
+    const HOUR_MS: u64 = 60 * 60_000;
+
+    /// senpi#5963: the all-cooling probe reaches only a rate-limited slot whose block ends within an hour.
+    #[tokio::test]
+    async fn the_cooling_probe_reaches_a_near_reset_and_refuses_a_far_one() {
+        let limited = json!({ "status": 429, "message": "rate limit reached" });
+        let mut near = FakeHost {
+            slots: vec![out_until("a", Some("rate_limit"), 100 + HOUR_MS)],
+            attempts: vec![vec![failed(limited)]],
+            now: 100,
+            ..FakeHost::default()
+        };
+        run_credential_failover(&mut near)
+            .await
+            .expect_err("refused");
+        assert_eq!(near.attempted_slots, vec!["a"]);
+
+        let mut far = FakeHost {
+            slots: vec![
+                out_until("weekly", Some("rate_limit"), 100 + 5 * HOUR_MS),
+                out_until("later", Some("rate_limit"), 100 + 9 * HOUR_MS),
+            ],
+            now: 100,
+            provider_id: Some("chatgpt-subscription".into()),
+            ..FakeHost::default()
+        };
+        let error = run_credential_failover(&mut far)
+            .await
+            .expect_err("refused");
+        assert!(far.attempted_slots.is_empty());
+        assert!(
+            error.detail.contains(
+                "run /account chatgpt-subscription reset weekly to try that account now."
+            ),
+            "{}",
+            error.detail
+        );
+        assert!(
+            error
+                .detail
+                .ends_with(&format!("(retry-after-ms: {})", 5 * HOUR_MS)),
+            "{}",
+            error.detail
+        );
+        assert_eq!(error.retry_at, Some(100 + 5 * HOUR_MS));
+    }
+
+    /// senpi#5894: a slot a listing reserved but the request did not select is handed back.
+    #[tokio::test]
+    async fn listed_slots_the_request_did_not_select_are_released() {
+        let mut host = FakeHost {
+            slots: vec![slot("a"), slot("b"), slot("c")],
+            attempts: vec![vec![ok(vec!["start", "delta"])]],
+            ..FakeHost::default()
+        };
+        run_credential_failover(&mut host).await.expect("served");
+        assert_eq!(host.attempted_slots, vec!["a"]);
+        assert_eq!(host.released, vec!["b", "c"]);
     }
 
     #[tokio::test]

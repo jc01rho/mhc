@@ -746,6 +746,39 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
         }
     }
 
+    /// senpi#5894: a probe lease the listing took for a slot this request did not select goes back, so the slot is not
+    /// stranded until the reservation expires.
+    async fn release_slot(&mut self, slot: &RunSlot) {
+        let Some(held) = slot.lease.as_ref().map(|lease| lease.id.clone()) else {
+            return;
+        };
+        let Some(rotation) = self
+            .slots
+            .iter()
+            .find(|candidate| candidate.slot.name == slot.name)
+        else {
+            return;
+        };
+        let _ = self
+            .sources
+            .repository
+            .mutate_slot_state(
+                &self.sources.provider_id,
+                rotation.lane.as_str(),
+                &slot.name,
+                |current| {
+                    current.map(|current| match &current.lease {
+                        Some(lease) if lease.id == held => CredentialSlotState {
+                            lease: None,
+                            ..current.clone()
+                        },
+                        _ => current.clone(),
+                    })
+                },
+            )
+            .await;
+    }
+
     fn with_pool_retry_at(&self, event: Self::Event, retry_at: u64) -> Self::Event {
         with_pool_retry_at_event(event, retry_at)
     }
