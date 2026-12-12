@@ -1266,11 +1266,12 @@ impl ModelRuntime {
         }
     }
     pub fn get_warnings(&self) -> Vec<String> {
-        self.config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_warnings()
-            .to_vec()
+        let config = self.config.read().unwrap_or_else(|p| p.into_inner());
+        let mut warnings = config.get_warnings().to_vec();
+        warnings.extend(crate::provider_composer::unknown_context_window_warnings(
+            &config,
+        ));
+        warnings
     }
     pub fn get_models(&self, provider: Option<&str>) -> Vec<Model> {
         self.models.get_models(provider)
