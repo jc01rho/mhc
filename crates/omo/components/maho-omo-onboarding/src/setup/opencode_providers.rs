@@ -420,6 +420,7 @@ fn with_catalog(
     builtin: &BTreeSet<String>,
     runtime: &SetupRuntime,
     notices: &mut Vec<String>,
+    not_in_catalog: &mut Vec<String>,
 ) -> Map<String, Value> {
     let keyed = auth
         .iter()
@@ -434,13 +435,24 @@ fn with_catalog(
     if ids.is_empty() {
         return config;
     }
+    // An id depends on the catalog when it has no endpoint of its own or no models of its own: a
+    // block with only `options.baseURL` still takes its models from the catalog, so a broken cache
+    // is worth a warning for it too, while a block with both still extends the catalog when found.
     let own_endpoint = |id: &str| {
         config.get(id).is_some_and(|c| {
             text(c.get("options").and_then(|o| o.get("baseURL"))).is_some()
                 || text(c.get("api")).is_some()
         })
     };
-    let warn = ids.iter().any(|id| !own_endpoint(id));
+    let has_own_models = |id: &str| {
+        config
+            .get(id)
+            .and_then(|c| c.get("models"))
+            .and_then(Value::as_object)
+            .is_some_and(|models| !models.is_empty())
+    };
+    let depends_on_catalog = |id: &str| !own_endpoint(id) || !has_own_models(id);
+    let warn = ids.iter().any(|id| depends_on_catalog(id));
     let mut discarded = Vec::new();
     let catalog = read_opencode_catalog(runtime, if warn { notices } else { &mut discarded });
     let Some(catalog) = catalog else {
@@ -457,6 +469,15 @@ fn with_catalog(
     let mut merged = config.clone();
     for id in &ids {
         let Some(base) = catalog_entry(catalog.get(id)) else {
+            // A keyed id with no config block of its own can only be described by the catalog; when the
+            // catalog was read and has no entry for it, say so here, so the credential stage's generic
+            // "a provider omo does not serve" is not the only word on it (#10172).
+            if !config.contains_key(id) {
+                notices.push(format!(
+                    "NOTICE opencode: provider {id} is not in OpenCode's models.dev catalog; not imported"
+                ));
+                not_in_catalog.push(id.clone());
+            }
             continue;
         };
         let own = config
@@ -513,15 +534,26 @@ pub fn plan_opencode_providers(runtime: &SetupRuntime) -> OpencodeProviders {
             &mut notices
         },
     );
-    let declared = with_catalog(config, &auth, &builtin, runtime, &mut notices);
+    // Keyed ids the catalog was read for but has no entry for; with_catalog already gave each its notice.
+    let mut not_in_catalog = Vec::new();
+    let declared = with_catalog(
+        config,
+        &auth,
+        &builtin,
+        runtime,
+        &mut notices,
+        &mut not_in_catalog,
+    );
     if declared.is_empty() {
+        not_in_catalog.sort();
         return OpencodeProviders {
+            skipped: not_in_catalog,
             notices,
             ..OpencodeProviders::default()
         };
     }
     let mut providers = Vec::new();
-    let mut skipped = Vec::new();
+    let mut skipped = not_in_catalog;
     for (id, entry) in &declared {
         match convert_provider(id, entry, &builtin, &auth, &mut notices) {
             Some(provider) => providers.push(provider),
@@ -629,5 +661,90 @@ mod tests {
             plan.providers[0].key.as_ref().map(|k| k.key.as_str()),
             Some("K")
         );
+    }
+
+    #[test]
+    fn a_proxy_block_without_models_still_warns_on_a_broken_catalog_cache() {
+        // given (#10172): own endpoint, no models, unparseable cache.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        write(
+            &home.join(".config/opencode/opencode.json"),
+            r#"{"provider":{"proxied":{"options":{"baseURL":"https://proxy.example/v1","apiKey":"proxy-key"}}}}"#,
+        );
+        write(&home.join(".cache/opencode/models.json"), "{ not json");
+
+        // when / then: the broken-cache warning shows, because the block still takes its models from the catalog.
+        let plan = plan_opencode_providers(&runtime(home));
+        assert!(
+            plan.notices
+                .iter()
+                .any(|n| n.contains("could not parse its models.dev catalog cache")),
+            "{:?}",
+            plan.notices
+        );
+        assert!(
+            plan.notices
+                .iter()
+                .any(|n| n.contains("custom provider proxied declares no models omo can use")),
+            "{:?}",
+            plan.notices
+        );
+    }
+
+    #[test]
+    fn a_self_contained_block_imports_without_a_broken_cache_warning() {
+        // given (#10172): own endpoint and own models, unparseable cache.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        write(
+            &home.join(".config/opencode/opencode.json"),
+            r#"{"provider":{"selfcontained":{"options":{"baseURL":"https://self.example/v1","apiKey":"self-key"},"models":{"m":{}}}}}"#,
+        );
+        write(&home.join(".cache/opencode/models.json"), "{ not json");
+
+        // when / then: no broken-cache warning and the provider imports from its own block.
+        let plan = plan_opencode_providers(&runtime(home));
+        assert!(
+            !plan
+                .notices
+                .iter()
+                .any(|n| n.contains("could not parse its models.dev catalog cache")),
+            "{:?}",
+            plan.notices
+        );
+        assert_eq!(
+            plan.providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["selfcontained"]
+        );
+    }
+
+    #[test]
+    fn a_keyed_id_missing_from_the_catalog_is_named_and_skipped() {
+        // given (#10172): an api key for an id the catalog was read for but has no entry for, and no config block.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        write(
+            &home.join(".local/share/opencode/auth.json"),
+            r#"{"ghost":{"type":"api","key":"ghost-key"}}"#,
+        );
+        write(
+            &home.join(".cache/opencode/models.json"),
+            r#"{"zen":{"name":"Zen","api":"https://zen.invalid/v1","models":{"a":{}}}}"#,
+        );
+
+        // when / then: the provider stage names it, and returns it in skipped.
+        let plan = plan_opencode_providers(&runtime(home));
+        assert!(
+            plan.notices
+                .iter()
+                .any(|n| n.contains("provider ghost is not in OpenCode's models.dev catalog")),
+            "{:?}",
+            plan.notices
+        );
+        assert_eq!(plan.skipped, vec!["ghost".to_string()]);
     }
 }
